@@ -434,20 +434,186 @@ const X_LOOKUP_CHARS: c_int = 2;
 const X_LOOKUP_KEY_SYM: c_int = 3;
 const X_LOOKUP_BOTH: c_int = 4;
 
-fn parse_xft_dpi(rm: *const c_char) -> f64 {
-    if rm.is_null() {
-        return 1.0;
-    }
-    let Ok(s) = unsafe { CStr::from_ptr(rm) }.to_str() else {
-        return 1.0;
-    };
+fn parse_xft_dpi_str(s: &str) -> Option<f64> {
     for line in s.lines() {
         if let Some(rest) = line.trim().strip_prefix("Xft.dpi:")
             && let Ok(dpi) = rest.trim().parse::<f64>()
             && dpi.is_finite()
             && dpi > 0.0
         {
-            return (dpi / 96.0).clamp(0.25, 8.0);
+            return Some((dpi / 96.0).clamp(0.25, 8.0));
+        }
+    }
+    None
+}
+
+/// Parses a freedesktop `_XSETTINGS_SETTINGS` binary property payload into a scale factor
+/// (`dpi / 96.0`, clamped to `[0.25, 8.0]`), supporting both little-endian (`b'l'`) and
+/// big-endian (`b'B'`) payloads with strict bounds checking against malformed/truncated inputs.
+///
+/// Precedence:
+/// 1. `Gdk/UnscaledDPI` (1024ths of a DPI) * `Gdk/WindowScalingFactor.unwrap_or(1)`
+/// 2. `Xft/DPI` (1024ths of a DPI)
+/// 3. `Gdk/WindowScalingFactor` (integer scale factor)
+pub(super) fn parse_xsettings_dpi(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let le = match bytes[0] {
+        b'l' => true,
+        b'B' => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let slice: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(slice)
+        } else {
+            u16::from_be_bytes(slice)
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let slice: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(slice)
+        } else {
+            u32::from_be_bytes(slice)
+        })
+    };
+    let read_i32 = |off: usize| -> Option<i32> {
+        let slice: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(if le {
+            i32::from_le_bytes(slice)
+        } else {
+            i32::from_be_bytes(slice)
+        })
+    };
+    let n_settings = read_u32(8)? as usize;
+    // Cap parsed entries to avoid spinning on corrupt huge counts; each setting is >= 12 bytes.
+    let max_entries = ((bytes.len() - 12) / 12).min(4096);
+    if n_settings > max_entries {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut unscaled_dpi: Option<i32> = None;
+    let mut xft_dpi: Option<i32> = None;
+    let mut window_scale_factor: Option<i32> = None;
+
+    for _ in 0..n_settings {
+        let setting_type = *bytes.get(pos)?;
+        let name_len = usize::from(read_u16(pos.checked_add(2)?)?);
+        let name_start = pos.checked_add(4)?;
+        let name_end = name_start.checked_add(name_len)?;
+        let name_bytes = bytes.get(name_start..name_end)?;
+        let name_pad = (4 - (name_len & 3)) & 3;
+        // Skip name padding + 4-byte last-change-serial.
+        let val_off = name_end.checked_add(name_pad)?.checked_add(4)?;
+        match setting_type {
+            0 => {
+                // XSETTINGS_TYPE_INT (4-byte signed integer)
+                let val = read_i32(val_off)?;
+                pos = val_off.checked_add(4)?;
+                if val > 0 {
+                    match name_bytes {
+                        b"Gdk/UnscaledDPI" => unscaled_dpi = Some(val),
+                        b"Xft/DPI" => xft_dpi = Some(val),
+                        b"Gdk/WindowScalingFactor" => window_scale_factor = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+            1 => {
+                // XSETTINGS_TYPE_STRING (u32 len + bytes + 4-byte pad)
+                let str_len = read_u32(val_off)? as usize;
+                let str_start = val_off.checked_add(4)?;
+                let str_end = str_start.checked_add(str_len)?;
+                let str_pad = (4 - (str_len & 3)) & 3;
+                pos = str_end.checked_add(str_pad)?;
+                if pos > bytes.len() {
+                    return None;
+                }
+            }
+            2 => {
+                // XSETTINGS_TYPE_COLOR (4 x u16 = 8 bytes)
+                pos = val_off.checked_add(8)?;
+                if pos > bytes.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if let Some(u) = unscaled_dpi {
+        let factor = f64::from(window_scale_factor.unwrap_or(1).clamp(1, 8));
+        let dpi = (f64::from(u) / 1024.0) * factor;
+        return Some((dpi / 96.0).clamp(0.25, 8.0));
+    }
+    if let Some(x) = xft_dpi {
+        let dpi = f64::from(x) / 1024.0;
+        return Some((dpi / 96.0).clamp(0.25, 8.0));
+    }
+    window_scale_factor.map(|f| f64::from(f).clamp(0.25, 8.0))
+}
+
+/// Discovers the X11 desktop DPI scale via `_XSETTINGS_SETTINGS` (`Gdk/UnscaledDPI`, `Xft/DPI`)
+/// -> `RESOURCE_MANAGER` (`Xft.dpi`) -> `1.0` fallback.
+///
+/// All server property queries route through bounded checked XCB calls so this helper never
+/// blocks, leaks, or triggers Xlib's default error handler.
+///
+/// Intentionally does NOT infer UI scale from RandR EDID physical millimeter dimensions: unscaled
+/// 27" 1440p / 14"–15.6" 1080p monitors and TV EDIDs report >96 physical DPI even when the desktop
+/// runs at 1.0x, which would spuriously rescale or overflow an embedded host window.
+fn discover_x11_dpi(
+    dpy: Ptr,
+    screen: c_int,
+    root_win: c_ulong,
+    atom_rm: c_ulong,
+    xcb: Option<&XcbChecked>,
+    intern: &impl Fn(&[u8]) -> c_ulong,
+    rm_string: Option<unsafe extern "C" fn(Ptr) -> *const c_char>,
+) -> f64 {
+    const MAX_DPI_PROP_WORDS: u32 = 16384; // 64 KiB cap
+    const XA_STRING: u32 = 31;
+
+    if let Some(xcb) = xcb {
+        // 1. `_XSETTINGS_SETTINGS` on `_XSETTINGS_S{screen}` selection owner.
+        let sel_name = format!("_XSETTINGS_S{screen}\0");
+        let sel_atom = intern(sel_name.as_bytes());
+        let settings_atom = intern(b"_XSETTINGS_SETTINGS\0");
+        if sel_atom != 0
+            && settings_atom != 0
+            && let Some(owner) = xcb.get_selection_owner(sel_atom as u32)
+            && let Some(bytes) =
+                xcb.get_property_bytes(owner, settings_atom as u32, 0, MAX_DPI_PROP_WORDS)
+            && let Some(scale) = parse_xsettings_dpi(&bytes)
+        {
+            return scale;
+        }
+        // 2. `RESOURCE_MANAGER` (`Xft.dpi`) on root window via checked XCB.
+        if atom_rm != 0
+            && root_win != 0
+            && let Some(bytes) = xcb.get_property_bytes(
+                root_win as u32,
+                atom_rm as u32,
+                XA_STRING,
+                MAX_DPI_PROP_WORDS,
+            )
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && let Some(scale) = parse_xft_dpi_str(text)
+        {
+            return scale;
+        }
+    }
+    // 2b. Fallback `XResourceManagerString` if XCB was unavailable or didn't return RESOURCE_MANAGER.
+    if let Some(rm_fn) = rm_string {
+        let rm = unsafe { rm_fn(dpy) };
+        if !rm.is_null()
+            && let Ok(text) = unsafe { CStr::from_ptr(rm) }.to_str()
+            && let Some(scale) = parse_xft_dpi_str(text)
+        {
+            return scale;
         }
     }
     1.0
@@ -1042,6 +1208,75 @@ struct XcbGetPropertyReply {
     pad0: [u8; 12],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XcbGetWindowAttributesCookie {
+    sequence: u32,
+}
+
+#[repr(C)]
+struct XcbGetWindowAttributesReply {
+    response_type: u8,
+    backing_store: u8,
+    sequence: u16,
+    length: u32,
+    visual: u32,
+    class: u16,
+    bit_gravity: u8,
+    win_gravity: u8,
+    backing_planes: u32,
+    backing_pixel: u32,
+    save_under: u8,
+    map_is_installed: u8,
+    map_state: u8,
+    override_redirect: u8,
+    colormap: u32,
+    all_event_masks: u32,
+    your_event_mask: u32,
+    do_not_propagate_mask: u16,
+    pad0: [u8; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XcbGetSelectionOwnerCookie {
+    sequence: u32,
+}
+
+#[repr(C)]
+struct XcbGetSelectionOwnerReply {
+    response_type: u8,
+    pad0: u8,
+    sequence: u16,
+    length: u32,
+    owner: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XcbQueryTreeCookie {
+    sequence: u32,
+}
+
+#[repr(C)]
+struct XcbQueryTreeReply {
+    response_type: u8,
+    pad0: u8,
+    sequence: u16,
+    length: u32,
+    root: u32,
+    parent: u32,
+    children_len: u16,
+    pad1: [u8; 14],
+}
+
+const XCB_CW_BACK_PIXEL: u32 = 1 << 1;
+const XCB_CW_BORDER_PIXEL: u32 = 1 << 3;
+const XCB_CW_BIT_GRAVITY: u32 = 1 << 4;
+const XCB_CW_OVERRIDE_REDIRECT: u32 = 1 << 9;
+const XCB_CW_EVENT_MASK: u32 = 1 << 11;
+const XCB_CW_COLORMAP: u32 = 1 << 13;
+
 linux_symbols! {
     struct X11XcbFns {
         required get_conn: unsafe extern "C" fn(Ptr) -> Ptr = "XGetXCBConnection";
@@ -1080,6 +1315,49 @@ linux_symbols! {
         optional get_geometry_reply:
             unsafe extern "C" fn(Ptr, XcbGetGeometryCookie, *mut Ptr) -> *mut XcbGetGeometryReply =
             "xcb_get_geometry_reply";
+        optional get_window_attributes:
+            unsafe extern "C" fn(Ptr, u32) -> XcbGetWindowAttributesCookie =
+            "xcb_get_window_attributes";
+        optional get_window_attributes_reply:
+            unsafe extern "C" fn(
+                Ptr,
+                XcbGetWindowAttributesCookie,
+                *mut Ptr,
+            ) -> *mut XcbGetWindowAttributesReply = "xcb_get_window_attributes_reply";
+        optional get_selection_owner:
+            unsafe extern "C" fn(Ptr, u32) -> XcbGetSelectionOwnerCookie =
+            "xcb_get_selection_owner";
+        optional get_selection_owner_reply:
+            unsafe extern "C" fn(
+                Ptr,
+                XcbGetSelectionOwnerCookie,
+                *mut Ptr,
+            ) -> *mut XcbGetSelectionOwnerReply = "xcb_get_selection_owner_reply";
+        optional query_tree:
+            unsafe extern "C" fn(Ptr, u32) -> XcbQueryTreeCookie = "xcb_query_tree";
+        optional query_tree_reply:
+            unsafe extern "C" fn(Ptr, XcbQueryTreeCookie, *mut Ptr) -> *mut XcbQueryTreeReply =
+            "xcb_query_tree_reply";
+        optional create_window_checked:
+            unsafe extern "C" fn(
+                Ptr,
+                u8,
+                u32,
+                u32,
+                i16,
+                i16,
+                u16,
+                u16,
+                u16,
+                u16,
+                u32,
+                u32,
+                *const c_void,
+            ) -> XcbVoidCookie = "xcb_create_window_checked";
+        optional map_window_checked:
+            unsafe extern "C" fn(Ptr, u32) -> XcbVoidCookie = "xcb_map_window_checked";
+        optional destroy_window_checked:
+            unsafe extern "C" fn(Ptr, u32) -> XcbVoidCookie = "xcb_destroy_window_checked";
     }
 }
 
@@ -1233,19 +1511,26 @@ impl XcbChecked {
         self.check(cookie)
     }
 
-    fn select_input_checked(&self, window: u32, event_mask: u32) -> bool {
-        const XCB_CW_EVENT_MASK: u32 = 1 << 11;
-        let values = [event_mask];
-        // SAFETY: `self.conn` is a live XCB connection and `values` holds 1 `u32` for `XCB_CW_EVENT_MASK`.
+    fn change_window_attributes_checked(
+        &self,
+        window: u32,
+        value_mask: u32,
+        values: &[u32],
+    ) -> bool {
+        // SAFETY: `self.conn` is a live XCB connection and `values` matches `value_mask`.
         let cookie = unsafe {
             (self.fns.core.change_window_attributes_checked)(
                 self.conn,
                 window,
-                XCB_CW_EVENT_MASK,
+                value_mask,
                 values.as_ptr().cast(),
             )
         };
         self.check(cookie)
+    }
+
+    fn select_input_checked(&self, window: u32, event_mask: u32) -> bool {
+        self.change_window_attributes_checked(window, XCB_CW_EVENT_MASK, &[event_mask])
     }
 
     fn has_property(&self, window: u32, property: u32) -> bool {
@@ -1268,6 +1553,11 @@ impl XcbChecked {
     }
 
     fn get_geometry(&self, drawable: u32) -> Option<(u32, u32)> {
+        self.get_geometry_with_depth(drawable)
+            .map(|(_, w, h)| (w, h))
+    }
+
+    fn get_geometry_with_depth(&self, drawable: u32) -> Option<(u8, u32, u32)> {
         let (gg, ggr) = (
             self.fns.core.get_geometry?,
             self.fns.core.get_geometry_reply?,
@@ -1282,12 +1572,163 @@ impl XcbChecked {
         if reply.is_null() {
             return None;
         }
-        let (w, h) = unsafe {
+        let (depth, w, h) = unsafe {
             let r = &*reply;
-            (u32::from(r.width), u32::from(r.height))
+            (r.depth, u32::from(r.width), u32::from(r.height))
         };
         unsafe { free(reply.cast()) };
-        (w > 0 && h > 0).then_some((w, h))
+        (w > 0 && h > 0).then_some((depth, w, h))
+    }
+
+    fn get_window_attributes_visual(&self, window: u32) -> Option<u32> {
+        let (gwa, gwar) = (
+            self.fns.core.get_window_attributes?,
+            self.fns.core.get_window_attributes_reply?,
+        );
+        // SAFETY: `self.conn` is a live XCB connection; `err` and `reply` are freed via `free`.
+        let cookie = unsafe { gwa(self.conn, window) };
+        let mut err: Ptr = null_mut();
+        let reply = unsafe { gwar(self.conn, cookie, &raw mut err) };
+        if !err.is_null() {
+            unsafe { free(err) };
+        }
+        if reply.is_null() {
+            return None;
+        }
+        let visual = unsafe { (*reply).visual };
+        unsafe { free(reply.cast()) };
+        Some(visual)
+    }
+
+    fn get_selection_owner(&self, selection: u32) -> Option<u32> {
+        let (gso, gsor) = (
+            self.fns.core.get_selection_owner?,
+            self.fns.core.get_selection_owner_reply?,
+        );
+        // SAFETY: `self.conn` is a live XCB connection; `err` and `reply` are freed via `free`.
+        let cookie = unsafe { gso(self.conn, selection) };
+        let mut err: Ptr = null_mut();
+        let reply = unsafe { gsor(self.conn, cookie, &raw mut err) };
+        if !err.is_null() {
+            unsafe { free(err) };
+        }
+        if reply.is_null() {
+            return None;
+        }
+        let owner = unsafe { (*reply).owner };
+        unsafe { free(reply.cast()) };
+        (owner != 0).then_some(owner)
+    }
+
+    fn get_property_bytes(
+        &self,
+        window: u32,
+        property: u32,
+        ty: u32,
+        long_length: u32,
+    ) -> Option<Vec<u8>> {
+        // SAFETY: `self.conn` is a live XCB connection; `err` and `reply` are freed via `free`.
+        let cookie = unsafe {
+            (self.fns.core.get_property)(self.conn, 0, window, property, ty, 0, long_length)
+        };
+        let mut err: Ptr = null_mut();
+        let reply = unsafe { (self.fns.core.get_property_reply)(self.conn, cookie, &raw mut err) };
+        if !err.is_null() {
+            unsafe { free(err) };
+        }
+        if reply.is_null() {
+            return None;
+        }
+        let result = unsafe {
+            let r = &*reply;
+            let ty_ok = if ty == 0 { r.ty != 0 } else { r.ty == ty };
+            if ty_ok && r.format == 8 && r.value_len > 0 {
+                let ptr = (self.fns.core.get_property_value)(reply).cast::<u8>();
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(std::slice::from_raw_parts(ptr, r.value_len as usize).to_vec())
+                }
+            } else {
+                None
+            }
+        };
+        unsafe { free(reply.cast()) };
+        result
+    }
+
+    fn query_tree_parent(&self, window: u32) -> Option<(u32, u32)> {
+        let (qt, qtr) = (self.fns.core.query_tree?, self.fns.core.query_tree_reply?);
+        // SAFETY: `self.conn` is a live XCB connection; `err` and `reply` are freed via `free`.
+        let cookie = unsafe { qt(self.conn, window) };
+        let mut err: Ptr = null_mut();
+        let reply = unsafe { qtr(self.conn, cookie, &raw mut err) };
+        if !err.is_null() {
+            unsafe { free(err) };
+        }
+        if reply.is_null() {
+            return None;
+        }
+        let pair = unsafe { ((*reply).root, (*reply).parent) };
+        unsafe { free(reply.cast()) };
+        Some(pair)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_window_checked(
+        &self,
+        depth: u8,
+        parent: u32,
+        x: i16,
+        y: i16,
+        w: u16,
+        h: u16,
+        visual: u32,
+        value_mask: u32,
+        values: &[u32],
+    ) -> Option<u32> {
+        let create = self.fns.core.create_window_checked?;
+        let wid = unsafe { (self.fns.core.generate_id)(self.conn) };
+        if wid == 0 {
+            return None;
+        }
+        // SAFETY: `self.conn` is a live XCB connection; `values` matches `value_mask` bit count.
+        let cookie = unsafe {
+            create(
+                self.conn,
+                depth,
+                wid,
+                parent,
+                x,
+                y,
+                w,
+                h,
+                0,
+                1, // XCB_WINDOW_CLASS_INPUT_OUTPUT
+                visual,
+                value_mask,
+                values.as_ptr().cast(),
+            )
+        };
+        self.check(cookie).then_some(wid)
+    }
+
+    fn map_window_checked(&self, window: u32) -> bool {
+        let Some(map_win) = self.fns.core.map_window_checked else {
+            return false;
+        };
+        // SAFETY: `self.conn` is a live XCB connection.
+        let cookie = unsafe { map_win(self.conn, window) };
+        self.check(cookie)
+    }
+
+    fn destroy_window_checked(&self, window: u32) -> bool {
+        let Some(destroy_win) = self.fns.core.destroy_window_checked else {
+            return false;
+        };
+        // SAFETY: `self.conn` is a live XCB connection.
+        let cookie = unsafe { destroy_win(self.conn, window) };
+        self.check(cookie)
     }
 
     fn get_property_u32_vec(
@@ -1704,7 +2145,9 @@ impl X11ModTracker {
     }
 
     const fn is_modifier_keysym(ks: c_ulong) -> bool {
-        matches!(ks, 0xFFE1..=0xFFEE)
+        // Shift/Ctrl/Caps/Meta/Alt/Super/Hyper (0xFFE1..=0xFFEE), AltGr / ISO_Level3_Shift (0xFE03),
+        // and NumLock (0xFF7F).
+        matches!(ks, 0xFFE1..=0xFFEE | 0xFE03 | 0xFF7F)
     }
 
     fn on_key(&mut self, state_mods: NativeMods, ks: c_ulong, is_press: bool) -> NativeMods {
@@ -1728,6 +2171,468 @@ impl X11ModTracker {
         }
         out
     }
+}
+
+#[repr(C)]
+struct XGenericEventCookie {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    extension: c_int,
+    evtype: c_int,
+    cookie: c_uint,
+    data: Ptr,
+}
+
+#[repr(C)]
+struct XiEventMask {
+    deviceid: c_int,
+    mask_len: c_int,
+    mask: *mut u8,
+}
+
+#[repr(C)]
+struct XiAnyClassInfo {
+    ty: c_int,
+    sourceid: c_int,
+}
+
+#[repr(C)]
+struct XiValuatorClassInfo {
+    ty: c_int,
+    sourceid: c_int,
+    number: c_int,
+    label: c_ulong,
+    min: f64,
+    max: f64,
+    value: f64,
+    resolution: c_int,
+    mode: c_int,
+}
+
+#[repr(C)]
+struct XiScrollClassInfo {
+    ty: c_int,
+    sourceid: c_int,
+    number: c_int,
+    scroll_type: c_int,
+    increment: f64,
+    flags: c_int,
+}
+
+#[repr(C)]
+struct XiDeviceInfo {
+    deviceid: c_int,
+    name: *mut c_char,
+    use_kind: c_int,
+    attachment: c_int,
+    enabled: c_int,
+    num_classes: c_int,
+    classes: *mut *mut XiAnyClassInfo,
+}
+
+#[repr(C)]
+struct XiButtonState {
+    mask_len: c_int,
+    mask: *mut u8,
+}
+
+#[repr(C)]
+struct XiValuatorState {
+    mask_len: c_int,
+    mask: *mut u8,
+    values: *mut f64,
+}
+
+#[repr(C)]
+struct XiModifierState {
+    base: c_int,
+    latched: c_int,
+    locked: c_int,
+    effective: c_int,
+}
+
+#[repr(C)]
+struct XiDeviceEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    extension: c_int,
+    evtype: c_int,
+    time: c_ulong,
+    deviceid: c_int,
+    sourceid: c_int,
+    detail: c_int,
+    root: c_ulong,
+    event: c_ulong,
+    child: c_ulong,
+    root_x: f64,
+    root_y: f64,
+    event_x: f64,
+    event_y: f64,
+    flags: c_int,
+    buttons: XiButtonState,
+    valuators: XiValuatorState,
+    mods: XiModifierState,
+    group: XiModifierState,
+}
+
+#[repr(C)]
+struct XiDeviceChangedEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    extension: c_int,
+    evtype: c_int,
+    time: c_ulong,
+    deviceid: c_int,
+    sourceid: c_int,
+    reason: c_int,
+    num_classes: c_int,
+    classes: *mut *mut XiAnyClassInfo,
+}
+
+const XI_ALL_DEVICES: c_int = 0;
+const XI_ALL_MASTER_DEVICES: c_int = 1;
+const XI_DEVICE_CHANGED: c_int = 1;
+const XI_BUTTON_PRESS: c_int = 4;
+const XI_BUTTON_RELEASE: c_int = 5;
+const XI_MOTION: c_int = 6;
+const XI_VALUATOR_CLASS: c_int = 2;
+const XI_SCROLL_CLASS: c_int = 3;
+const XI_SCROLL_TYPE_VERTICAL: c_int = 1;
+const XI_SCROLL_TYPE_HORIZONTAL: c_int = 2;
+const XI_POINTER_EMULATED: c_int = 1 << 16;
+
+linux_symbols! {
+    /// Process-lifetime `libXi.so.6` function table for optional XInput2 2.2 smooth scroll.
+    struct Xi2Fns {
+        required query_version:
+            unsafe extern "C" fn(Ptr, *mut c_int, *mut c_int) -> c_int = "XIQueryVersion";
+        required select_events:
+            unsafe extern "C" fn(Ptr, c_ulong, *mut XiEventMask, c_int) -> c_int = "XISelectEvents";
+        required query_device:
+            unsafe extern "C" fn(Ptr, c_int, *mut c_int) -> *mut XiDeviceInfo = "XIQueryDevice";
+        required free_device_info:
+            unsafe extern "C" fn(*mut XiDeviceInfo) = "XIFreeDeviceInfo";
+    }
+}
+
+static XI2_FNS: std::sync::OnceLock<Option<Xi2Fns>> = std::sync::OnceLock::new();
+
+fn xi2_fns() -> Option<&'static Xi2Fns> {
+    XI2_FNS
+        .get_or_init(|| {
+            // Never `dlclose` `libXi.so.6`: XInput2 registers Xlib extension close hooks on `Display`.
+            let lib = unsafe { dlopen(c"libXi.so.6".as_ptr(), 1) };
+            if lib.is_null() {
+                return None;
+            }
+            unsafe { Xi2Fns::load(lib) }.ok()
+        })
+        .as_ref()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Xi2ScrollValuator {
+    pub(super) deviceid: i32,
+    pub(super) number: i32,
+    pub(super) vertical: bool,
+    pub(super) increment: f64,
+    pub(super) last_value: Option<f64>,
+}
+
+/// Tracks per-device XInput2 smooth-scroll valuators and deduplicates emulated `Button4..7` clicks.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Xi2ScrollState {
+    valuators: Vec<Xi2ScrollValuator>,
+}
+
+impl Xi2ScrollState {
+    pub(super) fn clear(&mut self) {
+        self.valuators.clear();
+    }
+
+    pub(super) fn upsert_scroll(
+        &mut self,
+        deviceid: i32,
+        number: i32,
+        vertical: bool,
+        increment: f64,
+    ) {
+        if !increment.is_finite() || increment.abs() < 1e-9 {
+            return;
+        }
+        if let Some(v) = self
+            .valuators
+            .iter_mut()
+            .find(|v| v.deviceid == deviceid && v.number == number)
+        {
+            v.vertical = vertical;
+            v.increment = increment;
+        } else {
+            self.valuators.push(Xi2ScrollValuator {
+                deviceid,
+                number,
+                vertical,
+                increment,
+                last_value: None,
+            });
+        }
+    }
+
+    pub(super) fn sync_valuator_baseline(&mut self, deviceid: i32, number: i32, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        if let Some(v) = self
+            .valuators
+            .iter_mut()
+            .find(|v| v.deviceid == deviceid && v.number == number)
+        {
+            v.last_value = Some(value);
+        }
+    }
+
+    /// Clears cached valuator baselines without dropping registered scroll axes.
+    ///
+    /// Called on pointer leave/enter (and as the failure fallback if `XIQueryDevice` fails) so
+    /// scroll accumulated while the pointer was over other windows can never dump as one huge
+    /// delta jump on the first wheel tick after re-entering.
+    pub(super) fn reset_baselines(&mut self) {
+        for v in &mut self.valuators {
+            v.last_value = None;
+        }
+    }
+
+    pub(super) fn has_scroll_valuators_for(&self, deviceid: i32) -> bool {
+        self.valuators.iter().any(|v| v.deviceid == deviceid)
+    }
+
+    pub(super) fn has_any_scroll_valuators(&self) -> bool {
+        !self.valuators.is_empty()
+    }
+
+    /// Processes a valuator update from `XI_Motion`, returning `(dx, dy)` scroll detents when
+    /// `number` is a registered scroll valuator for `sourceid` (or `deviceid`).
+    pub(super) fn on_motion_valuator(
+        &mut self,
+        sourceid: i32,
+        deviceid: i32,
+        number: i32,
+        value: f64,
+    ) -> Option<(f32, f32)> {
+        if !value.is_finite() {
+            return None;
+        }
+        let idx = self
+            .valuators
+            .iter()
+            .position(|v| v.deviceid == sourceid && v.number == number)
+            .or_else(|| {
+                self.valuators
+                    .iter()
+                    .position(|v| v.deviceid == deviceid && v.number == number)
+            })?;
+        let slot = &mut self.valuators[idx];
+        let prev = slot.last_value.replace(value)?;
+        let delta = value - prev;
+        if !delta.is_finite() || delta.abs() < 1e-9 {
+            return None;
+        }
+        let detents = delta / slot.increment;
+        if !detents.is_finite() || detents.abs() < 1e-6 {
+            return None;
+        }
+        if slot.vertical {
+            // XI2 spec: positive delta/increment = Button5 (down -> negative dy).
+            Some((0.0, (-detents) as f32))
+        } else {
+            // XI2 spec: positive delta/increment = Button7 (right -> positive dx).
+            Some((detents as f32, 0.0))
+        }
+    }
+
+    /// Returns `true` when an emulated legacy `Button4..7` event should be suppressed because
+    /// XI2 smooth-scroll valuators already deliver high-resolution scroll deltas.
+    pub(super) fn should_suppress_legacy_scroll_button(
+        &self,
+        sourceid: i32,
+        deviceid: i32,
+        button: u32,
+        is_emulated: bool,
+        is_send_event: bool,
+    ) -> bool {
+        if is_send_event || !(4..=7).contains(&button) || !is_emulated {
+            return false;
+        }
+        self.has_scroll_valuators_for(sourceid)
+            || self.has_scroll_valuators_for(deviceid)
+            || self.has_any_scroll_valuators()
+    }
+}
+
+unsafe fn xi2_load_classes(
+    state: &mut Xi2ScrollState,
+    deviceid: i32,
+    classes: *mut *mut XiAnyClassInfo,
+    num_classes: c_int,
+) {
+    if classes.is_null() || num_classes <= 0 {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(classes, num_classes as usize) };
+    // First pass: register scroll classes (so second pass can seed baselines for them).
+    for &cls in slice {
+        if cls.is_null() {
+            continue;
+        }
+        let ty = unsafe { (*cls).ty };
+        if ty == XI_SCROLL_CLASS {
+            let sc = unsafe { &*cls.cast::<XiScrollClassInfo>() };
+            let vertical = match sc.scroll_type {
+                XI_SCROLL_TYPE_VERTICAL => true,
+                XI_SCROLL_TYPE_HORIZONTAL => false,
+                _ => continue,
+            };
+            let target_dev = if sc.sourceid > 0 {
+                sc.sourceid
+            } else {
+                deviceid
+            };
+            state.upsert_scroll(target_dev, sc.number, vertical, sc.increment);
+            if target_dev != deviceid {
+                state.upsert_scroll(deviceid, sc.number, vertical, sc.increment);
+            }
+        }
+    }
+    // Second pass: sync initial/current valuator baselines so the first scroll never jumps.
+    for &cls in slice {
+        if cls.is_null() {
+            continue;
+        }
+        let ty = unsafe { (*cls).ty };
+        if ty == XI_VALUATOR_CLASS {
+            let vc = unsafe { &*cls.cast::<XiValuatorClassInfo>() };
+            let target_dev = if vc.sourceid > 0 {
+                vc.sourceid
+            } else {
+                deviceid
+            };
+            state.sync_valuator_baseline(target_dev, vc.number, vc.value);
+            if target_dev != deviceid {
+                state.sync_valuator_baseline(deviceid, vc.number, vc.value);
+            }
+        }
+    }
+}
+
+fn xi2_query_all_scroll_devices(dpy: Ptr, xi2: &Xi2Fns, state: &mut Xi2ScrollState) {
+    state.clear();
+    let mut ndevices: c_int = 0;
+    let infos = unsafe { (xi2.query_device)(dpy, XI_ALL_DEVICES, &mut ndevices) };
+    if infos.is_null() {
+        return;
+    }
+    if ndevices > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(infos, ndevices as usize) };
+        for dev in slice {
+            if dev.enabled != 0 {
+                unsafe {
+                    xi2_load_classes(state, dev.deviceid, dev.classes, dev.num_classes);
+                }
+            }
+        }
+    }
+    unsafe { (xi2.free_device_info)(infos) };
+}
+
+/// Refreshes XI2 scroll valuator baselines from the X server on pointer entry so scroll
+/// accumulated outside our window is discarded cleanly.
+///
+/// Clears all cached baselines first (`last_value = None`) so even if `XIQueryDevice` fails,
+/// the first `XI_Motion` after re-entry seeds the baseline instead of emitting a giant jump.
+fn xi2_refresh_scroll_baselines(dpy: Ptr, xi2: &Xi2Fns, state: &mut Xi2ScrollState) {
+    state.reset_baselines();
+    let mut ndevices: c_int = 0;
+    let infos = unsafe { (xi2.query_device)(dpy, XI_ALL_DEVICES, &mut ndevices) };
+    if infos.is_null() {
+        return;
+    }
+    if ndevices > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(infos, ndevices as usize) };
+        for dev in slice {
+            if dev.enabled != 0 {
+                unsafe {
+                    xi2_load_classes(state, dev.deviceid, dev.classes, dev.num_classes);
+                }
+            }
+        }
+    }
+    unsafe { (xi2.free_device_info)(infos) };
+}
+
+fn init_xi2_for_window(
+    fns: &XlibFns,
+    dpy: Ptr,
+    win: c_ulong,
+    xcb: Option<&XcbChecked>,
+    parent: c_ulong,
+) -> Option<(c_int, Xi2ScrollState)> {
+    let xi2 = xi2_fns()?;
+    let qe = fns.query_extension?;
+    let _ = (fns.get_event_data?, fns.free_event_data?);
+    let (mut opcode, mut first_ev, mut first_err) = (0, 0, 0);
+    if unsafe {
+        qe(
+            dpy,
+            c"XInputExtension".as_ptr(),
+            &mut opcode,
+            &mut first_ev,
+            &mut first_err,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let (mut major, mut minor) = (2, 2);
+    if unsafe { (xi2.query_version)(dpy, &mut major, &mut minor) } != 0 {
+        return None;
+    }
+    if major < 2 || (major == 2 && minor < 2) {
+        return None;
+    }
+    let mut state = Xi2ScrollState::default();
+    xi2_query_all_scroll_devices(dpy, xi2, &mut state);
+    if parent != 0 && xcb.is_some_and(|x| x.get_geometry(win as u32).is_none()) {
+        return None;
+    }
+    let mut mask_bytes = [0u8; 4];
+    // Note: `XI_HierarchyChanged` is only legal on `root_win` with `XIAllDevices`; selecting it
+    // on `win` with `XIAllMasterDevices` causes `BadValue (0xb)`. `XI_DeviceChanged` already
+    // delivers updated scroll classes and valuator baselines whenever the active slave changes.
+    for ev in [
+        XI_DEVICE_CHANGED,
+        XI_BUTTON_PRESS,
+        XI_BUTTON_RELEASE,
+        XI_MOTION,
+    ] {
+        let byte_idx = (ev as usize) >> 3;
+        let bit = 1u8 << ((ev as usize) & 7);
+        mask_bytes[byte_idx] |= bit;
+    }
+    let mut ev_mask = XiEventMask {
+        deviceid: XI_ALL_MASTER_DEVICES,
+        mask_len: mask_bytes.len() as c_int,
+        mask: mask_bytes.as_mut_ptr(),
+    };
+    if unsafe { (xi2.select_events)(dpy, win, &mut ev_mask, 1) } != 0 {
+        return None;
+    }
+    Some((opcode, state))
 }
 
 linux_symbols! {
@@ -1766,6 +2671,20 @@ linux_symbols! {
         optional match_visual:
             unsafe extern "C" fn(Ptr, c_int, c_int, c_int, *mut XVisualInfo) -> c_int =
             "XMatchVisualInfo";
+        optional get_visual_info:
+            unsafe extern "C" fn(Ptr, c_long, *mut XVisualInfo, *mut c_int) -> *mut XVisualInfo =
+            "XGetVisualInfo";
+        optional query_extension: unsafe extern "C" fn(
+            Ptr,
+            *const c_char,
+            *mut c_int,
+            *mut c_int,
+            *mut c_int,
+        ) -> c_int = "XQueryExtension";
+        optional get_event_data:
+            unsafe extern "C" fn(Ptr, *mut XGenericEventCookie) -> c_int = "XGetEventData";
+        optional free_event_data:
+            unsafe extern "C" fn(Ptr, *mut XGenericEventCookie) = "XFreeEventData";
         optional create_cmap:
             unsafe extern "C" fn(Ptr, c_ulong, Ptr, c_int) -> c_ulong = "XCreateColormap";
         optional free_cmap: unsafe extern "C" fn(Ptr, c_ulong) -> c_int = "XFreeColormap";
@@ -2014,6 +2933,9 @@ pub(super) struct X11Window {
     pending_repeat_key: Option<(c_uint, c_ulong)>,
     // Checked XCB dispatcher over `dpy` (keeps Xlib owning events; zero `XSetErrorHandler`)
     xcb: Option<XcbChecked>,
+    // Optional runtime-loaded XInput2 2.2 smooth scroll state
+    xi2_opcode: c_int,
+    xi2_scroll: Option<Xi2ScrollState>,
     // MIT-SHM state
     shm_fns: Option<XShmFns>,
     shm_buf: Option<XShmBuffer>,
@@ -2043,8 +2965,11 @@ impl X11Window {
         h: u32,
         options: &super::WindowOpenOptions,
     ) -> Result<Self, WindowError> {
+        let is_override_redirect =
+            parent_xid == 0 && options.dock.is_none() && options.override_redirect;
         let is_standalone = parent_xid == 0
             && options.dock.is_none()
+            && !is_override_redirect
             && options.kind == super::TopLevelKind::Standalone;
         let mut win = Self::open_inner(
             parent_xid,
@@ -2054,6 +2979,7 @@ impl X11Window {
             parent_xid == 0 && options.backdrop >= crate::Backdrop::Translucent,
             options.dock.as_ref(),
             is_standalone,
+            is_override_redirect,
         )?;
         win.standalone = is_standalone;
         win.resizable = options.resizable;
@@ -2101,7 +3027,14 @@ impl X11Window {
         granted
     }
 
-    fn init_xim(fns: &XlibFns, dpy: Ptr, win: c_ulong, ime_state: *mut X11ImeState) -> (Ptr, Ptr) {
+    fn init_xim(
+        fns: &XlibFns,
+        dpy: Ptr,
+        win: c_ulong,
+        ime_state: *mut X11ImeState,
+        xcb: Option<&XcbChecked>,
+        parent: c_ulong,
+    ) -> (Ptr, Ptr) {
         let (Some(open_im), Some(create_ic)) = (fns.open_im, fns.create_ic) else {
             return (null_mut(), null_mut());
         };
@@ -2146,6 +3079,14 @@ impl X11Window {
             }
         }
 
+        // Verify embedded `win` is still alive via checked XCB right before `XCreateIC`, because
+        // libX11's internal `XCreateIC` calls `XGetWindowAttributes(dpy, client_window)`.
+        if parent != 0 && xcb.is_some_and(|x| x.get_geometry(win as u32).is_none()) {
+            if let Some(cim) = fns.close_im {
+                unsafe { cim(xim) };
+            }
+            return (null_mut(), null_mut());
+        }
         let mut xic = null_mut();
         if let Some(style) = callback_style
             && let Some(va) = fns.va_create_nested_list
@@ -2230,6 +3171,7 @@ impl X11Window {
         (xim, xic)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_inner(
         parent_xid: u32,
         mut pos: (i32, i32),
@@ -2238,6 +3180,7 @@ impl X11Window {
         argb32: bool,
         dock: Option<&crate::shell::DockOptions>,
         logical_size: bool,
+        override_redirect: bool,
     ) -> Result<Self, WindowError> {
         let lib = unsafe { dlopen(c"libX11.so.6".as_ptr(), 1) };
         if lib.is_null() {
@@ -2256,26 +3199,20 @@ impl X11Window {
             unsafe { dlclose(lib) };
             return Err(WindowError::DisplayOpenFailed);
         }
+        // Load checked XCB dispatcher immediately after `XOpenDisplay`, BEFORE any `parent`
+        // query, window creation, `select_input`, or flush so concurrent host parent destruction
+        // never trips Xlib's default `exit(1)` error handler (and never mutates `XSetErrorHandler`).
+        let xcb = XcbChecked::load(dpy);
         let screen = unsafe { (fns.default_screen)(dpy) };
+        let default_depth =
+            c_uint::try_from(unsafe { (fns.default_depth)(dpy, screen) }).unwrap_or(24);
         let (mut depth, mut visual, mut colormap) = (
-            c_uint::try_from(unsafe { (fns.default_depth)(dpy, screen) }).unwrap_or(24),
+            default_depth,
             unsafe { (fns.default_visual)(dpy, screen) },
             0 as c_ulong,
         );
         let parent = c_ulong::from(parent_xid);
-        let os_dpi = if parent != 0 {
-            1.0
-        } else {
-            fns.rm_string
-                .map_or(1.0, |f| parse_xft_dpi(unsafe { f(dpy) }))
-        };
-        let scale = os_dpi;
-        if parent == 0 && logical_size {
-            w = (f64::from(w) * scale).round().max(1.0) as u32;
-            h = (f64::from(h) * scale).round().max(1.0) as u32;
-        }
         let root_win = unsafe { (fns.default_root)(dpy) };
-        let refresh_hz = query_xrandr_refresh_hz(dpy, root_win);
         let intern = |name: &[u8]| {
             fns.intern_atom
                 .map_or(0, |f| unsafe { f(dpy, name.as_ptr().cast(), 0) })
@@ -2299,6 +3236,21 @@ impl X11Window {
             intern(b"MORF_CLIPBOARD\0"),
             intern(b"RESOURCE_MANAGER\0"),
         );
+        let os_dpi = discover_x11_dpi(
+            dpy,
+            screen,
+            root_win,
+            atom_rm,
+            xcb.as_ref(),
+            &intern,
+            fns.rm_string,
+        );
+        let scale = os_dpi;
+        if parent == 0 && logical_size {
+            w = (f64::from(w) * scale).round().max(1.0) as u32;
+            h = (f64::from(h) * scale).round().max(1.0) as u32;
+        }
+        let refresh_hz = query_xrandr_refresh_hz(dpy, root_win);
         let (
             atom_workarea,
             atom_net_wm_name,
@@ -2407,15 +3359,51 @@ impl X11Window {
         }
         let mut parent_depth_visual: Option<(c_int, Ptr)> = None;
         let root = if parent != 0 {
-            if let Some(ga) = fns.get_attrs {
-                let mut attrs: XWindowAttributes = unsafe { std::mem::zeroed() };
-                if unsafe { ga(dpy, parent, &mut attrs) } != 0 {
-                    if attrs.width > 0 && attrs.height > 0 {
-                        (w, h) = (attrs.width as u32, attrs.height as u32);
+            let Some(xcb_ref) = xcb.as_ref() else {
+                unsafe {
+                    (fns.close_dpy)(dpy);
+                    dlclose(lib);
+                }
+                return Err(WindowError::LibraryUnavailable("libX11-xcb.so.1"));
+            };
+            // Checked XCB queries against `parent` so a concurrently destroyed DAW parent window
+            // returns `Err(WindowCreateFailed)` instead of triggering Xlib's `exit(1)` handler.
+            let Some((p_depth, pw, ph)) = xcb_ref.get_geometry_with_depth(parent as u32) else {
+                unsafe {
+                    (fns.close_dpy)(dpy);
+                    dlclose(lib);
+                }
+                return Err(WindowError::WindowCreateFailed);
+            };
+            if pw > 0 && ph > 0 {
+                (w, h) = (pw, ph);
+            }
+            let Some(p_visual_id) = xcb_ref.get_window_attributes_visual(parent as u32) else {
+                unsafe {
+                    (fns.close_dpy)(dpy);
+                    dlclose(lib);
+                }
+                return Err(WindowError::WindowCreateFailed);
+            };
+            // Resolve `Visual*` purely client-side via `XGetVisualInfo` (no X11 wire round-trip).
+            let mut p_visual: Ptr = null_mut();
+            if p_visual_id != 0
+                && let (Some(gvi), Some(xf)) = (fns.get_visual_info, fns.xfree)
+            {
+                let mut tmpl: XVisualInfo = unsafe { std::mem::zeroed() };
+                tmpl.visualid = c_ulong::from(p_visual_id);
+                let mut nitems: c_int = 0;
+                let list = unsafe {
+                    gvi(dpy, 1 /* VisualIDMask */, &mut tmpl, &mut nitems)
+                };
+                if !list.is_null() {
+                    if nitems > 0 {
+                        p_visual = unsafe { (*list).visual };
                     }
-                    parent_depth_visual = Some((attrs.depth, attrs.visual));
+                    unsafe { xf(list.cast()) };
                 }
             }
+            parent_depth_visual = Some((c_int::from(p_depth), p_visual));
             parent
         } else {
             root_win
@@ -2428,6 +3416,26 @@ impl X11Window {
                 .is_some_and(|gso| unsafe { gso(dpy, cm_atom) } != 0);
         let want_argb32 = x11_want_argb32(parent, argb32, has_cm);
         let win = if parent != 0 {
+            let xcb_ref = xcb.as_ref().expect("xcb checked above for embedded parent");
+            let x16 = pos.0.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let y16 = pos.1.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let w16 = w.clamp(1, u32::from(u16::MAX)) as u16;
+            let h16 = h.clamp(1, u32::from(u16::MAX)) as u16;
+            let create_simple_checked = |xcb_ref: &XcbChecked| -> c_ulong {
+                xcb_ref
+                    .create_window_checked(
+                        0, // XCB_COPY_FROM_PARENT
+                        root as u32,
+                        x16,
+                        y16,
+                        w16,
+                        h16,
+                        0, // XCB_COPY_FROM_PARENT
+                        XCB_CW_BIT_GRAVITY | XCB_CW_EVENT_MASK,
+                        &[1, 0x0062_807F],
+                    )
+                    .map_or(0, c_ulong::from)
+            };
             match select_embedded_visual_policy(parent_depth_visual) {
                 EmbeddedVisualPolicy::InheritParent {
                     depth: parent_depth,
@@ -2435,18 +3443,14 @@ impl X11Window {
                 } => {
                     depth = parent_depth;
                     visual = parent_visual;
-                    unsafe { (fns.create_win)(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
+                    create_simple_checked(xcb_ref)
                 }
                 EmbeddedVisualPolicy::Explicit24BitTrueColor => {
-                    let target_visual = fns
-                        .match_visual
-                        .and_then(|mv| {
-                            let mut vi: XVisualInfo = unsafe { std::mem::zeroed() };
-                            (unsafe { mv(dpy, screen, 24, 4, &mut vi) } != 0
-                                && !vi.visual.is_null())
-                            .then_some(vi.visual)
-                        })
-                        .or_else(|| (depth == 24 && !visual.is_null()).then_some(visual));
+                    let target_visual_info = fns.match_visual.and_then(|mv| {
+                        let mut vi: XVisualInfo = unsafe { std::mem::zeroed() };
+                        (unsafe { mv(dpy, screen, 24, 4, &mut vi) } != 0 && !vi.visual.is_null())
+                            .then_some((vi.visual, vi.visualid as u32))
+                    });
                     let fallback_simple = |depth: &mut c_uint, visual: &mut Ptr| -> c_ulong {
                         if let Some((p_depth, p_visual)) = parent_depth_visual {
                             if p_depth > 0 {
@@ -2456,38 +3460,32 @@ impl X11Window {
                                 *visual = p_visual;
                             }
                         }
-                        unsafe { (fns.create_win)(dpy, root, pos.0, pos.1, w, h, 0, 0, 0) }
+                        create_simple_checked(xcb_ref)
                     };
-                    if let (Some(cw), Some(cc), Some(tv)) =
-                        (fns.create_window, fns.create_cmap, target_visual)
-                    {
+                    if let (Some(cc), Some((tv, tv_id))) = (fns.create_cmap, target_visual_info) {
                         let cmap = unsafe { cc(dpy, root_win, tv, 0) };
                         if cmap != 0 {
                             colormap = cmap;
                             (depth, visual) = (24, tv);
-                            let mut swa: XSetWindowAttributes = unsafe { std::mem::zeroed() };
-                            (
-                                swa.colormap,
-                                swa.border_pixel,
-                                swa.bg_pixel,
-                                swa.bit_gravity,
-                            ) = (colormap, 0, 0, 1);
-                            unsafe {
-                                cw(
-                                    dpy,
-                                    root,
-                                    pos.0,
-                                    pos.1,
-                                    w,
-                                    h,
-                                    0,
+                            // Flush Xlib so the server knows `colormap` before XCB references it.
+                            unsafe { (fns.flush)(dpy) };
+                            xcb_ref
+                                .create_window_checked(
                                     24,
-                                    1,
-                                    visual,
-                                    X11_CREATE_WINDOW_ATTR_MASK,
-                                    &mut swa,
+                                    root as u32,
+                                    x16,
+                                    y16,
+                                    w16,
+                                    h16,
+                                    tv_id,
+                                    XCB_CW_BACK_PIXEL
+                                        | XCB_CW_BORDER_PIXEL
+                                        | XCB_CW_BIT_GRAVITY
+                                        | XCB_CW_EVENT_MASK
+                                        | XCB_CW_COLORMAP,
+                                    &[0, 0, 1, 0x0062_807F, colormap as u32],
                                 )
-                            }
+                                .map_or(0, c_ulong::from)
                         } else {
                             fallback_simple(&mut depth, &mut visual)
                         }
@@ -2495,9 +3493,7 @@ impl X11Window {
                         fallback_simple(&mut depth, &mut visual)
                     }
                 }
-                EmbeddedVisualPolicy::DefaultSimple => unsafe {
-                    (fns.create_win)(dpy, root, pos.0, pos.1, w, h, 0, 0, 0)
-                },
+                EmbeddedVisualPolicy::DefaultSimple => create_simple_checked(xcb_ref),
             }
         } else {
             let create_explicit_visual = |target_depth: c_int,
@@ -2584,12 +3580,44 @@ impl X11Window {
             };
             return Err(WindowError::WindowCreateFailed);
         }
-        if colormap == 0
-            && let Some(ca) = fns.change_attrs
-        {
+        if parent == 0 {
+            let mut attr_mask: c_ulong = 0;
             let mut swa: XSetWindowAttributes = unsafe { std::mem::zeroed() };
-            swa.bit_gravity = 1;
-            unsafe { ca(dpy, win, 0x10, &mut swa) };
+            if colormap == 0 {
+                swa.bit_gravity = 1;
+                attr_mask |= 0x10;
+            }
+            if override_redirect {
+                // Override-redirect popup: unmanaged by WM, NEVER takes active `XGrabPointer`.
+                swa.override_redirect = 1;
+                attr_mask |= c_ulong::from(XCB_CW_OVERRIDE_REDIRECT);
+            }
+            if attr_mask != 0
+                && let Some(ca) = fns.change_attrs
+            {
+                unsafe { ca(dpy, win, attr_mask, &mut swa) };
+            }
+            if override_redirect && let Some(cp) = fns.change_prop {
+                let atom_ty = if atom_atom != 0 { atom_atom } else { 4 };
+                let (wtype, popup_ty) = (
+                    intern(b"_NET_WM_WINDOW_TYPE\0"),
+                    intern(b"_NET_WM_WINDOW_TYPE_POPUP_MENU\0"),
+                );
+                if wtype != 0 && popup_ty != 0 {
+                    unsafe {
+                        cp(
+                            dpy,
+                            win,
+                            wtype,
+                            atom_ty,
+                            32,
+                            0,
+                            (&popup_ty as *const c_ulong).cast(),
+                            1,
+                        )
+                    };
+                }
+            }
         }
         let xdnd_proxy_win = if parent != 0 {
             let pw = unsafe { (fns.create_win)(dpy, root_win, -100, -100, 1, 1, 0, 0, 0) };
@@ -2628,24 +3656,35 @@ impl X11Window {
         } else {
             0
         };
-        if xdnd[0] != 0
-            && let Some(cp) = fns.change_prop
-        {
-            let ver: c_ulong = 5;
-            unsafe {
-                cp(
-                    dpy,
-                    win,
-                    xdnd[0],
-                    if atom_atom != 0 { atom_atom } else { 4 },
-                    32,
-                    0,
-                    (&ver as *const c_ulong).cast(),
-                    1,
-                )
-            };
+        if xdnd[0] != 0 {
+            let atom_ty = if atom_atom != 0 { atom_atom } else { 4 };
+            if parent != 0 {
+                if let Some(xcb_ref) = xcb.as_ref() {
+                    let _ = xcb_ref.replace_property_u32_checked(
+                        win as u32,
+                        xdnd[0] as u32,
+                        atom_ty as u32,
+                        &[5],
+                    );
+                }
+            } else if let Some(cp) = fns.change_prop {
+                let ver: c_ulong = 5;
+                unsafe {
+                    cp(
+                        dpy,
+                        win,
+                        xdnd[0],
+                        atom_ty,
+                        32,
+                        0,
+                        (&ver as *const c_ulong).cast(),
+                        1,
+                    )
+                };
+            }
         }
         if parent == 0
+            && !override_redirect
             && atom_wm_protocols != 0
             && let Some(cp) = fns.change_prop
         {
@@ -2678,23 +3717,16 @@ impl X11Window {
         }
         if parent != 0
             && atom_xembed_info != 0
-            && let Some(cp) = fns.change_prop
+            && let Some(xcb_ref) = xcb.as_ref()
         {
-            // XEmbed v0 with XEMBED_MAPPED (1 << 0) so XEmbed-capable hosts deliver focus/activation.
-            let info: [c_ulong; 2] = [0, 1];
-            // SAFETY: `dpy` and `win` are valid X11 handles; `info` holds 2 format-32 `c_ulong` values.
-            unsafe {
-                cp(
-                    dpy,
-                    win,
-                    atom_xembed_info,
-                    atom_xembed_info,
-                    32,
-                    0,
-                    info.as_ptr().cast(),
-                    2,
-                )
-            };
+            // XEmbed v0 with XEMBED_MAPPED (1 << 0) via checked XCB so concurrent parent
+            // destruction never triggers Xlib's default error handler.
+            let _ = xcb_ref.replace_property_u32_checked(
+                win as u32,
+                atom_xembed_info as u32,
+                atom_xembed_info as u32,
+                &[0, 1],
+            );
         }
         if parent == 0 && dock_options.is_some() {
             let atom_ty = if atom_atom != 0 { atom_atom } else { 4 };
@@ -2802,9 +3834,23 @@ impl X11Window {
                 unsafe { mrw(dpy, win, pos.0, pos.1, w, h) };
             }
         }
-        let gc = unsafe { (fns.create_gc)(dpy, win, 0, null_mut()) };
+        // For embedded windows, create the GC on `root_win` whenever depths match so GC creation
+        // can never fail with `BadDrawable` if `parent` is concurrently destroyed.
+        let gc_drawable = if parent != 0 && depth == default_depth && root_win != 0 {
+            root_win
+        } else {
+            win
+        };
+        let gc = unsafe { (fns.create_gc)(dpy, gc_drawable, 0, null_mut()) };
         if gc.is_null() {
-            unsafe { (fns.destroy_win)(dpy, win) };
+            if let Some(xcb_ref) = xcb.as_ref() {
+                if xdnd_proxy_win != 0 {
+                    let _ = xcb_ref.destroy_window_checked(xdnd_proxy_win as u32);
+                }
+                let _ = xcb_ref.destroy_window_checked(win as u32);
+            } else {
+                unsafe { (fns.destroy_win)(dpy, win) };
+            }
             if colormap != 0
                 && let Some(fc) = fns.free_cmap
             {
@@ -2816,25 +3862,54 @@ impl X11Window {
             };
             return Err(WindowError::WindowCreateFailed);
         }
-        unsafe {
-            (fns.select_input)(dpy, win, 0x0062_807F);
-            if parent != 0 {
-                (fns.select_input)(dpy, parent, 0x0002_0000);
+        if parent != 0 {
+            let xcb_ref = xcb.as_ref().expect("xcb checked above for embedded parent");
+            // Flush pending Xlib GC/atom requests before checked XCB operations on `parent`/`win`.
+            unsafe { (fns.flush)(dpy) };
+            let parent_ok = xcb_ref.select_input_checked(parent as u32, 0x0002_0000);
+            let win_ok = parent_ok
+                && xcb_ref.select_input_checked(win as u32, 0x0062_807F)
+                && xcb_ref.map_window_checked(win as u32);
+            if !win_ok {
+                if xdnd_proxy_win != 0 {
+                    let _ = xcb_ref.destroy_window_checked(xdnd_proxy_win as u32);
+                }
+                let _ = xcb_ref.destroy_window_checked(win as u32);
+                unsafe { (fns.free_gc)(dpy, gc) };
+                if colormap != 0
+                    && let Some(fc) = fns.free_cmap
+                {
+                    unsafe { fc(dpy, colormap) };
+                }
+                unsafe {
+                    (fns.close_dpy)(dpy);
+                    dlclose(lib);
+                }
+                return Err(WindowError::WindowCreateFailed);
             }
-            if parent == 0 && root_win != 0 && root_win != win {
-                (fns.select_input)(dpy, root_win, 0x0040_0000);
-            }
-            (fns.map_win)(dpy, win);
-            if let Some(xsync) = fns.sync {
-                xsync(dpy, 0);
-            } else {
-                (fns.flush)(dpy);
+            unsafe { (fns.flush)(dpy) };
+        } else {
+            unsafe {
+                (fns.select_input)(dpy, win, 0x0062_807F);
+                if root_win != 0 && root_win != win {
+                    (fns.select_input)(dpy, root_win, 0x0040_0000);
+                }
+                (fns.map_win)(dpy, win);
+                if let Some(xsync) = fns.sync {
+                    xsync(dpy, 0);
+                } else {
+                    (fns.flush)(dpy);
+                }
             }
         }
-        let xcb = XcbChecked::load(dpy);
+        let (xi2_opcode, xi2_scroll) =
+            match init_xi2_for_window(&fns, dpy, win, xcb.as_ref(), parent) {
+                Some((opcode, state)) => (opcode, Some(state)),
+                None => (0, None),
+            };
         let shm_fns = XShmFns::open(dpy);
         let ime_state = Box::into_raw(Box::new(X11ImeState::new()));
-        let (xim, xic) = Self::init_xim(&fns, dpy, win, ime_state);
+        let (xim, xic) = Self::init_xim(&fns, dpy, win, ime_state, xcb.as_ref(), parent);
         let mut this = Self {
             lib,
             dpy,
@@ -2921,6 +3996,8 @@ impl X11Window {
             mod_tracker: X11ModTracker::default(),
             pending_repeat_key: None,
             xcb,
+            xi2_opcode,
+            xi2_scroll,
             shm_fns,
             shm_buf: None,
             shm_disabled: false,
@@ -2947,6 +4024,23 @@ impl X11Window {
         } else {
             self.win
         };
+        if let Some(xcb) = self.xcb.as_ref() {
+            unsafe { (self.fns.flush)(self.dpy) };
+            for _ in 0..32 {
+                let Some((r, p)) = xcb.query_tree_parent(cur as u32) else {
+                    break;
+                };
+                if p == 0 || p == r {
+                    break;
+                }
+                cur = c_ulong::from(p);
+            }
+            return cur;
+        }
+        if self.parent != 0 {
+            // Never issue unchecked `XQueryTree` against an embedded DAW parent without XCB.
+            return cur;
+        }
         let Some(qt) = self.fns.query_tree else {
             return cur;
         };
@@ -3146,6 +4240,7 @@ impl X11Window {
             granted >= crate::Backdrop::Translucent,
             None,
             false,
+            false,
         )?;
         child.set_scale(s);
         child.set_title(&req.title);
@@ -3222,6 +4317,17 @@ impl X11Window {
         let pixel =
             x11_background_pixel(self.depth, self.granted_backdrop, self.bg_color) as c_ulong;
         if self.last_bg_pixel == Some(pixel) {
+            return;
+        }
+        if let Some(xcb) = self.xcb.as_ref() {
+            unsafe { (self.fns.flush)(self.dpy) };
+            if xcb.change_window_attributes_checked(
+                self.win as u32,
+                XCB_CW_BACK_PIXEL,
+                &[pixel as u32],
+            ) {
+                self.last_bg_pixel = Some(pixel);
+            }
             return;
         }
         if let Some(f) = self.fns.set_background {
@@ -3631,48 +4737,16 @@ impl X11Window {
     }
 
     fn read_root_scale(&self) -> Option<f64> {
-        if let (Some(gwp), Some(xf)) = (self.fns.get_win_prop, self.fns.xfree)
-            && self.atom_rm != 0
-            && self.root_win != 0
-        {
-            let (mut actual_type, mut actual_fmt, mut nitems, mut bytes_after) = (0, 0, 0, 0);
-            let mut prop: *mut u8 = null_mut();
-            if unsafe {
-                gwp(
-                    self.dpy,
-                    self.root_win,
-                    self.atom_rm,
-                    0,
-                    65536,
-                    0,
-                    31,
-                    &mut actual_type,
-                    &mut actual_fmt,
-                    &mut nitems,
-                    &mut bytes_after,
-                    &mut prop,
-                )
-            } == 0
-                && !prop.is_null()
-            {
-                let s = if actual_fmt == 8 && nitems > 0 {
-                    std::ffi::CString::new(unsafe {
-                        std::slice::from_raw_parts(prop, nitems as usize)
-                    })
-                    .ok()
-                    .map(|cs| parse_xft_dpi(cs.as_ptr()))
-                } else {
-                    None
-                };
-                unsafe { xf(prop.cast()) };
-                if s.is_some() {
-                    return s;
-                }
-            }
-        }
-        self.fns
-            .rm_string
-            .map(|f| parse_xft_dpi(unsafe { f(self.dpy) }))
+        let intern = |name: &[u8]| self.intern(name);
+        Some(discover_x11_dpi(
+            self.dpy,
+            self.screen,
+            self.root_win,
+            self.atom_rm,
+            self.xcb.as_ref(),
+            &intern,
+            self.fns.rm_string,
+        ))
     }
 
     fn serve_selection_request(&self, req: &XSelectionRequestEvent) {
@@ -4944,6 +6018,224 @@ impl X11Window {
             unsafe { (self.fns.next_event)(self.dpy, (&mut ev as *mut XEventBuf).cast()) };
             let any = unsafe { &*(&ev as *const XEventBuf).cast::<XAnyEvent>() };
             let (ev_win, ev_type) = (any.window, any.ev_type);
+            if ev_type == 35
+                && self.xi2_opcode != 0
+                && let (Some(get_data), Some(free_data)) =
+                    (self.fns.get_event_data, self.fns.free_event_data)
+            {
+                let cookie = (&mut ev as *mut XEventBuf).cast::<XGenericEventCookie>();
+                if unsafe { get_data(self.dpy, cookie) } != 0 {
+                    let c = unsafe { &*cookie };
+                    if c.extension == self.xi2_opcode && !c.data.is_null() {
+                        match c.evtype {
+                            XI_DEVICE_CHANGED => {
+                                let dce = unsafe { &*c.data.cast::<XiDeviceChangedEvent>() };
+                                if let Some(scroll) = self.xi2_scroll.as_mut() {
+                                    unsafe {
+                                        xi2_load_classes(
+                                            scroll,
+                                            dce.sourceid,
+                                            dce.classes,
+                                            dce.num_classes,
+                                        );
+                                        if dce.deviceid != dce.sourceid {
+                                            xi2_load_classes(
+                                                scroll,
+                                                dce.deviceid,
+                                                dce.classes,
+                                                dce.num_classes,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            XI_MOTION => {
+                                let dev = unsafe { &*c.data.cast::<XiDeviceEvent>() };
+                                if dev.event == self.win {
+                                    self.last_input_time = dev.time as u32;
+                                    let mods = x11_mods(dev.mods.effective);
+                                    self.mod_tracker.reconcile(mods);
+                                    let (x, y) = (dev.event_x as f32, dev.event_y as f32);
+                                    let moved = (x - self.last_pos.0).abs() > 1e-4
+                                        || (y - self.last_pos.1).abs() > 1e-4;
+                                    self.last_pos = (x, y);
+                                    let (mut sdx, mut sdy) = (0.0f32, 0.0f32);
+                                    let mut saw_scroll_val = false;
+                                    if let Some(scroll) = self.xi2_scroll.as_mut()
+                                        && dev.valuators.mask_len > 0
+                                        && !dev.valuators.mask.is_null()
+                                        && !dev.valuators.values.is_null()
+                                    {
+                                        let mask = unsafe {
+                                            std::slice::from_raw_parts(
+                                                dev.valuators.mask,
+                                                dev.valuators.mask_len as usize,
+                                            )
+                                        };
+                                        let mut val_idx = 0usize;
+                                        for (byte_i, &byte) in mask.iter().enumerate() {
+                                            if byte == 0 {
+                                                continue;
+                                            }
+                                            for bit in 0..8usize {
+                                                if (byte & (1u8 << bit)) != 0 {
+                                                    let num = (byte_i * 8 + bit) as i32;
+                                                    let val = unsafe {
+                                                        *dev.valuators.values.add(val_idx)
+                                                    };
+                                                    val_idx += 1;
+                                                    if let Some((dx, dy)) = scroll
+                                                        .on_motion_valuator(
+                                                            dev.sourceid,
+                                                            dev.deviceid,
+                                                            num,
+                                                            val,
+                                                        )
+                                                    {
+                                                        saw_scroll_val = true;
+                                                        sdx += dx;
+                                                        sdy += dy;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if moved || !saw_scroll_val {
+                                        self.queued.push(NativeEvent::PointerMove(x, y, mods));
+                                    }
+                                    if sdx.abs() > 1e-6 || sdy.abs() > 1e-6 {
+                                        self.queued.push(NativeEvent::Wheel(sdx, sdy, mods));
+                                    }
+                                }
+                            }
+                            XI_BUTTON_PRESS | XI_BUTTON_RELEASE => {
+                                let dev = unsafe { &*c.data.cast::<XiDeviceEvent>() };
+                                if dev.event == self.win {
+                                    let is_press = c.evtype == XI_BUTTON_PRESS;
+                                    self.last_input_time = dev.time as u32;
+                                    let btn = dev.detail.max(0) as u32;
+                                    let emulated = (dev.flags & XI_POINTER_EMULATED) != 0;
+                                    let mods = x11_mods(dev.mods.effective);
+                                    self.mod_tracker.reconcile(mods);
+                                    let (x, y) = (dev.event_x as f32, dev.event_y as f32);
+                                    self.last_pos = (x, y);
+                                    if btn == 1 {
+                                        let synth_btn = super::dnd_outbound::XButtonEvent {
+                                            ev_type: if is_press { 4 } else { 5 },
+                                            serial: dev.serial,
+                                            send_event: dev.send_event,
+                                            display: dev.display,
+                                            window: dev.event,
+                                            root: dev.root,
+                                            subwindow: dev.child,
+                                            time: dev.time,
+                                            x: dev.event_x.round() as c_int,
+                                            y: dev.event_y.round() as c_int,
+                                            x_root: dev.root_x.round() as c_int,
+                                            y_root: dev.root_y.round() as c_int,
+                                            state: dev.mods.effective as c_uint,
+                                            button: btn,
+                                            same_screen: 1,
+                                        };
+                                        if is_press {
+                                            if let Some(press) =
+                                                super::dnd_outbound::x11_pointer_event_from_button(
+                                                    &synth_btn,
+                                                )
+                                            {
+                                                self.last_press = Some(press);
+                                            }
+                                            if let (Some(session), Some(conn)) = (
+                                                self.outbound_drag.as_mut(),
+                                                self.x11rb_conn.as_deref(),
+                                            ) {
+                                                let syn =
+                                                    super::dnd_outbound::x11_synthetic_button_press(
+                                                        &synth_btn,
+                                                    );
+                                                if !matches!(
+                                                    session.handle_event(conn, &syn),
+                                                    Ok(matari_audio_drag_and_drop::X11SessionStatus::Active)
+                                                ) {
+                                                    self.outbound_drag = None;
+                                                    self.outbound_drag_lmb_released = false;
+                                                    self.wake.wake();
+                                                }
+                                            }
+                                        } else if let (Some(session), Some(conn)) = (
+                                            self.outbound_drag.as_mut(),
+                                            self.x11rb_conn.as_deref(),
+                                        ) {
+                                            self.outbound_drag_lmb_released = true;
+                                            let syn =
+                                                super::dnd_outbound::x11_synthetic_button_release(
+                                                    &synth_btn,
+                                                );
+                                            if !matches!(
+                                                session.handle_event(conn, &syn),
+                                                Ok(matari_audio_drag_and_drop::X11SessionStatus::Active)
+                                            ) {
+                                                self.outbound_drag = None;
+                                                self.outbound_drag_lmb_released = false;
+                                                self.wake.wake();
+                                            }
+                                        }
+                                    }
+                                    match btn {
+                                        4..=7 => {
+                                            let suppress =
+                                                self.xi2_scroll.as_ref().is_some_and(|s| {
+                                                    s.should_suppress_legacy_scroll_button(
+                                                        dev.sourceid,
+                                                        dev.deviceid,
+                                                        btn,
+                                                        emulated,
+                                                        dev.send_event != 0,
+                                                    )
+                                                });
+                                            if is_press && !suppress {
+                                                match btn {
+                                                    4 => self
+                                                        .queued
+                                                        .push(NativeEvent::Wheel(0.0, 1.0, mods)),
+                                                    5 => self
+                                                        .queued
+                                                        .push(NativeEvent::Wheel(0.0, -1.0, mods)),
+                                                    6 => self
+                                                        .queued
+                                                        .push(NativeEvent::Wheel(-1.0, 0.0, mods)),
+                                                    7 => self
+                                                        .queued
+                                                        .push(NativeEvent::Wheel(1.0, 0.0, mods)),
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        other => {
+                                            if let Some(mapped) = x11_button(other) {
+                                                if is_press {
+                                                    self.buttons_down.insert(mapped);
+                                                    self.queued.push(NativeEvent::PointerDown(
+                                                        mapped, x, y, mods,
+                                                    ));
+                                                } else {
+                                                    self.buttons_down.remove(mapped);
+                                                    self.queued.push(NativeEvent::PointerUp(
+                                                        mapped, x, y, mods,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    unsafe { free_data(self.dpy, cookie) };
+                }
+                continue;
+            }
             if matches!(ev_type, 2 | 3) && ev_win == self.win {
                 let key_ev = unsafe { &*(&ev as *const XEventBuf).cast::<XKeyEvent>() };
                 self.last_input_time = key_ev.time as u32;
@@ -5137,10 +6429,22 @@ impl X11Window {
                     let (x, y) = (btn_ev.x as f32, btn_ev.y as f32);
                     self.last_pos = (x, y);
                     match btn_ev.button {
-                        4 => self.queued.push(NativeEvent::Wheel(0.0, 1.0, mods)),
-                        5 => self.queued.push(NativeEvent::Wheel(0.0, -1.0, mods)),
-                        6 => self.queued.push(NativeEvent::Wheel(-1.0, 0.0, mods)),
-                        7 => self.queued.push(NativeEvent::Wheel(1.0, 0.0, mods)),
+                        4..=7 => {
+                            let suppress = btn_ev.send_event == 0
+                                && self
+                                    .xi2_scroll
+                                    .as_ref()
+                                    .is_some_and(Xi2ScrollState::has_any_scroll_valuators);
+                            if !suppress {
+                                match btn_ev.button {
+                                    4 => self.queued.push(NativeEvent::Wheel(0.0, 1.0, mods)),
+                                    5 => self.queued.push(NativeEvent::Wheel(0.0, -1.0, mods)),
+                                    6 => self.queued.push(NativeEvent::Wheel(-1.0, 0.0, mods)),
+                                    7 => self.queued.push(NativeEvent::Wheel(1.0, 0.0, mods)),
+                                    _ => {}
+                                }
+                            }
+                        }
                         btn => {
                             if let Some(mapped) = x11_button(btn) {
                                 self.buttons_down.insert(mapped);
@@ -5192,8 +6496,22 @@ impl X11Window {
                     self.last_pos = (x, y);
                     self.queued.push(NativeEvent::PointerMove(x, y, mods));
                 }
-                7 => self.queued.push(NativeEvent::PointerEnter),
-                8 => self.queued.push(NativeEvent::PointerLeave),
+                7 => {
+                    if let Some(scroll) = self.xi2_scroll.as_mut() {
+                        if let Some(xi2) = xi2_fns() {
+                            xi2_refresh_scroll_baselines(self.dpy, xi2, scroll);
+                        } else {
+                            scroll.reset_baselines();
+                        }
+                    }
+                    self.queued.push(NativeEvent::PointerEnter);
+                }
+                8 => {
+                    if let Some(scroll) = self.xi2_scroll.as_mut() {
+                        scroll.reset_baselines();
+                    }
+                    self.queued.push(NativeEvent::PointerLeave);
+                }
                 9 => {
                     let xf = unsafe { &*(&ev as *const XEventBuf).cast::<XFocusChangeEvent>() };
                     if !x11_is_real_focus_event(xf.detail) {
@@ -5917,19 +7235,40 @@ impl X11Window {
             self.cur_cursor = 0;
         }
         self.uninstall_xdnd_proxy();
+        unsafe { (self.fns.flush)(self.dpy) };
         if self.xdnd_proxy_win != 0 {
-            unsafe { (self.fns.destroy_win)(self.dpy, self.xdnd_proxy_win) };
+            if let Some(xcb) = self.xcb.as_ref() {
+                let _ = xcb.destroy_window_checked(self.xdnd_proxy_win as u32);
+            } else {
+                unsafe { (self.fns.destroy_win)(self.dpy, self.xdnd_proxy_win) };
+            }
             self.xdnd_proxy_win = 0;
         }
-        if self.dock_reserved
-            && !win_already_destroyed
-            && let Some(dp) = self.fns.delete_prop
-        {
-            if self.atom_strut_partial != 0 {
-                unsafe { dp(self.dpy, self.win, self.atom_strut_partial) };
+        if self.dock_reserved && !win_already_destroyed {
+            if let Some(xcb) = self.xcb.as_ref() {
+                if self.atom_strut_partial != 0 {
+                    let _ = xcb
+                        .delete_property_checked(self.win as u32, self.atom_strut_partial as u32);
+                }
+                if self.atom_strut != 0 {
+                    let _ = xcb.delete_property_checked(self.win as u32, self.atom_strut as u32);
+                }
+            } else if let Some(dp) = self.fns.delete_prop {
+                if self.atom_strut_partial != 0 {
+                    unsafe { dp(self.dpy, self.win, self.atom_strut_partial) };
+                }
+                if self.atom_strut != 0 {
+                    unsafe { dp(self.dpy, self.win, self.atom_strut) };
+                }
             }
-            if self.atom_strut != 0 {
-                unsafe { dp(self.dpy, self.win, self.atom_strut) };
+        }
+        if !win_already_destroyed {
+            if let Some(xcb) = self.xcb.as_ref() {
+                // Checked XCB destroy so destroying our child window after concurrent DAW parent
+                // destruction swallows `BadWindow` cleanly instead of triggering Xlib `exit(1)`.
+                let _ = xcb.destroy_window_checked(self.win as u32);
+            } else if self.parent == 0 {
+                unsafe { (self.fns.destroy_win)(self.dpy, self.win) };
             }
         }
         if self.colormap != 0
@@ -5940,9 +7279,6 @@ impl X11Window {
         }
         unsafe {
             (self.fns.free_gc)(self.dpy, self.gc);
-            if !win_already_destroyed {
-                (self.fns.destroy_win)(self.dpy, self.win);
-            }
             (self.fns.close_dpy)(self.dpy);
             dlclose(self.lib);
         }
@@ -8038,5 +9374,226 @@ mod tests {
         drop(win);
         let _ = host.destroy_window(parent);
         let _ = host.flush();
+    }
+
+    fn build_xsettings_payload(
+        byte_order: u8,
+        entries: &[(&str, XsettingsTestVal<'_>)],
+    ) -> Vec<u8> {
+        let le = byte_order == b'l';
+        let push_u16 = |buf: &mut Vec<u8>, v: u16| {
+            buf.extend_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+        };
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| {
+            buf.extend_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+        };
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+            buf.extend_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&[byte_order, 0, 0, 0]);
+        push_u32(&mut out, 1); // serial
+        push_u32(&mut out, entries.len() as u32);
+        for &(name, ref val) in entries {
+            match *val {
+                XsettingsTestVal::Int(v) => {
+                    out.push(0);
+                    out.push(0);
+                    push_u16(&mut out, name.len() as u16);
+                    out.extend_from_slice(name.as_bytes());
+                    while out.len() % 4 != 0 {
+                        out.push(0);
+                    }
+                    push_u32(&mut out, 0);
+                    push_i32(&mut out, v);
+                }
+                XsettingsTestVal::Str(s) => {
+                    out.push(1);
+                    out.push(0);
+                    push_u16(&mut out, name.len() as u16);
+                    out.extend_from_slice(name.as_bytes());
+                    while out.len() % 4 != 0 {
+                        out.push(0);
+                    }
+                    push_u32(&mut out, 0);
+                    push_u32(&mut out, s.len() as u32);
+                    out.extend_from_slice(s.as_bytes());
+                    while out.len() % 4 != 0 {
+                        out.push(0);
+                    }
+                }
+                XsettingsTestVal::Color([r, g, b, a]) => {
+                    out.push(2);
+                    out.push(0);
+                    push_u16(&mut out, name.len() as u16);
+                    out.extend_from_slice(name.as_bytes());
+                    while out.len() % 4 != 0 {
+                        out.push(0);
+                    }
+                    push_u32(&mut out, 0);
+                    for c in [r, g, b, a] {
+                        push_u16(&mut out, c);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    enum XsettingsTestVal<'a> {
+        Int(i32),
+        Str(&'a str),
+        Color([u16; 4]),
+    }
+
+    #[test]
+    fn xsettings_parser_handles_endianness_precedence_and_malformed_inputs() {
+        // 1. Little-endian Gdk/UnscaledDPI (144 DPI = 1.5x) takes precedence over Xft/DPI (1.25x).
+        let le_both = build_xsettings_payload(
+            b'l',
+            &[
+                ("Net/ThemeName", XsettingsTestVal::Str("Adwaita-dark")),
+                ("Net/Accent", XsettingsTestVal::Color([1, 2, 3, 65535])),
+                ("Xft/DPI", XsettingsTestVal::Int(120 * 1024)),
+                ("Gdk/UnscaledDPI", XsettingsTestVal::Int(144 * 1024)),
+            ],
+        );
+        assert_eq!(parse_xsettings_dpi(&le_both), Some(1.5));
+
+        // 2. Big-endian Xft/DPI fallback when Gdk/UnscaledDPI is absent or unset (-1).
+        let be_xft = build_xsettings_payload(
+            b'B',
+            &[
+                ("Gdk/UnscaledDPI", XsettingsTestVal::Int(-1)),
+                ("Xft/DPI", XsettingsTestVal::Int(192 * 1024)),
+            ],
+        );
+        assert_eq!(parse_xsettings_dpi(&be_xft), Some(2.0));
+
+        // 3. Gdk/UnscaledDPI combined with Gdk/WindowScalingFactor (GNOME 200% X11).
+        let gnome_2x = build_xsettings_payload(
+            b'l',
+            &[
+                ("Gdk/WindowScalingFactor", XsettingsTestVal::Int(2)),
+                ("Gdk/UnscaledDPI", XsettingsTestVal::Int(96 * 1024)),
+                ("Xft/DPI", XsettingsTestVal::Int(192 * 1024)),
+            ],
+        );
+        assert_eq!(parse_xsettings_dpi(&gnome_2x), Some(2.0));
+
+        // 4. Malformed / truncated inputs must never panic and must return None.
+        assert_eq!(parse_xsettings_dpi(&[]), None);
+        assert_eq!(parse_xsettings_dpi(&[b'l'; 11]), None);
+        assert_eq!(parse_xsettings_dpi(&[b'X'; 24]), None);
+        // Huge n_settings count (u32::MAX) rejected immediately.
+        let mut huge_count = vec![b'l', 0, 0, 0, 1, 0, 0, 0];
+        huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse_xsettings_dpi(&huge_count), None);
+        // Every prefix truncation of a valid payload returns None safely.
+        for cut in 0..le_both.len() {
+            assert_eq!(
+                parse_xsettings_dpi(&le_both[..cut]),
+                None,
+                "truncated payload at {cut} bytes must return None"
+            );
+        }
+        // Unknown setting type (9) rejected cleanly.
+        let mut bad_type = le_both.clone();
+        bad_type[12] = 9;
+        assert_eq!(parse_xsettings_dpi(&bad_type), None);
+    }
+
+    #[test]
+    fn xft_dpi_and_randr_physical_dpi_parsing_cover_edge_cases() {
+        assert_eq!(parse_xft_dpi_str("Xft.dpi:\t144\n"), Some(1.5));
+        assert_eq!(parse_xft_dpi_str("  Xft.dpi: 192.0  "), Some(2.0));
+        assert_eq!(parse_xft_dpi_str("Xft.antialias: 1\n"), None);
+        assert_eq!(parse_xft_dpi_str("Xft.dpi: -96"), None);
+        assert_eq!(parse_xft_dpi_str("Xft.dpi: NaN"), None);
+    }
+
+    #[test]
+    fn xi2_smooth_scroll_state_computes_fractional_deltas_resyncs_and_deduplicates() {
+        let mut st = Xi2ScrollState::default();
+        // No scroll valuators yet: legacy Button4..7 must NOT be suppressed.
+        assert!(!st.should_suppress_legacy_scroll_button(10, 2, 4, true, false));
+
+        // Register vertical (increment +15.0) and inverted horizontal (increment -10.0) scroll axes.
+        st.upsert_scroll(10, 3, true, 15.0);
+        st.upsert_scroll(10, 2, false, -10.0);
+        // First motion without prior baseline seeds baseline without emitting a bogus jump.
+        assert_eq!(st.on_motion_valuator(10, 2, 3, 100.0), None);
+        // +3.75 on vertical (+increment = Button5 down -> negative dy = -0.25).
+        let (dx, dy) = st
+            .on_motion_valuator(10, 2, 3, 103.75)
+            .expect("fractional vertical delta");
+        assert!((dx - 0.0).abs() < 1e-6 && (dy - -0.25).abs() < 1e-6);
+        // -15.0 on vertical -> +1.0 (scroll up).
+        let (_, dy_up) = st
+            .on_motion_valuator(10, 2, 3, 88.75)
+            .expect("upward vertical delta");
+        assert!((dy_up - 1.0).abs() < 1e-6);
+
+        // Device-change baseline sync prevents a jump when switching devices.
+        st.sync_valuator_baseline(10, 2, 500.0);
+        // On inverted horizontal (increment = -10.0), delta -5.0 => -5 / -10 = +0.5 (right).
+        let (hdx, hdy) = st
+            .on_motion_valuator(10, 2, 2, 495.0)
+            .expect("fractional horizontal delta");
+        assert!((hdx - 0.5).abs() < 1e-6 && (hdy - 0.0).abs() < 1e-6);
+
+        // Emulated Button4..7 suppressed while active; synthetic send_event and Button1 kept.
+        assert!(st.should_suppress_legacy_scroll_button(10, 2, 4, true, false));
+        assert!(st.should_suppress_legacy_scroll_button(10, 2, 7, true, false));
+        assert!(!st.should_suppress_legacy_scroll_button(10, 2, 4, false, false));
+        assert!(!st.should_suppress_legacy_scroll_button(10, 2, 4, true, true));
+        assert!(!st.should_suppress_legacy_scroll_button(10, 2, 1, true, false));
+    }
+
+    #[test]
+    fn xi2_enter_leave_reentry_discards_scroll_accumulated_outside_window() {
+        // Path A: Leave -> user scrolls +600.0 over another window -> Enter refreshes baseline to
+        // current server value (700.0) -> next tick (715.0) emits exact -1.0 detent, never -41.0.
+        let mut st = Xi2ScrollState::default();
+        st.upsert_scroll(10, 3, true, 15.0);
+        st.sync_valuator_baseline(10, 3, 100.0);
+        let (_, dy_before) = st
+            .on_motion_valuator(10, 2, 3, 115.0)
+            .expect("normal scroll before leave");
+        assert!((dy_before - -1.0).abs() < 1e-6);
+
+        // LeaveNotify clears baseline; EnterNotify re-queries server baseline at 700.0.
+        st.reset_baselines();
+        st.sync_valuator_baseline(10, 3, 700.0);
+        let (dx, dy) = st
+            .on_motion_valuator(10, 2, 3, 715.0)
+            .expect("single scroll tick after re-enter");
+        assert!(
+            dx.abs() < 1e-6 && (dy - -1.0).abs() < 1e-6,
+            "expected -1.0 detent after baseline resync on re-entry, got ({dx}, {dy})"
+        );
+
+        // Path B: Fallback when XIQueryDevice fails on EnterNotify (`reset_baselines` leaves
+        // `last_value = None`): first motion at 1500.0 seeds baseline without emitting a giant jump,
+        // and the subsequent tick at 1515.0 emits exact -1.0 detent.
+        st.reset_baselines();
+        assert_eq!(
+            st.on_motion_valuator(10, 2, 3, 1500.0),
+            None,
+            "first motion after baseline clear must seed instead of dumping stale delta"
+        );
+        let (_, dy_next) = st
+            .on_motion_valuator(10, 2, 3, 1515.0)
+            .expect("subsequent scroll tick after re-seed");
+        assert!((dy_next - -1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn x11_modifier_keysym_includes_altgr_and_numlock() {
+        assert!(X11ModTracker::is_modifier_keysym(0xFFE1)); // Shift_L
+        assert!(X11ModTracker::is_modifier_keysym(0xFE03)); // XK_ISO_Level3_Shift (AltGr)
+        assert!(X11ModTracker::is_modifier_keysym(0xFF7F)); // XK_Num_Lock
+        assert!(!X11ModTracker::is_modifier_keysym(0x0061)); // 'a'
+        assert!(!X11ModTracker::is_modifier_keysym(0xFF0D)); // Return
     }
 }

@@ -43,6 +43,9 @@ pub struct WindowOpenOptions {
     pub maximizable: bool,
     /// Initial resize limits in logical points for a top-level window.
     pub limits: WindowResizeLimits,
+    /// Requests an unmanaged override-redirect popup window on X11 (for transient menus/popups).
+    /// Never takes an active pointer grab (`XGrabPointer`); ignored for embedded and docked windows.
+    pub override_redirect: bool,
 }
 
 impl Default for WindowOpenOptions {
@@ -54,6 +57,7 @@ impl Default for WindowOpenOptions {
             resizable: true,
             maximizable: true,
             limits: WindowResizeLimits::default(),
+            override_redirect: false,
         }
     }
 }
