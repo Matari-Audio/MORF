@@ -1003,6 +1003,9 @@ const APPBAR_CALLBACK_MSG: u32 = 0x042A;
 const WM_MORF_WAKE: u32 = 0x042B;
 const WM_TIMER_MSG: u32 = 0x0113;
 const EMBEDDED_PUMP_TIMER_ID: usize = 0x4D4F_5246;
+const MODAL_SIZEMOVE_TIMER_ID: usize = 0x4D4F_5247;
+const WM_ENTERSIZEMOVE_MSG: u32 = 0x0231;
+const WM_EXITSIZEMOVE_MSG: u32 = 0x0232;
 
 struct Win32AppBarState {
     options: crate::shell::DockOptions,
@@ -1046,6 +1049,9 @@ struct Win32State {
     embedded_wake: Option<super::EmbeddedWakeCallback>,
     wake_posted: bool,
     wake_timer_ms: Option<u32>,
+    in_size_move: bool,
+    modal_timer_armed: bool,
+    modal_tick_active: bool,
     wake_fairness: super::Win32WakeFairness,
     granted_backdrop: crate::Backdrop,
     bg_color: Option<[u8; 4]>,
@@ -1088,6 +1094,25 @@ impl Drop for WakePostedGuard {
             let live_ptr = unsafe { GetWindowLongPtrW(self.hwnd, -21) } as *mut Win32State;
             if !live_ptr.is_null() {
                 unsafe { (*live_ptr).wake_posted = false };
+            }
+        }
+    }
+}
+
+/// Panic-safe RAII guard that prevents re-entrant modal size/move timer ticks while Windows runs
+/// its nested modal drag loop inside `DefWindowProcW`.
+struct ModalTickGuard {
+    hwnd: Ptr,
+}
+
+impl Drop for ModalTickGuard {
+    fn drop(&mut self) {
+        // SAFETY: Re-verify the HWND is still alive and holds a live `Win32State` because
+        // pumping during modal drag may close and destroy the window.
+        if unsafe { IsWindow(self.hwnd) } != 0 {
+            let live_ptr = unsafe { GetWindowLongPtrW(self.hwnd, -21) } as *mut Win32State;
+            if !live_ptr.is_null() {
+                unsafe { (*live_ptr).modal_tick_active = false };
             }
         }
     }
@@ -1178,6 +1203,21 @@ fn sync_win32_wake_timer_with_elapsed(
             unsafe { KillTimer(hwnd, EMBEDDED_PUMP_TIMER_ID) };
         }
         super::Win32TimerAction::NoChange => {}
+    }
+}
+
+/// Dispatches all queued Win32 messages on the calling UI thread without borrowing any
+/// `NativeWindow`, allowing top-level standalone hosts to safely handle re-entrant `WM_SIZE` /
+/// `MODAL_SIZEMOVE_TIMER_ID` wake callbacks during Windows' modal drag-resize loop.
+pub(super) fn pump_standalone_thread_messages() {
+    let mut m = MSG::default();
+    // SAFETY: `PeekMessageW` / `TranslateMessage` / `DispatchMessageW` operate strictly on the
+    // calling thread's Win32 message queue.
+    while unsafe { PeekMessageW(&mut m, null_mut(), 0, 0, 1) } != 0 {
+        unsafe {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
     }
 }
 
@@ -2097,6 +2137,23 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         run_win32_embedded_wake(hwnd, ptr, false);
         return 0;
     }
+    if msg == WM_TIMER_MSG && wp == MODAL_SIZEMOVE_TIMER_ID {
+        let should_tick = {
+            // SAFETY: `ptr` is valid on entry to `wnd_proc`.
+            let st = unsafe { &mut *ptr };
+            if !st.alive || !st.in_size_move || st.modal_tick_active {
+                false
+            } else {
+                st.modal_tick_active = true;
+                true
+            }
+        };
+        if should_tick {
+            let _guard = ModalTickGuard { hwnd };
+            run_win32_embedded_wake(hwnd, ptr, false);
+        }
+        return 0;
+    }
     let (x, y) = ((lp as i16) as f32, ((lp >> 16) as i16) as f32);
     let result = match msg {
         // WM_GETOBJECT: a screen reader asks what is in the window.
@@ -2123,8 +2180,12 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             let _ = st.reset_input(ResetReason::Destroyed);
             st.wake_signal.set_wake_hwnd(null_mut());
             st.embedded_wake = None;
+            st.in_size_move = false;
             if st.wake_timer_ms.take().is_some() {
                 KillTimer(hwnd, EMBEDDED_PUMP_TIMER_ID);
+            }
+            if std::mem::take(&mut st.modal_timer_armed) {
+                KillTimer(hwnd, MODAL_SIZEMOVE_TIMER_ID);
             }
             if !st.drop_target.is_null() {
                 (*st.drop_target).slot.detach();
@@ -2138,6 +2199,27 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         },
+        WM_ENTERSIZEMOVE_MSG => {
+            let st = unsafe { &mut *ptr };
+            if st.alive && (st.style & WS_CHILD) == 0 {
+                st.in_size_move = true;
+                let interval_ms = super::win32_modal_sizemove_interval_ms(st.refresh_hz);
+                if !st.modal_timer_armed
+                    && unsafe { SetTimer(hwnd, MODAL_SIZEMOVE_TIMER_ID, interval_ms, None) } != 0
+                {
+                    st.modal_timer_armed = true;
+                }
+            }
+            0
+        }
+        WM_EXITSIZEMOVE_MSG => {
+            let st = unsafe { &mut *ptr };
+            st.in_size_move = false;
+            if std::mem::take(&mut st.modal_timer_armed) {
+                unsafe { KillTimer(hwnd, MODAL_SIZEMOVE_TIMER_ID) };
+            }
+            0
+        }
         0x0005 if wp != 1 => {
             let mut rect = RECT::default();
             unsafe { GetClientRect(hwnd, &mut rect) };
@@ -2146,7 +2228,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 let st = unsafe { &mut *ptr };
                 st.configured_size = (w, h);
                 st.events.push(NativeEvent::Resize(w, h));
-                if !st.parent.is_null() {
+                if !st.parent.is_null() || st.in_size_move {
                     post_win32_embedded_wake(hwnd, st);
                 }
             }
@@ -3121,6 +3203,9 @@ impl Win32Window {
             embedded_wake: None,
             wake_posted: false,
             wake_timer_ms: None,
+            in_size_move: false,
+            modal_timer_armed: false,
+            modal_tick_active: false,
             wake_fairness: super::Win32WakeFairness::default(),
             granted_backdrop: crate::Backdrop::Opaque,
             bg_color: None,
@@ -3546,11 +3631,16 @@ impl Win32Window {
         // With an embedded window on this thread the host's own loop dispatches every message here,
         // popups included. Dispatching from inside a frame would run the modal move/size loop there
         // and block the host until the button is released.
-        let (alive, is_top_level, standalone) = unsafe {
+        let (alive, is_top_level, standalone, in_size_move) = unsafe {
             let st = &*self.state;
-            (st.alive, (st.style & WS_CHILD) == 0, st.standalone)
+            (
+                st.alive,
+                (st.style & WS_CHILD) == 0,
+                st.standalone,
+                st.in_size_move,
+            )
         };
-        if is_top_level && alive && (standalone || EMBEDDED_WINDOWS.get() == 0) {
+        if is_top_level && alive && !in_size_move && (standalone || EMBEDDED_WINDOWS.get() == 0) {
             let filter_hwnd = if standalone { null_mut() } else { self.hwnd };
             let mut m = MSG::default();
             while unsafe { PeekMessageW(&mut m, filter_hwnd, 0, 0, 1) } != 0 {
@@ -3735,9 +3825,13 @@ impl Win32Window {
                 }
                 (*self.state).wake_signal.set_wake_hwnd(null_mut());
                 (*self.state).embedded_wake = None;
+                (*self.state).in_size_move = false;
                 if (*self.state).alive {
                     if (*self.state).wake_timer_ms.take().is_some() {
                         KillTimer(self.hwnd, EMBEDDED_PUMP_TIMER_ID);
+                    }
+                    if std::mem::take(&mut (*self.state).modal_timer_armed) {
+                        KillTimer(self.hwnd, MODAL_SIZEMOVE_TIMER_ID);
                     }
                     remove_appbar(self.hwnd, self.state);
                     SetWindowLongPtrW(self.hwnd, -21, 0);

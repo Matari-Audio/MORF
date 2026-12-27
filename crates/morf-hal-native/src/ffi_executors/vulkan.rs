@@ -649,6 +649,20 @@ fn vk_res<T>(call: &'static str, res: ash::prelude::VkResult<T>) -> Result<T, Ff
     res.map_err(|e| vk_err(call, e))
 }
 
+/// Maps `vkCreateInstance` errors on Linux VMs / headless hosts without a usable Vulkan ICD
+/// (`VK_ERROR_INCOMPATIBLE_DRIVER` `-9`, `VK_ERROR_EXTENSION_NOT_PRESENT` `-7`) to benign
+/// `FfiError::NoHardwareAdapter` instead of surfacing a hard GPU probe fault.
+fn classify_vk_create_instance_error(err: vk::Result) -> FfiError {
+    if matches!(
+        err,
+        vk::Result::ERROR_INCOMPATIBLE_DRIVER | vk::Result::ERROR_EXTENSION_NOT_PRESENT
+    ) {
+        FfiError::NoHardwareAdapter(crate::FallbackReason::NoAdaptersFound)
+    } else {
+        vk_err("vkCreateInstance", err)
+    }
+}
+
 #[inline]
 fn f32x8_to_bytes(v: [f32; 8]) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -1870,9 +1884,10 @@ impl VulkanDevice {
             .application_info(&app)
             .enabled_extension_names(&enabled_exts);
         // SAFETY: `app` and `enabled_exts` outlive `create_instance`; `entry` lives inside `VulkanDevice`.
-        let instance = vk_res("vkCreateInstance", unsafe {
-            entry.create_instance(&ici, None)
-        })?;
+        let instance = match unsafe { entry.create_instance(&ici, None) } {
+            Ok(inst) => inst,
+            Err(r) => return Err(classify_vk_create_instance_error(r)),
+        };
         let wsi = has_surface.then(|| ash::khr::surface::Instance::new(&entry, &instance));
         let xlib = has_xlib.then(|| ash::khr::xlib_surface::Instance::new(&entry, &instance));
         let xcb = has_xcb.then(|| ash::khr::xcb_surface::Instance::new(&entry, &instance));
@@ -10614,6 +10629,25 @@ mod composite_alpha_tests {
         assert_eq!(
             apply_queue_present_result(&mut min_sc, &gate, Ok(false)).expect("restore converged"),
             PresentOutcome::Shown
+        );
+    }
+
+    #[test]
+    fn vk_create_instance_missing_icd_maps_to_benign_no_hardware_adapter() {
+        assert_eq!(
+            classify_vk_create_instance_error(vk::Result::ERROR_INCOMPATIBLE_DRIVER),
+            FfiError::NoHardwareAdapter(crate::FallbackReason::NoAdaptersFound)
+        );
+        assert_eq!(
+            classify_vk_create_instance_error(vk::Result::ERROR_EXTENSION_NOT_PRESENT),
+            FfiError::NoHardwareAdapter(crate::FallbackReason::NoAdaptersFound)
+        );
+        assert_eq!(
+            classify_vk_create_instance_error(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+            FfiError::Vulkan {
+                call: "vkCreateInstance",
+                result: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+            }
         );
     }
 }

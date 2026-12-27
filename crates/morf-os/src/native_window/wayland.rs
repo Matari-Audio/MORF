@@ -1368,6 +1368,7 @@ struct WlXdgState {
     input: *mut WlInputState,
     scale: f64,
     configured: bool,
+    configure_seq: u64,
     close_pending: bool,
     pending_resize: Option<(u32, u32)>,
     bounds_logical: Option<(u32, u32)>,
@@ -1391,6 +1392,7 @@ unsafe extern "C" fn xdg_surface_configure(data: Ptr, xdg_surf: Ptr, serial: u32
     }
     let st = unsafe { &mut *data.cast::<WlXdgState>() };
     st.configured = true;
+    st.configure_seq = st.configure_seq.wrapping_add(1);
     // Acknowledge immediately (xdg-shell allows multiple acks before the next commit) without
     // issuing a bare `wl_surface.commit()` so the compositor latches the new geometry atomically
     // with the matching buffer attach + viewport state on the next presentation.
@@ -2293,6 +2295,8 @@ pub(super) struct WaylandWindow {
     pending_backdrop: bool,
     buf_w: u32,
     buf_h: u32,
+    host_backdrop_size: Option<(u32, u32)>,
+    host_backdrop_seq: u64,
     resizable: bool,
     pub(super) scale: f64,
     pub(super) wake: Arc<WakeFd>,
@@ -2474,6 +2478,7 @@ impl WaylandWindow {
                 input: null_mut(),
                 scale: 1.0,
                 configured: false,
+                configure_seq: 0,
                 close_pending: false,
                 pending_resize: None,
                 bounds_logical: None,
@@ -2493,6 +2498,8 @@ impl WaylandWindow {
             shm_redraw_ready: Arc::new(AtomicBool::new(false)),
             buf_w: w,
             buf_h: h,
+            host_backdrop_size: None,
+            host_backdrop_seq: 0,
             resizable: options.resizable,
             scale: 1.0,
             wake: Arc::new(WakeFd::new()),
@@ -4549,6 +4556,141 @@ impl WaylandWindow {
     pub(super) fn cpu_present_deferred(&self) -> bool {
         self.last_cpu_present_deferred || self.shm_backpressure_waiting.load(Ordering::Acquire)
     }
+
+    /// Commits a valid `wl_shm` backing buffer + geometry on an outer standalone `xdg_toplevel`
+    /// `wl_surface` that hosts a desync child `wl_subsurface` (`MORF#539`).
+    ///
+    /// Per `xdg-shell`, a toplevel window (strictly enforced by KWin 6.8) is never mapped until
+    /// a non-null buffer is attached and committed on the toplevel `wl_surface` itself; a buffer
+    /// on a child `wl_subsurface` alone does not map an unmapped parent. When `wp_viewporter` is
+    /// present, reuses a 1x1 opaque `wl_shm` buffer scaled via `wp_viewport.set_destination(lw, lh)`
+    /// so resizing allocates zero per-frame buffers.
+    pub(super) fn commit_standalone_host_surface(
+        &mut self,
+        logical_w: u32,
+        logical_h: u32,
+    ) -> bool {
+        if self.disconnected
+            || self.destroyed
+            || self.surface.is_null()
+            || self.xdg_surface.is_null()
+            || self.xdg_toplevel.is_null()
+            || !self.readiness.can_commit_buffer()
+        {
+            return false;
+        }
+        let lw = logical_w.max(1);
+        let lh = logical_h.max(1);
+        let cur_seq = if self.xdg_state.is_null() {
+            0
+        } else {
+            // SAFETY: `self.xdg_state` is a live boxed allocation owned by `self`.
+            unsafe { (*self.xdg_state).configure_seq }
+        };
+        if self.host_backdrop_size == Some((lw, lh)) && self.host_backdrop_seq == cur_seq {
+            return false;
+        }
+        let use_viewport = !self.viewport.is_null();
+        let (buf_w, buf_h) = if use_viewport { (1, 1) } else { (lw, lh) };
+        if self.slots[0].w != buf_w
+            || self.slots[0].h != buf_h
+            || self.slots[0].ptr.is_null()
+            || self.slots[0].buffer.is_null()
+        {
+            if self.alloc_slot(0, buf_w, buf_h).is_err() {
+                return false;
+            }
+            // Opaque dark neutral backing pixel (ARGB8888 little-endian BGRA: 0x18, 0x14, 0x14, 0xFF).
+            let pixel: [u8; 4] = [0x18, 0x14, 0x14, 0xFF];
+            let byte_len = (buf_w as usize)
+                .saturating_mul(buf_h as usize)
+                .saturating_mul(4);
+            if byte_len <= self.slots[0].size {
+                // SAFETY: `slots[0].ptr` is an mmap'd SHM region of `slots[0].size` bytes.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(self.slots[0].ptr.cast::<u8>(), byte_len)
+                };
+                for chunk in dst.as_chunks_mut::<4>().0 {
+                    *chunk = pixel;
+                }
+            }
+        }
+        let buf = self.slots[0].buffer;
+        if buf.is_null() {
+            return false;
+        }
+        self.commit_standalone_host_surface_with_buffer(buf, buf_w, buf_h, lw, lh, use_viewport);
+        self.host_backdrop_size = Some((lw, lh));
+        self.host_backdrop_seq = cur_seq;
+        true
+    }
+
+    fn commit_standalone_host_surface_with_buffer(
+        &mut self,
+        buf: Ptr,
+        buf_w: u32,
+        buf_h: u32,
+        lw: u32,
+        lh: u32,
+        use_viewport: bool,
+    ) {
+        let mf = self.fns.marshal_flags;
+        // SAFETY: proxies (`surface`, `xdg_surface`, optional `viewport`, `buf`) are live Wayland
+        // objects on this window's display connection.
+        unsafe {
+            if self.compositor_ver >= 3 {
+                mf(self.surface, 8, null(), self.compositor_ver, 0, 1i32); // set_buffer_scale(1)
+            }
+            if use_viewport {
+                mf(self.viewport, 2, null(), 1, 0, lw as i32, lh as i32); // wp_viewport::set_destination
+            }
+            // xdg_surface::set_window_geometry(x=0, y=0, width=lw, height=lh) (opcode 3).
+            mf(
+                self.xdg_surface,
+                3,
+                null(),
+                1,
+                0,
+                0i32,
+                0i32,
+                lw as i32,
+                lh as i32,
+            );
+            // wl_surface::attach(buf, 0, 0) (opcode 1).
+            mf(
+                self.surface,
+                1,
+                null(),
+                self.compositor_ver,
+                0,
+                buf,
+                0i32,
+                0i32,
+            );
+            // wl_surface::damage_buffer (opcode 9, ver >= 4) or wl_surface::damage (opcode 2).
+            let (damage_op, dw, dh) = if self.compositor_ver >= 4 {
+                (9u32, buf_w as i32, buf_h as i32)
+            } else {
+                (2u32, lw as i32, lh as i32)
+            };
+            mf(
+                self.surface,
+                damage_op,
+                null(),
+                self.compositor_ver,
+                0,
+                0i32,
+                0i32,
+                dw,
+                dh,
+            );
+            // wl_surface::commit (opcode 6).
+            mf(self.surface, 6, null(), self.compositor_ver, 0);
+        }
+        if !self.dpy.is_null() {
+            self.flush_track();
+        }
+    }
     pub(super) fn resize(&mut self, w: u32, h: u32) {
         let (w, h) = (w.max(1), h.max(1));
         if w != self.buf_w || h != self.buf_h {
@@ -6363,6 +6505,7 @@ mod tests {
             compositor_ver: 4,
             input: null_mut(),
             configured: false,
+            configure_seq: 0,
             close_pending: false,
             pending_resize: None,
             scale: 1.0,
@@ -6383,6 +6526,237 @@ mod tests {
             vec![(dummy_xdg as usize, 4)],
             "xdg_surface_configure must ack_configure(serial) without a premature bare wl_surface.commit()"
         );
+        assert_eq!(st.configure_seq, 1);
+    }
+
+    #[test]
+    fn wayland_standalone_host_surface_attaches_buffer_and_commits_on_configure_and_resize() {
+        thread_local! {
+            static OPS: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn record_mf(
+            proxy: Ptr,
+            opcode: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            OPS.with(|v| v.borrow_mut().push((proxy as usize, opcode)));
+            null_mut()
+        }
+        unsafe extern "C" fn noop_flush(_: Ptr) -> c_int {
+            0
+        }
+        unsafe extern "C" fn noop_i32(_: Ptr) -> c_int {
+            0
+        }
+        unsafe extern "C" fn noop_disp_q(_: Ptr, _: Ptr) -> c_int {
+            0
+        }
+        unsafe extern "C" fn noop_void(_: Ptr) {}
+        unsafe extern "C" fn noop_connect(_: *const c_char) -> Ptr {
+            null_mut()
+        }
+        unsafe extern "C" fn noop_add_listener(_: Ptr, _: *const *const c_void, _: Ptr) -> c_int {
+            0
+        }
+        OPS.with(|v| v.borrow_mut().clear());
+
+        let dummy_surf = 0x1000usize as Ptr;
+        let dummy_xdg = 0x2000usize as Ptr;
+        let dummy_toplevel = 0x3000usize as Ptr;
+        let dummy_viewport = 0x4000usize as Ptr;
+        let dummy_buf = 0x5000usize as Ptr;
+
+        let mut xdg_state = Box::new(WlXdgState {
+            marshal_flags: record_mf,
+            surface: dummy_surf,
+            compositor_ver: 4,
+            input: null_mut(),
+            scale: 1.0,
+            configured: false,
+            configure_seq: 0,
+            close_pending: false,
+            pending_resize: None,
+            bounds_logical: None,
+            output_phys: None,
+            output_scale: 1,
+            output_refresh_hz: 60.0,
+            ext_bg_caps: 0,
+            layer_configured: None,
+        });
+
+        let mut slot0 = ShmSlot::empty();
+        slot0.w = 1;
+        slot0.h = 1;
+        slot0.size = 4;
+        slot0.ptr = 0x6000usize as Ptr;
+        slot0.buffer = dummy_buf;
+
+        let mut win = WaylandWindow {
+            slots: [slot0, ShmSlot::empty(), ShmSlot::empty()],
+            next_slot: 0,
+            last_presented_slot: None,
+            last_cpu_present_deferred: false,
+            shm_backpressure_waiting: Arc::new(AtomicBool::new(false)),
+            shm_redraw_ready: Arc::new(AtomicBool::new(false)),
+            layer_surface: null_mut(),
+            xdg_toplevel: dummy_toplevel,
+            xdg_surface: dummy_xdg,
+            clap_embedded: null_mut(),
+            zxdg_imported: null_mut(),
+            ext_bg_surf: null_mut(),
+            kde_blur: null_mut(),
+            viewport: dummy_viewport,
+            frac_scale: null_mut(),
+            subsurface: null_mut(),
+            surface: dummy_surf,
+            frame_cb: null_mut(),
+            xdg_state: &raw mut *xdg_state,
+            input: null_mut(),
+            reg_state: null_mut(),
+            fallback_epoll: None,
+            text_input_mgr: null_mut(),
+            cursor_manager: null_mut(),
+            data_manager: null_mut(),
+            seat: null_mut(),
+            outputs: Vec::new(),
+            xdg_output_mgr: null_mut(),
+            layer_shell: null_mut(),
+            layer_shell_ver: 0,
+            xdg_wm_base: null_mut(),
+            clap_embed: null_mut(),
+            zxdg_importer: null_mut(),
+            xdg_activation: null_mut(),
+            ext_bg_mgr: null_mut(),
+            kde_blur_mgr: null_mut(),
+            viewporter: null_mut(),
+            frac_mgr: null_mut(),
+            subcompositor: null_mut(),
+            shm: null_mut(),
+            compositor: null_mut(),
+            compositor_ver: 4,
+            registry: null_mut(),
+            queue: null_mut(),
+            dpy: null_mut(),
+            lib: null_mut(),
+            owns_display: false,
+            is_nested: false,
+            readiness: WaylandSurfaceReadiness::AwaitingInitialConfigure,
+            dock_options: None,
+            dock_reserved: false,
+            granted_backdrop: crate::Backdrop::Opaque,
+            backdrop_region: None,
+            pending_surface_geometry: false,
+            pending_backdrop: false,
+            buf_w: 800,
+            buf_h: 600,
+            host_backdrop_size: None,
+            host_backdrop_seq: 0,
+            resizable: true,
+            scale: 1.0,
+            wake: Arc::new(WakeFd::new()),
+            bgra: Vec::new(),
+            last_transient: None,
+            last_activation_token: None,
+            disconnected: false,
+            close_pending: false,
+            wants_write: false,
+            destroyed: false,
+            fns: WaylandFns {
+                connect: noop_connect,
+                connect_fd: None,
+                disconnect: noop_void,
+                get_fd: noop_i32,
+                flush: noop_flush,
+                dispatch_pending: noop_i32,
+                prepare_read: noop_i32,
+                read_events: noop_i32,
+                cancel_read: noop_void,
+                create_queue: None,
+                queue_destroy: None,
+                proxy_set_queue: None,
+                proxy_create_wrapper: None,
+                proxy_wrapper_destroy: None,
+                dispatch_queue_pending: Some(noop_disp_q),
+                prepare_read_queue: Some(noop_disp_q),
+                marshal_flags: record_mf,
+                proxy_add_listener: noop_add_listener,
+                proxy_destroy: noop_void,
+                registry_iface: null(),
+                compositor_iface: null(),
+                shm_iface: null(),
+                shm_pool_iface: null(),
+                buffer_iface: null(),
+                surface_iface: null(),
+                region_iface: null(),
+                subcompositor_iface: null(),
+                subsurface_iface: null(),
+                seat_iface: null(),
+                pointer_iface: null(),
+                keyboard_iface: null(),
+                touch_iface: null(),
+                callback_iface: null(),
+                output_iface: null(),
+            },
+        };
+
+        // 1. Before xdg_surface::configure arrives, must NOT attach/commit any buffer.
+        assert!(
+            !win.commit_standalone_host_surface(800, 600),
+            "MORF#539: must not commit standalone host surface before initial xdg_surface::configure"
+        );
+        assert!(OPS.with(|v| v.borrow().is_empty()));
+
+        // 2. Upon xdg_surface::configure -> readiness becomes Ready -> must attach buffer, set
+        //    viewport destination + window geometry, damage, and commit the parent wl_surface.
+        unsafe {
+            xdg_surface_configure((&raw mut *xdg_state).cast(), dummy_xdg, 7);
+        }
+        assert!(win.readiness.on_configure(xdg_state.configured));
+        OPS.with(|v| v.borrow_mut().clear());
+
+        assert!(
+            win.commit_standalone_host_surface(800, 600),
+            "MORF#539: parent xdg_toplevel wl_surface must receive buffer attach + commit after configure"
+        );
+        let ops = OPS.with(|v| v.borrow().clone());
+        assert_eq!(
+            ops,
+            vec![
+                (dummy_surf as usize, 8),     // set_buffer_scale(1)
+                (dummy_viewport as usize, 2), // wp_viewport::set_destination(800, 600)
+                (dummy_xdg as usize, 3),      // xdg_surface::set_window_geometry(0, 0, 800, 600)
+                (dummy_surf as usize, 1),     // wl_surface::attach(buf, 0, 0)
+                (dummy_surf as usize, 9),     // wl_surface::damage_buffer(0, 0, 1, 1)
+                (dummy_surf as usize, 6),     // wl_surface::commit()
+            ],
+            "MORF#539: standalone parent surface must attach buffer + commit in valid xdg-shell order"
+        );
+
+        // 3. Redundant call with identical size & configure_seq is a no-op.
+        OPS.with(|v| v.borrow_mut().clear());
+        assert!(!win.commit_standalone_host_surface(800, 600));
+        assert!(OPS.with(|v| v.borrow().is_empty()));
+
+        // 4. Subsequent resize or configure re-commits with updated viewport/geometry.
+        assert!(win.commit_standalone_host_surface(960, 720));
+        let ops2 = OPS.with(|v| v.borrow().clone());
+        assert!(
+            ops2.contains(&(dummy_surf as usize, 1)) && ops2.contains(&(dummy_surf as usize, 6)),
+            "MORF#539: resize must re-attach & commit parent surface; got {ops2:?}"
+        );
+
+        // Prevent Drop from freeing mock non-heap pointers.
+        win.slots[0].buffer = null_mut();
+        win.slots[0].ptr = null_mut();
+        win.xdg_state = null_mut();
+        win.surface = null_mut();
+        win.xdg_surface = null_mut();
+        win.xdg_toplevel = null_mut();
+        win.viewport = null_mut();
+        win.destroyed = true;
     }
 
     #[test]
@@ -6566,6 +6940,8 @@ mod tests {
             pending_backdrop: false,
             buf_w: 400,
             buf_h: 300,
+            host_backdrop_size: None,
+            host_backdrop_seq: 0,
             resizable: true,
             scale: 1.0,
             wake: Arc::new(WakeFd::new()),
