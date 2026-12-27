@@ -1131,6 +1131,27 @@ impl PluginWindowManager {
         any_ticked || active
     }
 
+    /// Returns the earliest autonomous wake delay across all open popup/child windows, including
+    /// static windows waiting on `Busy`/`Hidden` retries, deferred resize pacing, async GPU error
+    /// recovery, or caret-blink/tooltip deadlines.
+    #[must_use]
+    pub(crate) fn earliest_autonomous_wake_delay(
+        &self,
+        now: Instant,
+        refresh_delay: Duration,
+    ) -> Option<Duration> {
+        let mut earliest: Option<Duration> = None;
+        for w in &self.windows {
+            if let Some(d) = w.editor.autonomous_wake_delay(now, refresh_delay) {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(d),
+                    None => d,
+                });
+            }
+        }
+        earliest
+    }
+
     pub fn drain_events(&mut self) -> Vec<PluginWindowEvent> {
         std::mem::take(&mut self.events)
     }
@@ -1889,11 +1910,18 @@ impl EmbeddedEditor {
         if ticked {
             let _ = self.ed.take_user_intent();
         }
+        let now_wake = Instant::now();
         let refresh_delay = self.wake_delay();
-        let wake_delay = if child_active {
+        let main_delay = self.ed.autonomous_wake_delay(now_wake, refresh_delay);
+        let child_delay = if child_active {
             Some(refresh_delay)
         } else {
-            self.ed.autonomous_wake_delay(Instant::now(), refresh_delay)
+            self.mgr
+                .earliest_autonomous_wake_delay(now_wake, refresh_delay)
+        };
+        let wake_delay = match (main_delay, child_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         self.sync_child_wake(mailbox, wake_delay);
         if self.ed.close_requested()
@@ -2090,9 +2118,16 @@ impl EmbeddedSlot {
         };
         #[cfg(not(target_os = "linux"))]
         let fd = host.ed.window().event_fd();
-        let initial_wake = host
-            .ed
-            .autonomous_wake_delay(Instant::now(), host.wake_delay());
+        let now_wake = Instant::now();
+        let refresh_delay = host.wake_delay();
+        let main_delay = host.ed.autonomous_wake_delay(now_wake, refresh_delay);
+        let child_delay = host
+            .mgr
+            .earliest_autonomous_wake_delay(now_wake, refresh_delay);
+        let initial_wake = match (main_delay, child_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         host.sync_child_wake(&mailbox, initial_wake);
         let retired = edit_table(|t| {
             t.windows.insert(key, host);
@@ -6140,5 +6175,65 @@ mod child_window_tests {
         drop(batch);
         assert_eq!(*lock_unpoison(&r1.0), Some(false));
         assert_eq!(*lock_unpoison(&r2.0), Some(false));
+    }
+
+    #[test]
+    fn popup_window_autonomous_wake_delay_propagates_to_family() {
+        struct StaticPopupView;
+        impl View for StaticPopupView {
+            fn build(&mut self, _ui: &mut morf::Ui) -> morf::El {
+                morf::El::empty()
+            }
+        }
+        let owner = NativeWindow::open(ParentWindow::Headless, 200, 120, "Main").expect("main");
+        let caps = owner.window_caps();
+        let win_handle = EditorWindows::new(caps);
+        let mut mgr = PluginWindowManager::new(caps);
+        let mailbox = EditorMailbox::new((200, 120));
+        let mut ed =
+            MorfEditor::from_window(owner, 200, 120, 1.0, Backdrop::Opaque, StaticPopupView)
+                .expect("editor");
+
+        let req = WindowRequest {
+            title: "Popup".to_owned(),
+            size: (200, 120),
+            min_size: (100, 80),
+            resizable: false,
+            backdrop: Backdrop::Opaque,
+            placement: Placement::Centered,
+            focus: false,
+        };
+        let reply = win_handle.queue_open(req, UserIntent::from_input(0, 0), StaticPopupView);
+        assert!(ed.tick(1.0 / 60.0).expect("main init"));
+        let _ = step_windows(&mut ed, &mut mgr, &win_handle, &mailbox, 1.0 / 60.0, None);
+        let opened = reply.borrow().expect("open reply").expect("popup opened");
+        // Settle both main and popup to 0 Hz idle.
+        assert!(!ed.tick(1.0 / 60.0).expect("main idle"));
+        assert!(!step_windows(
+            &mut ed,
+            &mut mgr,
+            &win_handle,
+            &mailbox,
+            1.0 / 60.0,
+            None
+        ));
+
+        let now = Instant::now();
+        let refresh = Duration::from_millis(16);
+        assert_eq!(ed.autonomous_wake_delay(now, refresh), None);
+        assert_eq!(mgr.earliest_autonomous_wake_delay(now, refresh), None);
+
+        // Arm an occluded retry backoff on the static popup child: family wake MUST pick it up.
+        let child = mgr.find_mut(opened.id).expect("popup present");
+        child
+            .editor
+            .set_test_unseen_retry_for_wake(Some(now + Duration::from_millis(80)));
+        assert_eq!(
+            mgr.earliest_autonomous_wake_delay(now, refresh),
+            Some(Duration::from_millis(80)),
+            "M07: static popup unseen_retry deadline must propagate to window family wake delay"
+        );
+        mgr.close(opened.id);
+        ed.close();
     }
 }

@@ -196,7 +196,7 @@ pub trait GpuDevice {
     ) -> Result<(), FfiError>;
 
     /// Updates swapchain transparency on an already-attached surface.
-    fn set_surface_transparent(&mut self, transparent: bool);
+    fn set_surface_transparent(&mut self, transparent: bool) -> Result<(), FfiError>;
 
     /// Detaches and destroys any active swapchain/surface; rendering continues offscreen.
     fn detach_surface(&mut self);
@@ -242,6 +242,19 @@ pub trait GpuDevice {
     /// Installs an optional lock-free wake callback triggered if an async GPU command buffer
     /// completes with an error while the editor is idle.
     fn set_async_error_wake(&mut self, _wake: Option<HalAsyncErrorWake>) {}
+
+    /// Returns `true` when an asynchronous GPU command buffer error is latched and awaiting
+    /// recovery on the next frame/tick.
+    fn has_pending_async_error(&self) -> bool {
+        false
+    }
+
+    /// Returns the monotonic count of non-occluded, GPU-completed presented frames when the
+    /// backend presents asynchronously (e.g. Metal `addCompletedHandler:`), or `None` when
+    /// submit-time `PresentOutcome::Shown` is already synchronous.
+    fn confirmed_present_frames(&self) -> Option<u64> {
+        None
+    }
 
     /// Installs an optional fine-grained HAL watchdog stage hook.
     fn set_stage_hook(&mut self, _hook: Option<Arc<dyn HalStageHook>>) {}
@@ -401,8 +414,11 @@ macro_rules! forward_device_methods {
             Self::attach_surface_with_alpha(self, surface, width, height, transparent)
         }
 
-        fn set_surface_transparent(&mut self, transparent: bool) {
-            Self::set_surface_transparent(self, transparent);
+        fn set_surface_transparent(
+            &mut self,
+            transparent: bool,
+        ) -> Result<(), $crate::ffi::FfiError> {
+            Self::set_surface_transparent(self, transparent)
         }
 
         fn detach_surface(&mut self) {

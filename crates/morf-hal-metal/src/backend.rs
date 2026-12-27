@@ -45,10 +45,9 @@ use morf_hal_core::{
 };
 
 use std::path::PathBuf;
-#[cfg(any(target_os = "macos", test))]
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Process-wide quarantine latched when a Metal `MTLBinaryArchive` causes pipeline creation to
@@ -282,7 +281,6 @@ impl AsyncCbErrorState {
     }
 
     /// Returns whether an unconsumed async command-buffer error is latched.
-    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn has_error(&self) -> bool {
@@ -339,6 +337,166 @@ impl AsyncCbErrorState {
             } else {
                 self.state.store(Self::READY, Ordering::Release);
             }
+        }
+    }
+}
+
+/// Single-winner coordination latch shared between a submitted `MetalSlot` (synchronous
+/// `wait_slot`) and its `MTLCommandBuffer::addCompletedHandler:` block so the exact same failed
+/// command buffer is recorded and recovered at most once regardless of arrival order.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+pub(crate) struct FrameErrorClaim(AtomicBool);
+
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+impl FrameErrorClaim {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// Atomically claims error-reporting ownership for this command buffer.
+    /// Returns `true` for the single winner and `false` for the losing observer.
+    #[inline]
+    #[must_use]
+    pub(crate) fn try_claim(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    /// Releases a previously acquired claim (e.g., when `AsyncCbErrorState` is already occupied by
+    /// an earlier unconsumed failure so synchronous `wait_slot` can still surface this frame).
+    #[inline]
+    pub(crate) fn release(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Records an async command-buffer error into `state` iff `claim` has not already been won by
+/// synchronous `wait_slot`. Returns `true` iff this call claimed and stored the frame error.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+#[inline]
+pub(crate) fn record_async_cb_error_once(
+    claim: &FrameErrorClaim,
+    state: &AsyncCbErrorState,
+    status: isize,
+    frame_no: u64,
+    read_error: impl FnOnce() -> (&'static str, isize),
+) -> bool {
+    if !claim.try_claim() {
+        return false;
+    }
+    let (domain, error_code) = read_error();
+    if !state.record_error(status, error_code, frame_no, domain) {
+        claim.release();
+        return false;
+    }
+    true
+}
+
+/// Saturating decrement for an in-flight presented `CAMetalDrawable` counter.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+#[inline]
+pub(crate) fn decrement_in_flight_drawables(counter: &AtomicUsize) {
+    loop {
+        let cur = counter.load(Ordering::Acquire);
+        let Some(next) = cur.checked_sub(1) else {
+            return;
+        };
+        if counter
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// RAII reservation for one in-flight `CAMetalDrawable` submission.
+///
+/// Caps concurrently submitted drawables to `maximumDrawableCount` so normal submission bursts
+/// back off cleanly before calling `CAMetalLayer::nextDrawable()` (which can block the DAW main
+/// thread for up to Apple's 1 s timeout). Note that the counter decrements on GPU command-buffer
+/// completion rather than compositor drawable-pool return, so it bounds submitted drawables
+/// cleanly without guaranteeing compositor pool return. Dropping the guard on any early return or
+/// encoding error before `commit()` automatically releases the slot; calling [`Self::disarm`]
+/// after `commit()` transfers release ownership to the command buffer's `addCompletedHandler:`
+/// block.
+#[derive(Debug)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+pub(crate) struct InFlightDrawableGuard {
+    counter: Arc<AtomicUsize>,
+    armed: bool,
+}
+
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+impl InFlightDrawableGuard {
+    #[must_use]
+    pub(crate) fn try_acquire(counter: &Arc<AtomicUsize>, max_drawables: usize) -> Option<Self> {
+        let cap = max_drawables.max(1);
+        loop {
+            let cur = counter.load(Ordering::Acquire);
+            if cur >= cap {
+                return None;
+            }
+            if counter
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(Self {
+                    counter: Arc::clone(counter),
+                    armed: true,
+                });
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightDrawableGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            decrement_in_flight_drawables(&self.counter);
         }
     }
 }
@@ -2111,9 +2269,11 @@ pub(crate) mod device {
     }
 
     /// Lock-free state shared between `MetalDevice` and `MTLCommandBuffer::addCompletedHandler:`
-    /// blocks without allocating per frame or locking on Metal's completion thread.
+    /// blocks without locking on Metal's completion thread.
     struct MetalCompletedShared {
         state: Arc<AsyncCbErrorState>,
+        in_flight_drawables: Arc<AtomicUsize>,
+        completed_present_frames: Arc<AtomicU64>,
         wake: Option<HalAsyncErrorWake>,
     }
 
@@ -2121,6 +2281,14 @@ pub(crate) mod device {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.debug_struct("MetalCompletedShared")
                 .field("has_wake", &self.wake.is_some())
+                .field(
+                    "in_flight_drawables",
+                    &self.in_flight_drawables.load(Ordering::Relaxed),
+                )
+                .field(
+                    "completed_present_frames",
+                    &self.completed_present_frames.load(Ordering::Relaxed),
+                )
                 .finish_non_exhaustive()
         }
     }
@@ -2136,8 +2304,8 @@ pub(crate) mod device {
 
     /// Stack-allocated Objective-C block matching Apple's frozen Clang Block ABI.
     /// `-[MTLCommandBuffer addCompletedHandler:]` calls `_Block_copy` synchronously before
-    /// returning, invoking `copy_helper` to acquire one `Arc` refcount on `shared`;
-    /// `_Block_release` calls `dispose_helper` to release that refcount when Metal finishes.
+    /// returning, invoking `copy_helper` to acquire one `Arc` refcount on `shared` and
+    /// `error_claimed`; `_Block_release` calls `dispose_helper` to release them when Metal finishes.
     #[repr(C)]
     struct MetalCompletedBlock {
         isa: *const std::ffi::c_void,
@@ -2146,7 +2314,10 @@ pub(crate) mod device {
         invoke: unsafe extern "C" fn(*mut Self, *const AnyObject),
         descriptor: *const CompletedBlockDescriptor,
         shared: *const MetalCompletedShared,
+        error_claimed: *const FrameErrorClaim,
         frame_no: u64,
+        has_drawable: u8,
+        counts_as_visible_present: u8,
     }
 
     // SAFETY: `MetalCompletedBlock` matches Apple's frozen Clang Block ABI (`_NSConcreteStackBlock` +
@@ -2176,23 +2347,30 @@ pub(crate) mod device {
         let dst = dst.cast::<MetalCompletedBlock>();
         let src = src.cast::<MetalCompletedBlock>();
         // SAFETY: `libclosure` invokes `copy_helper` with valid `src` and `dst` block pointers
-        // after `memmove`ing the stack block onto the heap; incrementing the `Arc` strong count
-        // transfers one owned reference to the heap block (balanced in `dispose_helper`).
+        // after `memmove`ing the stack block onto the heap; incrementing the `Arc` strong counts
+        // transfers one owned reference each to the heap block (balanced in `dispose_helper`).
         unsafe {
             let shared = (*src).shared;
             Arc::increment_strong_count(shared);
             (*dst).shared = shared;
+            let error_claimed = (*src).error_claimed;
+            Arc::increment_strong_count(error_claimed);
+            (*dst).error_claimed = error_claimed;
             (*dst).frame_no = (*src).frame_no;
+            (*dst).has_drawable = (*src).has_drawable;
+            (*dst).counts_as_visible_present = (*src).counts_as_visible_present;
         }
     }
 
     unsafe extern "C" fn metal_completed_block_dispose(src: *mut std::ffi::c_void) {
         let src = src.cast::<MetalCompletedBlock>();
         // SAFETY: `libclosure` invokes `dispose_helper` exactly once when the heap-copied block
-        // reaches retain count 0, balancing the `Arc::increment_strong_count` in `copy_helper`.
+        // reaches retain count 0, balancing the `Arc::increment_strong_count` calls in `copy_helper`.
         unsafe {
             let shared = (*src).shared;
             drop(Arc::from_raw(shared));
+            let error_claimed = (*src).error_claimed;
+            drop(Arc::from_raw(error_claimed));
         }
     }
 
@@ -2203,39 +2381,58 @@ pub(crate) mod device {
         if block.is_null() || cb_obj.is_null() {
             return;
         }
-        // SAFETY: `block` is the live heap-copied `MetalCompletedBlock` owning a strong refcount
-        // to `shared`, and `cb_obj` is the live completed `MTLCommandBuffer` passed by Metal.
-        // Only lock-free atomics, raw Obj-C property reads, and an optional lock-free wake run here.
+        // SAFETY: `block` is the live heap-copied `MetalCompletedBlock` owning strong refcounts
+        // to `shared` and `error_claimed`, and `cb_obj` is the live completed `MTLCommandBuffer`
+        // passed by Metal. Only lock-free atomics, raw Obj-C property reads, and an optional
+        // lock-free wake run here.
         unsafe {
+            let shared = &*(*block).shared;
+            let has_drawable = (*block).has_drawable != 0;
+            if has_drawable {
+                decrement_in_flight_drawables(&shared.in_flight_drawables);
+            }
             let status: usize = msg_send![cb_obj, status];
+            if status == MTLCommandBufferStatus::Completed.0 {
+                if has_drawable && (*block).counts_as_visible_present != 0 {
+                    shared
+                        .completed_present_frames
+                        .fetch_add(1, Ordering::Release);
+                }
+                return;
+            }
             if status != MTLCommandBufferStatus::Error.0 {
                 return;
             }
-            let err_obj: *const AnyObject = msg_send![cb_obj, error];
-            let (domain, code) = if !err_obj.is_null() {
-                let code: isize = msg_send![err_obj, code];
-                let domain_obj: *const AnyObject = msg_send![err_obj, domain];
-                let domain = if !domain_obj.is_null() {
-                    let utf8: *const std::ffi::c_char = msg_send![domain_obj, UTF8String];
-                    if !utf8.is_null() {
-                        std::ffi::CStr::from_ptr(utf8)
-                            .to_str()
-                            .unwrap_or("MTLCommandBufferErrorDomain")
+            let claim = &*(*block).error_claimed;
+            let recorded = record_async_cb_error_once(
+                claim,
+                &shared.state,
+                status as isize,
+                (*block).frame_no,
+                || {
+                    let err_obj: *const AnyObject = msg_send![cb_obj, error];
+                    if !err_obj.is_null() {
+                        let code: isize = msg_send![err_obj, code];
+                        let domain_obj: *const AnyObject = msg_send![err_obj, domain];
+                        let domain = if !domain_obj.is_null() {
+                            let utf8: *const std::ffi::c_char = msg_send![domain_obj, UTF8String];
+                            if !utf8.is_null() {
+                                classify_ns_error_domain(
+                                    std::ffi::CStr::from_ptr(utf8).to_str().unwrap_or(""),
+                                )
+                            } else {
+                                "MTLCommandBufferErrorDomain"
+                            }
+                        } else {
+                            "MTLCommandBufferErrorDomain"
+                        };
+                        (domain, code)
                     } else {
-                        "MTLCommandBufferErrorDomain"
+                        ("MTLCommandBufferErrorDomain", MTL_CB_ERROR_INTERNAL)
                     }
-                } else {
-                    "MTLCommandBufferErrorDomain"
-                };
-                (domain, code)
-            } else {
-                ("MTLCommandBufferErrorDomain", MTL_CB_ERROR_INTERNAL)
-            };
-            let shared = &*(*block).shared;
-            shared
-                .state
-                .record_error(status as isize, code, (*block).frame_no, domain);
-            if let Some(wake) = &shared.wake {
+                },
+            );
+            if recorded && let Some(wake) = &shared.wake {
                 wake();
             }
         }
@@ -2244,7 +2441,10 @@ pub(crate) mod device {
     fn attach_completed_handler(
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         shared: &Arc<MetalCompletedShared>,
+        error_claimed: &Arc<FrameErrorClaim>,
         frame_no: u64,
+        has_drawable: bool,
+        counts_as_visible_present: bool,
     ) {
         let block = MetalCompletedBlock {
             isa: &raw const _NSConcreteStackBlock,
@@ -2253,14 +2453,18 @@ pub(crate) mod device {
             invoke: metal_completed_block_invoke,
             descriptor: &raw const COMPLETED_BLOCK_DESCRIPTOR,
             shared: Arc::as_ptr(shared),
+            error_claimed: Arc::as_ptr(error_claimed),
             frame_no,
+            has_drawable: u8::from(has_drawable),
+            counts_as_visible_present: u8::from(counts_as_visible_present),
         };
         let cb_obj: &AnyObject = cb.as_ref();
         let block_ptr: *const MetalCompletedBlock = &raw const block;
         // SAFETY: `block` conforms to Apple's Clang Block ABI (`_NSConcreteStackBlock` +
         // `BLOCK_HAS_COPY_DISPOSE`), `MetalCompletedBlock` encodes as `@?` via `RefEncode`,
-        // `shared` stays alive across the call, and `-[MTLCommandBuffer addCompletedHandler:]`
-        // synchronously copies the stack block (invoking `metal_completed_block_copy`) before returning.
+        // `shared` and `error_claimed` stay alive across the call, and
+        // `-[MTLCommandBuffer addCompletedHandler:]` synchronously copies the stack block
+        // (invoking `metal_completed_block_copy`) before returning.
         unsafe {
             let _: () = msg_send![cb_obj, addCompletedHandler: block_ptr];
         }
@@ -3771,6 +3975,7 @@ pub(crate) mod device {
     struct MetalSlot {
         cb: Option<MtlCmdBuf>,
         frame: u64,
+        error_claimed: Option<Arc<FrameErrorClaim>>,
     }
 
     /// Process-local shared Metal device + command queue owned by [`SHARED_METAL`] while at least
@@ -4080,6 +4285,8 @@ pub(crate) mod device {
         device_lost: bool,
         tier_label: &'static str,
         async_cb_error: Arc<AsyncCbErrorState>,
+        in_flight_drawables: Arc<AtomicUsize>,
+        completed_present_frames: Arc<AtomicU64>,
         completed_shared: Arc<MetalCompletedShared>,
         stage_hook: DebugStageHook,
         last_error_meta: Option<(&'static str, Option<u64>)>,
@@ -4121,8 +4328,12 @@ pub(crate) mod device {
             let scene3d = scene3d::MetalScene3dState::new(device)?;
             // Zero eager MTLLibrary / PSO compilation during device creation (lazy on first frame).
             let async_cb_error = Arc::new(AsyncCbErrorState::new());
+            let in_flight_drawables = Arc::new(AtomicUsize::new(0));
+            let completed_present_frames = Arc::new(AtomicU64::new(0));
             let completed_shared = Arc::new(MetalCompletedShared {
                 state: Arc::clone(&async_cb_error),
+                in_flight_drawables: Arc::clone(&in_flight_drawables),
+                completed_present_frames: Arc::clone(&completed_present_frames),
                 wake: None,
             });
             Ok(Self {
@@ -4193,6 +4404,8 @@ pub(crate) mod device {
                 device_lost: false,
                 tier_label,
                 async_cb_error,
+                in_flight_drawables,
+                completed_present_frames,
                 completed_shared,
                 stage_hook: DebugStageHook::default(),
                 last_error_meta: None,
@@ -4478,11 +4691,29 @@ pub(crate) mod device {
             Err(ffi_err)
         }
 
-        pub fn set_async_error_wake(&mut self, wake: Option<HalAsyncErrorWake>) {
+        fn rebuild_completed_shared(&mut self, wake: Option<HalAsyncErrorWake>) {
             self.completed_shared = Arc::new(MetalCompletedShared {
                 state: Arc::clone(&self.async_cb_error),
+                in_flight_drawables: Arc::clone(&self.in_flight_drawables),
+                completed_present_frames: Arc::clone(&self.completed_present_frames),
                 wake,
             });
+        }
+
+        pub fn set_async_error_wake(&mut self, wake: Option<HalAsyncErrorWake>) {
+            self.rebuild_completed_shared(wake);
+        }
+
+        #[must_use]
+        pub fn has_pending_async_error(&self) -> bool {
+            self.async_cb_error.has_error()
+        }
+
+        #[must_use]
+        pub fn confirmed_present_frames(&self) -> Option<u64> {
+            self.surface
+                .as_ref()
+                .map(|_| self.completed_present_frames.load(Ordering::Acquire))
         }
 
         pub fn set_stage_hook(&mut self, hook: Option<Arc<dyn HalStageHook>>) {
@@ -4546,12 +4777,22 @@ pub(crate) mod device {
                     self.last_gpu_frame = slot.frame;
                 }
             }
+            let mut observed_error = false;
             let cb_err = if status == MTLCommandBufferStatus::Error {
-                self.async_cb_error.clear_if_frame(slot.frame);
-                Some(handle_cb_error_detailed(
-                    "command buffer execution failed",
-                    &cb,
-                ))
+                observed_error = true;
+                let claimed = slot
+                    .error_claimed
+                    .as_ref()
+                    .is_none_or(|claim| claim.try_claim());
+                if claimed {
+                    self.async_cb_error.clear_if_frame(slot.frame);
+                    Some(handle_cb_error_detailed(
+                        "command buffer execution failed",
+                        &cb,
+                    ))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -4569,10 +4810,15 @@ pub(crate) mod device {
                 }
                 return Err(async_err.unwrap_or(err));
             }
-            match async_err {
-                Some(err) => Err(err),
-                None => Ok(()),
+            if let Some(err) = async_err {
+                return Err(err);
             }
+            if observed_error {
+                // The async completion handler won the claim right after our initial check;
+                // drain it now if it has already published `READY`, otherwise it will wake & deliver once.
+                return self.check_async_cb_error();
+            }
+            Ok(())
         }
 
         #[cfg(feature = "scene3d")]
@@ -4993,12 +5239,15 @@ pub(crate) mod device {
                     has_presented_once: false,
                     last_occluded_probe_at: None,
                 });
+                self.in_flight_drawables = Arc::new(AtomicUsize::new(0));
+                let wake = self.completed_shared.wake.clone();
+                self.rebuild_completed_shared(wake);
                 self.ages.reset(4, [width, height]);
                 Ok(())
             })
         }
 
-        pub fn set_surface_transparent(&mut self, transparent: bool) {
+        pub fn set_surface_transparent(&mut self, transparent: bool) -> Result<(), FfiError> {
             if let Some(s) = self.surface.as_mut()
                 && s.transparent != transparent
             {
@@ -5006,6 +5255,7 @@ pub(crate) mod device {
                 s.layer.setOpaque(!transparent);
                 self.ages.invalidate();
             }
+            Ok(())
         }
 
         pub fn detach_surface(&mut self) {
@@ -5786,6 +6036,8 @@ pub(crate) mod device {
             }
 
             let mut drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> = None;
+            let mut drawable_guard: Option<InFlightDrawableGuard> = None;
+            let mut probed_occluded = false;
             let mut present_tex: Option<Retained<ProtocolObject<dyn MTLTexture>>> = None;
             let mut present_fmt = MTLPixelFormat::RGBA8Unorm_sRGB;
             let mut present_ext = viewport;
@@ -5842,28 +6094,48 @@ pub(crate) mod device {
                         occluded,
                         elapsed_since_probe,
                     );
-                    let probed_occluded = request_drawable && occluded;
+                    probed_occluded = request_drawable && occluded;
+                    let mut drawable_pool_exhausted = false;
                     let next = if request_drawable {
-                        let mode = resolve_present_mode(extent_changed, view_in_live_resize(view));
-                        if mode == MetalPresentMode::Transaction {
-                            transaction = ResizeTransaction::begin(&surf.layer);
+                        if let Some(guard) = InFlightDrawableGuard::try_acquire(
+                            &self.in_flight_drawables,
+                            FRAMES_IN_FLIGHT,
+                        ) {
+                            let mode =
+                                resolve_present_mode(extent_changed, view_in_live_resize(view));
+                            if mode == MetalPresentMode::Transaction {
+                                transaction = ResizeTransaction::begin(&surf.layer);
+                            }
+                            let hook = self.stage_hook.0.clone();
+                            let acquired = with_hal_stage(
+                                hook.as_deref(),
+                                HalWatchdogStage::NextDrawable,
+                                || surf.layer.nextDrawable(),
+                            );
+                            if acquired.is_some() {
+                                drawable_guard = Some(guard);
+                            }
+                            acquired
+                        } else {
+                            drawable_pool_exhausted = true;
+                            None
                         }
-                        let hook = self.stage_hook.0.clone();
-                        with_hal_stage(hook.as_deref(), HalWatchdogStage::NextDrawable, || {
-                            surf.layer.nextDrawable()
-                        })
                     } else {
                         None
                     };
-                    if probed_occluded {
+                    if probed_occluded && !drawable_pool_exhausted {
                         surf.last_occluded_probe_at = Some(std::time::Instant::now());
                     }
-                    present_outcome = classify_metal_present_outcome_with_probe(
-                        true,
-                        covered,
-                        probed_occluded,
-                        next.is_some(),
-                    );
+                    present_outcome = if drawable_pool_exhausted {
+                        PresentOutcome::Busy
+                    } else {
+                        classify_metal_present_outcome_with_probe(
+                            true,
+                            covered,
+                            probed_occluded,
+                            next.is_some(),
+                        )
+                    };
                     if let Some(d) = next {
                         let tex = d.texture();
                         let tex_ext = [tex.width() as u32, tex.height() as u32];
@@ -6165,7 +6437,17 @@ pub(crate) mod device {
             self.glyph_bake = None;
             self.frame_spec = None;
             let next_frame_no = self.frames + 1;
-            attach_completed_handler(&cb, &self.completed_shared, next_frame_no);
+            let error_claimed = Arc::new(FrameErrorClaim::new());
+            let has_drawable = drawable_guard.is_some();
+            let counts_as_visible_present = has_drawable && !probed_occluded;
+            attach_completed_handler(
+                &cb,
+                &self.completed_shared,
+                &error_claimed,
+                next_frame_no,
+                has_drawable,
+                counts_as_visible_present,
+            );
             let present_hook = self.stage_hook.0.clone();
             if let Some(d) = drawable.as_deref() {
                 let mode =
@@ -6182,6 +6464,9 @@ pub(crate) mod device {
                             MetalPresentMode::Async
                         }
                     });
+                if let Some(guard) = drawable_guard.take() {
+                    guard.disarm();
+                }
                 if let Some(surface) = &mut self.surface {
                     surface.last_present_mode = mode;
                     surface.has_presented_once = true;
@@ -6194,6 +6479,9 @@ pub(crate) mod device {
                 with_hal_stage(present_hook.as_deref(), HalWatchdogStage::Present, || {
                     cb.commit();
                 });
+                if let Some(guard) = drawable_guard.take() {
+                    guard.disarm();
+                }
             }
             drop(transaction);
             self.frames = next_frame_no;
@@ -6206,6 +6494,7 @@ pub(crate) mod device {
             self.slots[k] = MetalSlot {
                 cb: Some(cb),
                 frame: self.frames,
+                error_claimed: Some(error_claimed),
             };
             self.active_slot = (k + 1) % FRAMES_IN_FLIGHT;
             if let Some((_, old_tex)) = self.grown_from.take() {
@@ -6713,6 +7002,14 @@ pub(crate) mod device {
 
         fn set_async_error_wake(&mut self, wake: Option<HalAsyncErrorWake>) {
             Self::set_async_error_wake(self, wake);
+        }
+
+        fn has_pending_async_error(&self) -> bool {
+            Self::has_pending_async_error(self)
+        }
+
+        fn confirmed_present_frames(&self) -> Option<u64> {
+            Self::confirmed_present_frames(self)
         }
 
         fn set_stage_hook(&mut self, hook: Option<Arc<dyn HalStageHook>>) {
@@ -7719,5 +8016,93 @@ mod tests {
                 assert!(pass_dim[0] <= alloc_dim[0] && pass_dim[1] <= alloc_dim[1]);
             }
         }
+    }
+
+    #[test]
+    fn metal_frame_error_claim_both_arrival_orders_and_in_flight_drawable_cap() {
+        // M05 Order 1: synchronous `wait_slot` observes the failed CB first -> claims ownership,
+        // so the delayed `addCompletedHandler:` becomes a no-op and never triggers double recovery.
+        let state = AsyncCbErrorState::new();
+        let claim_sync_first = FrameErrorClaim::new();
+        assert!(claim_sync_first.try_claim(), "wait_slot wins first claim");
+        assert!(
+            !record_async_cb_error_once(&claim_sync_first, &state, 5, 101, || (
+                "MTLCommandBufferErrorDomain",
+                2
+            )),
+            "late async handler must lose claim and skip recording"
+        );
+        assert!(!state.has_error());
+        assert!(state.take().is_none());
+
+        // M05 Order 2: async `addCompletedHandler:` observes the failed CB first -> records once,
+        // and `wait_slot`'s claim returns false so it never double-reports the same frame.
+        let claim_async_first = FrameErrorClaim::new();
+        assert!(
+            record_async_cb_error_once(&claim_async_first, &state, 5, 102, || (
+                "MTLCommandBufferErrorDomain",
+                4
+            )),
+            "async handler wins first claim"
+        );
+        assert!(
+            !claim_async_first.try_claim(),
+            "late wait_slot must lose claim and not double-report"
+        );
+        let snap = state.take().expect("async error delivered once");
+        assert_eq!(snap.frame_no, 102);
+        assert_eq!(snap.error_code, 4);
+        assert!(state.take().is_none());
+
+        // M05 Overflow: if frames N and N+1 both fail asynchronously before a drain, frame N+1
+        // finds the single async-error slot full and MUST release its claim so `wait_slot` can
+        // still surface frame N+1 instead of swallowing it.
+        let claim_n = FrameErrorClaim::new();
+        let claim_n1 = FrameErrorClaim::new();
+        assert!(record_async_cb_error_once(&claim_n, &state, 5, 201, || (
+            "MTLCommandBufferErrorDomain",
+            2
+        )));
+        assert!(
+            !record_async_cb_error_once(&claim_n1, &state, 5, 202, || (
+                "MTLCommandBufferErrorDomain",
+                4
+            )),
+            "occupied slot must reject frame N+1 async store"
+        );
+        assert!(
+            claim_n1.try_claim(),
+            "released frame N+1 claim must still be claimable by synchronous wait_slot"
+        );
+        let snap_n = state.take().expect("frame N async error intact");
+        assert_eq!(snap_n.frame_no, 201);
+        assert!(state.take().is_none());
+
+        // M03: In-flight drawable cap blocks `nextDrawable()` once 3 drawables are live,
+        // releases cleanly on early-return drop, and releases once on completion after disarm.
+        let counter = Arc::new(AtomicUsize::new(0));
+        let g1 = InFlightDrawableGuard::try_acquire(&counter, 3).expect("slot 1");
+        let g2 = InFlightDrawableGuard::try_acquire(&counter, 3).expect("slot 2");
+        let g3 = InFlightDrawableGuard::try_acquire(&counter, 3).expect("slot 3");
+        assert_eq!(counter.load(Ordering::Acquire), 3);
+        assert!(
+            InFlightDrawableGuard::try_acquire(&counter, 3).is_none(),
+            "4th drawable must return Busy instead of blocking in nextDrawable()"
+        );
+        // Early return / error before commit drops guard and frees the slot cleanly.
+        drop(g3);
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+        let g3_retry = InFlightDrawableGuard::try_acquire(&counter, 3).expect("re-acquired");
+        assert_eq!(counter.load(Ordering::Acquire), 3);
+        // Committed CB disarms guard; completion handler decrements once.
+        g1.disarm();
+        g2.disarm();
+        g3_retry.disarm();
+        assert_eq!(counter.load(Ordering::Acquire), 3);
+        decrement_in_flight_drawables(&counter);
+        decrement_in_flight_drawables(&counter);
+        decrement_in_flight_drawables(&counter);
+        decrement_in_flight_drawables(&counter); // saturating floor at 0
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }
