@@ -758,6 +758,101 @@ fn license_panel_device_deactivation_requires_two_step_confirmation() {
 }
 
 #[test]
+fn license_paste_button_requests_clipboard_syncs_entry_state_and_activates() {
+    let tokens = Tokens::studio();
+    let mut state = LicenseState::new();
+    state.key_buffer = "STALE-KEY".into();
+    let mut vm = full_license_vm();
+    let mut last_action: Option<LicenseAction> = None;
+
+    let mut bench = Bench::new((760.0, 620.0));
+    let step = |ui: &mut Ui,
+                state: &mut LicenseState,
+                vm: &LicenseViewModel,
+                last_action: &mut Option<LicenseAction>| {
+        let (el, action) = license_panel(ui, &tokens, state, vm);
+        *last_action = action;
+        col([el]).pad(tokens.space.m)
+    };
+
+    // Initial layout and establish a non-trivial selection inside the live EntryState.
+    bench.frame(Input::default(), &mut |ui| {
+        step(ui, &mut state, &vm, &mut last_action)
+    });
+    assert!(!bench.clipboard_requested);
+    {
+        let st = bench.ui.local::<morf_kit_entry::EntryState>("license.key");
+        st.anchor = 0;
+        st.caret = 5;
+    }
+
+    // Unrelated clipboard_ready traffic without clicking Paste must not overwrite key_buffer.
+    bench.frame(
+        Input {
+            clipboard: Some("UNRELATED-CLIP".into()),
+            clipboard_ready: true,
+            ..Input::default()
+        },
+        &mut |ui| step(ui, &mut state, &vm, &mut last_action),
+    );
+    assert_eq!(state.key_buffer, "STALE-KEY");
+
+    // Clicking "license.paste" requests an on-demand OS clipboard read.
+    let paste_pos = centre(bench.rect("license.paste"));
+    bench.click(paste_pos, &mut |ui| {
+        step(ui, &mut state, &vm, &mut last_action)
+    });
+    assert!(
+        bench.clipboard_requested,
+        "clicking license.paste must request clipboard from the host"
+    );
+    assert_eq!(last_action, None);
+
+    // Next frame delivers the clipboard response with surrounding whitespace and CRLF.
+    bench.frame(
+        Input {
+            clipboard: Some("  WXYZ-9876-MNOP-4321\r\n".into()),
+            clipboard_ready: true,
+            ..Input::default()
+        },
+        &mut |ui| step(ui, &mut state, &vm, &mut last_action),
+    );
+    assert!(!bench.clipboard_requested);
+    assert_eq!(state.key_buffer, "WXYZ-9876-MNOP-4321");
+    let expected_len = state.key_buffer.len();
+    let live_entry = bench.ui.local::<morf_kit_entry::EntryState>("license.key");
+    assert_eq!(live_entry.caret, expected_len);
+    assert_eq!(live_entry.anchor, expected_len);
+    assert_eq!(state.entry.caret, expected_len);
+    assert_eq!(state.entry.anchor, expected_len);
+    assert!(
+        bench.ui.focused("license.key"),
+        "pasting via Paste button must focus the license key entry"
+    );
+
+    // Clicking Activate emits LicenseAction::ActivateKey with the pasted key.
+    let activate_pos = centre(bench.rect("license.activate"));
+    bench.click(activate_pos, &mut |ui| {
+        step(ui, &mut state, &vm, &mut last_action)
+    });
+    assert_eq!(
+        last_action,
+        Some(LicenseAction::ActivateKey("WXYZ-9876-MNOP-4321".into()))
+    );
+
+    // When busy, clicking Paste does not request clipboard.
+    vm.busy = true;
+    bench.frame(Input::default(), &mut |ui| {
+        step(ui, &mut state, &vm, &mut last_action)
+    });
+    let paste_pos = centre(bench.rect("license.paste"));
+    bench.click(paste_pos, &mut |ui| {
+        step(ui, &mut state, &vm, &mut last_action)
+    });
+    assert!(!bench.clipboard_requested);
+}
+
+#[test]
 fn escape_in_embedded_license_entry_blurs_without_closing_settings_or_overlay() {
     let tokens = Tokens::studio();
     let mut overlay = PluginShellOverlay::new();

@@ -20,6 +20,15 @@ use morf::prelude::{A11y, Align, Color, Cursor, El, Font, Ime, Key, Len, Mods, r
 use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 use morf_kit::paint::{fill_at, outline, solid};
 use morf_kit::{Face, Response, Side, Tokens, Tone, Type, icon};
+use morf_kit_controls::{MenuItem, context_menu, item, separator};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryMenuAction {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
 
 /// What only an entry remembers between frames.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -34,6 +43,10 @@ pub struct EntryState {
     pre_edit: Option<String>,
     undo: Vec<(String, usize, usize)>,
     redo: Vec<(String, usize, usize)>,
+    menu_open: bool,
+    menu_pos: (f32, f32),
+    pending_paste: bool,
+    secondary_was_down: bool,
 }
 
 impl EntryState {
@@ -49,6 +62,9 @@ impl EntryState {
         self.pre_edit = None;
         self.undo.clear();
         self.redo.clear();
+        self.menu_open = false;
+        self.pending_paste = false;
+        self.secondary_was_down = false;
     }
 }
 
@@ -199,6 +215,61 @@ fn push_undo(st: &mut EntryState, v: &str) {
     st.redo.clear();
 }
 
+fn cut_selection(
+    st: &mut EntryState,
+    value: &mut String,
+    secret: bool,
+    copy: &mut Option<String>,
+    changed: &mut bool,
+) {
+    let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
+    if lo < hi {
+        push_undo(st, value);
+        if !secret {
+            *copy = Some(value[lo..hi].to_owned());
+        }
+        value.drain(lo..hi);
+        (st.caret, st.anchor) = (lo, lo);
+        *changed = true;
+    }
+}
+
+fn copy_selection(st: &EntryState, value: &str, secret: bool, copy: &mut Option<String>) {
+    if !secret {
+        let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
+        *copy = Some(if lo < hi {
+            value[lo..hi].to_owned()
+        } else {
+            value.to_owned()
+        });
+    }
+}
+
+fn paste_text(
+    st: &mut EntryState,
+    value: &mut String,
+    text: &str,
+    max_len: Option<usize>,
+    changed: &mut bool,
+) {
+    let clean: String = text.chars().filter(|&c| valid(c)).collect();
+    if clean.is_empty() {
+        return;
+    }
+    let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
+    if lo == hi && max_len.is_some_and(|m| value.chars().count() >= m) {
+        return;
+    }
+    push_undo(st, value);
+    if lo < hi {
+        value.drain(lo..hi);
+        (st.caret, st.anchor) = (lo, lo);
+        *changed = true;
+    }
+    *changed |= insert(value, &mut st.caret, &clean, max_len);
+    st.anchor = st.caret;
+}
+
 /// What the entry shows: dots for a secret value.
 fn shown(value: &str, secret: bool) -> String {
     if secret {
@@ -265,8 +336,6 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
         Vec::new()
     };
     let typed = ui.take_text(id);
-    let mut paste = if focused { ui.take_paste() } else { None };
-    let clip_in = if focused { ui.clipboard_in() } else { None };
     let imes: Vec<Ime> = if focused {
         ui.ime().to_vec()
     } else {
@@ -278,287 +347,424 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
         ui.triple_clicked(id),
     );
     let dragging = ui.active(id) && ui.last_buttons().primary && !pressed;
-    // Read `ui.last_pointer()` only when placing or dragging the caret so idle entries
-    // do not defeat `Driver::advance`'s `skip_hover` fast path.
-    let ptr = if dbl || pressed || dragging {
+    let secondary_down = ui.last_buttons().secondary;
+    let hovered = ui.hovered(id);
+    let (menu_was_open, pending_paste_was_set, sec_was_down) = {
+        let st = ui.local::<EntryState>(id);
+        let prev = (st.menu_open, st.pending_paste, st.secondary_was_down);
+        st.secondary_was_down = secondary_down;
+        prev
+    };
+    let sec_just_pressed = secondary_down
+        && !sec_was_down
+        && hovered
+        && !ui.last_buttons().primary
+        && ui.active_id().is_none()
+        && !dragging;
+    let shift_f10 = focused
+        && keys
+            .iter()
+            .any(|k| k.key == Key::F(10) && k.mods.shift && !k.mods.alt && !k.mods.command());
+    // Read `ui.last_pointer()` only when placing/dragging the caret or opening the context menu so
+    // idle entries do not defeat `Driver::advance`'s `skip_hover` fast path.
+    let ptr = if dbl || pressed || dragging || sec_just_pressed {
         ui.last_pointer()
     } else {
         None
     };
-    let (mut changed, mut submitted, mut copy, mut ime_rect) = (false, false, None, None);
-    let st = ui.local::<EntryState>(id);
-    st.submitted = false;
-    if st.was_focused && escape {
-        if let Some(orig) = st.pre_edit.take()
-            && *value != orig
+    let async_clip = if focused && pending_paste_was_set {
+        ui.take_clipboard_response()
+            .or_else(|| ui.take_clipboard().map(Some))
+    } else {
+        None
+    };
+    let mut paste = if focused { ui.take_paste() } else { None };
+    let clip_in = if focused { ui.clipboard_in() } else { None };
+    let (mut changed, mut submitted, mut copy, mut request_clipboard, mut ime_rect) =
+        (false, false, None, false, None);
+    let (mut menu_open, menu_pos, lo, hi) = {
+        let st = ui.local::<EntryState>(id);
+        st.submitted = false;
+        if let Some(clip_opt) = async_clip {
+            st.pending_paste = false;
+            (st.caret, st.anchor) = (clamp(value, st.caret), clamp(value, st.anchor));
+            if let Some(p) = clip_opt {
+                paste_text(st, value, &p, opts.max_len, &mut changed);
+            }
+        }
+        if st.was_focused && escape && !menu_was_open {
+            if let Some(orig) = st.pre_edit.take()
+                && *value != orig
+            {
+                *value = orig;
+                changed = true;
+            }
+            (st.caret, st.anchor, st.was_focused) = (value.len(), value.len(), false);
+            st.preedit.clear();
+            st.undo.clear();
+            st.redo.clear();
+            st.pending_paste = false;
+        }
+        if focused {
+            if !st.was_focused {
+                (st.pre_edit, st.was_focused) = (Some(value.clone()), true);
+            }
+            if !st.initialized {
+                (st.caret, st.anchor, st.initialized) = (value.len(), value.len(), true);
+            }
+        } else if !menu_was_open {
+            (st.pre_edit, st.was_focused, st.pending_paste) = (None, false, false);
+        }
+        (st.caret, st.anchor) = (clamp(value, st.caret), clamp(value, st.anchor));
+        let local_x =
+            |p: morf::Vec2, r: morf::Rect, scroll: f32| (p.x - r.x - pad + scroll).max(0.0);
+        if tri && !value.is_empty() {
+            (st.anchor, st.caret) = (0, value.len());
+        } else if dbl && !value.is_empty() {
+            let idx = match (ptr, rect) {
+                (Some(p), Some(r)) => char_at(
+                    font.as_ref(),
+                    value,
+                    local_x(p, r, st.scroll_x),
+                    px,
+                    opts.secret,
+                ),
+                _ => st.caret,
+            };
+            (st.anchor, st.caret) = word_span(value, idx);
+        } else if (pressed || dragging)
+            && let (Some(p), Some(r)) = (ptr, rect)
         {
-            *value = orig;
-            changed = true;
-        }
-        (st.caret, st.anchor, st.was_focused) = (value.len(), value.len(), false);
-        st.preedit.clear();
-        st.undo.clear();
-        st.redo.clear();
-    }
-    if focused {
-        if !st.was_focused {
-            (st.pre_edit, st.was_focused) = (Some(value.clone()), true);
-        }
-        if !st.initialized {
-            (st.caret, st.anchor, st.initialized) = (value.len(), value.len(), true);
-        }
-    } else if st.was_focused {
-        (st.pre_edit, st.was_focused) = (None, false);
-    }
-    (st.caret, st.anchor) = (clamp(value, st.caret), clamp(value, st.anchor));
-    let local_x = |p: morf::Vec2, r: morf::Rect, scroll: f32| (p.x - r.x - pad + scroll).max(0.0);
-    if tri && !value.is_empty() {
-        (st.anchor, st.caret) = (0, value.len());
-    } else if dbl && !value.is_empty() {
-        let idx = match (ptr, rect) {
-            (Some(p), Some(r)) => char_at(
+            st.caret = caret_at(
                 font.as_ref(),
                 value,
                 local_x(p, r, st.scroll_x),
                 px,
                 opts.secret,
-            ),
-            _ => st.caret,
-        };
-        (st.anchor, st.caret) = word_span(value, idx);
-    } else if (pressed || dragging)
-        && let (Some(p), Some(r)) = (ptr, rect)
-    {
-        st.caret = caret_at(
-            font.as_ref(),
-            value,
-            local_x(p, r, st.scroll_x),
-            px,
-            opts.secret,
-        );
-        if pressed && !mods.shift {
-            st.anchor = st.caret;
-        }
-    }
-    if focused {
-        for ime in &imes {
-            match ime {
-                Ime::Preedit(s) => st.preedit.clone_from(s),
-                Ime::Commit(_) | Ime::Clear => st.preedit.clear(),
+            );
+            if pressed && !mods.shift {
+                st.anchor = st.caret;
             }
         }
-        let mut pasted = false;
-        for k in &keys {
-            let accel = k.mods.command();
-            let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
-            let cut = |st: &mut EntryState, v: &mut String| {
-                v.drain(lo..hi);
-                (st.caret, st.anchor) = (lo, lo);
-            };
-            match k.key {
-                Key::Backspace | Key::Delete if lo < hi => {
-                    push_undo(st, value);
-                    cut(st, value);
-                    changed = true;
+        if focused {
+            for ime in &imes {
+                match ime {
+                    Ime::Preedit(s) => st.preedit.clone_from(s),
+                    Ime::Commit(_) | Ime::Clear => st.preedit.clear(),
                 }
-                Key::Backspace if st.caret > 0 => {
-                    push_undo(st, value);
-                    let p = if cfg!(target_os = "macos") && k.mods.meta {
-                        0
-                    } else if k.mods.ctrl || k.mods.alt {
-                        prev_word(value, st.caret)
-                    } else {
-                        prev(value, st.caret)
-                    };
-                    value.drain(p..st.caret);
-                    (st.caret, st.anchor, changed) = (p, p, true);
-                }
-                Key::Delete if st.caret < value.len() => {
-                    push_undo(st, value);
-                    let end = if cfg!(target_os = "macos") && k.mods.meta {
-                        value.len()
-                    } else if k.mods.ctrl || k.mods.alt {
-                        next_word(value, st.caret)
-                    } else {
-                        st.caret + value[st.caret..].chars().next().map_or(0, char::len_utf8)
-                    };
-                    value.drain(st.caret..end);
-                    (st.anchor, changed) = (st.caret, true);
-                }
-                Key::Left => {
-                    st.caret = match arrow_nav(k.mods, cfg!(target_os = "macos")) {
-                        NavUnit::Line => 0,
-                        NavUnit::Word => prev_word(value, st.caret),
-                        NavUnit::Char if !k.mods.shift && lo < hi => lo,
-                        NavUnit::Char => prev(value, st.caret),
-                    };
-                    if !k.mods.shift {
-                        st.anchor = st.caret;
+            }
+            let mut pasted = false;
+            for k in &keys {
+                let accel = k.mods.command();
+                let shift_only = k.mods.shift && !k.mods.ctrl && !k.mods.alt && !k.mods.meta;
+                let ctrl_only = k.mods.ctrl && !k.mods.shift && !k.mods.alt && !k.mods.meta;
+                let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
+                let cut = |st: &mut EntryState, v: &mut String| {
+                    v.drain(lo..hi);
+                    (st.caret, st.anchor) = (lo, lo);
+                };
+                match k.key {
+                    Key::Delete if shift_only => {
+                        cut_selection(st, value, opts.secret, &mut copy, &mut changed);
                     }
-                }
-                Key::Right => {
-                    st.caret = match arrow_nav(k.mods, cfg!(target_os = "macos")) {
-                        NavUnit::Line => value.len(),
-                        NavUnit::Word => next_word(value, st.caret),
-                        NavUnit::Char if !k.mods.shift && lo < hi => hi,
-                        NavUnit::Char => {
+                    Key::Backspace | Key::Delete if lo < hi => {
+                        push_undo(st, value);
+                        cut(st, value);
+                        changed = true;
+                    }
+                    Key::Backspace if st.caret > 0 => {
+                        push_undo(st, value);
+                        let p = if cfg!(target_os = "macos") && k.mods.meta {
+                            0
+                        } else if k.mods.ctrl || k.mods.alt {
+                            prev_word(value, st.caret)
+                        } else {
+                            prev(value, st.caret)
+                        };
+                        value.drain(p..st.caret);
+                        (st.caret, st.anchor, changed) = (p, p, true);
+                    }
+                    Key::Delete if st.caret < value.len() => {
+                        push_undo(st, value);
+                        let end = if cfg!(target_os = "macos") && k.mods.meta {
+                            value.len()
+                        } else if k.mods.ctrl || k.mods.alt {
+                            next_word(value, st.caret)
+                        } else {
                             st.caret + value[st.caret..].chars().next().map_or(0, char::len_utf8)
+                        };
+                        value.drain(st.caret..end);
+                        (st.anchor, changed) = (st.caret, true);
+                    }
+                    Key::Left => {
+                        st.caret = match arrow_nav(k.mods, cfg!(target_os = "macos")) {
+                            NavUnit::Line => 0,
+                            NavUnit::Word => prev_word(value, st.caret),
+                            NavUnit::Char if !k.mods.shift && lo < hi => lo,
+                            NavUnit::Char => prev(value, st.caret),
+                        };
+                        if !k.mods.shift {
+                            st.anchor = st.caret;
                         }
-                    };
-                    if !k.mods.shift {
-                        st.anchor = st.caret;
+                    }
+                    Key::Right => {
+                        st.caret = match arrow_nav(k.mods, cfg!(target_os = "macos")) {
+                            NavUnit::Line => value.len(),
+                            NavUnit::Word => next_word(value, st.caret),
+                            NavUnit::Char if !k.mods.shift && lo < hi => hi,
+                            NavUnit::Char => {
+                                st.caret
+                                    + value[st.caret..].chars().next().map_or(0, char::len_utf8)
+                            }
+                        };
+                        if !k.mods.shift {
+                            st.anchor = st.caret;
+                        }
+                    }
+                    Key::Home => {
+                        st.caret = 0;
+                        if !k.mods.shift {
+                            st.anchor = 0;
+                        }
+                    }
+                    Key::End => {
+                        st.caret = value.len();
+                        if !k.mods.shift {
+                            st.anchor = st.caret;
+                        }
+                    }
+                    Key::Enter => {
+                        (st.submitted, st.pre_edit, st.was_focused, submitted) =
+                            (true, Some(value.clone()), false, true);
+                    }
+                    Key::Char('a' | 'A') if accel => {
+                        (st.anchor, st.caret) = (0, value.len());
+                    }
+                    Key::Char('z' | 'Z') if accel && !k.mods.shift => {
+                        if let Some((v, c, a)) = st.undo.pop() {
+                            push_history(&mut st.redo, value, st.caret, st.anchor);
+                            *value = v;
+                            (st.caret, st.anchor, changed) =
+                                (clamp(value, c), clamp(value, a), true);
+                        }
+                    }
+                    Key::Char('z' | 'Z') if accel && k.mods.shift => {
+                        if let Some((v, c, a)) = st.redo.pop() {
+                            push_history(&mut st.undo, value, st.caret, st.anchor);
+                            *value = v;
+                            (st.caret, st.anchor, changed) =
+                                (clamp(value, c), clamp(value, a), true);
+                        }
+                    }
+                    Key::Char('y' | 'Y')
+                        if !cfg!(target_os = "macos")
+                            && k.mods.ctrl
+                            && !k.mods.alt
+                            && !k.mods.meta
+                            && !k.mods.shift =>
+                    {
+                        if let Some((v, c, a)) = st.redo.pop() {
+                            push_history(&mut st.undo, value, st.caret, st.anchor);
+                            *value = v;
+                            (st.caret, st.anchor, changed) =
+                                (clamp(value, c), clamp(value, a), true);
+                        }
+                    }
+                    Key::Char('x' | 'X') if accel && lo < hi => {
+                        cut_selection(st, value, opts.secret, &mut copy, &mut changed);
+                    }
+                    Key::Char('c' | 'C') if accel && !opts.secret => {
+                        copy_selection(st, value, opts.secret, &mut copy);
+                    }
+                    Key::Insert if ctrl_only && !opts.secret => {
+                        copy_selection(st, value, opts.secret, &mut copy);
+                    }
+                    Key::Char('v' | 'V') if accel => {
+                        if let Some(p) = paste.take().or_else(|| clip_in.clone()) {
+                            paste_text(st, value, &p, opts.max_len, &mut changed);
+                            pasted = true;
+                        } else {
+                            request_clipboard = true;
+                            st.pending_paste = true;
+                        }
+                    }
+                    Key::Insert if shift_only => {
+                        if let Some(p) = paste.take().or_else(|| clip_in.clone()) {
+                            paste_text(st, value, &p, opts.max_len, &mut changed);
+                            pasted = true;
+                        } else {
+                            request_clipboard = true;
+                            st.pending_paste = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for text in [if pasted { None } else { paste.take() }, typed]
+                .into_iter()
+                .flatten()
+            {
+                paste_text(st, value, &text, opts.max_len, &mut changed);
+            }
+        }
+        let mut menu_open = st.menu_open;
+        let mut menu_pos = st.menu_pos;
+        if sec_just_pressed {
+            if !st.initialized {
+                (st.caret, st.anchor, st.initialized) = (value.len(), value.len(), true);
+            }
+            menu_open = true;
+            menu_pos = ptr.map_or_else(
+                || rect.map_or((0.0, 0.0), |r| (r.x + r.w * 0.5, r.y + r.h * 0.5)),
+                |p| (p.x, p.y),
+            );
+        } else if shift_f10 {
+            menu_open = true;
+            menu_pos = rect.map_or((0.0, 0.0), |r| (r.x + r.w * 0.5, r.y + r.h * 0.5));
+        }
+        let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
+        (menu_open, menu_pos, lo, hi)
+    };
+    let mut refocus_entry = false;
+    let mut menu_el = None;
+    if menu_was_open || menu_open {
+        let shortcut_mod = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        let items: Vec<MenuItem<EntryMenuAction>> = if menu_open {
+            vec![
+                item("Cut", EntryMenuAction::Cut)
+                    .shortcut(format!("{shortcut_mod}+X"))
+                    .disabled(lo == hi || opts.secret),
+                item("Copy", EntryMenuAction::Copy)
+                    .shortcut(format!("{shortcut_mod}+C"))
+                    .disabled(opts.secret || value.is_empty()),
+                item("Paste", EntryMenuAction::Paste).shortcut(format!("{shortcut_mod}+V")),
+                separator(),
+                item("Select All", EntryMenuAction::SelectAll)
+                    .shortcut(format!("{shortcut_mod}+A"))
+                    .disabled(value.is_empty()),
+            ]
+        } else {
+            Vec::new()
+        };
+        let (el, picked) = context_menu(ui, t, id, menu_pos, &mut menu_open, items);
+        if menu_open {
+            menu_el = Some(el);
+        }
+        if let Some(act) = picked {
+            let immediate_clip = if act == EntryMenuAction::Paste {
+                ui.take_paste().or_else(|| ui.take_clipboard())
+            } else {
+                None
+            };
+            let st = ui.local::<EntryState>(id);
+            (st.caret, st.anchor) = (clamp(value, st.caret), clamp(value, st.anchor));
+            match act {
+                EntryMenuAction::Cut => {
+                    cut_selection(st, value, opts.secret, &mut copy, &mut changed);
+                }
+                EntryMenuAction::Copy => {
+                    copy_selection(st, value, opts.secret, &mut copy);
+                }
+                EntryMenuAction::Paste => {
+                    if let Some(p) = immediate_clip {
+                        paste_text(st, value, &p, opts.max_len, &mut changed);
+                    } else {
+                        request_clipboard = true;
+                        st.pending_paste = true;
                     }
                 }
-                Key::Home => {
-                    st.caret = 0;
-                    if !k.mods.shift {
-                        st.anchor = 0;
-                    }
-                }
-                Key::End => {
-                    st.caret = value.len();
-                    if !k.mods.shift {
-                        st.anchor = st.caret;
-                    }
-                }
-                Key::Enter => {
-                    (st.submitted, st.pre_edit, st.was_focused, submitted) =
-                        (true, Some(value.clone()), false, true);
-                }
-                Key::Char('a' | 'A') if accel => {
+                EntryMenuAction::SelectAll => {
                     (st.anchor, st.caret) = (0, value.len());
                 }
-                Key::Char('z' | 'Z') if accel && !k.mods.shift => {
-                    if let Some((v, c, a)) = st.undo.pop() {
-                        push_history(&mut st.redo, value, st.caret, st.anchor);
-                        *value = v;
-                        (st.caret, st.anchor, changed) = (clamp(value, c), clamp(value, a), true);
-                    }
-                }
-                Key::Char('z' | 'Z') if accel && k.mods.shift => {
-                    if let Some((v, c, a)) = st.redo.pop() {
-                        push_history(&mut st.undo, value, st.caret, st.anchor);
-                        *value = v;
-                        (st.caret, st.anchor, changed) = (clamp(value, c), clamp(value, a), true);
-                    }
-                }
-                Key::Char('y' | 'Y')
-                    if !cfg!(target_os = "macos")
-                        && k.mods.ctrl
-                        && !k.mods.alt
-                        && !k.mods.meta
-                        && !k.mods.shift =>
-                {
-                    if let Some((v, c, a)) = st.redo.pop() {
-                        push_history(&mut st.undo, value, st.caret, st.anchor);
-                        *value = v;
-                        (st.caret, st.anchor, changed) = (clamp(value, c), clamp(value, a), true);
-                    }
-                }
-                Key::Char('x' | 'X') if accel && lo < hi => {
-                    push_undo(st, value);
-                    if !opts.secret {
-                        copy = Some(value[lo..hi].to_owned());
-                    }
-                    cut(st, value);
-                    changed = true;
-                }
-                Key::Char('c' | 'C') if accel && !opts.secret => {
-                    copy = Some(if lo < hi {
-                        value[lo..hi].to_owned()
-                    } else {
-                        value.clone()
-                    });
-                }
-                Key::Char('v' | 'V') if accel => {
-                    if let Some(p) = paste.take().or_else(|| clip_in.clone()) {
-                        push_undo(st, value);
-                        if lo < hi {
-                            cut(st, value);
-                            changed = true;
-                        }
-                        changed |= insert(value, &mut st.caret, &p, opts.max_len);
-                        (st.anchor, pasted) = (st.caret, true);
-                    }
-                }
-                _ => {}
             }
+            refocus_entry = true;
         }
-        for text in [if pasted { None } else { paste.take() }, typed]
-            .into_iter()
-            .flatten()
-        {
-            let clean: String = text.chars().filter(|&c| valid(c)).collect();
-            if clean.is_empty() {
-                continue;
-            }
-            push_undo(st, value);
-            let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
-            if lo < hi {
-                value.drain(lo..hi);
-                st.caret = lo;
-                changed = true;
-            }
-            changed |= insert(value, &mut st.caret, &clean, opts.max_len);
-            st.anchor = st.caret;
-        }
-        let view = rect.map_or(f32::MAX, |r| (r.w - 2.0 * pad).max(1.0));
-        let mut prefix = shown(&value[..st.caret], opts.secret);
-        if !st.preedit.is_empty() {
-            prefix.push_str(&shown(&st.preedit, opts.secret));
-        }
-        let cx = width(font.as_ref(), &prefix, px);
-        if cx - st.scroll_x > view {
-            st.scroll_x = cx - view;
-        }
-        if cx < st.scroll_x {
-            st.scroll_x = cx;
-        }
-        st.scroll_x = st.scroll_x.max(0.0);
-        if !submitted {
-            let caret_w = t.stroke.regular.max(1.0);
-            let box_h = rect.map_or(t.size.control, |r| r.h);
-            let pad_x = rect.map_or(pad, |r| pad.min(r.w * 0.5));
-            let pad_y = pad.min(box_h * 0.5);
-            let inner_max_x = rect.map_or(f32::MAX, |r| (r.w - pad_x - caret_w).max(pad_x));
-            let x = (pad_x + cx - st.scroll_x).clamp(pad_x, inner_max_x);
-            let y = pad_y;
-            let h = (box_h - 2.0 * pad_y).max(1.0);
-            ime_rect = Some(morf::Rect {
-                x,
-                y,
-                w: caret_w,
-                h,
-            });
+        let menu_closed_unfocused =
+            menu_was_open && !menu_open && !refocus_entry && !ui.focused(id);
+        let st = ui.local::<EntryState>(id);
+        st.menu_open = menu_open;
+        st.menu_pos = menu_pos;
+        if menu_closed_unfocused {
+            (st.pre_edit, st.was_focused, st.pending_paste) = (None, false, false);
         }
     }
-    let view = EntryView {
-        caret: st.caret,
-        anchor: st.anchor,
-        scroll_x: st.scroll_x,
-        preedit: if st.preedit.is_empty() {
-            String::new()
-        } else {
-            st.preedit.clone()
-        },
+    let eff_focused = (focused || refocus_entry) && !submitted;
+    let view = {
+        let st = ui.local::<EntryState>(id);
+        if eff_focused || changed {
+            let view_w = rect.map_or(f32::MAX, |r| (r.w - 2.0 * pad).max(1.0));
+            let mut prefix = shown(&value[..st.caret], opts.secret);
+            if !st.preedit.is_empty() {
+                prefix.push_str(&shown(&st.preedit, opts.secret));
+            }
+            let cx = width(font.as_ref(), &prefix, px);
+            if cx - st.scroll_x > view_w {
+                st.scroll_x = cx - view_w;
+            }
+            if cx < st.scroll_x {
+                st.scroll_x = cx;
+            }
+            st.scroll_x = st.scroll_x.max(0.0);
+            if eff_focused {
+                let caret_w = t.stroke.regular.max(1.0);
+                let box_h = rect.map_or(t.size.control, |r| r.h);
+                let pad_x = rect.map_or(pad, |r| pad.min(r.w * 0.5));
+                let pad_y = pad.min(box_h * 0.5);
+                let inner_max_x = rect.map_or(f32::MAX, |r| (r.w - pad_x - caret_w).max(pad_x));
+                let x = (pad_x + cx - st.scroll_x).clamp(pad_x, inner_max_x);
+                let y = pad_y;
+                let h = (box_h - 2.0 * pad_y).max(1.0);
+                ime_rect = Some(morf::Rect {
+                    x,
+                    y,
+                    w: caret_w,
+                    h,
+                });
+            }
+        }
+        EntryView {
+            caret: st.caret,
+            anchor: st.anchor,
+            scroll_x: st.scroll_x,
+            preedit: if st.preedit.is_empty() {
+                String::new()
+            } else {
+                st.preedit.clone()
+            },
+        }
     };
     if let Some(c) = copy {
         ui.set_clipboard(c);
     }
+    if request_clipboard {
+        ui.request_clipboard();
+    }
     if submitted {
         ui.blur();
-    } else if let Some(r) = ime_rect {
-        ui.set_ime_local_rect(id, r);
+    } else {
+        if refocus_entry {
+            ui.focus(id);
+        }
+        if let Some(r) = ime_rect {
+            ui.set_ime_local_rect(id, r);
+        }
     }
-    let caret = (focused && ui.caret_visible()).then_some(view.caret);
-    let el = draw(t, value, &view, caret, focused, opts, font, px, pad);
+    let caret = (eff_focused && ui.caret_visible()).then_some(view.caret);
+    let mut el = draw(t, value, &view, caret, eff_focused, opts, font, px, pad)
+        .control(A11y::new(opts.placeholder.clone(), "textbox"))
+        .cursor(Cursor::Text)
+        .id(id);
+    if let Some(m) = menu_el {
+        el.children.push(m);
+    }
     Response {
         changed,
         submitted,
-        el: el
-            .control(A11y::new(opts.placeholder.clone(), "textbox"))
-            .cursor(Cursor::Text)
-            .id(id),
+        el,
     }
 }
 

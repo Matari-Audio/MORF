@@ -39,6 +39,9 @@ pub struct InlineEditState {
     /// Byte offset of the caret, always on a `char` boundary.
     caret: usize,
     all: bool,
+    clipboard_out: Option<String>,
+    clipboard_request: bool,
+    pending_paste: bool,
 }
 
 impl InlineEditState {
@@ -65,9 +68,26 @@ impl InlineEditState {
         self.all
     }
 
+    /// Takes any text copied or cut to the OS clipboard during editing.
+    #[must_use]
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.clipboard_out.take()
+    }
+
+    /// Returns `true` if the editor requested an on-demand OS clipboard read and clears the flag.
+    #[must_use]
+    pub const fn take_clipboard_request(&mut self) -> bool {
+        let req = self.clipboard_request;
+        self.clipboard_request = false;
+        req
+    }
+
     pub(super) fn open(&mut self, value: &str, out: &mut Vec<Edit<String>>) {
         self.tx.begin(value.to_owned(), out);
         (self.caret, self.all) = (value.len(), !value.is_empty());
+        self.clipboard_out = None;
+        self.clipboard_request = false;
+        self.pending_paste = false;
     }
 
     /// Replaces the selection, or `cut` around the caret, with `text`.
@@ -124,7 +144,11 @@ impl Behavior for InlineEdit {
         let left = live[..at].char_indices().next_back().map_or(0, |(i, _)| i);
         let right = live[at..].chars().next().map_or(len, |c| at + c.len_utf8());
         match *event {
-            _ if event.cancels() => s.tx.cancel(value, &mut out),
+            _ if event.cancels() => {
+                s.clipboard_request = false;
+                s.pending_paste = false;
+                s.tx.cancel(value, &mut out);
+            }
             Event::Blur
             | Event::Outside
             | Event::Key {
@@ -134,30 +158,83 @@ impl Behavior for InlineEdit {
                     },
                 ..
             } => {
-                if self.valid.is_none_or(|ok| ok(live)) {
+                let valid = self.valid.is_none_or(|ok| ok(live));
+                s.clipboard_request = false;
+                s.pending_paste = false;
+                if valid {
                     s.tx.commit(&mut out);
                 } else {
                     s.tx.cancel(value, &mut out);
                 }
             }
             Event::Text(text) => {
-                let text: String = text.chars().filter(|c| !c.is_control()).collect();
+                let text: String = text
+                    .chars()
+                    .filter(|&c| !c.is_control() && c != '\u{FFFD}')
+                    .collect();
                 if !text.is_empty() {
                     s.splice(value, at..at, &text, &mut out);
                 }
             }
-            Event::Key { press, .. } => match press.key {
-                Key::Backspace => s.splice(value, left..at, "", &mut out),
-                Key::Delete => s.splice(value, at..right, "", &mut out),
-                Key::Char('a' | 'A') if press.mods.command() => s.all = true,
-                Key::Home => (s.caret, s.all) = (0, false),
-                Key::End => (s.caret, s.all) = (len, false),
-                Key::Left => (s.caret, s.all) = (if s.all { 0 } else { left }, false),
-                Key::Right => (s.caret, s.all) = (if s.all { len } else { right }, false),
-                // Space and plain characters arrive again as text; shortcuts are not ours.
-                Key::Space | Key::Char(_) if !is_shortcut(press.mods) => {}
-                _ => return Flow::default(),
-            },
+            Event::Paste(text) => {
+                s.clipboard_request = false;
+                s.pending_paste = false;
+                let text: String = text
+                    .chars()
+                    .filter(|&c| !c.is_control() && c != '\u{FFFD}')
+                    .collect();
+                if !text.is_empty() {
+                    s.splice(value, at..at, &text, &mut out);
+                }
+            }
+            Event::Key { press, .. } => {
+                let shift_only =
+                    press.mods.shift && !press.mods.ctrl && !press.mods.alt && !press.mods.meta;
+                let ctrl_only =
+                    press.mods.ctrl && !press.mods.shift && !press.mods.alt && !press.mods.meta;
+                match press.key {
+                    Key::Backspace => s.splice(value, left..at, "", &mut out),
+                    Key::Delete if shift_only => {
+                        if !live.is_empty() {
+                            s.clipboard_out = Some(live.to_owned());
+                            s.splice(value, 0..len, "", &mut out);
+                        }
+                    }
+                    Key::Delete => s.splice(value, at..right, "", &mut out),
+                    Key::Char('a' | 'A') if press.mods.command() => s.all = true,
+                    Key::Char('c' | 'C') if press.mods.command() => {
+                        if !live.is_empty() {
+                            s.clipboard_out = Some(live.to_owned());
+                        }
+                    }
+                    Key::Insert if ctrl_only => {
+                        if !live.is_empty() {
+                            s.clipboard_out = Some(live.to_owned());
+                        }
+                    }
+                    Key::Char('x' | 'X') if press.mods.command() => {
+                        if !live.is_empty() {
+                            s.clipboard_out = Some(live.to_owned());
+                            s.splice(value, 0..len, "", &mut out);
+                        }
+                    }
+                    Key::Char('v' | 'V') if press.mods.command() => {
+                        s.clipboard_request = true;
+                        s.pending_paste = true;
+                    }
+                    Key::Insert if shift_only => {
+                        s.clipboard_request = true;
+                        s.pending_paste = true;
+                    }
+                    Key::Home => (s.caret, s.all) = (0, false),
+                    Key::End => (s.caret, s.all) = (len, false),
+                    Key::Left => (s.caret, s.all) = (if s.all { 0 } else { left }, false),
+                    Key::Right => (s.caret, s.all) = (if s.all { len } else { right }, false),
+                    // Space and plain characters arrive again as text; shortcuts are not ours.
+                    Key::Space | Key::Char(_) if !is_shortcut(press.mods) => {}
+                    _ => return Flow::default(),
+                }
+            }
             // Clicks inside the open field are the field's.
             Event::Press { .. } => {}
             _ => return Flow::default(),
@@ -171,6 +248,18 @@ impl Behavior for InlineEdit {
 
     fn wants_text(s: &InlineEditState) -> bool {
         s.is_editing()
+    }
+
+    fn take_clipboard(s: &mut InlineEditState) -> Option<String> {
+        s.take_clipboard()
+    }
+
+    fn take_clipboard_request(s: &mut InlineEditState) -> bool {
+        s.take_clipboard_request()
+    }
+
+    fn wants_clipboard_response(s: &InlineEditState) -> bool {
+        s.pending_paste
     }
 }
 
@@ -220,5 +309,206 @@ mod tests {
         }
         let _ = b.event(&mut s, &mut v, &Event::Text("z"), &g);
         assert_eq!(s.draft(), Some("z"));
+    }
+
+    #[test]
+    fn inline_edit_supports_clipboard_copy_cut_paste_and_cua_chords() {
+        let (b, g) = (InlineEdit::new(), Geometry::default());
+        let (mut s, mut v) = (InlineEditState::default(), "12.5".to_owned());
+        let key = |k, mods| Event::Key {
+            press: KeyPress { key: k, mods },
+            ring: true,
+        };
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let cmd = Mods {
+            meta: true,
+            ..Mods::default()
+        };
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+
+        // Open inline edit with all text selected.
+        let _ = b.event(&mut s, &mut v, &key(Key::Enter, Mods::default()), &g);
+        assert_eq!(s.draft(), Some("12.5"));
+        assert!(s.selects_all());
+
+        // Ctrl+C and Cmd+C copy the buffer without modifying draft.
+        for mods in [ctrl, cmd] {
+            let flow = b.event(&mut s, &mut v, &key(Key::Char('c'), mods), &g);
+            assert!(flow.consumed);
+            assert_eq!(s.take_clipboard().as_deref(), Some("12.5"));
+            assert_eq!(s.draft(), Some("12.5"));
+        }
+
+        // Ctrl+Insert copies the buffer too.
+        let flow = b.event(&mut s, &mut v, &key(Key::Insert, ctrl), &g);
+        assert!(flow.consumed);
+        assert_eq!(s.take_clipboard().as_deref(), Some("12.5"));
+
+        // Ctrl+V and Shift+Insert request clipboard when no Event::Paste arrived yet,
+        // and Event::Paste replaces the selection while stripping control characters.
+        for (k, mods) in [(Key::Char('v'), ctrl), (Key::Insert, shift)] {
+            let flow = b.event(&mut s, &mut v, &key(k, mods), &g);
+            assert!(flow.consumed);
+            assert!(s.take_clipboard_request());
+        }
+        let flow = b.event(&mut s, &mut v, &Event::Paste("-6.25\r\n"), &g);
+        assert!(flow.consumed);
+        assert_eq!(s.draft(), Some("-6.25"));
+        assert!(!s.selects_all());
+        assert_eq!(s.caret(), 5);
+
+        // Event::Paste when not all-selected inserts at caret.
+        let _ = b.event(&mut s, &mut v, &Event::Paste(" dB"), &g);
+        assert_eq!(s.draft(), Some("-6.25 dB"));
+
+        // Ctrl+X cuts the buffer to clipboard and clears draft.
+        let flow = b.event(&mut s, &mut v, &key(Key::Char('x'), ctrl), &g);
+        assert!(flow.consumed);
+        assert_eq!(s.take_clipboard().as_deref(), Some("-6.25 dB"));
+        assert_eq!(s.draft(), Some(""));
+
+        // Paste back and test Shift+Delete (CUA Cut) + Cmd+X.
+        let _ = b.event(&mut s, &mut v, &Event::Paste("440"), &g);
+        assert_eq!(s.draft(), Some("440"));
+        let flow = b.event(&mut s, &mut v, &key(Key::Delete, shift), &g);
+        assert!(flow.consumed);
+        assert_eq!(s.take_clipboard().as_deref(), Some("440"));
+        assert_eq!(s.draft(), Some(""));
+
+        let _ = b.event(&mut s, &mut v, &Event::Paste("880"), &g);
+        let flow = b.event(&mut s, &mut v, &key(Key::Char('x'), cmd), &g);
+        assert!(flow.consumed);
+        assert_eq!(s.take_clipboard().as_deref(), Some("880"));
+        assert_eq!(s.draft(), Some(""));
+    }
+
+    #[test]
+    fn inline_edit_clipboard_roundtrips_through_cx_and_ui() {
+        use morf::prelude::{A11y, Input, block};
+
+        use crate::behavior::Cx;
+        use crate::testing::Bench;
+
+        let mut bench = Bench::new((160.0, 40.0));
+        let mut text = "100 Hz".to_owned();
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+
+        let mut open_once = true;
+        let run = |bench: &mut Bench, input: Input, text: &mut String, open_once: &mut bool| {
+            bench.frame(input, &mut |ui| {
+                let mut cx = Cx::new(ui);
+                if std::mem::take(open_once) {
+                    cx.open_edit("freq", text);
+                }
+                let _ = cx.run("freq", &InlineEdit::new(), text);
+                block(120.0, 24.0)
+                    .control(A11y::new("Frequency", "textbox"))
+                    .id("freq")
+            });
+        };
+
+        run(&mut bench, Input::default(), &mut text, &mut open_once);
+        assert!(bench.ui.focused("freq"));
+
+        // Unrelated clipboard_ready traffic without a pending paste request must not overwrite draft.
+        run(
+            &mut bench,
+            Input {
+                clipboard: Some("UNRELATED".into()),
+                clipboard_ready: true,
+                ..Input::default()
+            },
+            &mut text,
+            &mut open_once,
+        );
+        assert_eq!(text, "100 Hz");
+
+        // Ctrl+C writes OS clipboard via Ui::set_clipboard.
+        run(
+            &mut bench,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('c'),
+                    mods: ctrl,
+                }],
+                ..Input::default()
+            },
+            &mut text,
+            &mut open_once,
+        );
+        assert_eq!(bench.clipboard.as_deref(), Some("100 Hz"));
+
+        // Ctrl+V with synchronous clipboard_in replaces draft immediately without requesting again.
+        run(
+            &mut bench,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('v'),
+                    mods: ctrl,
+                }],
+                clipboard: Some("250 Hz".into()),
+                ..Input::default()
+            },
+            &mut text,
+            &mut open_once,
+        );
+        assert!(!bench.clipboard_requested);
+        assert_eq!(text, "250 Hz");
+
+        // Shift+Insert without immediate clipboard triggers request_clipboard; response pastes on next frame.
+        run(
+            &mut bench,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Insert,
+                    mods: shift,
+                }],
+                ..Input::default()
+            },
+            &mut text,
+            &mut open_once,
+        );
+        assert!(bench.clipboard_requested);
+        run(
+            &mut bench,
+            Input {
+                clipboard: Some(" +".into()),
+                clipboard_ready: true,
+                ..Input::default()
+            },
+            &mut text,
+            &mut open_once,
+        );
+        assert!(!bench.clipboard_requested);
+        assert_eq!(text, "250 Hz +");
+
+        // Ctrl+X copies full buffer and clears draft.
+        run(
+            &mut bench,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('x'),
+                    mods: ctrl,
+                }],
+                ..Input::default()
+            },
+            &mut text,
+            &mut open_once,
+        );
+        assert_eq!(bench.clipboard.as_deref(), Some("250 Hz +"));
+        assert_eq!(text, "");
     }
 }

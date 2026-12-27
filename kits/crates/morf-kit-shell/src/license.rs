@@ -146,6 +146,7 @@ pub struct LicenseState {
     pub confirm: LicenseConfirm,
     entry_was_focused: bool,
     consumed_escape_this_frame: bool,
+    pending_key_paste: bool,
 }
 
 impl LicenseState {
@@ -171,6 +172,7 @@ impl LicenseState {
     pub fn clear_key(&mut self) {
         self.key_buffer.clear();
         self.entry.reset_selected(0);
+        self.pending_key_paste = false;
     }
 }
 
@@ -471,6 +473,31 @@ fn panel(
     }
 
     if vm.capabilities.online_key {
+        if state.pending_key_paste {
+            if !can_act {
+                state.pending_key_paste = false;
+            } else if let Some(clip_opt) = ui.take_clipboard_response() {
+                state.pending_key_paste = false;
+                if let Some(clip) = clip_opt {
+                    let cleaned: String = clip
+                        .chars()
+                        .filter(|&c| !c.is_control() && c != '\u{FFFD}')
+                        .collect();
+                    let trimmed = cleaned.trim();
+                    if !trimmed.is_empty() {
+                        state.key_buffer.clear();
+                        state.key_buffer.push_str(trimmed);
+                        let len = state.key_buffer.len();
+                        let st = ui.local::<EntryState>(KEY_ENTRY_ID);
+                        st.reset_selected(len);
+                        st.anchor = len;
+                        st.caret = len;
+                        ui.focus(KEY_ENTRY_ID);
+                    }
+                }
+            }
+        }
+
         let opts = EntryOpts {
             placeholder: vm.key_placeholder.clone(),
             face: Face::Mono,
@@ -479,6 +506,14 @@ fn panel(
         let key_resp = entry(ui, t, KEY_ENTRY_ID, &mut state.key_buffer, &opts);
         state.entry = ui.local::<EntryState>(KEY_ENTRY_ID).clone();
         state.entry_was_focused = ui.focused(KEY_ENTRY_ID);
+
+        let paste_btn = button(ui, t, "license.paste", "Paste")
+            .label("Paste")
+            .variant(Variant::Outline);
+        if can_act && paste_btn.clicked() {
+            ui.request_clipboard();
+            state.pending_key_paste = true;
+        }
 
         let activate_btn = button(ui, t, "license.activate", "Activate")
             .label("Activate")
@@ -496,6 +531,7 @@ fn panel(
             "License Key",
             row([
                 key_resp.el.min_w(0.0).grow(1.0),
+                apply_busy(paste_btn.el(), vm.busy),
                 apply_busy(activate_btn.el(), vm.busy),
             ])
             .gap(t.space.s)
@@ -503,6 +539,7 @@ fn panel(
         ));
     } else {
         state.entry_was_focused = false;
+        state.pending_key_paste = false;
     }
 
     let inline_devices_refresh =

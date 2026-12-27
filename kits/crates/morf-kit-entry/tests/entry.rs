@@ -488,3 +488,494 @@ fn secret_entry_masks_ime_preedit_and_never_leaks_on_cut() {
         "secret Ctrl+X must emit zero clipboard payload"
     );
 }
+
+#[test]
+fn entry_supports_cua_clipboard_chords_and_secret_guard() {
+    let t = Tokens::studio();
+    let mut value = String::from("alpha beta");
+    let opts = EntryOpts {
+        max_len: Some(12),
+        ..EntryOpts::default()
+    };
+    let mut b = Bench::new((260.0, 64.0));
+    let build = |ui: &mut Ui, value: &mut String| {
+        col([entry(ui, &t, "cua", value, &opts).el.w(Len::Fill)])
+            .align(Align::Stretch)
+            .pad(t.space.m)
+    };
+    b.frame(Input::default(), &mut |ui| build(ui, &mut value));
+    let pos = centre(b.rect("cua"));
+    b.click(pos, &mut |ui| build(ui, &mut value));
+
+    // Select all, then Ctrl+Insert copies full value.
+    press_key(&mut b, Key::Char('a'), true, &mut |ui| {
+        build(ui, &mut value)
+    });
+    b.frame(
+        Input {
+            keys: vec![KeyPress {
+                key: Key::Insert,
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            }],
+            ..Input::default()
+        },
+        &mut |ui| build(ui, &mut value),
+    );
+    assert_eq!(b.clipboard.as_deref(), Some("alpha beta"));
+
+    // Shift+Delete cuts selection to clipboard and supports Undo.
+    b.frame(
+        Input {
+            keys: vec![KeyPress {
+                key: Key::Delete,
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            }],
+            ..Input::default()
+        },
+        &mut |ui| build(ui, &mut value),
+    );
+    assert_eq!(b.clipboard.as_deref(), Some("alpha beta"));
+    assert_eq!(value, "");
+
+    // Shift+Insert without immediate clipboard requests clipboard from host, then pastes on response
+    // while enforcing max_len and filtering control characters.
+    b.frame(
+        Input {
+            keys: vec![KeyPress {
+                key: Key::Insert,
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            }],
+            ..Input::default()
+        },
+        &mut |ui| build(ui, &mut value),
+    );
+    assert!(b.clipboard_requested);
+    b.frame(
+        Input {
+            clipboard: Some("12345\r\n67890ABCDEF".into()),
+            clipboard_ready: true,
+            ..Input::default()
+        },
+        &mut |ui| build(ui, &mut value),
+    );
+    assert!(!b.clipboard_requested);
+    assert_eq!(value, "1234567890AB");
+
+    // Undo restores empty pre-paste state; second Undo restores "alpha beta".
+    press_key(&mut b, Key::Char('z'), true, &mut |ui| {
+        build(ui, &mut value)
+    });
+    assert_eq!(value, "");
+    press_key(&mut b, Key::Char('z'), true, &mut |ui| {
+        build(ui, &mut value)
+    });
+    assert_eq!(value, "alpha beta");
+
+    // Shift+Insert with immediate clipboard_in pastes synchronously without requesting again.
+    press_key(&mut b, Key::Char('a'), true, &mut |ui| {
+        build(ui, &mut value)
+    });
+    b.frame(
+        Input {
+            keys: vec![KeyPress {
+                key: Key::Insert,
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            }],
+            clipboard: Some("synced".into()),
+            ..Input::default()
+        },
+        &mut |ui| build(ui, &mut value),
+    );
+    assert!(!b.clipboard_requested);
+    assert_eq!(value, "synced");
+
+    // Secret entries never leak via Ctrl+Insert or Shift+Delete.
+    let mut secret_val = String::from("s3cr3t");
+    let secret_opts = EntryOpts {
+        secret: true,
+        ..EntryOpts::default()
+    };
+    let mut bs = Bench::new((260.0, 64.0));
+    let build_s = |ui: &mut Ui, val: &mut String| {
+        col([entry(ui, &t, "sec_cua", val, &secret_opts).el.w(Len::Fill)])
+            .align(Align::Stretch)
+            .pad(t.space.m)
+    };
+    bs.frame(Input::default(), &mut |ui| build_s(ui, &mut secret_val));
+    let sp = centre(bs.rect("sec_cua"));
+    bs.click(sp, &mut |ui| build_s(ui, &mut secret_val));
+    press_key(&mut bs, Key::Char('a'), true, &mut |ui| {
+        build_s(ui, &mut secret_val)
+    });
+    bs.frame(
+        Input {
+            keys: vec![KeyPress {
+                key: Key::Insert,
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            }],
+            ..Input::default()
+        },
+        &mut |ui| build_s(ui, &mut secret_val),
+    );
+    assert_eq!(bs.clipboard, None);
+    bs.frame(
+        Input {
+            keys: vec![KeyPress {
+                key: Key::Delete,
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            }],
+            ..Input::default()
+        },
+        &mut |ui| build_s(ui, &mut secret_val),
+    );
+    assert_eq!(bs.clipboard, None);
+    assert_eq!(secret_val, "");
+}
+
+#[test]
+fn entry_right_click_context_menu_supports_cut_copy_paste_select_all_and_secret_guard() {
+    use morf::prelude::{Button, Buttons, PointerInput};
+    use morf_kit_entry::EntryState;
+
+    let t = Tokens::studio();
+    let mut value = String::from("hello world");
+    let opts = EntryOpts {
+        max_len: Some(16),
+        ..EntryOpts::default()
+    };
+    let mut b = Bench::new((320.0, 220.0));
+    let build = |ui: &mut Ui, value: &mut String| {
+        col([entry(ui, &t, "ctx", value, &opts).el.w(Len::Fill)])
+            .align(Align::Stretch)
+            .pad(t.space.m)
+    };
+    let right_click = |b: &mut Bench, pos: Vec2, build: &mut dyn FnMut(&mut Ui) -> El| {
+        b.frame(
+            PointerInput {
+                pos: Some(pos),
+                down: Buttons::SECONDARY,
+                pressed: Some(Button::Secondary),
+                ..PointerInput::default()
+            }
+            .into(),
+            build,
+        );
+        b.frame(
+            PointerInput {
+                pos: Some(pos),
+                down: Buttons::NONE,
+                released: Some(Button::Secondary),
+                ..PointerInput::default()
+            }
+            .into(),
+            build,
+        );
+    };
+
+    b.frame(Input::default(), &mut |ui| build(ui, &mut value));
+    let entry_center = centre(b.rect("ctx"));
+
+    // 1. Right-click opens context menu; clicking "Select All" (row 4) selects all and refocuses.
+    right_click(&mut b, entry_center, &mut |ui| build(ui, &mut value));
+    assert!(b.ui.rect("ctx:menu").is_some(), "context menu must open");
+    let select_all_pt = centre(b.rect("ctx:4"));
+    b.click(select_all_pt, &mut |ui| build(ui, &mut value));
+    assert!(b.ui.rect("ctx:menu").is_none(), "menu closes after pick");
+    {
+        let st = b.ui.local::<EntryState>("ctx");
+        assert_eq!((st.anchor, st.caret), (0, value.len()));
+    }
+    assert!(b.ui.focused("ctx"));
+
+    // 2. Shift+F10 opens context menu; clicking "Copy" (row 1) copies text to OS clipboard.
+    b.frame(
+        Input {
+            keys: vec![KeyPress {
+                key: Key::F(10),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            }],
+            ..Input::default()
+        },
+        &mut |ui| build(ui, &mut value),
+    );
+    assert!(b.ui.rect("ctx:menu").is_some());
+    let copy_pt = centre(b.rect("ctx:1"));
+    b.click(copy_pt, &mut |ui| build(ui, &mut value));
+    assert_eq!(b.clipboard.as_deref(), Some("hello world"));
+
+    // 3. Right-click -> "Cut" (row 0) cuts selected text to clipboard and is undoable.
+    right_click(&mut b, entry_center, &mut |ui| build(ui, &mut value));
+    let cut_pt = centre(b.rect("ctx:0"));
+    b.click(cut_pt, &mut |ui| build(ui, &mut value));
+    assert_eq!(b.clipboard.as_deref(), Some("hello world"));
+    assert_eq!(value, "");
+
+    // 4. Right-click -> "Paste" (row 2) requests clipboard, then pastes cleanly on next frame.
+    right_click(&mut b, entry_center, &mut |ui| build(ui, &mut value));
+    let paste_pt = centre(b.rect("ctx:2"));
+    b.click(paste_pt, &mut |ui| build(ui, &mut value));
+    assert!(b.clipboard_requested);
+    b.frame(
+        Input {
+            clipboard: Some("KEY-1234\n5678-EXTRA".into()),
+            clipboard_ready: true,
+            ..Input::default()
+        },
+        &mut |ui| build(ui, &mut value),
+    );
+    assert!(!b.clipboard_requested);
+    assert_eq!(value, "KEY-12345678-EXT"); // control char stripped, max_len=16 enforced
+
+    // Undo reverts menu Paste back to empty string.
+    press_key(&mut b, Key::Char('z'), true, &mut |ui| {
+        build(ui, &mut value)
+    });
+    assert_eq!(value, "");
+
+    // 5. Escape while context menu is open closes menu WITHOUT reverting typed edits, and a
+    // second Escape after the menu blurred the entry must also leave the typed edits intact.
+    b.frame(
+        Input {
+            text: "keep".into(),
+            ..Input::default()
+        },
+        &mut |ui| build(ui, &mut value),
+    );
+    assert_eq!(value, "keep");
+    right_click(&mut b, entry_center, &mut |ui| build(ui, &mut value));
+    assert!(b.ui.rect("ctx:menu").is_some());
+    press_key(&mut b, Key::Escape, false, &mut |ui| build(ui, &mut value));
+    assert!(b.ui.rect("ctx:menu").is_none());
+    assert_eq!(
+        value, "keep",
+        "Escape on context menu must not revert entry"
+    );
+    press_key(&mut b, Key::Escape, false, &mut |ui| build(ui, &mut value));
+    assert_eq!(
+        value, "keep",
+        "subsequent Escape after menu close must not revert unfocused entry"
+    );
+
+    // 6. Secret entry disables Cut (row 0) and Copy (row 1) in context menu.
+    let mut secret_val = String::from("password");
+    let secret_opts = EntryOpts {
+        secret: true,
+        ..EntryOpts::default()
+    };
+    let mut bs = Bench::new((320.0, 220.0));
+    let build_s = |ui: &mut Ui, val: &mut String| {
+        col([entry(ui, &t, "sec_ctx", val, &secret_opts).el.w(Len::Fill)])
+            .align(Align::Stretch)
+            .pad(t.space.m)
+    };
+    bs.frame(Input::default(), &mut |ui| build_s(ui, &mut secret_val));
+    let sec_center = centre(bs.rect("sec_ctx"));
+    bs.click(sec_center, &mut |ui| build_s(ui, &mut secret_val));
+    press_key(&mut bs, Key::Char('a'), true, &mut |ui| {
+        build_s(ui, &mut secret_val)
+    });
+    right_click(&mut bs, sec_center, &mut |ui| build_s(ui, &mut secret_val));
+    assert!(bs.ui.rect("sec_ctx:menu").is_some());
+    // Clicking disabled Copy and Cut rows must not copy or cut.
+    let sec_copy = centre(bs.rect("sec_ctx:1"));
+    bs.click(sec_copy, &mut |ui| build_s(ui, &mut secret_val));
+    assert_eq!(bs.clipboard, None);
+    assert!(bs.ui.rect("sec_ctx:menu").is_some());
+    let sec_cut = centre(bs.rect("sec_ctx:0"));
+    bs.click(sec_cut, &mut |ui| build_s(ui, &mut secret_val));
+    assert_eq!(bs.clipboard, None);
+    assert_eq!(secret_val, "password");
+}
+
+#[test]
+fn entry_context_menu_suppressed_during_active_primary_drag_or_capture() {
+    use morf::prelude::{A11y, Button, Buttons, PointerInput, block};
+
+    let t = Tokens::studio();
+    let mut value = String::from("drag me");
+    let opts = EntryOpts::default();
+    let mut b = Bench::new((320.0, 180.0));
+    let build = |ui: &mut Ui, value: &mut String| {
+        let _ = ui.active("other_knob");
+        col([
+            block(60.0, 28.0)
+                .control(A11y::new("Other Knob", "slider"))
+                .id("other_knob"),
+            entry(ui, &t, "guarded", value, &opts).el.w(Len::Fill),
+        ])
+        .gap(t.space.s)
+        .align(Align::Stretch)
+        .pad(t.space.m)
+    };
+    b.frame(Input::default(), &mut |ui| build(ui, &mut value));
+    let knob_pt = centre(b.rect("other_knob"));
+    let entry_pt = centre(b.rect("guarded"));
+
+    // 1. Right-click over entry while dragging another captured control must NOT open menu.
+    b.frame(
+        PointerInput {
+            pos: Some(knob_pt),
+            down: Buttons::PRIMARY,
+            pressed: Some(Button::Primary),
+            ..PointerInput::default()
+        }
+        .into(),
+        &mut |ui| build(ui, &mut value),
+    );
+    b.frame(
+        PointerInput {
+            pos: Some(entry_pt),
+            down: Buttons::PRIMARY | Buttons::SECONDARY,
+            pressed: Some(Button::Secondary),
+            ..PointerInput::default()
+        }
+        .into(),
+        &mut |ui| build(ui, &mut value),
+    );
+    assert!(
+        b.ui.rect("guarded:menu").is_none(),
+        "right-click while another control holds primary capture must not open entry menu"
+    );
+    // Release both buttons cleanly.
+    b.frame(
+        PointerInput {
+            pos: Some(entry_pt),
+            down: Buttons::NONE,
+            released: Some(Button::Primary),
+            ..PointerInput::default()
+        }
+        .into(),
+        &mut |ui| build(ui, &mut value),
+    );
+
+    // 2. Right-click mid-selection-drag inside the entry itself must NOT open menu.
+    b.frame(
+        PointerInput {
+            pos: Some(entry_pt),
+            down: Buttons::PRIMARY,
+            pressed: Some(Button::Primary),
+            ..PointerInput::default()
+        }
+        .into(),
+        &mut |ui| build(ui, &mut value),
+    );
+    b.frame(
+        PointerInput {
+            pos: Some(Vec2::new(entry_pt.x + 12.0, entry_pt.y)),
+            down: Buttons::PRIMARY | Buttons::SECONDARY,
+            pressed: Some(Button::Secondary),
+            ..PointerInput::default()
+        }
+        .into(),
+        &mut |ui| build(ui, &mut value),
+    );
+    assert!(
+        b.ui.rect("guarded:menu").is_none(),
+        "right-click during entry selection drag must not open context menu"
+    );
+}
+
+#[test]
+fn entry_unfocused_before_async_clipboard_response_does_not_steal_clipboard() {
+    use morf::prelude::{Button, Buttons, PointerInput};
+
+    let t = Tokens::studio();
+    let mut value = String::from("orig");
+    let opts = EntryOpts::default();
+    let mut other_received: Option<String> = None;
+    let mut b = Bench::new((320.0, 220.0));
+    let build = |ui: &mut Ui, value: &mut String, other_received: &mut Option<String>| {
+        let el = entry(ui, &t, "unfoc_paste", value, &opts).el.w(Len::Fill);
+        if let Some(Some(clip)) = ui.take_clipboard_response() {
+            *other_received = Some(clip);
+        }
+        col([el]).align(Align::Stretch).pad(t.space.m)
+    };
+    b.frame(Input::default(), &mut |ui| {
+        build(ui, &mut value, &mut other_received)
+    });
+    let entry_pt = centre(b.rect("unfoc_paste"));
+    assert!(!b.ui.focused("unfoc_paste"));
+
+    // Right-click unfocused entry and pick Paste (row 2), requesting async clipboard.
+    b.frame(
+        PointerInput {
+            pos: Some(entry_pt),
+            down: Buttons::SECONDARY,
+            pressed: Some(Button::Secondary),
+            ..PointerInput::default()
+        }
+        .into(),
+        &mut |ui| build(ui, &mut value, &mut other_received),
+    );
+    b.frame(
+        PointerInput {
+            pos: Some(entry_pt),
+            down: Buttons::NONE,
+            released: Some(Button::Secondary),
+            ..PointerInput::default()
+        }
+        .into(),
+        &mut |ui| build(ui, &mut value, &mut other_received),
+    );
+    let paste_pt = centre(b.rect("unfoc_paste:2"));
+    b.click(paste_pt, &mut |ui| {
+        build(ui, &mut value, &mut other_received)
+    });
+    assert!(b.clipboard_requested);
+
+    // Focus leaves the entry before the clipboard response arrives.
+    b.ui.blur();
+    b.frame(
+        Input {
+            clipboard: Some("FOR-OTHER-WIDGET".into()),
+            clipboard_ready: true,
+            ..Input::default()
+        },
+        &mut |ui| build(ui, &mut value, &mut other_received),
+    );
+    assert_eq!(
+        value, "orig",
+        "unfocused entry must not consume async clipboard response"
+    );
+    assert_eq!(
+        other_received.as_deref(),
+        Some("FOR-OTHER-WIDGET"),
+        "later widget must still receive the clipboard response intact"
+    );
+
+    // Refocusing later must NOT consume a subsequent unrelated clipboard response either.
+    other_received = None;
+    b.ui.focus("unfoc_paste");
+    b.frame(
+        Input {
+            clipboard: Some("STALE-CHECK".into()),
+            clipboard_ready: true,
+            ..Input::default()
+        },
+        &mut |ui| build(ui, &mut value, &mut other_received),
+    );
+    assert_eq!(value, "orig");
+    assert_eq!(other_received.as_deref(), Some("STALE-CHECK"));
+}

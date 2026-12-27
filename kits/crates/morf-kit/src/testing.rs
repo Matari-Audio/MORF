@@ -15,6 +15,7 @@ pub struct Bench {
     pub ui: Ui,
     pub size: (f32, f32),
     pub clipboard: Option<String>,
+    pub clipboard_requested: bool,
 }
 
 impl Bench {
@@ -24,16 +25,19 @@ impl Bench {
             ui: Ui::default(),
             size,
             clipboard: None,
+            clipboard_requested: false,
         }
     }
 
     /// One frame: input, then `build`'s tree laid out and painted. Keeps the frame's clipboard
-    /// output in [`Bench::clipboard`].
+    /// output in [`Bench::clipboard`] and on-demand read request in [`Bench::clipboard_requested`].
     pub fn frame(&mut self, input: Input, build: &mut dyn FnMut(&mut Ui) -> El) {
         self.ui
             .begin_frame(input, Size::new(self.size.0, self.size.1), 1.0 / 60.0);
         let root = build(&mut self.ui);
-        self.clipboard = self.ui.end_frame(root).clipboard;
+        let out = self.ui.end_frame(root);
+        self.clipboard = out.clipboard;
+        self.clipboard_requested = out.request_clipboard;
     }
 
     /// The last frame rendered at `scale` (physical pixels, RGBA).
