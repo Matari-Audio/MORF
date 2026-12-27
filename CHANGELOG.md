@@ -4,6 +4,10 @@ All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documente
 
 ## Unreleased
 
+## 2.2.1 (2026-12-27)
+
+- fix: Fix live window resize tracking and jitter on Linux X11 and Windows, fix invisible standalone windows on KDE Wayland, and improve Metal/D3D11 GPU fallback reliability.
+
 ## 2.2.0 (2026-12-27)
 
 - feat: Add owned ShaderData constructor, live popup window resizing in PopupWindowHost, public pointer-pos consumer inspection on Ui, and hardened X11 focus acquisition in host interaction tests.
