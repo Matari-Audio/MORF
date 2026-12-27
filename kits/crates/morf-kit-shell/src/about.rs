@@ -8,7 +8,7 @@ use crate::sheet;
 use morf::Ui;
 use morf::dsl::Elevation;
 use morf::prelude::{A11y, Align, El, GridTrack, Len, col, grid, row, spacer};
-use morf_kit::{Face, Tokens, Tone, Type, activated, container, ink_text};
+use morf_kit::{Face, Tokens, Tone, Type, activated, container, ink_text, rule};
 use morf_kit_controls::{Variant, button, close_btn};
 
 use morf_kit::behavior::escape_consumed;
@@ -660,7 +660,7 @@ pub fn about_modal(
         grid(2, fact_rows)
             .grid_tracks([GridTrack::Px(t.text.body * 5.0), GridTrack::Fr(1.0)])
             .gap(t.space.s)
-            .line_gap(t.space.xxs)
+            .line_gap(t.space.xs)
             .align(Align::Start),
     );
 
@@ -731,17 +731,20 @@ pub fn about_modal(
         );
     }
     let links = row(links).gap(t.space.xs).wrap().min_w(0.0).grow(1.0);
+    let footer_row = row([links, copy_b.el().fixed()])
+        .gap(t.space.l)
+        .align(Align::Center);
     left_items.push(
-        row([links, copy_b.el().fixed()])
-            .gap(t.space.s)
-            .align(Align::Center),
+        col([rule(t), footer_row])
+            .gap(t.space.m)
+            .align(Align::Stretch),
     );
 
     let changelog = spec.changelog_md.filter(|md| !md.is_empty());
     // A small window scrolls to the links instead of cutting them off.
-    let mut left = col([col(left_items).gap(t.rhythm().group).align(Align::Stretch)])
+    let mut left = col([col(left_items).gap(t.space.l).align(Align::Stretch)])
         .align(Align::Stretch)
-        .scroll()
+        .scroll_y()
         .id(format!("{}.facts", spec.id))
         .min_h(0.0);
     let body = if let Some(md) = changelog {
@@ -753,7 +756,7 @@ pub fn about_modal(
             .min_h(0.0)
             .grow(1.0)
     } else {
-        left.max_w(t.text.body * 26.0)
+        left.max_w(t.text.body * 28.0)
     };
 
     let header = row([
@@ -767,9 +770,11 @@ pub fn about_modal(
     let (max_w, max_h) = if changelog.is_some() {
         (t.text.body * 56.0, t.text.body * 38.0)
     } else {
-        (t.text.body * 28.0, t.text.body * 26.0)
+        (t.text.body * 30.0, t.text.body * 26.0)
     };
     let el = sheet(t, [header, body])
+        .gap(t.space.l)
+        .pad(t.space.xl)
         .max_w(max_w)
         .max_h(max_h)
         .min_w(0.0)
@@ -878,7 +883,7 @@ fn changelog_column(
     let log = col([releases])
         .align(Align::Stretch)
         .pad((0.0, t.space.l, 0.0, 0.0))
-        .scroll()
+        .scroll_y()
         .id(log_id)
         .min_h(0.0)
         .grow(1.0);
@@ -1113,5 +1118,47 @@ Preamble text
         assert!(link.w > 0.0 && link.h > 0.0);
         bench.click(centre(link), &mut build);
         assert_eq!(opened.as_deref(), Some("https://example.org/notes"));
+    }
+
+    #[test]
+    fn compact_about_hugs_links_and_card_height() {
+        let tokens = Tokens::studio();
+        let mut state = AboutState::default();
+        let mut bench = Bench::new((760.0, 520.0));
+        bench.frame(Input::default(), &mut |ui| {
+            let out = crate::matari::about("Example", "1.4.0 (2026-12-27 22:18 IST)", "")
+                .show(ui, &tokens, &mut state);
+            col([out.el]).center().full()
+        });
+        let card = bench.rect("about");
+        let brand = bench.rect("about.brand");
+        let l0 = bench.rect("about.link.0");
+        let l1 = bench.rect("about.link.1");
+        let l2 = bench.rect("about.link.2");
+        let copy = bench.rect("about.copy");
+
+        assert!(
+            brand.w > 0.0 && brand.w < 140.0,
+            "about.brand must hug its text width: {brand:?}"
+        );
+        for (name, r) in [("l0", l0), ("l1", l1), ("l2", l2)] {
+            assert!(
+                r.w > 0.0 && r.w < 100.0,
+                "{name} must hug its text width: {r:?}"
+            );
+        }
+        assert!(
+            (l0.y - l1.y).abs() < 2.0 && (l0.y - l2.y).abs() < 2.0,
+            "footer links must stay on one horizontal row: l0={l0:?} l1={l1:?} l2={l2:?}"
+        );
+        assert!(
+            l2.x + l2.w < copy.x,
+            "footer links must not overlap Copy info: l2={l2:?} copy={copy:?}"
+        );
+        let bottom_pad = (card.y + card.h) - (copy.y + copy.h);
+        assert!(
+            card.h < 255.0 && bottom_pad < tokens.space.xl + 8.0,
+            "compact card must hug its content vertically: card={card:?} copy={copy:?} bottom_pad={bottom_pad}"
+        );
     }
 }

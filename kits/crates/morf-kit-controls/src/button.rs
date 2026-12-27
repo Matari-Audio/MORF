@@ -291,9 +291,9 @@ fn build_button(b: Button<'_>, surf: plane::Surface) -> El {
             txt = txt.axes(&[("wght", 600.0)]);
         }
         if is_link {
-            let underline = block(Len::Pct(100.0), t.stroke.hairline)
-                .fill(ink.with_alpha(0.35 + 0.65 * b.hover));
-            parts.push(col([txt, underline]).align(Align::Stretch));
+            let underline =
+                block(Len::Fit, t.stroke.hairline).fill(ink.with_alpha(0.35 + 0.65 * b.hover));
+            parts.push(col([txt.lines(1), underline]).align(Align::Stretch));
         } else {
             parts.push(txt);
         }
@@ -1018,5 +1018,49 @@ mod tests {
             "link ink must shift on hover"
         );
         assert_eq!(bench.ui.cursor(), Cursor::Pointer);
+    }
+
+    #[test]
+    fn ghost_link_hugs_text_width_inside_stretch_and_wrap_containers() {
+        let t = Tokens::default();
+        let mut bench = Bench::new((360.0, 140.0));
+        bench.frame(Input::default(), &mut |ui| {
+            let mk = |ui: &mut morf::Ui, id: &str, text: &str| {
+                button(ui, &t, id, text)
+                    .label(text)
+                    .variant(Variant::Ghost)
+                    .tone(Tone::Accent)
+                    .inline()
+                    .role("link")
+                    .el()
+            };
+            let brand = col([mk(ui, "brand", "Matari Audio")]).align(Align::Start);
+            let links = row([
+                mk(ui, "l0", "Website"),
+                mk(ui, "l1", "Support"),
+                mk(ui, "l2", "Discord"),
+            ])
+            .gap(t.space.s)
+            .wrap();
+            col([brand, links])
+                .gap(t.space.s)
+                .w(300.0)
+                .align(Align::Stretch)
+        });
+        let brand = bench.rect("brand");
+        let l0 = bench.rect("l0");
+        let l1 = bench.rect("l1");
+        let l2 = bench.rect("l2");
+        assert!(
+            brand.w > 0.0 && brand.w < 120.0,
+            "brand link stretched: {brand:?}"
+        );
+        for (name, r) in [("l0", l0), ("l1", l1), ("l2", l2)] {
+            assert!(r.w > 0.0 && r.w < 120.0, "{name} link stretched: {r:?}");
+        }
+        assert!(
+            (l0.y - l2.y).abs() < 2.0,
+            "wrapped row links must share one horizontal line: l0={l0:?} l1={l1:?} l2={l2:?}"
+        );
     }
 }

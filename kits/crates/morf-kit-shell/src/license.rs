@@ -331,17 +331,13 @@ fn status_detail(t: &Tokens, status: &LicenseStatusKind) -> Option<El> {
 /// A web link: words with a line under them, so that it reads as one before it is touched.
 fn link(ui: &mut Ui, t: &Tokens, id: &str, cta: &LicenseLinkCta) -> (El, bool) {
     let b = button(ui, t, id, &cta.label)
+        .label(&cta.label)
         .variant(Variant::Ghost)
         .tone(Tone::Accent)
         .inline()
         .role("link");
-    let (ink, hit) = (b.ink(), b.clicked());
-    let words = col([
-        ink_text(t, &cta.label, Type::Label, Face::Body, ink).lines(1),
-        block(Len::Fit, t.stroke.hairline).fill(ink),
-    ])
-    .align(Align::Stretch);
-    (b.content(words).el().fixed(), hit)
+    let hit = b.clicked();
+    (b.el().fixed(), hit)
 }
 
 fn sanitize_confirm(state: &mut LicenseState, vm: &LicenseViewModel) {
