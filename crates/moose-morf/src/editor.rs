@@ -2746,7 +2746,11 @@ impl<V: View> MorfEditor<V> {
                 ))
             }
             NativeEvent::KeyDown {
-                key, text, mods, ..
+                key,
+                code,
+                text,
+                mods,
+                repeat,
             } => {
                 self.record_intent();
                 let m = map_mods(mods);
@@ -2754,11 +2758,10 @@ impl<V: View> MorfEditor<V> {
                 // The window already gave unclaimed keys to the host; one arrives here only from a backend
                 // without a gate, or when the claims changed after the window kept it. It never reaches the UI.
                 let typed_number = self.driver.ui().focus_is_numeric()
-                    && !m.command()
+                    && !m.meta
+                    && m.ctrl == m.alt
                     && !text.is_empty()
-                    && text
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || b".,-+".contains(&b));
+                    && text.bytes().all(morf_os::keys::is_numeric_field_byte);
                 if !typed_number && mapped_key.is_some_and(|k| !self.driver.claims_key(&k, m)) {
                     self.sync_mods(m);
                     if self.keyboard_focused {
@@ -2774,13 +2777,20 @@ impl<V: View> MorfEditor<V> {
                     if mapped_key.is_none() && text.is_empty() && paste_clip.is_none() {
                         self.sync_mods(m);
                     } else {
-                        self.driver
-                            .push_input(self.input.key(mapped_key, text, m, paste_clip));
+                        self.driver.push_input(self.input.key_event(
+                            mapped_key,
+                            code.map(map_physical_key),
+                            text,
+                            m,
+                            repeat,
+                            paste_clip,
+                        ));
                     }
                 }
             }
-            NativeEvent::KeyUp { key, mods, .. } => {
+            NativeEvent::KeyUp { key, code, mods } => {
                 let (m, mapped) = (map_mods(mods), map_key(key));
+                let mapped_code = code.map(map_physical_key);
                 if let Some(k) = mapped {
                     if !self.driver.ui().key_held(k)
                         && !self.driver.claims_key(&k, m)
@@ -2788,7 +2798,11 @@ impl<V: View> MorfEditor<V> {
                     {
                         self.window.forward_key_to_parent(key, mods, false);
                     }
-                    self.driver.push_input(self.input.key_up(Some(k), m));
+                    self.driver
+                        .push_input(self.input.key_up_event(Some(k), mapped_code, m));
+                } else if let Some(phys) = mapped_code {
+                    self.driver
+                        .push_input(self.input.key_up_event(None, Some(phys), m));
                 } else {
                     self.sync_mods(m);
                 }
@@ -5157,10 +5171,108 @@ const fn map_key(key: NativeKey) -> Option<Key> {
     })
 }
 
-/// True iff `key` represents a pure XKB modifier keysym that must never evict keyboard focus
-/// when reported in `NativeEvent::KeyPassed`.
+const fn map_physical_key(code: morf_os::PhysicalKey) -> morf::PhysicalKey {
+    use morf::PhysicalKey as D;
+    use morf_os::PhysicalKey as S;
+    match code {
+        S::KeyA => D::KeyA,
+        S::KeyB => D::KeyB,
+        S::KeyC => D::KeyC,
+        S::KeyD => D::KeyD,
+        S::KeyE => D::KeyE,
+        S::KeyF => D::KeyF,
+        S::KeyG => D::KeyG,
+        S::KeyH => D::KeyH,
+        S::KeyI => D::KeyI,
+        S::KeyJ => D::KeyJ,
+        S::KeyK => D::KeyK,
+        S::KeyL => D::KeyL,
+        S::KeyM => D::KeyM,
+        S::KeyN => D::KeyN,
+        S::KeyO => D::KeyO,
+        S::KeyP => D::KeyP,
+        S::KeyQ => D::KeyQ,
+        S::KeyR => D::KeyR,
+        S::KeyS => D::KeyS,
+        S::KeyT => D::KeyT,
+        S::KeyU => D::KeyU,
+        S::KeyV => D::KeyV,
+        S::KeyW => D::KeyW,
+        S::KeyX => D::KeyX,
+        S::KeyY => D::KeyY,
+        S::KeyZ => D::KeyZ,
+        S::Digit0 => D::Digit0,
+        S::Digit1 => D::Digit1,
+        S::Digit2 => D::Digit2,
+        S::Digit3 => D::Digit3,
+        S::Digit4 => D::Digit4,
+        S::Digit5 => D::Digit5,
+        S::Digit6 => D::Digit6,
+        S::Digit7 => D::Digit7,
+        S::Digit8 => D::Digit8,
+        S::Digit9 => D::Digit9,
+        S::Space => D::Space,
+        S::Enter => D::Enter,
+        S::Escape => D::Escape,
+        S::Backspace => D::Backspace,
+        S::Tab => D::Tab,
+        S::Insert => D::Insert,
+        S::Delete => D::Delete,
+        S::Minus => D::Minus,
+        S::Equal => D::Equal,
+        S::BracketLeft => D::BracketLeft,
+        S::BracketRight => D::BracketRight,
+        S::Backslash => D::Backslash,
+        S::Semicolon => D::Semicolon,
+        S::Quote => D::Quote,
+        S::Backquote => D::Backquote,
+        S::Comma => D::Comma,
+        S::Period => D::Period,
+        S::Slash => D::Slash,
+        S::ArrowLeft => D::ArrowLeft,
+        S::ArrowRight => D::ArrowRight,
+        S::ArrowUp => D::ArrowUp,
+        S::ArrowDown => D::ArrowDown,
+        S::Home => D::Home,
+        S::End => D::End,
+        S::PageUp => D::PageUp,
+        S::PageDown => D::PageDown,
+        S::F1 => D::F1,
+        S::F2 => D::F2,
+        S::F3 => D::F3,
+        S::F4 => D::F4,
+        S::F5 => D::F5,
+        S::F6 => D::F6,
+        S::F7 => D::F7,
+        S::F8 => D::F8,
+        S::F9 => D::F9,
+        S::F10 => D::F10,
+        S::F11 => D::F11,
+        S::F12 => D::F12,
+        S::Numpad0 => D::Numpad0,
+        S::Numpad1 => D::Numpad1,
+        S::Numpad2 => D::Numpad2,
+        S::Numpad3 => D::Numpad3,
+        S::Numpad4 => D::Numpad4,
+        S::Numpad5 => D::Numpad5,
+        S::Numpad6 => D::Numpad6,
+        S::Numpad7 => D::Numpad7,
+        S::Numpad8 => D::Numpad8,
+        S::Numpad9 => D::Numpad9,
+        S::NumpadDecimal => D::NumpadDecimal,
+        S::NumpadAdd => D::NumpadAdd,
+        S::NumpadSubtract => D::NumpadSubtract,
+        S::NumpadMultiply => D::NumpadMultiply,
+        S::NumpadDivide => D::NumpadDivide,
+        S::NumpadEnter => D::NumpadEnter,
+    }
+}
+
+/// True iff `key` represents a pure XKB modifier keysym (Shift/Control/Alt/Meta/Super/Hyper,
+/// `AltGr` `0xFE03`, or `NumLock` `0xFF7F`) that must never evict keyboard focus when reported in
+/// `NativeEvent::KeyPassed`.
 const fn is_modifier_native_key(key: NativeKey) -> bool {
-    matches!(key, NativeKey::Unknown(0xFFE1..=0xFFEE))
+    matches!(key, NativeKey::Unknown(0xFFE1..=0xFFEE | 0xFE03 | 0xFF7F))
 }
 
 /// Maximum fraction of viewport area allowed for coalesced partial-damage tiles before
@@ -6863,9 +6975,9 @@ mod tests {
             "clicking a shortcut-claiming view must hold keyboard focus"
         );
 
-        // Pressing XKB modifier keysyms (Shift / Control / Alt / Super) must NEVER call
-        // key_passed() or evict focus.
-        for keysym in [0xFFE1u32, 0xFFE2, 0xFFE3, 0xFFE9, 0xFFEB] {
+        // Pressing XKB modifier keysyms (Shift / Control / Alt / Super / AltGr / NumLock) must
+        // NEVER call key_passed() or evict focus.
+        for keysym in [0xFFE1u32, 0xFFE2, 0xFFE3, 0xFFE9, 0xFFEB, 0xFE03, 0xFF7F] {
             let mods = NativeMods {
                 ctrl: true,
                 ..NativeMods::default()
@@ -9875,15 +9987,113 @@ mod tests {
         let _ = ed.tick(1.0 / 60.0).expect("numeric text tick");
         assert_eq!(ed.driver().view().value.as_str(), ".+5.");
 
-        // 4. Non-numeric letter 'a' and Ctrl+. must still be rejected by claims_key.
+        // 4. Audio unit suffixes (2.5k, -inf, 12dB, 50ms, 440Hz, 100%) are admitted cleanly.
+        for (ch, m) in [
+            ('k', none),
+            ('m', none),
+            ('s', none),
+            ('d', none),
+            ('B', shift),
+            ('i', none),
+            ('n', none),
+            ('f', none),
+            ('H', shift),
+            ('z', none),
+            ('%', shift),
+        ] {
+            let s = ch.to_string();
+            key_down(&mut ed, NativeKey::Char(ch.to_ascii_lowercase()), &s, m);
+        }
+        let _ = ed.tick(1.0 / 60.0).expect("numeric unit suffixes tick");
+        assert_eq!(ed.driver().view().value.as_str(), ".+5.kmsdBinfHz%");
+
+        // 5. Non-numeric letter 'a', Space, Ctrl chords, and Alt menu mnemonics (both empty-text
+        // Win32 WM_SYSKEYDOWN and X11 text-bearing Alt+letter) must still be rejected.
+        let alt = NativeMods { alt: true, ..none };
         key_down(&mut ed, NativeKey::Char('a'), "a", none);
+        key_down(&mut ed, NativeKey::Space, " ", none);
         key_down(&mut ed, NativeKey::Char('.'), ".", ctrl);
+        key_down(&mut ed, NativeKey::Char('s'), "s", ctrl);
+        key_down(&mut ed, NativeKey::Char('f'), "", alt);
+        key_down(&mut ed, NativeKey::Char('f'), "f", alt);
+        key_down(&mut ed, NativeKey::Char('s'), "s", alt);
+        key_down(&mut ed, NativeKey::Char('m'), "m", alt);
         let _ = ed.tick(1.0 / 60.0).expect("rejected keys tick");
         assert_eq!(
             ed.driver().view().value.as_str(),
-            ".+5.",
-            "non-numeric char and Ctrl+. must not enter a focused numeric spinbutton"
+            ".+5.kmsdBinfHz%",
+            "non-unit char, Space, Ctrl chords, and Alt menu mnemonics must not enter a focused numeric spinbutton"
         );
+        ed.close();
+    }
+
+    #[test]
+    fn key_events_plumb_physical_key_and_repeat_from_native_window_into_ui() {
+        #[derive(Default)]
+        struct KeyEventView {
+            seen: Vec<morf::KeyEvent>,
+            held_during_down: bool,
+            held_after_up: bool,
+            phys_down_on_press: bool,
+        }
+        impl View for KeyEventView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if !ui.shortcut_events().is_empty() {
+                    self.seen.extend_from_slice(ui.shortcut_events());
+                    self.phys_down_on_press |= ui.physical_key_down(morf::PhysicalKey::KeyZ);
+                    self.held_during_down = ui.physical_key_held(morf::PhysicalKey::KeyZ);
+                }
+                if !ui.keys_up_codes().is_empty() {
+                    self.held_after_up = ui.physical_key_held(morf::PhysicalKey::KeyZ);
+                }
+                block(160.0, 80.0)
+            }
+            fn claims_key(&self, key: &Key, _mods: Mods) -> bool {
+                matches!(key, Key::Char('w'))
+            }
+        }
+
+        let mut ed = open_ed(160, 80, 1.0, KeyEventView::default());
+        let _ = ed.tick(1.0 / 60.0).expect("initial tick");
+
+        // Simulate AZERTY pressing physical Z (which yields logical 'w'): first press, then repeat, then up.
+        let _ = ed.handle_event(NativeEvent::KeyDown {
+            key: NativeKey::Char('w'),
+            code: Some(morf_os::PhysicalKey::KeyZ),
+            text: "w".into(),
+            mods: NativeMods::default(),
+            repeat: false,
+        });
+        let _ = ed.tick(1.0 / 60.0).expect("initial keydown tick");
+        assert!(ed.driver().view().phys_down_on_press);
+        assert!(ed.driver().view().held_during_down);
+        assert!(ed.driver().ui().physical_key_held(morf::PhysicalKey::KeyZ));
+
+        let _ = ed.handle_event(NativeEvent::KeyDown {
+            key: NativeKey::Char('w'),
+            code: Some(morf_os::PhysicalKey::KeyZ),
+            text: "w".into(),
+            mods: NativeMods::default(),
+            repeat: true,
+        });
+        let _ = ed.tick(1.0 / 60.0).expect("repeat keydown tick");
+
+        let _ = ed.handle_event(NativeEvent::KeyUp {
+            key: NativeKey::Char('w'),
+            code: Some(morf_os::PhysicalKey::KeyZ),
+            mods: NativeMods::default(),
+        });
+        let _ = ed.tick(1.0 / 60.0).expect("keyup tick");
+
+        let view = ed.driver().view();
+        assert_eq!(view.seen.len(), 2);
+        assert_eq!(view.seen[0].key, Key::Char('w'));
+        assert_eq!(view.seen[0].code, Some(morf::PhysicalKey::KeyZ));
+        assert!(!view.seen[0].repeat);
+        assert_eq!(view.seen[1].code, Some(morf::PhysicalKey::KeyZ));
+        assert!(view.seen[1].repeat);
+        assert!(!view.held_after_up);
+        assert!(!ed.driver().ui().physical_key_held(morf::PhysicalKey::KeyZ));
         ed.close();
     }
 

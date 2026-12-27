@@ -1381,7 +1381,8 @@ fn floating_readout_pins_drag_pill_with_fine_and_snap_badges() {
                 down: Button::Primary.into(),
                 mods: Mods {
                     shift: true,
-                    ctrl: true,
+                    ctrl: !cfg!(target_os = "macos"),
+                    meta: cfg!(target_os = "macos"),
                     ..Mods::default()
                 },
                 ..PointerInput::default()
@@ -1425,7 +1426,8 @@ fn floating_readout_pins_drag_pill_with_fine_and_snap_badges() {
                 down: Button::Primary.into(),
                 mods: Mods {
                     shift: true,
-                    ctrl: true,
+                    ctrl: !cfg!(target_os = "macos"),
+                    meta: cfg!(target_os = "macos"),
                     ..Mods::default()
                 },
                 ..PointerInput::default()
@@ -1800,7 +1802,8 @@ fn auto_ticks_and_hover_info_do_zero_idle_work_and_wire_mod_live_to_info_strip_a
             pointer: PointerInput {
                 pos: Some(c),
                 mods: Mods {
-                    ctrl: true,
+                    ctrl: !cfg!(target_os = "macos"),
+                    meta: cfg!(target_os = "macos"),
                     ..Mods::default()
                 },
                 ..PointerInput::default()

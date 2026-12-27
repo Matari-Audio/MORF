@@ -484,11 +484,12 @@ mod tests {
             Some(&[0.5_f32, 0.75][..])
         );
 
-        let mods_ctrl = Mods {
-            ctrl: true,
+        let mods_cmd = Mods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
             ..Mods::default()
         };
-        let (snapped, mode) = Value::snapped_detail(&s, 0.6, mods_ctrl).expect("grid snap");
+        let (snapped, mode) = Value::snapped_detail(&s, 0.6, mods_cmd).expect("grid snap");
         assert_eq!(mode, SnapMode::Grid);
         let plain = s.to_plain(snapped);
         assert!(
@@ -525,16 +526,17 @@ mod tests {
             None,
             "Shift must bypass resting detent"
         );
-        // Ctrl+Shift keeps CoarseSnap active so ticks and snapping stay in sync.
-        let mods_ctrl_shift = Mods {
-            ctrl: true,
+        // Command+Shift keeps CoarseSnap active so ticks and snapping stay in sync.
+        let mods_cmd_shift = Mods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
             shift: true,
             ..Mods::default()
         };
         assert_eq!(
-            Value::snapped_detail(&s, 0.6, mods_ctrl_shift).map(|(_, m)| m),
+            Value::snapped_detail(&s, 0.6, mods_cmd_shift).map(|(_, m)| m),
             Some(SnapMode::Grid),
-            "Ctrl+Shift must still coarse-snap"
+            "Command+Shift must still coarse-snap"
         );
     }
 }

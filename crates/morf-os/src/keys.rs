@@ -418,6 +418,40 @@ pub const fn physical_key_from_macos_keycode(keycode: u16) -> Option<PhysicalKey
     }
 }
 
+/// Returns `true` if `b` is an ASCII byte accepted inside a [`FieldClaim::Numeric`] audio
+/// parameter value: digits, numeric punctuation (`. , - + %`), and case-insensitive audio unit /
+/// infinity suffixes (`k`, `m`, `s`, `d`, `b`, `i`, `n`, `f`, `h`, `z` for `2.5k`, `50ms`,
+/// `12dB`, `440Hz`, `100%`, `-inf`).
+#[inline]
+#[must_use]
+pub const fn is_numeric_field_byte(b: u8) -> bool {
+    b.is_ascii_digit()
+        || matches!(
+            b.to_ascii_lowercase(),
+            b'.' | b','
+                | b'-'
+                | b'+'
+                | b'%'
+                | b'k'
+                | b'm'
+                | b's'
+                | b'd'
+                | b'b'
+                | b'i'
+                | b'n'
+                | b'f'
+                | b'h'
+                | b'z'
+        )
+}
+
+/// Character form of [`is_numeric_field_byte`].
+#[inline]
+#[must_use]
+pub const fn is_numeric_field_char(c: char) -> bool {
+    c.is_ascii() && is_numeric_field_byte(c as u8)
+}
+
 /// The kind of field that holds the keyboard focus.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FieldClaim {
@@ -426,7 +460,8 @@ pub enum FieldClaim {
     None,
     /// A text field (a preset name): any typed text.
     Text,
-    /// A value field: digits and `. , - +` only.
+    /// A value field: digits, numeric punctuation (`. , - + %`), and audio unit suffixes
+    /// (`k`, `m`, `s`, `d`, `b`, `i`, `n`, `f`, `h`, `z`).
     Numeric,
 }
 
@@ -457,11 +492,21 @@ impl KeyClaims {
     }
 
     fn field_claims(&self, key: NativeKey, text: &str, mods: NativeMods) -> bool {
+        self.field_claims_for_os(key, text, mods, cfg!(target_os = "macos"))
+    }
+
+    fn field_claims_for_os(
+        &self,
+        key: NativeKey,
+        text: &str,
+        mods: NativeMods,
+        is_macos: bool,
+    ) -> bool {
         use NativeKey as K;
         if self.field == FieldClaim::None {
             return false;
         }
-        let command = (mods.ctrl || mods.meta) && !mods.alt;
+        let command = mods.command_for_os(is_macos);
         let edit = matches!(
             key,
             K::Enter
@@ -491,20 +536,26 @@ impl KeyClaims {
         match self.field {
             FieldClaim::Text => !text.is_empty() || matches!(key, K::Space | K::Char(_)),
             FieldClaim::Numeric => {
-                let is_numeric_byte =
-                    |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b',' | b'-' | b'+');
+                // Plain Alt without Ctrl is a host/OS menu mnemonic (e.g. Alt+F, Alt+S, Alt+M,
+                // Alt+H) and must never be swallowed by audio unit suffix claims. Under legacy
+                // Ctrl+Alt (host-forwarded AltGr), only non-empty numeric text is admitted.
+                if mods.alt && !mods.ctrl {
+                    return false;
+                }
                 if !text.is_empty() {
                     let bytes = text.as_bytes();
                     let mut i = 0;
                     while i < bytes.len() {
-                        if !is_numeric_byte(bytes[i]) {
+                        if !is_numeric_field_byte(bytes[i]) {
                             return false;
                         }
                         i += 1;
                     }
                     true
-                } else if let K::Char(c) = key {
-                    c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+')
+                } else if !mods.alt
+                    && let K::Char(c) = key
+                {
+                    is_numeric_field_char(c)
                 } else {
                     false
                 }
@@ -1012,6 +1063,124 @@ mod tests {
     }
 
     #[test]
+    fn numeric_field_claims_audio_unit_suffixes_without_leaking_host_hotkeys() {
+        let none = NativeMods::default();
+        let shift = NativeMods {
+            shift: true,
+            ..none
+        };
+        let ctrl = NativeMods { ctrl: true, ..none };
+        let numeric = KeyClaims {
+            field: FieldClaim::Numeric,
+            ..KeyClaims::default()
+        };
+
+        // Audio unit suffixes & infinity tokens (e.g. 2.5k, -inf, 12dB, 50ms, 440Hz, 100%, inf)
+        // must be claimed so typing them into a numeric field never leaks single-letter DAW hotkeys.
+        for (ch, m) in [
+            ('k', none),
+            ('K', shift),
+            ('m', none),
+            ('M', shift),
+            ('s', none),
+            ('S', shift),
+            ('d', none),
+            ('D', shift),
+            ('b', none),
+            ('B', shift),
+            ('i', none),
+            ('I', shift),
+            ('n', none),
+            ('N', shift),
+            ('f', none),
+            ('F', shift),
+            ('h', none),
+            ('H', shift),
+            ('z', none),
+            ('Z', shift),
+            ('%', shift),
+        ] {
+            let s = ch.to_string();
+            assert!(
+                numeric.claims(NativeKey::Char(ch), &s, m),
+                "FieldClaim::Numeric must claim audio unit char {ch:?}"
+            );
+            assert!(
+                numeric.claims(NativeKey::Char(ch), "", m),
+                "FieldClaim::Numeric must claim audio unit key {ch:?} even with empty text"
+            );
+        }
+        assert!(numeric.claims(NativeKey::Unknown(0), "2.5kHz", none));
+        assert!(numeric.claims(NativeKey::Unknown(0), "-inf", none));
+        assert!(numeric.claims(NativeKey::Unknown(0), "12dB", none));
+        assert!(numeric.claims(NativeKey::Unknown(0), "50ms", none));
+        assert!(numeric.claims(NativeKey::Unknown(0), "440Hz", none));
+        assert!(numeric.claims(NativeKey::Unknown(0), "100%", none));
+
+        // Non-unit DAW hotkeys, Ctrl chords, and Alt menu mnemonics (Win32 empty text & X11 char
+        // text) must still pass to the host.
+        let alt = NativeMods { alt: true, ..none };
+        let ctrl_alt = NativeMods {
+            ctrl: true,
+            alt: true,
+            ..none
+        };
+        for (k, t, m) in [
+            (NativeKey::Space, " ", none),
+            (NativeKey::Char('a'), "a", none),
+            (NativeKey::Char('r'), "r", none),
+            (NativeKey::Char('q'), "q", none),
+            (NativeKey::Char('l'), "l", none),
+            (NativeKey::Char('p'), "p", none),
+            (NativeKey::Char('s'), "s", ctrl),
+            (NativeKey::Char('k'), "k", ctrl),
+            (NativeKey::Char('f'), "", alt),
+            (NativeKey::Char('f'), "f", alt),
+            (NativeKey::Char('s'), "", alt),
+            (NativeKey::Char('s'), "s", alt),
+            (NativeKey::Char('m'), "", alt),
+            (NativeKey::Char('m'), "m", alt),
+            (NativeKey::Char('h'), "h", alt),
+            (NativeKey::Char('f'), "", ctrl_alt),
+        ] {
+            assert!(
+                !numeric.claims(k, t, m),
+                "FieldClaim::Numeric must pass non-unit/mnemonic/chord key ({k:?}, {t:?}, {m:?}) to host"
+            );
+        }
+        // Legacy host-forwarded AltGr (Ctrl+Alt) with actual numeric text is still admitted.
+        assert!(numeric.claims(NativeKey::Char('5'), "%", ctrl_alt));
+    }
+
+    #[test]
+    fn field_claims_command_shortcut_respects_os_modifier() {
+        let ctrl = NativeMods {
+            ctrl: true,
+            ..NativeMods::default()
+        };
+        let meta = NativeMods {
+            meta: true,
+            ..NativeMods::default()
+        };
+        let altgr = NativeMods {
+            ctrl: true,
+            alt: true,
+            ..NativeMods::default()
+        };
+        let text = field_claims(FieldClaim::Text);
+
+        // macOS: Cmd+C is claimed, Ctrl+C is not.
+        assert!(text.field_claims_for_os(NativeKey::Char('c'), "", meta, true));
+        assert!(!text.field_claims_for_os(NativeKey::Char('c'), "", ctrl, true));
+        // Windows/Linux: Ctrl+C is claimed, Meta/Super+C is not.
+        assert!(text.field_claims_for_os(NativeKey::Char('c'), "", ctrl, false));
+        assert!(!text.field_claims_for_os(NativeKey::Char('c'), "", meta, false));
+        // AltGr+C without text is never a clipboard shortcut on either OS, while AltGr printable text stays text.
+        assert!(!altgr.command_for_os(true));
+        assert!(!altgr.command_for_os(false));
+    }
+
+    #[test]
     fn a_release_follows_its_press() {
         let none = NativeMods::default();
         let mut gate = KeyGate::default();
@@ -1222,8 +1391,14 @@ mod tests {
         assert_eq!(gate.held_count(HeldOwner::Passed), 0);
         assert_eq!(gate.held_count(HeldOwner::Admitted), 1);
 
-        // Simulate Cmd+C where KeyUp('c') is suppressed while in a text field.
-        assert!(gate.admit(NativeKey::Char('c'), "c", meta, true));
+        // Simulate platform Command+C (Cmd+C on macOS, Ctrl+C on Windows/Linux) where KeyUp('c')
+        // is suppressed while in a text field.
+        let cmd = NativeMods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..NativeMods::default()
+        };
+        assert!(gate.admit(NativeKey::Char('c'), "c", cmd, true));
         // User blurs the text field and presses fresh 'c' for a DAW shortcut.
         gate.set(&KeyClaims::default(), true);
         assert!(
@@ -2230,8 +2405,7 @@ mod kani_proofs {
                 | NativeKey::Home
                 | NativeKey::End
         );
-        let is_clipboard_or_undo = ((mods.ctrl || mods.meta)
-            && !mods.alt
+        let is_clipboard_or_undo = (mods.command()
             && matches!(
                 key,
                 NativeKey::Char(
@@ -2241,13 +2415,14 @@ mod kani_proofs {
             || (matches!(key, NativeKey::Insert)
                 && ((mods.shift && !mods.ctrl && !mods.alt && !mods.meta)
                     || (mods.ctrl && !mods.shift && !mods.alt && !mods.meta)));
-        let is_numeric_char = |c: char| matches!(c, '0'..='9' | '.' | ',' | '-' | '+');
+        let is_numeric_char = is_numeric_field_char;
         let is_numeric_typed = !mods.meta
             && !(mods.ctrl && !mods.alt)
+            && !(mods.alt && !mods.ctrl)
             && if has_text {
                 is_numeric_char(text_char)
             } else {
-                matches!(key, NativeKey::Char(c) if is_numeric_char(c))
+                !mods.alt && matches!(key, NativeKey::Char(c) if is_numeric_char(c))
             };
 
         assert!(claimed == (is_edit || is_clipboard_or_undo || is_numeric_typed));

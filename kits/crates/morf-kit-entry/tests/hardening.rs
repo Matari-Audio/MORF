@@ -24,12 +24,13 @@ fn press_key_mods(b: &mut Bench, key: Key, mods: Mods, build: &mut dyn FnMut(&mu
     );
 }
 
-fn press_key(b: &mut Bench, key: Key, ctrl: bool, build: &mut dyn FnMut(&mut Ui) -> El) {
+fn press_key(b: &mut Bench, key: Key, cmd: bool, build: &mut dyn FnMut(&mut Ui) -> El) {
     press_key_mods(
         b,
         key,
         Mods {
-            ctrl,
+            ctrl: !cfg!(target_os = "macos") && cmd,
+            meta: cfg!(target_os = "macos") && cmd,
             ..Mods::default()
         },
         build,
@@ -129,7 +130,8 @@ fn entry_selection_highlight_stays_visible_when_caret_blinks_off() {
             keys: vec![KeyPress {
                 key: Key::Char('a'),
                 mods: Mods {
-                    ctrl: true,
+                    ctrl: !cfg!(target_os = "macos"),
+                    meta: cfg!(target_os = "macos"),
                     ..Mods::default()
                 },
             }],
@@ -202,13 +204,19 @@ fn entry_undo_redo_word_delete_and_navigation() {
     b.frame(Default::default(), &mut build);
     b.click(centre(b.rect("e")), &mut build);
 
-    let ctrl = Mods {
-        ctrl: true,
+    let cmd = Mods {
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
         ..Mods::default()
     };
-    let ctrl_shift = Mods {
-        ctrl: true,
+    let cmd_shift = Mods {
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
         shift: true,
+        ..Mods::default()
+    };
+    let ctrl = Mods {
+        ctrl: true,
         ..Mods::default()
     };
     let alt = Mods {
@@ -220,7 +228,7 @@ fn entry_undo_redo_word_delete_and_navigation() {
         ..Mods::default()
     };
 
-    // Undo / Redo: Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, and redo invalidation on fresh edit.
+    // Undo / Redo: Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z, Ctrl+Y, and redo invalidation on fresh edit.
     b.frame(
         Input {
             text: "alpha".into(),
@@ -235,17 +243,17 @@ fn entry_undo_redo_word_delete_and_navigation() {
         },
         &mut build,
     );
-    // Ctrl+Shift+Z on empty redo must NOT trigger undo!
-    press_key_mods(&mut b, Key::Char('z'), ctrl_shift, &mut build);
+    // Cmd/Ctrl+Shift+Z on empty redo must NOT trigger undo!
+    press_key_mods(&mut b, Key::Char('z'), cmd_shift, &mut build);
     drop(build);
-    assert_eq!(value, "alpha beta", "Ctrl+Shift+Z must not undo");
+    assert_eq!(value, "alpha beta", "Cmd/Ctrl+Shift+Z must not undo");
 
     let mut build = |ui: &mut Ui| {
         col([entry(ui, &t, "e", &mut value, &opts).el.w(Len::Fill)])
             .align(Align::Stretch)
             .pad(t.space.m)
     };
-    press_key_mods(&mut b, Key::Char('z'), ctrl, &mut build);
+    press_key_mods(&mut b, Key::Char('z'), cmd, &mut build);
     drop(build);
     assert_eq!(value, "alpha");
 
@@ -254,9 +262,9 @@ fn entry_undo_redo_word_delete_and_navigation() {
             .align(Align::Stretch)
             .pad(t.space.m)
     };
-    press_key_mods(&mut b, Key::Char('z'), ctrl_shift, &mut build);
+    press_key_mods(&mut b, Key::Char('z'), cmd_shift, &mut build);
     drop(build);
-    assert_eq!(value, "alpha beta", "Ctrl+Shift+Z redoes");
+    assert_eq!(value, "alpha beta", "Cmd/Ctrl+Shift+Z redoes");
 
     #[cfg(not(target_os = "macos"))]
     {
@@ -265,8 +273,8 @@ fn entry_undo_redo_word_delete_and_navigation() {
                 .align(Align::Stretch)
                 .pad(t.space.m)
         };
-        press_key_mods(&mut b, Key::Char('z'), ctrl, &mut build);
-        press_key_mods(&mut b, Key::Char('y'), ctrl, &mut build);
+        press_key_mods(&mut b, Key::Char('z'), cmd, &mut build);
+        press_key_mods(&mut b, Key::Char('y'), cmd, &mut build);
         drop(build);
         assert_eq!(value, "alpha beta", "Ctrl+Y redoes on non-macOS");
     }
@@ -277,7 +285,7 @@ fn entry_undo_redo_word_delete_and_navigation() {
             .align(Align::Stretch)
             .pad(t.space.m)
     };
-    press_key_mods(&mut b, Key::Char('z'), ctrl, &mut build);
+    press_key_mods(&mut b, Key::Char('z'), cmd, &mut build);
     b.frame(
         Input {
             text: " two three".into(),
@@ -285,7 +293,7 @@ fn entry_undo_redo_word_delete_and_navigation() {
         },
         &mut build,
     );
-    press_key_mods(&mut b, Key::Char('z'), ctrl_shift, &mut build);
+    press_key_mods(&mut b, Key::Char('z'), cmd_shift, &mut build);
     drop(build);
     assert_eq!(value, "alpha two three", "new edit clears redo branch");
 
@@ -348,7 +356,7 @@ fn entry_undo_redo_word_delete_and_navigation() {
         },
         &mut build,
     );
-    press_key_mods(&mut b, Key::Char('c'), ctrl, &mut build);
+    press_key_mods(&mut b, Key::Char('c'), cmd, &mut build);
     assert_eq!(b.clipboard.as_deref(), Some("three"));
     press_key_mods(&mut b, Key::Left, meta, &mut build);
     press_key_mods(
@@ -361,7 +369,7 @@ fn entry_undo_redo_word_delete_and_navigation() {
         },
         &mut build,
     );
-    press_key_mods(&mut b, Key::Char('c'), ctrl, &mut build);
+    press_key_mods(&mut b, Key::Char('c'), cmd, &mut build);
     drop(build);
     assert_eq!(b.clipboard.as_deref(), Some("one two three"));
 }

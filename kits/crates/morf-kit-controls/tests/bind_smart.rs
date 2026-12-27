@@ -150,7 +150,8 @@ fn bound_exposes_bipolar_description_format_at_and_widest_text() {
 fn bound_resolves_semantic_snap_grids_detents_and_ticks() {
     let mut p = make_params();
     let ctrl = Mods {
-        ctrl: true,
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
         ..Mods::default()
     };
     let alt = Mods {
@@ -346,9 +347,10 @@ fn bound_param_shift_fine_drag_bypasses_detent_smoothly() {
         "Shift must bypass resting detent on Bound params"
     );
 
-    // Ctrl+Shift stays CoarseSnap (matches DragMode::from_mods) so ticks & snap stay in sync.
+    // Command+Shift stays CoarseSnap (matches DragMode::from_mods) so ticks & snap stay in sync.
     let ctrl_shift = Mods {
-        ctrl: true,
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
         shift: true,
         ..Mods::default()
     };

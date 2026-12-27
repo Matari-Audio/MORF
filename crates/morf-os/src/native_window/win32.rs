@@ -47,8 +47,8 @@ use windows_sys::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{
-            GetCapture, GetFocus, GetKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, ReleaseCapture,
-            SetCapture, SetFocus, TRACKMOUSEEVENT, TrackMouseEvent,
+            GetCapture, GetFocus, GetKeyState, GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyW,
+            ReleaseCapture, SetCapture, SetFocus, TRACKMOUSEEVENT, TrackMouseEvent, VkKeyScanExW,
         },
         Shell::{
             ABM_ACTIVATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_WINDOWPOSCHANGED,
@@ -56,18 +56,18 @@ use windows_sys::Win32::{
             DragQueryFileW, DragQueryPoint, SHAppBarMessage,
         },
         WindowsAndMessaging::{
-            AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-            GetAncestor, GetClientRect, GetMenu, GetMessageTime, GetQueueStatus, GetSystemMetrics,
-            GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
-            IMAGE_ICON, IsWindow, KillTimer, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW,
-            MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PeekMessageW,
-            PostMessageW, QS_ALLINPUT, QS_KEY, QS_MOUSEBUTTON, RegisterClassW,
-            RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOOWNERZORDER, SWP_NOSIZE, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-            SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-            UnregisterClassW, WINDOWPOS, WM_SETICON, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
-            WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+            AdjustWindowRectEx, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+            DispatchMessageW, GetAncestor, GetClientRect, GetMenu, GetMessageTime, GetQueueStatus,
+            GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST,
+            ICON_BIG, ICON_SMALL, IMAGE_ICON, IsWindow, KillTimer, LR_DEFAULTSIZE, LR_SHARED,
+            LoadCursorW, LoadImageW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
+            MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, QS_ALLINPUT, QS_KEY,
+            QS_MOUSEBUTTON, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SendMessageW, SetCursor,
+            SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+            ShowWindow, TranslateMessage, UnregisterClassW, WINDOWPOS, WM_SETICON, WNDCLASSW,
+            WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+            WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
         },
     },
 };
@@ -1004,6 +1004,7 @@ const WM_MORF_WAKE: u32 = 0x042B;
 const WM_TIMER_MSG: u32 = 0x0113;
 const EMBEDDED_PUMP_TIMER_ID: usize = 0x4D4F_5246;
 const MODAL_SIZEMOVE_TIMER_ID: usize = 0x4D4F_5247;
+const WM_NCCREATE_MSG: u32 = 0x0081;
 const WM_ENTERSIZEMOVE_MSG: u32 = 0x0231;
 const WM_EXITSIZEMOVE_MSG: u32 = 0x0232;
 
@@ -1593,10 +1594,15 @@ const fn win32_should_suppress_syscommand(
     (wparam & 0xFFF0) == SC_KEYMENU && (is_embedded_child || lparam != VK_SPACE)
 }
 
-fn admit_key(hwnd: Ptr, st: &mut Win32State, msg: u32, wp: usize, lp: isize) -> Option<NativeKey> {
+fn admit_key(
+    st: &mut Win32State,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+    pending: Option<String>,
+) -> Option<NativeKey> {
     let pressed = matches!(msg, 0x0100 | 0x0104);
     let (key, mods) = (win_vk(wp as u32), win_mods());
-    let pending = if pressed { pending_char(hwnd) } else { None };
     let has_pending_char = pending.is_some();
     let text = pending.unwrap_or_default();
     let is_repeat = win32_lparam_is_repeat(pressed, lp);
@@ -1708,12 +1714,35 @@ impl ParentDpiScope {
         }
     }
 }
-fn dpi_for_window(hwnd: Ptr) -> u32 {
-    if let Some(f) = user32_proc(c"GetDpiForWindow") {
-        let f: unsafe extern "system" fn(Ptr) -> u32 = unsafe { std::mem::transmute(f) };
+/// Enables Per-Monitor V1 non-client (titlebar/border) DPI scaling on a top-level HWND during
+/// `WM_NCCREATE`. Dynamically resolved from `user32.dll` so older Windows builds ignore it safely.
+fn enable_non_client_dpi_scaling(hwnd: Ptr) {
+    if let Some(f) = user32_proc(c"EnableNonClientDpiScaling") {
+        // SAFETY: `EnableNonClientDpiScaling` has signature `BOOL WINAPI(HWND)` in `user32.dll`.
+        let f: unsafe extern "system" fn(Ptr) -> i32 = unsafe { std::mem::transmute(f) };
+        let _ = unsafe { f(hwnd) };
+    }
+}
+
+fn try_dpi_for_window(hwnd: Ptr) -> Option<u32> {
+    static GET_DPI_FOR_WINDOW: OnceLock<Option<unsafe extern "system" fn(Ptr) -> u32>> =
+        OnceLock::new();
+    let get_dpi = *GET_DPI_FOR_WINDOW.get_or_init(|| {
+        user32_proc(c"GetDpiForWindow").map(|f| {
+            // SAFETY: `GetDpiForWindow` has signature `UINT WINAPI(HWND)` in `user32.dll`.
+            unsafe {
+                std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(Ptr) -> u32,
+                >(f)
+            }
+        })
+    });
+    if let Some(f) = get_dpi {
+        // SAFETY: `GetDpiForWindow` accepts any HWND (and returns 0 if invalid).
         let dpi = unsafe { f(hwnd) };
         if dpi > 0 {
-            return dpi;
+            return Some(dpi);
         }
     }
     let dc = unsafe { GetDC(hwnd) };
@@ -1724,7 +1753,11 @@ fn dpi_for_window(hwnd: Ptr) -> u32 {
         unsafe { ReleaseDC(hwnd, dc) };
         d
     };
-    if dpi > 0 { dpi as u32 } else { 96 }
+    (dpi > 0).then_some(dpi as u32)
+}
+
+fn dpi_for_window(hwnd: Ptr) -> u32 {
+    try_dpi_for_window(hwnd).unwrap_or(96)
 }
 fn adjust_window_rect_for_dpi(
     rect: *mut RECT,
@@ -1882,11 +1915,30 @@ fn unregister_window_class(inst: Ptr) {
     }
 }
 
-fn sync_monitor_refresh_hz(hwnd: Ptr, st: &mut Win32State) {
+/// Synchronizes monitor refresh rate and effective DPI when the window moves to another monitor
+/// (including child HWNDs inside PMv1 DAW hosts whose parent-relative rect never changes and
+/// therefore never receive `WM_WINDOWPOSCHANGED` or `WM_DPICHANGED_AFTERPARENT`).
+///
+/// Returns `true` when a new `NativeEvent::ScaleChanged` event was queued.
+fn sync_monitor_metrics(hwnd: Ptr, st: &mut Win32State, always_check_dpi: bool) -> bool {
     let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    if !mon.is_null() && mon != st.last_monitor {
+    let mut last_mon = st.last_monitor as usize;
+    let (mon_changed, scale_changed) = super::win32_poll_monitor_dpi(
+        &mut last_mon,
+        mon as usize,
+        &mut st.scale,
+        always_check_dpi,
+        || try_dpi_for_window(hwnd),
+    );
+    if mon_changed {
         st.last_monitor = mon;
         st.refresh_hz = query_refresh_hz(hwnd);
+    }
+    if let Some(changed) = scale_changed {
+        st.events.push(NativeEvent::ScaleChanged(changed));
+        true
+    } else {
+        false
     }
 }
 
@@ -2051,14 +2103,77 @@ impl Drop for Dwm {
     }
 }
 
-fn win_mods() -> NativeMods {
+/// Returns whether the active thread's Win32 keyboard layout exposes an `AltGr` (`Ctrl+Alt`)
+/// layer, cached per `HKL` handle so keyboard-layout switches update immediately without per-key
+/// scans. Scans printable ASCII, Latin-1 Supplement, Latin Extended-A (covering Polish
+/// Programmers and Central/Eastern European layouts), and the Euro sign (`U+20AC`).
+fn current_layout_has_altgr() -> bool {
+    thread_local! {
+        static CACHE: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
+    }
+    let hkl = unsafe { GetKeyboardLayout(0) };
+    let hkl_key = hkl as usize;
+    if hkl_key == 0 {
+        return false;
+    }
+    CACHE.with(|cache| {
+        let (cached_hkl, cached_val) = cache.get();
+        if cached_hkl == hkl_key {
+            return cached_val;
+        }
+        let mut has = false;
+        for ch in (0x0020u16..=0x00FF)
+            .chain(0x0100u16..=0x017F)
+            .chain(std::iter::once(0x20ACu16))
+        {
+            let scan = unsafe { VkKeyScanExW(ch, hkl) };
+            if super::win32_vk_key_scan_indicates_altgr(scan) {
+                has = true;
+                break;
+            }
+        }
+        cache.set((hkl_key, has));
+        has
+    })
+}
+
+fn win_key_states() -> super::Win32KeyStates {
     let down = |vk: i32| (unsafe { GetKeyState(vk) } as u16 & 0x8000) != 0;
-    NativeMods {
+    super::Win32KeyStates {
         shift: down(0x10),
         ctrl: down(0x11),
+        lctrl: down(0xA2),
+        rctrl: down(0xA3),
         alt: down(0x12),
+        lalt: down(0xA4),
+        ralt: down(0xA5),
         meta: down(0x5B) || down(0x5C),
+        has_altgr_layout: current_layout_has_altgr(),
     }
+}
+
+fn win_mods() -> NativeMods {
+    win_key_states().to_native_mods()
+}
+
+fn is_synthetic_altgr_lctrl_message(hwnd: Ptr, msg: u32, vk: u32, lp: isize, time: u32) -> bool {
+    if vk != 0x11 || ((lp as usize) & (1usize << 24)) != 0 || !current_layout_has_altgr() {
+        return false;
+    }
+    let mut next = MSG::default();
+    if unsafe { PeekMessageW(&mut next, hwnd, 0x0100, 0x0105, 0) } == 0 {
+        return false;
+    }
+    super::win32_is_synthetic_altgr_lctrl_pair(
+        msg,
+        vk,
+        lp,
+        time,
+        next.message,
+        next.wParam as u32,
+        next.lParam,
+        next.time,
+    )
 }
 #[inline]
 const fn win32_is_oem_vk(vk: u32) -> bool {
@@ -2125,6 +2240,16 @@ fn win_vk(vk: u32) -> NativeKey {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_NCCREATE_MSG {
+        if lp != 0 {
+            // SAFETY: Win32 passes a valid `CREATESTRUCTW` pointer in `lParam` for `WM_NCCREATE`.
+            let cs = unsafe { &*(lp as *const CREATESTRUCTW) };
+            if super::win32_should_enable_non_client_dpi_scaling(cs.style as u32) {
+                enable_non_client_dpi_scaling(hwnd);
+            }
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
     let ptr = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
@@ -2276,7 +2401,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         0x0047 => {
             let registered = {
                 let st = unsafe { &mut *ptr };
-                sync_monitor_refresh_hz(hwnd, st);
+                let _ = sync_monitor_metrics(hwnd, st, true);
                 st.appbar.as_ref().is_some_and(|ab| ab.registered)
             };
             if registered {
@@ -2288,10 +2413,14 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         0x007E => {
+            let dpi = try_dpi_for_window(hwnd);
             let has_appbar = unsafe {
                 let st = &mut *ptr;
                 st.last_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                 st.refresh_hz = query_refresh_hz(hwnd);
+                if let Some(changed) = super::win32_sync_dpi_change(&mut st.scale, dpi) {
+                    st.events.push(NativeEvent::ScaleChanged(changed));
+                }
                 st.appbar.is_some()
             };
             if has_appbar {
@@ -2456,18 +2585,19 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             DefWindowProcW(hwnd, msg, wp, lp)
         },
         0x02E0 | 0x02E3 => {
-            let scale = scale_for_dpi(if msg == 0x02E0 {
-                (wp & 0xFFFF) as u32
+            let dpi = if msg == 0x02E0 {
+                let d = (wp & 0xFFFF) as u32;
+                (d > 0).then_some(d)
             } else {
-                dpi_for_window(hwnd)
-            });
+                try_dpi_for_window(hwnd)
+            };
             let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
             let hz = query_refresh_hz(hwnd);
             let (top_level, is_docked) = {
                 let st = unsafe { &mut *ptr };
                 st.last_monitor = mon;
                 st.refresh_hz = hz;
-                if let Some(changed) = st.scale.on_os_scale(scale, f64::EPSILON) {
+                if let Some(changed) = super::win32_sync_dpi_change(&mut st.scale, dpi) {
                     st.events.push(NativeEvent::ScaleChanged(changed));
                 }
                 (st.style & 0x4000_0000 == 0, st.appbar.is_some())
@@ -2511,7 +2641,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 unsafe { TrackMouseEvent(&mut tme) };
                 unsafe { &mut *ptr }.events.push(NativeEvent::PointerEnter);
             }
-            let mods = super::win32_merge_mouse_mods(win_mods(), wp);
+            let mods = super::win32_merge_mouse_mods_from_keys(win_key_states(), wp);
             unsafe { &mut *ptr }
                 .events
                 .push(NativeEvent::PointerMove(x, y, mods));
@@ -2604,7 +2734,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             if unsafe { IsWindow(hwnd) } != 0 {
                 let live = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
                 if !live.is_null() {
-                    let mods = super::win32_merge_mouse_mods(win_mods(), wp);
+                    let mods = super::win32_merge_mouse_mods_from_keys(win_key_states(), wp);
                     let ev = if down {
                         NativeEvent::PointerDown(btn, x, y, mods)
                     } else {
@@ -2616,7 +2746,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             if matches!(msg, 0x020B | 0x020C) { 1 } else { 0 }
         }
         0x020A | 0x020E => {
-            let mods = super::win32_merge_mouse_mods(win_mods(), wp);
+            let mods = super::win32_merge_mouse_mods_from_keys(win_key_states(), wp);
             // `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` carry screen coordinates in `lParam`.
             // Refresh pointer position before emitting `Wheel` when `WM_MOUSELEAVE` cleared
             // hover (e.g. headless runners where the physical cursor sits outside the window)
@@ -2648,11 +2778,26 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             0
         }
         0x0100 | 0x0104 => {
-            let st = unsafe { &mut *ptr };
-            st.last_input_time = unsafe { GetMessageTime() as u32 };
+            let msg_time = unsafe { GetMessageTime() as u32 };
             let vk = wp as u32;
             let code = crate::keys::physical_key_from_win32_lparam(lp);
             let repeat = win32_lparam_is_repeat(true, lp);
+            // Run `PeekMessageW` before borrowing `&mut Win32State` because Win32 may dispatch
+            // incoming sent messages re-entrantly into `wnd_proc` during `PeekMessageW`.
+            let skip_synthetic_altgr = is_win_modifier_vk(vk)
+                && !repeat
+                && is_synthetic_altgr_lctrl_message(hwnd, msg, vk, lp, msg_time);
+            let pending = if !crate::keys::is_ime_process_key(vk) && !is_win_modifier_vk(vk) {
+                pending_char(hwnd)
+            } else {
+                None
+            };
+            let live_ptr = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
+            if live_ptr.is_null() {
+                return 0;
+            }
+            let st = unsafe { &mut *live_ptr };
+            st.last_input_time = msg_time;
             let is_embedded = win32_is_embedded_child(st.parent, st.style);
             if crate::keys::is_ime_process_key(vk) {
                 st.skip_char = false;
@@ -2661,13 +2806,13 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 }
                 0
             } else if is_win_modifier_vk(vk) {
-                if !repeat {
+                if !repeat && !skip_synthetic_altgr {
                     st.events.push(NativeEvent::ModifiersChanged(win_mods()));
                 }
                 // Never forward modifier `WM_SYSKEYDOWN` to `DefWindowProcW` (`SC_KEYMENU` hijack),
                 // and never early-return so `post_win32_embedded_wake` runs below.
                 0
-            } else if let Some(key) = admit_key(hwnd, st, msg, wp, lp) {
+            } else if let Some(key) = admit_key(st, msg, wp, lp, pending) {
                 st.last_keydown_vk = Some(vk);
                 st.events.push(NativeEvent::KeyDown {
                     key,
@@ -2746,10 +2891,19 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             }
         }
         0x0101 | 0x0105 => {
-            let st = unsafe { &mut *ptr };
-            st.last_input_time = unsafe { GetMessageTime() as u32 };
+            let msg_time = unsafe { GetMessageTime() as u32 };
             let vk = wp as u32;
             let code = crate::keys::physical_key_from_win32_lparam(lp);
+            // Run `PeekMessageW` before borrowing `&mut Win32State` so re-entrant sent messages
+            // cannot alias `st`.
+            let skip_synthetic_altgr = is_win_modifier_vk(vk)
+                && is_synthetic_altgr_lctrl_message(hwnd, msg, vk, lp, msg_time);
+            let live_ptr = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
+            if live_ptr.is_null() {
+                return 0;
+            }
+            let st = unsafe { &mut *live_ptr };
+            st.last_input_time = msg_time;
             let is_embedded = win32_is_embedded_child(st.parent, st.style);
             if crate::keys::is_ime_process_key(vk) {
                 if let Some(phys) = crate::keys::win32_physical_code(lp) {
@@ -2771,7 +2925,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 }
                 0
             } else if is_win_modifier_vk(vk) {
-                st.events.push(NativeEvent::ModifiersChanged(win_mods()));
+                if !skip_synthetic_altgr {
+                    st.events.push(NativeEvent::ModifiersChanged(win_mods()));
+                }
                 // Never forward modifier `WM_SYSKEYUP` (bare Alt release triggers `SC_KEYMENU`),
                 // and never early-return so `post_win32_embedded_wake` runs below.
                 0
@@ -2779,7 +2935,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 if st.last_keydown_vk == Some(vk) {
                     st.last_keydown_vk = None;
                 }
-                if let Some(key) = admit_key(hwnd, st, msg, wp, lp) {
+                if let Some(key) = admit_key(st, msg, wp, lp, None) {
                     st.events.push(NativeEvent::KeyUp {
                         key,
                         code,
@@ -3310,14 +3466,15 @@ impl Win32Window {
     }
 
     /// Returns the active monitor refresh rate (updated on open, `WM_DISPLAYCHANGE`, DPI changes,
-    /// `WM_WINDOWPOSCHANGED`, and whenever `MonitorFromWindow` moves across same-DPI monitors).
+    /// `WM_WINDOWPOSCHANGED`, and whenever `MonitorFromWindow` moves across monitors — also
+    /// detecting PMv1 child monitor DPI transitions).
     pub(super) fn refresh_hz(&self) -> f64 {
         if self.state.is_null() {
             return 60.0;
         }
         let st = unsafe { &mut *self.state };
-        if st.alive {
-            sync_monitor_refresh_hz(self.hwnd, st);
+        if st.alive && sync_monitor_metrics(self.hwnd, st, true) {
+            self.wake.wake();
         }
         st.refresh_hz
     }
@@ -3652,6 +3809,9 @@ impl Win32Window {
         }
         // SAFETY: `self.state` lives as long as this window, on this thread.
         let st = unsafe { &mut *self.state };
+        if st.alive {
+            let _ = sync_monitor_metrics(self.hwnd, st, true);
+        }
         st.access.drain_into(&mut st.events);
         st.events.drain_into(out);
     }

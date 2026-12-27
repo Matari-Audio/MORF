@@ -21,6 +21,11 @@ const SHIFT: Mods = Mods {
     ..NONE
 };
 const CTRL: Mods = Mods { ctrl: true, ..NONE };
+const CMD: Mods = Mods {
+    ctrl: !cfg!(target_os = "macos"),
+    meta: cfg!(target_os = "macos"),
+    ..NONE
+};
 const ALT: Mods = Mods { alt: true, ..NONE };
 const ESC: Event<'static> = Event::key(Key::Escape);
 const G: Geometry = Geometry::new(Rect::new(10.0, 20.0, 200.0, 100.0));
@@ -293,14 +298,14 @@ fn drag_value_stationary_modifier_immediately_snaps_unsnaps_and_reports_drag_inf
         })
     );
 
-    // Hold Ctrl WITHOUT moving the pointer -> immediately snaps to nearest 1/4 grid (0.25).
+    // Hold Command/Ctrl WITHOUT moving the pointer -> immediately snaps to nearest 1/4 grid (0.25).
     let out_ctrl = trace(
         &mut s,
         &b,
         &mut v,
         &[Event::Move {
             pos: moved_pos,
-            mods: CTRL,
+            mods: CMD,
         }],
     );
     assert_eq!(out_ctrl, [Edit::Preview { value: 0.25 }]);
@@ -689,21 +694,32 @@ fn pan_zoom_keeps_the_data_under_the_pointer_and_stays_in_its_limits() {
         let ok = (a.0 - b.0).abs() < 1e-6 * limits.x.len() && (a.1 - b.1).abs() < 1e-5;
         assert!(ok, "{a:?} is not {b:?}");
     };
-    let meta = Mods { meta: true, ..NONE };
+    let cmd = CMD;
+    let off_platform = Mods {
+        ctrl: cfg!(target_os = "macos"),
+        meta: !cfg!(target_os = "macos"),
+        ..NONE
+    };
     for p in [at(15.0, 25.0), at(110.0, 70.0), at(200.0, 111.0)] {
-        for mods in [CTRL, meta] {
-            for dy in [-90.0, -10.0, 10.0, 40.0] {
-                let (mut s, mut v) = (BehaviorState::default(), start);
-                let before = v.data_at(p, &G).expect("area");
-                let out = trace(&mut s, &b, &mut v, &[wheel(p, dy, mods)]);
-                assert!(!balanced(&out) && out.len() == 3);
-                assert_eq!(
-                    v.x.len() < start.x.len(),
-                    dy < 0.0,
-                    "Ctrl/Cmd+wheel up zooms in"
-                );
-                close(v.data_at(p, &G).expect("area"), before);
-            }
+        for dy in [-90.0, -10.0, 10.0, 40.0] {
+            let (mut s, mut v) = (BehaviorState::default(), start);
+            let before = v.data_at(p, &G).expect("area");
+            let out = trace(&mut s, &b, &mut v, &[wheel(p, dy, cmd)]);
+            assert!(!balanced(&out) && out.len() == 3);
+            assert_eq!(
+                v.x.len() < start.x.len(),
+                dy < 0.0,
+                "Command+wheel up zooms in"
+            );
+            close(v.data_at(p, &G).expect("area"), before);
+
+            // Off-platform modifier+wheel pans rather than zooming.
+            let (mut s2, mut v2) = (BehaviorState::default(), start);
+            let _ = trace(&mut s2, &b, &mut v2, &[wheel(p, dy, off_platform)]);
+            assert!(
+                (v2.x.len() - start.x.len()).abs() < 1e-9,
+                "off-platform modifier+wheel must not zoom"
+            );
         }
         // A pan carries the grabbed data with the hand.
         let (mut s, mut v) = (BehaviorState::default(), start);
@@ -757,14 +773,14 @@ fn pan_zoom_keeps_the_data_under_the_pointer_and_stays_in_its_limits() {
             &mut s,
             &b,
             &mut v,
-            &[wheel(p, dy, CTRL), wheel(p, dy, NONE), wheel(p, dy, SHIFT)],
+            &[wheel(p, dy, cmd), wheel(p, dy, NONE), wheel(p, dy, SHIFT)],
         );
         assert!(inside(v), "{v:?}");
     }
     // Zooming on against the stop holds still instead of sliding.
-    trace(&mut s, &b, &mut v, &[wheel(p, -1e5, CTRL)]);
+    trace(&mut s, &b, &mut v, &[wheel(p, -1e5, cmd)]);
     let stopped = v;
-    trace(&mut s, &b, &mut v, &[wheel(at(190.0, 100.0), -50.0, CTRL)]);
+    trace(&mut s, &b, &mut v, &[wheel(at(190.0, 100.0), -50.0, cmd)]);
     assert!((v.x.lo - stopped.x.lo).abs() < 1e-6);
     let out = trace(&mut s, &b, &mut v, &[double(p)]);
     assert!(!balanced(&out));
@@ -794,7 +810,7 @@ fn pan_zoom_keeps_the_data_under_the_pointer_and_stays_in_its_limits() {
         "timeline dominant-axis diagonal swipe must use dy (30.0) instead of stalling on dx (0.5): {v_diag:?}"
     );
     let mut v = start;
-    trace(&mut s, &b, &mut v, &[wheel(p, -60.0, CTRL)]);
+    trace(&mut s, &b, &mut v, &[wheel(p, -60.0, cmd)]);
     assert!(v.y == start.y && v.x.len() < start.x.len());
 }
 
@@ -828,7 +844,7 @@ fn inline_edit_opens_types_commits_and_refuses_bad_text() {
     let undo = Event::Key {
         press: KeyPress {
             key: Key::Char('z'),
-            mods: CTRL,
+            mods: CMD,
         },
         ring: true,
     };
