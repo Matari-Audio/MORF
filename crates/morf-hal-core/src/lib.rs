@@ -34,14 +34,17 @@ pub use compute::{
     checked_binding_range, checked_upload_range, is_management_op, run_compute_batches,
     validate_declared_binding, validate_dispatch_shape,
 };
-pub use device::{BlendEntry, FrameExecDesc, GpuDevice, atlas_uploads_bytes, prepare_blends};
+pub use device::{
+    BlendEntry, FrameExecDesc, GpuDevice, HalAsyncErrorWake, HalStageHook, HalWatchdogStage,
+    atlas_uploads_bytes, prepare_blends, with_hal_stage,
+};
 pub use effects::{GpuBackdrop, GpuEffectOp, GpuFrameEffects, GpuLayer, intersect_parent_area};
 pub use ffi::{
     DispatchStats, DrawCall, FfiCommandExecutor, FfiError, FfiExecutor, GpuFrame, GpuLimits,
     GpuShader, GpuSubmitError, LayerOrigin, MAX_AGE_RECTS, NativeSurface, PassPx, PipelineId,
     PresentAges, PresentConfig, PresentDamage, PresentOutcome, RenderPassDesc, RootPx, ScissorRect,
-    StrokeStreamSummary, SurfaceId, ValidatedStrokeWindow, dispatch_stream,
-    grow_stroke_scratch_extent, scan_stroke_requirements, stroke_window_for_rect,
+    StrokeStreamSummary, SurfaceId, SurfaceVisibilitySnapshot, ValidatedStrokeWindow,
+    dispatch_stream, grow_stroke_scratch_extent, scan_stroke_requirements, stroke_window_for_rect,
     validate_stroke_window, validate_texture_extent_2d,
 };
 pub use morf_core::FrameDamage;

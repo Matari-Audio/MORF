@@ -163,6 +163,27 @@ impl FfiError {
             _ => GpuErrorClass::TransientBackend,
         }
     }
+
+    /// Returns `(api_call, domain, code)` metadata suitable for structured GPU diagnostics.
+    #[must_use]
+    pub fn structured_parts(&self) -> (&'static str, &'static str, i64) {
+        match *self {
+            Self::Vulkan { call, result } => (call, "VkResult", i64::from(result)),
+            Self::D3d11 { call, hresult } => (call, "HRESULT", i64::from(hresult)),
+            Self::Metal { call, code } => (call, "MTLCommandBufferErrorDomain", code as i64),
+            Self::PipelineCreationFailed { domain, code, .. } => {
+                ("pipeline_create", domain, code as i64)
+            }
+            Self::OutOfMemory(call) => (call, "OutOfMemory", 0),
+            Self::AtlasStagingFull { .. } => ("atlas_staging", "AtlasStagingFull", 0),
+            Self::NoHardwareAdapter(_) => ("adapter_probe", "NoHardwareAdapter", 0),
+            Self::Backend(msg) => (msg, "Backend", 0),
+            Self::InvalidDimensions { .. } => ("dimensions", "InvalidDimensions", 0),
+            Self::NeedsFullFrame => ("execute_frame", "NeedsFullFrame", 0),
+            Self::GpuRequired(_) => ("execute_frame", "GpuRequired", 0),
+            _ => ("hal", "FfiError", 0),
+        }
+    }
 }
 
 impl fmt::Display for FfiError {
@@ -235,6 +256,20 @@ pub enum PresentOutcome {
     /// Transient surface/swapchain rebuild or nil drawable occurred (`OUT_OF_DATE`, `SURFACE_LOST`,
     /// `vkQueuePresentKHR` non-fatal rejection, or macOS nil `nextDrawable()` on an uncovered window).
     Retry,
+}
+
+/// Point-in-time visibility and geometry snapshot of an attached native window surface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SurfaceVisibilitySnapshot {
+    pub view_hidden: bool,
+    pub has_window: bool,
+    pub occlusion_bits: u64,
+    pub view_w: u32,
+    pub view_h: u32,
+    pub layer_w: u32,
+    pub layer_h: u32,
+    pub drawable_w: u32,
+    pub drawable_h: u32,
 }
 
 /// Hardware texture/resource dimension limits reported by a [`crate::GpuDevice`].
@@ -1183,6 +1218,15 @@ impl GpuSubmitError {
         match self {
             Self::Ffi(err) => err.classify(),
             Self::Hal(_) => GpuErrorClass::TransientBackend,
+        }
+    }
+
+    /// Returns `(api_call, domain, code)` metadata suitable for structured GPU diagnostics.
+    #[must_use]
+    pub fn structured_parts(&self) -> (&'static str, &'static str, i64) {
+        match self {
+            Self::Ffi(err) => err.structured_parts(),
+            Self::Hal(_) => ("hal_submit", "HalError", 0),
         }
     }
 }

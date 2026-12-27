@@ -27,7 +27,7 @@ use morf_hal_core::ffi::{
     validate_pass_dims,
 };
 #[cfg(target_os = "macos")]
-use morf_hal_core::ffi::{GpuLimits, validate_texture_extent_2d};
+use morf_hal_core::ffi::{GpuLimits, SurfaceVisibilitySnapshot, validate_texture_extent_2d};
 use morf_hal_core::resilience::AdapterProbeInfo;
 #[cfg(target_os = "macos")]
 use morf_hal_core::resilience::{DriverFingerprint, GpuErrorClass};
@@ -40,14 +40,16 @@ use morf_hal_core::scene3d::{
 #[cfg(target_os = "macos")]
 use morf_hal_core::{
     AdapterFilter, AdapterInfo, BackdropBarrier, CommandStream, DeviceType, FallbackReason,
-    GpuCommand, HardwareSelection, StrokeDraw, atlas_uploads_bytes,
+    GpuCommand, HalAsyncErrorWake, HalStageHook, HalWatchdogStage, HardwareSelection, StrokeDraw,
+    atlas_uploads_bytes, with_hal_stage,
 };
 
 use std::path::PathBuf;
 #[cfg(any(target_os = "macos", test))]
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Process-wide quarantine latched when a Metal `MTLBinaryArchive` causes pipeline creation to
 /// fail on an incompatible driver (e.g. macOS 13 Intel + AMD RX 580) while archive-free creation
@@ -152,6 +154,192 @@ pub(crate) fn classify_ns_error_domain(domain: &str) -> &'static str {
         d if d.contains("Shader") || d.contains("Compiler") => "MTLCompilerErrorDomain",
         d if d.contains("AMD") => "AMDMetalDriver",
         _ => "NSError",
+    }
+}
+
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+const fn domain_to_tag(domain: &'static str) -> u8 {
+    match domain.as_bytes() {
+        b"MTLCommandBufferErrorDomain" => 0,
+        b"MTLLibraryErrorDomain" => 1,
+        b"MTLBinaryArchiveDomain" => 2,
+        b"MTLPipelineErrorDomain" => 3,
+        b"AGXMetal" => 4,
+        b"NSCocoaErrorDomain" => 5,
+        b"MTLCompilerErrorDomain" => 6,
+        b"AMDMetalDriver" => 7,
+        _ => 8,
+    }
+}
+
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+const fn tag_to_domain(tag: u8) -> &'static str {
+    match tag {
+        0 => "MTLCommandBufferErrorDomain",
+        1 => "MTLLibraryErrorDomain",
+        2 => "MTLBinaryArchiveDomain",
+        3 => "MTLPipelineErrorDomain",
+        4 => "AGXMetal",
+        5 => "NSCocoaErrorDomain",
+        6 => "MTLCompilerErrorDomain",
+        7 => "AMDMetalDriver",
+        _ => "NSError",
+    }
+}
+
+/// Snapshot of an asynchronous `MTLCommandBuffer` error observed from `addCompletedHandler:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+pub(crate) struct AsyncCbErrorSnapshot {
+    pub status: isize,
+    pub error_code: isize,
+    pub frame_no: u64,
+    pub domain: &'static str,
+}
+
+/// Lock-free, zero-allocation state shared between `MetalDevice` and Metal's completion thread.
+///
+/// State machine on `state`: `0 = Empty`, `1 = Updating`, `2 = Ready`.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+pub(crate) struct AsyncCbErrorState {
+    state: AtomicU8,
+    has_error: AtomicBool,
+    status: AtomicIsize,
+    error_code: AtomicIsize,
+    frame_no: AtomicU64,
+    domain_tag: AtomicU8,
+}
+
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+impl AsyncCbErrorState {
+    const EMPTY: u8 = 0;
+    const UPDATING: u8 = 1;
+    const READY: u8 = 2;
+
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records the first unconsumed async command-buffer error without locks or heap allocations.
+    pub(crate) fn record_error(
+        &self,
+        status: isize,
+        error_code: isize,
+        frame_no: u64,
+        domain: &'static str,
+    ) -> bool {
+        if self
+            .state
+            .compare_exchange(
+                Self::EMPTY,
+                Self::UPDATING,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        self.status.store(status, Ordering::Relaxed);
+        self.error_code.store(error_code, Ordering::Relaxed);
+        self.frame_no.store(frame_no, Ordering::Relaxed);
+        self.domain_tag
+            .store(domain_to_tag(domain), Ordering::Relaxed);
+        self.has_error.store(true, Ordering::Release);
+        self.state.store(Self::READY, Ordering::Release);
+        true
+    }
+
+    /// Returns whether an unconsumed async command-buffer error is latched.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_error(&self) -> bool {
+        self.has_error.load(Ordering::Acquire)
+    }
+
+    /// Atomically consumes the latched async command-buffer error, if any.
+    pub(crate) fn take(&self) -> Option<AsyncCbErrorSnapshot> {
+        if !self.has_error.load(Ordering::Acquire) {
+            return None;
+        }
+        if self
+            .state
+            .compare_exchange(
+                Self::READY,
+                Self::UPDATING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let snap = AsyncCbErrorSnapshot {
+            status: self.status.load(Ordering::Relaxed),
+            error_code: self.error_code.load(Ordering::Relaxed),
+            frame_no: self.frame_no.load(Ordering::Relaxed),
+            domain: tag_to_domain(self.domain_tag.load(Ordering::Relaxed)),
+        };
+        self.has_error.store(false, Ordering::Release);
+        self.state.store(Self::EMPTY, Ordering::Release);
+        Some(snap)
+    }
+
+    /// Clears a latched error only if it belongs to `frame_no` (prevents double-reporting when
+    /// `wait_slot` already observed the same failed command buffer synchronously).
+    pub(crate) fn clear_if_frame(&self, frame_no: u64) {
+        if !self.has_error.load(Ordering::Acquire) {
+            return;
+        }
+        if self
+            .state
+            .compare_exchange(
+                Self::READY,
+                Self::UPDATING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            if self.frame_no.load(Ordering::Relaxed) == frame_no {
+                self.has_error.store(false, Ordering::Release);
+                self.state.store(Self::EMPTY, Ordering::Release);
+            } else {
+                self.state.store(Self::READY, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -278,6 +466,65 @@ pub const fn metal_max_texture_dim_2d(supports_16k_family: bool) -> u32 {
 }
 
 /// Classifies the [`PresentOutcome`] of a Metal frame submission from surface/visibility/drawable state.
+/// Bounded probe interval when a pre-first-frame macOS surface reports `occlusionState == 0`
+/// (e.g. `AUHostingServiceXPC` ViewBridge `NSServiceWindow` before window server visibility syncs).
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+const FIRST_FRAME_OCCLUDED_PROBE_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Decides whether `nextDrawable()` should be requested for a Metal surface on this frame.
+///
+/// Before the first `Shown` frame lands on a live, attached, non-hidden view, `occlusionState == 0`
+/// (common under `AUHostingServiceXPC` ViewBridge `NSServiceWindow`) is probed at a bounded cadence
+/// (`FIRST_FRAME_OCCLUDED_PROBE_INTERVAL`) rather than permanently blocking presentation.
+#[inline]
+#[must_use]
+pub fn should_probe_first_frame_drawable(
+    has_presented_once: bool,
+    view_hidden: bool,
+    has_window: bool,
+    occluded: bool,
+    elapsed_since_probe: Option<Duration>,
+) -> bool {
+    if view_hidden || !has_window {
+        return false;
+    }
+    if !occluded {
+        return true;
+    }
+    if has_presented_once {
+        return false;
+    }
+    elapsed_since_probe.is_none_or(|elapsed| elapsed >= FIRST_FRAME_OCCLUDED_PROBE_INTERVAL)
+}
+
+/// Classifies the present outcome when `nextDrawable()` may have been probed on an occluded
+/// pre-first-frame window.
+#[inline]
+#[must_use]
+pub const fn classify_metal_present_outcome_with_probe(
+    has_surface: bool,
+    covered: bool,
+    probed_occluded: bool,
+    got_drawable: bool,
+) -> PresentOutcome {
+    if !has_surface || got_drawable {
+        PresentOutcome::Shown
+    } else if probed_occluded {
+        PresentOutcome::Busy
+    } else if covered {
+        PresentOutcome::Hidden
+    } else {
+        PresentOutcome::Retry
+    }
+}
+
+/// Classifies Metal's surface presentation outcome from coverage and drawable acquisition.
 #[inline]
 #[must_use]
 pub const fn classify_metal_present_outcome(
@@ -285,13 +532,7 @@ pub const fn classify_metal_present_outcome(
     covered: bool,
     got_drawable: bool,
 ) -> PresentOutcome {
-    if !has_surface || got_drawable {
-        PresentOutcome::Shown
-    } else if covered {
-        PresentOutcome::Hidden
-    } else {
-        PresentOutcome::Retry
-    }
+    classify_metal_present_outcome_with_probe(has_surface, covered, false, got_drawable)
 }
 
 /// Lightweight properties of an enumerated `MTLDevice` used for deterministic GPU selection.
@@ -1839,20 +2080,21 @@ pub(crate) mod device {
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject};
     use objc2::{Message, msg_send, sel};
-    use objc2_core_foundation::CGSize as CoreCGSize;
+    use objc2_core_foundation::{CGRect as CoreCGRect, CGSize as CoreCGSize};
     use objc2_foundation::{NSArray, NSError, NSString, NSURL};
     use objc2_metal::{
         MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLBlendFactor, MTLBlendOperation,
         MTLBlitCommandEncoder, MTLBuffer, MTLClearColor as MetalClearColor, MTLColorWriteMask,
         MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-        MTLComputeCommandEncoder, MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLCullMode,
-        MTLDataType, MTLDevice, MTLDrawable, MTLFunction, MTLFunctionConstantValues, MTLGPUFamily,
-        MTLLibrary, MTLLoadAction, MTLOrigin as MetalOrigin, MTLPixelFormat, MTLPrimitiveType,
-        MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-        MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
-        MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect as MetalScissorRect,
-        MTLSize as MetalSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-        MTLTextureUsage, MTLViewport as MetalViewport,
+        MTLCompileOptions, MTLComputeCommandEncoder, MTLCopyAllDevices,
+        MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDevice, MTLDrawable,
+        MTLFunction, MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary, MTLLoadAction,
+        MTLOrigin as MetalOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+        MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+        MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
+        MTLSamplerState, MTLScissorRect as MetalScissorRect, MTLSize as MetalSize, MTLStorageMode,
+        MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+        MTLViewport as MetalViewport,
     };
     use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer, CATransaction};
 
@@ -1861,6 +2103,167 @@ pub(crate) mod device {
         static kCGColorSpaceSRGB: *const core::ffi::c_void;
         fn CGColorSpaceCreateWithName(name: *const core::ffi::c_void) -> *mut CGColorSpace;
         fn CGColorSpaceRelease(space: *mut CGColorSpace);
+    }
+
+    unsafe extern "C" {
+        // Apple libclosure stack-block ISA symbol exported by macOS `libSystem.B.dylib`.
+        static _NSConcreteStackBlock: std::ffi::c_void;
+    }
+
+    /// Lock-free state shared between `MetalDevice` and `MTLCommandBuffer::addCompletedHandler:`
+    /// blocks without allocating per frame or locking on Metal's completion thread.
+    struct MetalCompletedShared {
+        state: Arc<AsyncCbErrorState>,
+        wake: Option<HalAsyncErrorWake>,
+    }
+
+    impl core::fmt::Debug for MetalCompletedShared {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("MetalCompletedShared")
+                .field("has_wake", &self.wake.is_some())
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// Apple Clang Blocks ABI descriptor (`BLOCK_HAS_COPY_DISPOSE = 1 << 25`).
+    #[repr(C)]
+    struct CompletedBlockDescriptor {
+        reserved: std::ffi::c_ulong,
+        size: std::ffi::c_ulong,
+        copy_helper: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void),
+        dispose_helper: unsafe extern "C" fn(*mut std::ffi::c_void),
+    }
+
+    /// Stack-allocated Objective-C block matching Apple's frozen Clang Block ABI.
+    /// `-[MTLCommandBuffer addCompletedHandler:]` calls `_Block_copy` synchronously before
+    /// returning, invoking `copy_helper` to acquire one `Arc` refcount on `shared`;
+    /// `_Block_release` calls `dispose_helper` to release that refcount when Metal finishes.
+    #[repr(C)]
+    struct MetalCompletedBlock {
+        isa: *const std::ffi::c_void,
+        flags: std::ffi::c_int,
+        reserved: std::ffi::c_int,
+        invoke: unsafe extern "C" fn(*mut Self, *const AnyObject),
+        descriptor: *const CompletedBlockDescriptor,
+        shared: *const MetalCompletedShared,
+        frame_no: u64,
+    }
+
+    // SAFETY: `MetalCompletedBlock` matches Apple's frozen Clang Block ABI (`_NSConcreteStackBlock` +
+    // `BLOCK_HAS_COPY_DISPOSE`), so a pointer to it has Objective-C runtime block encoding `@?`.
+    unsafe impl objc2::encode::RefEncode for MetalCompletedBlock {
+        const ENCODING_REF: objc2::encode::Encoding = objc2::encode::Encoding::Block;
+    }
+
+    const _: () = {
+        let enc = <*const MetalCompletedBlock as objc2::encode::Encode>::ENCODING;
+        assert!(matches!(enc, objc2::encode::Encoding::Block));
+    };
+
+    const BLOCK_HAS_COPY_DISPOSE: std::ffi::c_int = 1 << 25;
+
+    static COMPLETED_BLOCK_DESCRIPTOR: CompletedBlockDescriptor = CompletedBlockDescriptor {
+        reserved: 0,
+        size: std::mem::size_of::<MetalCompletedBlock>() as std::ffi::c_ulong,
+        copy_helper: metal_completed_block_copy,
+        dispose_helper: metal_completed_block_dispose,
+    };
+
+    unsafe extern "C" fn metal_completed_block_copy(
+        dst: *mut std::ffi::c_void,
+        src: *const std::ffi::c_void,
+    ) {
+        let dst = dst.cast::<MetalCompletedBlock>();
+        let src = src.cast::<MetalCompletedBlock>();
+        // SAFETY: `libclosure` invokes `copy_helper` with valid `src` and `dst` block pointers
+        // after `memmove`ing the stack block onto the heap; incrementing the `Arc` strong count
+        // transfers one owned reference to the heap block (balanced in `dispose_helper`).
+        unsafe {
+            let shared = (*src).shared;
+            Arc::increment_strong_count(shared);
+            (*dst).shared = shared;
+            (*dst).frame_no = (*src).frame_no;
+        }
+    }
+
+    unsafe extern "C" fn metal_completed_block_dispose(src: *mut std::ffi::c_void) {
+        let src = src.cast::<MetalCompletedBlock>();
+        // SAFETY: `libclosure` invokes `dispose_helper` exactly once when the heap-copied block
+        // reaches retain count 0, balancing the `Arc::increment_strong_count` in `copy_helper`.
+        unsafe {
+            let shared = (*src).shared;
+            drop(Arc::from_raw(shared));
+        }
+    }
+
+    unsafe extern "C" fn metal_completed_block_invoke(
+        block: *mut MetalCompletedBlock,
+        cb_obj: *const AnyObject,
+    ) {
+        if block.is_null() || cb_obj.is_null() {
+            return;
+        }
+        // SAFETY: `block` is the live heap-copied `MetalCompletedBlock` owning a strong refcount
+        // to `shared`, and `cb_obj` is the live completed `MTLCommandBuffer` passed by Metal.
+        // Only lock-free atomics, raw Obj-C property reads, and an optional lock-free wake run here.
+        unsafe {
+            let status: usize = msg_send![cb_obj, status];
+            if status != MTLCommandBufferStatus::Error.0 {
+                return;
+            }
+            let err_obj: *const AnyObject = msg_send![cb_obj, error];
+            let (domain, code) = if !err_obj.is_null() {
+                let code: isize = msg_send![err_obj, code];
+                let domain_obj: *const AnyObject = msg_send![err_obj, domain];
+                let domain = if !domain_obj.is_null() {
+                    let utf8: *const std::ffi::c_char = msg_send![domain_obj, UTF8String];
+                    if !utf8.is_null() {
+                        std::ffi::CStr::from_ptr(utf8)
+                            .to_str()
+                            .unwrap_or("MTLCommandBufferErrorDomain")
+                    } else {
+                        "MTLCommandBufferErrorDomain"
+                    }
+                } else {
+                    "MTLCommandBufferErrorDomain"
+                };
+                (domain, code)
+            } else {
+                ("MTLCommandBufferErrorDomain", MTL_CB_ERROR_INTERNAL)
+            };
+            let shared = &*(*block).shared;
+            shared
+                .state
+                .record_error(status as isize, code, (*block).frame_no, domain);
+            if let Some(wake) = &shared.wake {
+                wake();
+            }
+        }
+    }
+
+    fn attach_completed_handler(
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        shared: &Arc<MetalCompletedShared>,
+        frame_no: u64,
+    ) {
+        let block = MetalCompletedBlock {
+            isa: &raw const _NSConcreteStackBlock,
+            flags: BLOCK_HAS_COPY_DISPOSE,
+            reserved: 0,
+            invoke: metal_completed_block_invoke,
+            descriptor: &raw const COMPLETED_BLOCK_DESCRIPTOR,
+            shared: Arc::as_ptr(shared),
+            frame_no,
+        };
+        let cb_obj: &AnyObject = cb.as_ref();
+        let block_ptr: *const MetalCompletedBlock = &raw const block;
+        // SAFETY: `block` conforms to Apple's Clang Block ABI (`_NSConcreteStackBlock` +
+        // `BLOCK_HAS_COPY_DISPOSE`), `MetalCompletedBlock` encodes as `@?` via `RefEncode`,
+        // `shared` stays alive across the call, and `-[MTLCommandBuffer addCompletedHandler:]`
+        // synchronously copies the stack block (invoking `metal_completed_block_copy`) before returning.
+        unsafe {
+            let _: () = msg_send![cb_obj, addCompletedHandler: block_ptr];
+        }
     }
 
     /// Creates an owned `kCGColorSpaceSRGB` `CGColorSpaceRef` wrapped in [`ScopedColorSpace`]
@@ -1915,26 +2318,52 @@ pub(crate) mod device {
     pub(crate) type ActiveComputeEnc =
         ActiveEncoder<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>;
 
+    /// Extracts a stable `&'static str` error domain from `NSError` without heap allocation.
+    pub(crate) fn domain_from_ns_error(err: &NSError) -> &'static str {
+        let domain = err.domain();
+        let ptr = domain.UTF8String();
+        if ptr.is_null() {
+            return "NSError";
+        }
+        // SAFETY: `NSString::UTF8String` returns a NUL-terminated UTF-8 C string valid for the
+        // lifetime of `domain` (retained in this scope).
+        let s = unsafe { core::ffi::CStr::from_ptr(ptr) }
+            .to_str()
+            .unwrap_or("");
+        classify_ns_error_domain(s)
+    }
+
+    /// Inspects `cb.error()` for a failed command buffer, logs its numeric `MTLCommandBufferError`
+    /// code and description, and returns its structured [`GpuErrorClass`], domain, and typed [`FfiError::Metal`].
+    pub(crate) fn handle_cb_error_detailed(
+        context: &'static str,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> (GpuErrorClass, &'static str, FfiError) {
+        let (domain, code) = if let Some(err) = cb.error() {
+            let domain = domain_from_ns_error(&err);
+            let code = err.code();
+            let desc = err.localizedDescription();
+            eprintln!("[morf-hal-metal] {context} (domain={domain} code={code}): {desc}");
+            (domain, code)
+        } else {
+            eprintln!("[morf-hal-metal] {context} (no NSError)");
+            ("MTLCommandBufferErrorDomain", MTL_CB_ERROR_INTERNAL)
+        };
+        let ffi_err = FfiError::Metal {
+            call: context,
+            code,
+        };
+        (ffi_err.classify(), domain, ffi_err)
+    }
+
     /// Inspects `cb.error()` for a failed command buffer, logs its numeric `MTLCommandBufferError`
     /// code and description, and returns its structured [`GpuErrorClass`] and typed [`FfiError::Metal`].
     pub(crate) fn handle_cb_error(
         context: &'static str,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> (GpuErrorClass, FfiError) {
-        let code = if let Some(err) = cb.error() {
-            let code = err.code();
-            let desc = err.localizedDescription();
-            eprintln!("[morf-hal-metal] {context} (code={code}): {desc}");
-            code
-        } else {
-            eprintln!("[morf-hal-metal] {context} (no NSError)");
-            MTL_CB_ERROR_INTERNAL
-        };
-        let ffi_err = FfiError::Metal {
-            call: context,
-            code,
-        };
-        (ffi_err.classify(), ffi_err)
+        let (class, _, err) = handle_cb_error_detailed(context, cb);
+        (class, err)
     }
 
     // SAFETY: `MtlBuf` (`StorageModeShared` `MTLBuffer`) maps `self.length()` contiguous readable
@@ -1983,11 +2412,20 @@ pub(crate) mod device {
         src: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, FfiError> {
         let ns = NSString::from_str(src);
+        let opts = MTLCompileOptions::new();
+        // Disable fast-math explicitly so macOS 15+ Metal compiler updates never fold away
+        // `1e-6f` / NaN guards in SDF, glyph, or gradient shaders.
+        #[allow(deprecated)]
+        opts.setFastMathEnabled(false);
         device
-            .newLibraryWithSource_options_error(&ns, None)
+            .newLibraryWithSource_options_error(&ns, Some(&opts))
             .map_err(|err| {
                 log_ns_error("newLibraryWithSource:options:error: failed", &err);
-                FfiError::Backend("Metal MSL compilation failed")
+                FfiError::PipelineCreationFailed {
+                    backend: "Metal",
+                    domain: domain_from_ns_error(&err),
+                    code: err.code(),
+                }
             })
     }
 
@@ -2411,28 +2849,41 @@ pub(crate) mod device {
         }
     }
 
-    /// Whether the view is hidden, detached from any window, or belongs to an occluded window.
-    fn window_is_covered(view: &AnyObject) -> bool {
-        /// `NSWindowOcclusionStateVisible`.
-        const VISIBLE: usize = 1 << 1;
+    fn query_view_bounds(view: &AnyObject) -> CoreCGRect {
+        // SAFETY: `view` is a live `NSView`; `bounds` returns an `NSRect` (`CGRect` ABI).
+        unsafe { msg_send![view, bounds] }
+    }
+
+    #[inline]
+    fn f64_dim_to_u32(v: f64) -> u32 {
+        if v.is_finite() && v > 0.0 {
+            v.round().min(f64::from(u32::MAX)) as u32
+        } else {
+            0
+        }
+    }
+
+    /// Queries live AppKit visibility & geometry for an attached `NSView`:
+    /// `(view_hidden, has_window, occlusion_bits, view_w, view_h)`.
+    fn query_view_visibility(view: &AnyObject) -> (bool, bool, u64, u32, u32) {
         // SAFETY: `view` is a live `NSView`; `respondsToSelector:` and `isHiddenOrHasHiddenAncestor`
         // are standard AppKit methods returning `BOOL`.
-        let hidden = unsafe {
+        let view_hidden = unsafe {
             let responds: bool =
                 msg_send![view, respondsToSelector: sel!(isHiddenOrHasHiddenAncestor)];
             responds && msg_send![view, isHiddenOrHasHiddenAncestor]
         };
-        if hidden {
-            return true;
-        }
+        let bounds = query_view_bounds(view);
+        let view_w = f64_dim_to_u32(bounds.size.width);
+        let view_h = f64_dim_to_u32(bounds.size.height);
         // SAFETY: `view` is a live `NSView`; `window` returns an optional `NSWindow`.
         let win: Option<Retained<AnyObject>> = unsafe { msg_send![view, window] };
         let Some(win) = win else {
-            return true;
+            return (view_hidden, false, 0, view_w, view_h);
         };
         // SAFETY: `win` is a live `NSWindow`; `occlusionState` returns an `NSUInteger` option set.
         let state: usize = unsafe { msg_send![&*win, occlusionState] };
-        state & VISIBLE == 0
+        (view_hidden, true, state as u64, view_w, view_h)
     }
 
     fn query_view_backing_scale(view: &AnyObject) -> Option<f64> {
@@ -3290,6 +3741,21 @@ pub(crate) mod device {
         transparent: bool,
         last_present_mode: MetalPresentMode,
         tracker: DrawableTracker,
+        has_presented_once: bool,
+        last_occluded_probe_at: Option<std::time::Instant>,
+    }
+
+    #[derive(Clone, Default)]
+    struct DebugStageHook(Option<Arc<dyn HalStageHook>>);
+
+    impl core::fmt::Debug for DebugStageHook {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(if self.0.is_some() {
+                "Some(<stage_hook>)"
+            } else {
+                "None"
+            })
+        }
     }
 
     #[derive(Debug, Default)]
@@ -3317,6 +3783,7 @@ pub(crate) mod device {
         driver_version: String,
         low_power: bool,
         unified: bool,
+        apple_gpu: bool,
         vram: u64,
         stable_device_id: u32,
         cache_key: u64,
@@ -3345,7 +3812,7 @@ pub(crate) mod device {
 
     fn inspect_metal_device(
         device: &ProtocolObject<dyn MTLDevice>,
-    ) -> (String, String, bool, bool, u64, u32, u64) {
+    ) -> (String, String, bool, bool, bool, u64, u32, u64) {
         let raw_name = device.name().to_string();
         let adapter_name = if raw_name.is_empty() {
             String::from("Metal GPU")
@@ -3355,7 +3822,8 @@ pub(crate) mod device {
         let low_power = device.isLowPower();
         let unified =
             device.respondsToSelector(sel!(hasUnifiedMemory)) && device.hasUnifiedMemory();
-        let family_label = if device.respondsToSelector(sel!(supportsFamily:)) {
+        let supports_family = device.respondsToSelector(sel!(supportsFamily:));
+        let family_label = if supports_family {
             const FAMILIES: &[(MTLGPUFamily, &str)] = &[
                 (MTLGPUFamily::Apple9, "Apple9"),
                 (MTLGPUFamily::Apple8, "Apple8"),
@@ -3370,6 +3838,11 @@ pub(crate) mod device {
                 .map_or("Metal", |&(_, label)| label)
         } else {
             "Metal"
+        };
+        let apple_gpu = if supports_family {
+            family_label.starts_with("Apple")
+        } else {
+            cfg!(target_arch = "aarch64")
         };
         let base_driver_version = if family_label == "Metal" {
             String::from("Metal")
@@ -3398,6 +3871,7 @@ pub(crate) mod device {
             driver_version,
             low_power,
             unified,
+            apple_gpu,
             vram,
             stable_device_id,
             cache_key,
@@ -3461,7 +3935,7 @@ pub(crate) mod device {
             let Some(device) = select_metal_device() else {
                 return AdapterProbeInfo::no_hardware("metal");
             };
-            let (adapter_name, driver_version, _, _, _, stable_device_id, _) =
+            let (adapter_name, driver_version, _, _, _, _, stable_device_id, _) =
                 inspect_metal_device(&device);
             let probe_driver_version =
                 format_metal_probe_driver_version(&driver_version, &adapter_name);
@@ -3491,6 +3965,7 @@ pub(crate) mod device {
                     driver_version,
                     low_power,
                     unified,
+                    apple_gpu,
                     vram,
                     stable_device_id,
                     cache_key,
@@ -3506,6 +3981,7 @@ pub(crate) mod device {
                     driver_version,
                     low_power,
                     unified,
+                    apple_gpu,
                     vram,
                     stable_device_id,
                     cache_key,
@@ -3576,6 +4052,7 @@ pub(crate) mod device {
         records_used: usize,
         atlases: Vec<(MtlTex, AtlasTextureDesc)>,
         glyph_atlas: Option<MtlTex>,
+        glyph_atlas_invalidated: bool,
         compute: compute::MetalComputeState,
         #[cfg(feature = "scene3d")]
         scene3d: scene3d::MetalScene3dState,
@@ -3602,6 +4079,10 @@ pub(crate) mod device {
         last_gpu_ns: Option<u64>,
         device_lost: bool,
         tier_label: &'static str,
+        async_cb_error: Arc<AsyncCbErrorState>,
+        completed_shared: Arc<MetalCompletedShared>,
+        stage_hook: DebugStageHook,
+        last_error_meta: Option<(&'static str, Option<u64>)>,
     }
 
     impl MetalDevice {
@@ -3634,15 +4115,16 @@ pub(crate) mod device {
             let cache_path = pipeline_cache_path(shared.cache_key, builtin_shader_fingerprint());
             let (binary_archive, pipeline_cache_loaded_bytes) =
                 open_binary_archive(device, cache_path.as_deref());
-            let tier_label = metal_tier_label(
-                shared.unified,
-                shared.low_power,
-                cfg!(target_arch = "aarch64"),
-            );
+            let tier_label = metal_tier_label(shared.unified, shared.low_power, shared.apple_gpu);
             let compute = compute::MetalComputeState::new(device);
             #[cfg(feature = "scene3d")]
             let scene3d = scene3d::MetalScene3dState::new(device)?;
             // Zero eager MTLLibrary / PSO compilation during device creation (lazy on first frame).
+            let async_cb_error = Arc::new(AsyncCbErrorState::new());
+            let completed_shared = Arc::new(MetalCompletedShared {
+                state: Arc::clone(&async_cb_error),
+                wake: None,
+            });
             Ok(Self {
                 shared,
                 sampler,
@@ -3683,6 +4165,7 @@ pub(crate) mod device {
                 records_used: 0,
                 atlases: Vec::new(),
                 glyph_atlas: None,
+                glyph_atlas_invalidated: false,
                 compute,
                 #[cfg(feature = "scene3d")]
                 scene3d,
@@ -3709,6 +4192,10 @@ pub(crate) mod device {
                 last_gpu_ns: None,
                 device_lost: false,
                 tier_label,
+                async_cb_error,
+                completed_shared,
+                stage_hook: DebugStageHook::default(),
+                last_error_meta: None,
             })
         }
 
@@ -3948,14 +4435,106 @@ pub(crate) mod device {
                 == super::MetalSlotPreflight::DeferBusy
         }
 
+        fn invalidate_glyph_atlas_and_target(&mut self) {
+            self.glyph_atlas = None;
+            self.glyph_atlas_invalidated = true;
+            self.ages.invalidate();
+            self.fresh_target = true;
+        }
+
+        pub fn take_glyph_atlas_invalidated(&mut self) -> bool {
+            core::mem::take(&mut self.glyph_atlas_invalidated)
+        }
+
+        fn check_async_cb_error(&mut self) -> Result<(), FfiError> {
+            let Some(async_err) = self.async_cb_error.take() else {
+                return Ok(());
+            };
+            // Retire any in-flight slot that matches this failed frame so `wait_slot` does not
+            // report the exact same failed command buffer a second time.
+            for slot in &mut self.slots {
+                if slot.frame == async_err.frame_no {
+                    slot.cb = None;
+                    self.done = self.done.max(slot.frame);
+                }
+            }
+            self.drain_graveyard();
+            self.invalidate_glyph_atlas_and_target();
+            if self.last_error_meta.is_none() {
+                self.last_error_meta = Some((async_err.domain, Some(async_err.frame_no)));
+            }
+            eprintln!(
+                "[morf-hal-metal] async command buffer failure (frame={} status={} domain={} code={})",
+                async_err.frame_no, async_err.status, async_err.domain, async_err.error_code
+            );
+            let ffi_err = FfiError::Metal {
+                call: "command buffer async completion failed",
+                code: async_err.error_code,
+            };
+            if ffi_err.classify() == GpuErrorClass::DeviceLost {
+                self.device_lost = true;
+                SHARED_METAL.invalidate(&self.shared);
+            }
+            Err(ffi_err)
+        }
+
+        pub fn set_async_error_wake(&mut self, wake: Option<HalAsyncErrorWake>) {
+            self.completed_shared = Arc::new(MetalCompletedShared {
+                state: Arc::clone(&self.async_cb_error),
+                wake,
+            });
+        }
+
+        pub fn set_stage_hook(&mut self, hook: Option<Arc<dyn HalStageHook>>) {
+            self.stage_hook = DebugStageHook(hook);
+        }
+
+        #[must_use]
+        pub fn take_last_error_domain_and_frame(&mut self) -> Option<(&'static str, Option<u64>)> {
+            self.last_error_meta.take()
+        }
+
+        #[must_use]
+        pub fn surface_visibility_snapshot(&self) -> Option<SurfaceVisibilitySnapshot> {
+            let surf = self.surface.as_ref()?;
+            autoreleasepool(|_| {
+                // SAFETY: `surf.ns_view` was attached as a live `NSView` and stays valid until `detach_surface`.
+                let view = unsafe { surf.ns_view.as_ref() };
+                let (view_hidden, has_window, occlusion_bits, view_w, view_h) =
+                    query_view_visibility(view);
+                let layer_bounds = surf.layer.bounds();
+                let drawable_size = surf.layer.drawableSize();
+                Some(SurfaceVisibilitySnapshot {
+                    view_hidden,
+                    has_window,
+                    occlusion_bits,
+                    view_w,
+                    view_h,
+                    layer_w: f64_dim_to_u32(layer_bounds.size.width),
+                    layer_h: f64_dim_to_u32(layer_bounds.size.height),
+                    drawable_w: f64_dim_to_u32(drawable_size.width),
+                    drawable_h: f64_dim_to_u32(drawable_size.height),
+                })
+            })
+        }
+
         fn wait_slot(&mut self, k: usize) -> Result<(), FfiError> {
+            let async_err = self.check_async_cb_error().err();
             let slot = core::mem::take(&mut self.slots[k]);
-            let Some(cb) = slot.cb else { return Ok(()) };
+            let Some(cb) = slot.cb else {
+                return match async_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                };
+            };
             let mut status = cb.status();
             if status != MTLCommandBufferStatus::Completed
                 && status != MTLCommandBufferStatus::Error
             {
-                cb.waitUntilCompleted();
+                let hook = self.stage_hook.0.clone();
+                with_hal_stage(hook.as_deref(), HalWatchdogStage::WaitCompleted, || {
+                    cb.waitUntilCompleted();
+                });
                 status = cb.status();
             }
             if cb.respondsToSelector(sel!(GPUStartTime)) && cb.respondsToSelector(sel!(GPUEndTime))
@@ -3968,21 +4547,32 @@ pub(crate) mod device {
                 }
             }
             let cb_err = if status == MTLCommandBufferStatus::Error {
-                Some(handle_cb_error("command buffer execution failed", &cb))
+                self.async_cb_error.clear_if_frame(slot.frame);
+                Some(handle_cb_error_detailed(
+                    "command buffer execution failed",
+                    &cb,
+                ))
             } else {
                 None
             };
             drop(cb);
             self.done = self.done.max(slot.frame);
             self.drain_graveyard();
-            if let Some((class, err)) = cb_err {
+            if let Some((class, domain, err)) = cb_err {
+                self.invalidate_glyph_atlas_and_target();
+                if self.last_error_meta.is_none() {
+                    self.last_error_meta = Some((domain, Some(slot.frame)));
+                }
                 if class == GpuErrorClass::DeviceLost {
                     self.device_lost = true;
                     SHARED_METAL.invalidate(&self.shared);
                 }
-                return Err(err);
+                return Err(async_err.unwrap_or(err));
             }
-            Ok(())
+            match async_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         }
 
         #[cfg(feature = "scene3d")]
@@ -3997,6 +4587,7 @@ pub(crate) mod device {
         }
 
         pub fn finish(&mut self) -> Result<(), FfiError> {
+            self.last_error_meta = None;
             let mut first_err = None;
             for k in 0..FRAMES_IN_FLIGHT {
                 if let Err(e) = self.wait_slot(k)
@@ -4007,6 +4598,11 @@ pub(crate) mod device {
             }
             #[cfg(feature = "scene3d")]
             if let Err(e) = self.wait_scene3d()
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+            if let Err(e) = self.check_async_cb_error()
                 && first_err.is_none()
             {
                 first_err = Some(e);
@@ -4090,6 +4686,7 @@ pub(crate) mod device {
             slot: usize,
             atlas_bytes: usize,
         ) -> Result<&mut [u8], FfiError> {
+            self.last_error_meta = None;
             self.ensure_staging(len, atlas_bytes, 0)?;
             let k = slot % FRAMES_IN_FLIGHT;
             self.active_slot = k;
@@ -4367,15 +4964,20 @@ pub(crate) mod device {
                 let view = unsafe { view_ptr.as_ref() };
                 {
                     let _tx = DisableActionsTransaction::begin();
+                    layer.setFrame(query_view_bounds(view));
+                    layer.setMasksToBounds(true);
                     layer.setDrawableSize(CoreCGSize::new(f64::from(width), f64::from(height)));
                     sync_layer_scale(view, &layer);
                     // Until the next frame lands, keep the last one at 1:1 in the corner. The default
                     // gravity stretches it to the new bounds.
                     // SAFETY: a `CALayer` property set to a framework constant.
                     unsafe { layer.setContentsGravity(objc2_quartz_core::kCAGravityTopLeft) };
-                    // Apple AppKit layer-hosting contract: call `[view setLayer:metalLayer]` BEFORE `[view setWantsLayer:YES]`.
+                    // Apple AppKit layer-hosting contract: clear any prior layer-backed state
+                    // (`setWantsLayer:NO`), install our hosted `CAMetalLayer` via `setLayer:`,
+                    // then enable layer hosting via `setWantsLayer:YES`.
                     // SAFETY: `view` is a live `NSView` and `layer` is a live `CAMetalLayer` subclass of `CALayer`.
                     unsafe {
+                        let _: () = msg_send![view, setWantsLayer: false];
                         let _: () = msg_send![view, setLayer: &*layer];
                         let _: () = msg_send![view, setWantsLayer: true];
                     }
@@ -4388,6 +4990,8 @@ pub(crate) mod device {
                     transparent,
                     last_present_mode: MetalPresentMode::Async,
                     tracker: DrawableTracker::default(),
+                    has_presented_once: false,
+                    last_occluded_probe_at: None,
                 });
                 self.ages.reset(4, [width, height]);
                 Ok(())
@@ -4420,11 +5024,15 @@ pub(crate) mod device {
                     let backing = CALayer::layer();
                     {
                         let _tx = DisableActionsTransaction::begin();
+                        backing.setFrame(query_view_bounds(view));
+                        backing.setMasksToBounds(true);
                         backing.setContentsScale(s.layer.contentsScale());
                         sync_layer_scale(view, &backing);
                         backing.setOpaque(!s.transparent);
-                        // SAFETY: `view` is a live `NSView`; setting `backing` before `setWantsLayer:YES` follows AppKit contract.
+                        // SAFETY: `view` is a live `NSView`; resetting `wantsLayer` before `setLayer:`
+                        // then `setWantsLayer:YES` follows Apple's strict layer-hosting contract.
                         unsafe {
+                            let _: () = msg_send![view, setWantsLayer: false];
                             let _: () = msg_send![view, setLayer: &*backing];
                             let _: () = msg_send![view, setWantsLayer: true];
                         }
@@ -4587,6 +5195,7 @@ pub(crate) mod device {
 
         fn ensure_lib_vs(
             device: &ProtocolObject<dyn MTLDevice>,
+            stage_hook: Option<&dyn HalStageHook>,
             lib_slot: &mut Option<MtlLib>,
             vs_slot: &mut Option<MtlFn>,
             src: &str,
@@ -4595,7 +5204,9 @@ pub(crate) mod device {
             if let (Some(lib), Some(vs)) = (lib_slot.as_ref(), vs_slot.as_ref()) {
                 return Ok((lib.clone(), vs.clone()));
             }
-            let lib = compile_lib(device, src)?;
+            let lib = with_hal_stage(stage_hook, HalWatchdogStage::ShaderCompile, || {
+                compile_lib(device, src)
+            })?;
             let vs = lib_fn_spec(&lib, vs_name, &[])?;
             *lib_slot = Some(lib.clone());
             *vs_slot = Some(vs.clone());
@@ -4606,6 +5217,7 @@ pub(crate) mod device {
         fn ensure_quad_lib(&mut self) -> Result<(MtlLib, MtlFn), FfiError> {
             Self::ensure_lib_vs(
                 &self.shared.device,
+                self.stage_hook.0.as_deref(),
                 &mut self.quad_lib,
                 &mut self.quad_vs,
                 QUAD_MSL_SRC,
@@ -4623,6 +5235,7 @@ pub(crate) mod device {
             }
             let (lib, vs) = Self::ensure_lib_vs(
                 &self.shared.device,
+                self.stage_hook.0.as_deref(),
                 &mut self.post_lib,
                 &mut self.post_vs,
                 POST_MSL_SRC,
@@ -4636,6 +5249,7 @@ pub(crate) mod device {
         fn ensure_stroke_lib(&mut self) -> Result<(MtlLib, MtlFn), FfiError> {
             Self::ensure_lib_vs(
                 &self.shared.device,
+                self.stage_hook.0.as_deref(),
                 &mut self.stroke_lib,
                 &mut self.stroke_vs,
                 STROKE_MSL_SRC,
@@ -4650,16 +5264,19 @@ pub(crate) mod device {
             fmt: MTLPixelFormat,
             att: MetalBlendAtt,
         ) -> Result<MtlPso, FfiError> {
-            make_pso_att(
-                &self.shared.device,
-                &mut self.binary_archive,
-                self.pipeline_cache_path.as_deref(),
-                &mut self.pipeline_cache_tracker,
-                vs,
-                fs,
-                fmt,
-                att,
-            )
+            let hook = self.stage_hook.0.clone();
+            with_hal_stage(hook.as_deref(), HalWatchdogStage::PsoCreate, || {
+                make_pso_att(
+                    &self.shared.device,
+                    &mut self.binary_archive,
+                    self.pipeline_cache_path.as_deref(),
+                    &mut self.pipeline_cache_tracker,
+                    vs,
+                    fs,
+                    fmt,
+                    att,
+                )
+            })
         }
 
         fn build_pso(
@@ -4669,16 +5286,19 @@ pub(crate) mod device {
             fmt: MTLPixelFormat,
             blend: Option<(MTLBlendFactor, MTLBlendFactor, MTLBlendOperation)>,
         ) -> Result<MtlPso, FfiError> {
-            make_pso(
-                &self.shared.device,
-                &mut self.binary_archive,
-                self.pipeline_cache_path.as_deref(),
-                &mut self.pipeline_cache_tracker,
-                vs,
-                fs,
-                fmt,
-                blend,
-            )
+            let hook = self.stage_hook.0.clone();
+            with_hal_stage(hook.as_deref(), HalWatchdogStage::PsoCreate, || {
+                make_pso(
+                    &self.shared.device,
+                    &mut self.binary_archive,
+                    self.pipeline_cache_path.as_deref(),
+                    &mut self.pipeline_cache_tracker,
+                    vs,
+                    fs,
+                    fmt,
+                    blend,
+                )
+            })
         }
 
         fn quad_pipe(&mut self, fmt: MTLPixelFormat, spec: u32) -> Result<MtlPso, FfiError> {
@@ -4810,8 +5430,12 @@ pub(crate) mod device {
             if let Some((_, _, fs)) = self.shaders.iter().find(|s| s.0 == id) {
                 return Ok(fs.clone());
             }
-            let lib = compile_lib(&self.shared.device, msl)
-                .map_err(|_| FfiError::Backend("custom MSL shader rejected by Metal"))?;
+            let lib = with_hal_stage(
+                self.stage_hook.0.as_deref(),
+                HalWatchdogStage::ShaderCompile,
+                || compile_lib(&self.shared.device, msl),
+            )
+            .map_err(|_| FfiError::Backend("custom MSL shader rejected by Metal"))?;
             let fs = lib_fn_spec(&lib, "fs_main", &[])?;
             self.shaders.push((id, lib, fs.clone()));
             Ok(fs)
@@ -4890,8 +5514,12 @@ pub(crate) mod device {
                     out.push(pso.clone());
                     continue;
                 }
-                let lib = compile_lib(&self.shared.device, sh.msl)
-                    .map_err(|_| FfiError::Backend("custom MSL effect shader rejected by Metal"))?;
+                let lib = with_hal_stage(
+                    self.stage_hook.0.as_deref(),
+                    HalWatchdogStage::ShaderCompile,
+                    || compile_lib(&self.shared.device, sh.msl),
+                )
+                .map_err(|_| FfiError::Backend("custom MSL effect shader rejected by Metal"))?;
                 let fs = lib_fn_spec(&lib, "effect_fs", &[])?;
                 let pso = self
                     .build_pso(&post_vs, &fs, MTLPixelFormat::RGBA16Float, None)
@@ -5019,6 +5647,8 @@ pub(crate) mod device {
             shaders: &[GpuShader<'_>],
             fx: &GpuFrameEffects<'_>,
         ) -> Result<DispatchStats, FfiError> {
+            self.last_error_meta = None;
+            self.check_async_cb_error()?;
             let changed = damage.is_none_or(|d| d[2] > 0 && d[3] > 0);
             let k = self.active_slot % FRAMES_IN_FLIGHT;
             let can_defer_busy = self.surface.is_some()
@@ -5101,14 +5731,16 @@ pub(crate) mod device {
             if let Some(need) = scratch_need {
                 self.ensure_blur(need)?;
             }
-            let glyph_bake = self.glyph_bake.take();
+            // Read staged glyph bake and frame spec without consuming them yet so any fallible
+            // setup step (`ensure_glyph_atlas`, PSO creation, `ensure_post`, `commandBuffer()`)
+            // leaves them intact for retry/recovery instead of silently dropping pending bakes.
+            let glyph_bake = self.glyph_bake;
             let glyph_tex = if glyph_bake.is_some() {
                 Some(self.ensure_glyph_atlas()?)
             } else {
                 self.glyph_atlas.clone()
             };
-            let saved_frame_spec = self.frame_spec;
-            let frame_spec = consume_frame_spec(&mut self.frame_spec);
+            let frame_spec = self.frame_spec.unwrap_or(0);
             let has_clip = (frame_spec & 2) != 0;
             let has_stroke_grad = (frame_spec & 4) != 0;
             let first = self.quad_pipe(format, quad_spec_flags(ldr, has_clip))?;
@@ -5194,17 +5826,44 @@ pub(crate) mod device {
                         surf.tracker.reset();
                         self.ages.reset(4, viewport);
                     }
-                    let covered = window_is_covered(view);
-                    let next = if should_request_drawable(covered) {
+                    const VISIBLE_BIT: u64 = 1 << 1;
+                    let (view_hidden, has_window, occlusion_bits, _, _) =
+                        query_view_visibility(view);
+                    let occluded = (occlusion_bits & VISIBLE_BIT) == 0;
+                    let covered = view_hidden || !has_window || occluded;
+                    let now = std::time::Instant::now();
+                    let elapsed_since_probe = surf
+                        .last_occluded_probe_at
+                        .map(|t| now.saturating_duration_since(t));
+                    let request_drawable = should_probe_first_frame_drawable(
+                        surf.has_presented_once,
+                        view_hidden,
+                        has_window,
+                        occluded,
+                        elapsed_since_probe,
+                    );
+                    let probed_occluded = request_drawable && occluded;
+                    let next = if request_drawable {
                         let mode = resolve_present_mode(extent_changed, view_in_live_resize(view));
                         if mode == MetalPresentMode::Transaction {
                             transaction = ResizeTransaction::begin(&surf.layer);
                         }
-                        surf.layer.nextDrawable()
+                        let hook = self.stage_hook.0.clone();
+                        with_hal_stage(hook.as_deref(), HalWatchdogStage::NextDrawable, || {
+                            surf.layer.nextDrawable()
+                        })
                     } else {
                         None
                     };
-                    present_outcome = classify_metal_present_outcome(true, covered, next.is_some());
+                    if probed_occluded {
+                        surf.last_occluded_probe_at = Some(std::time::Instant::now());
+                    }
+                    present_outcome = classify_metal_present_outcome_with_probe(
+                        true,
+                        covered,
+                        probed_occluded,
+                        next.is_some(),
+                    );
                     if let Some(d) = next {
                         let tex = d.texture();
                         let tex_ext = [tex.width() as u32, tex.height() as u32];
@@ -5240,7 +5899,6 @@ pub(crate) mod device {
                             // Latch so the next non-skipped frame repaints the full target instead
                             // of applying partial damage on top of skipped-frame stale pixels.
                             self.skipped_covered_draw.mark_skipped();
-                            self.frame_spec = saved_frame_spec;
                             self.frame_pipes = pipelines;
                             self.frame_blend_pipes = blend_pipes;
                             self.frame_effect_pipes = eff_pipes;
@@ -5502,29 +6160,43 @@ pub(crate) mod device {
                     return Err(e);
                 }
             }
+            // All fallible setup and encoding succeeded: consume staged glyph bake & frame spec,
+            // attach a lock-free async completion error handler, then commit/present.
+            self.glyph_bake = None;
+            self.frame_spec = None;
+            let next_frame_no = self.frames + 1;
+            attach_completed_handler(&cb, &self.completed_shared, next_frame_no);
+            let present_hook = self.stage_hook.0.clone();
             if let Some(d) = drawable.as_deref() {
-                let mode = if transaction.is_some() {
-                    // Apple CAMetalLayer.presentsWithTransaction contract: commit, waitUntilScheduled, then present drawable.
-                    cb.commit();
-                    cb.waitUntilScheduled();
-                    d.present();
-                    MetalPresentMode::Transaction
-                } else {
-                    cb.presentDrawable(ProtocolObject::from_ref(d));
-                    cb.commit();
-                    MetalPresentMode::Async
-                };
+                let mode =
+                    with_hal_stage(present_hook.as_deref(), HalWatchdogStage::Present, || {
+                        if transaction.is_some() {
+                            // Apple CAMetalLayer.presentsWithTransaction contract: commit, waitUntilScheduled, then present drawable.
+                            cb.commit();
+                            cb.waitUntilScheduled();
+                            d.present();
+                            MetalPresentMode::Transaction
+                        } else {
+                            cb.presentDrawable(ProtocolObject::from_ref(d));
+                            cb.commit();
+                            MetalPresentMode::Async
+                        }
+                    });
                 if let Some(surface) = &mut self.surface {
                     surface.last_present_mode = mode;
+                    surface.has_presented_once = true;
+                    surface.last_occluded_probe_at = None;
                 }
             } else {
                 if config.is_some() && changed && self.surface.is_none() {
                     self.post.presented = true;
                 }
-                cb.commit();
+                with_hal_stage(present_hook.as_deref(), HalWatchdogStage::Present, || {
+                    cb.commit();
+                });
             }
             drop(transaction);
-            self.frames += 1;
+            self.frames = next_frame_no;
             for (old_buf, _, _) in pending_grows {
                 self.retired_buffers.push((self.frames, old_buf));
             }
@@ -6035,6 +6707,26 @@ pub(crate) mod device {
             Self::ring_slot_is_busy(self, slot)
         }
 
+        fn surface_visibility_snapshot(&self) -> Option<SurfaceVisibilitySnapshot> {
+            Self::surface_visibility_snapshot(self)
+        }
+
+        fn set_async_error_wake(&mut self, wake: Option<HalAsyncErrorWake>) {
+            Self::set_async_error_wake(self, wake);
+        }
+
+        fn set_stage_hook(&mut self, hook: Option<Arc<dyn HalStageHook>>) {
+            Self::set_stage_hook(self, hook);
+        }
+
+        fn take_last_error_domain_and_frame(&mut self) -> Option<(&'static str, Option<u64>)> {
+            Self::take_last_error_domain_and_frame(self)
+        }
+
+        fn take_glyph_atlas_invalidated(&mut self) -> bool {
+            Self::take_glyph_atlas_invalidated(self)
+        }
+
         fn ring_slot_mut(
             &mut self,
             len: usize,
@@ -6280,6 +6972,79 @@ mod tests {
         assert_eq!(
             metal_tier_label(false, false, false),
             "Metal (Discrete GPU)"
+        );
+    }
+
+    #[test]
+    fn async_cb_error_state_and_first_frame_occlusion_probe() {
+        let state = AsyncCbErrorState::new();
+        assert!(!state.has_error());
+        assert!(state.take().is_none());
+
+        assert!(state.record_error(5, 2, 42, "MTLCommandBufferErrorDomain"));
+        // Second concurrent error does not clobber the first unconsumed error.
+        assert!(!state.record_error(5, 4, 43, "AGXMetal"));
+        assert!(state.has_error());
+
+        // clear_if_frame ignores unrelated frames and clears matching frame.
+        state.clear_if_frame(99);
+        assert!(state.has_error());
+        let snap = state.take().expect("latched error");
+        assert_eq!(snap.status, 5);
+        assert_eq!(snap.error_code, 2);
+        assert_eq!(snap.frame_no, 42);
+        assert_eq!(snap.domain, "MTLCommandBufferErrorDomain");
+        assert!(!state.has_error());
+
+        assert!(state.record_error(5, 7, 50, "MTLCommandBufferErrorDomain"));
+        state.clear_if_frame(50);
+        assert!(!state.has_error());
+        assert!(state.take().is_none());
+
+        // Pre-first-frame occlusion escape probes at bounded cadence when view is attached and not hidden.
+        assert!(should_probe_first_frame_drawable(
+            false, false, true, true, None
+        ));
+        assert!(!should_probe_first_frame_drawable(
+            false,
+            false,
+            true,
+            true,
+            Some(Duration::from_millis(50))
+        ));
+        assert!(should_probe_first_frame_drawable(
+            false,
+            false,
+            true,
+            true,
+            Some(FIRST_FRAME_OCCLUDED_PROBE_INTERVAL)
+        ));
+        // Never probes hidden or detached views, or occluded views after first frame already landed.
+        assert!(!should_probe_first_frame_drawable(
+            false, true, true, true, None
+        ));
+        assert!(!should_probe_first_frame_drawable(
+            false, false, false, true, None
+        ));
+        assert!(!should_probe_first_frame_drawable(
+            true, false, true, true, None
+        ));
+        // Visible attached views always request a drawable.
+        assert!(should_probe_first_frame_drawable(
+            true, false, true, false, None
+        ));
+
+        assert_eq!(
+            classify_metal_present_outcome_with_probe(true, true, true, true),
+            PresentOutcome::Shown
+        );
+        assert_eq!(
+            classify_metal_present_outcome_with_probe(true, true, true, false),
+            PresentOutcome::Busy
+        );
+        assert_eq!(
+            classify_metal_present_outcome_with_probe(true, true, false, false),
+            PresentOutcome::Hidden
         );
     }
 

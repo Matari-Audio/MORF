@@ -30,6 +30,8 @@ pub(super) struct HeadlessState {
     pub(super) bg_color: Option<[u8; 4]>,
     pub(super) last_gpu_prepare_size: Option<(u32, u32)>,
     pub(super) cpu_present_deferred: bool,
+    pub(super) first_frame_shown: bool,
+    pub(super) visibility_snapshot: Option<super::WindowVisibilitySnapshot>,
     #[cfg(target_os = "linux")]
     pub(super) event_fd_override: Option<i32>,
 }
@@ -74,6 +76,8 @@ impl HeadlessState {
             bg_color: None,
             last_gpu_prepare_size: None,
             cpu_present_deferred: false,
+            first_frame_shown: false,
+            visibility_snapshot: None,
             #[cfg(target_os = "linux")]
             event_fd_override: None,
         }

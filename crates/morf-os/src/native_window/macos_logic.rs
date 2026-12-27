@@ -487,10 +487,62 @@ impl OcclusionState {
 
 /// Returns `true` when a `MainThreadPump` attached to one or more views should pause its
 /// autonomous 60-120 Hz timer because every attached view is currently occluded.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "superseded on macOS by gated helper; pinned by tests"
+    )
+)]
 #[inline]
 #[must_use]
 pub(super) fn should_pause_pump_for_occlusion(view_occluded_states: &[bool]) -> bool {
     !view_occluded_states.is_empty() && view_occluded_states.iter().all(|&occluded| occluded)
+}
+
+/// Returns `true` when a `MainThreadPump` should pause for occlusion, given `(is_occluded, has_presented_once)`
+/// pairs for every attached view.
+///
+/// Never pauses a view before its first visible (`Shown`) frame has landed, preventing host
+/// ViewBridge / AU / VST3 containers that transiently report `occlusionState == 0` on open from
+/// freezing the editor permanently on a black box.
+#[inline]
+#[must_use]
+pub(super) fn should_pause_pump_for_occlusion_gated(view_states: &[(bool, bool)]) -> bool {
+    !view_states.is_empty()
+        && view_states
+            .iter()
+            .all(|&(occluded, has_presented_once)| occluded && has_presented_once)
+}
+
+/// Action plan computed when `MorfNSView` moves into a non-nil `NSWindow` (`viewDidMoveToWindow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ViewMoveToWindowPlan {
+    pub transition: OcclusionTransition,
+    pub emit_expose: bool,
+    pub wake_event_loop: bool,
+    pub sync_pump_occlusion: bool,
+}
+
+/// Plans occlusion update, repaint (`Expose`), and wake actions when `viewDidMoveToWindow`
+/// attaches a view to a non-nil `NSWindow`.
+///
+/// Always emits `Expose` and wakes the event loop even when `OcclusionState::update` returns
+/// `Unchanged` (for example initial attachment to a visible window whose initial state was
+/// already `occluded == false`), guaranteeing the editor never misses its first repaint.
+#[inline]
+#[must_use]
+pub(super) fn plan_view_did_move_to_window(
+    occlusion: &mut OcclusionState,
+    now_occluded: bool,
+) -> ViewMoveToWindowPlan {
+    let transition = occlusion.update(now_occluded);
+    ViewMoveToWindowPlan {
+        transition,
+        emit_expose: true,
+        wake_event_loop: true,
+        sync_pump_occlusion: true,
+    }
 }
 
 /// Returns `true` when `CAMetalLayer.drawableSize` diverges from the target physical pixel extent.
@@ -1091,5 +1143,41 @@ mod tests {
         } else {
             panic!("expected NativeEvent::Scroll");
         }
+    }
+
+    #[test]
+    fn macos_occlusion_pre_first_shown_guard_and_view_did_move_to_window_expose() {
+        // Pre-first-Shown guard: NEVER pause the pump before a view has presented at least one
+        // visible (`Shown`) frame, even if AppKit / ViewBridge initially reports `occluded == true`.
+        assert!(!should_pause_pump_for_occlusion_gated(&[]));
+        assert!(!should_pause_pump_for_occlusion_gated(&[(true, false)]));
+        assert!(!should_pause_pump_for_occlusion_gated(&[
+            (true, true),
+            (true, false),
+        ]));
+        assert!(!should_pause_pump_for_occlusion_gated(&[(false, true)]));
+        assert!(should_pause_pump_for_occlusion_gated(&[(true, true)]));
+        assert!(should_pause_pump_for_occlusion_gated(&[
+            (true, true),
+            (true, true),
+        ]));
+
+        // `viewDidMoveToWindow` into a non-nil NSWindow MUST always emit Expose and wake the
+        // event loop even when `OcclusionState::update(false)` returns `Unchanged`.
+        let mut occ = OcclusionState::default();
+        let initial_visible = plan_view_did_move_to_window(&mut occ, false);
+        assert_eq!(initial_visible.transition, OcclusionTransition::Unchanged);
+        assert!(initial_visible.emit_expose);
+        assert!(initial_visible.wake_event_loop);
+        assert!(initial_visible.sync_pump_occlusion);
+
+        let moved_occluded = plan_view_did_move_to_window(&mut occ, true);
+        assert_eq!(
+            moved_occluded.transition,
+            OcclusionTransition::BecameOccluded
+        );
+        assert!(moved_occluded.emit_expose);
+        assert!(moved_occluded.wake_event_loop);
+        assert!(moved_occluded.sync_pump_occlusion);
     }
 }
