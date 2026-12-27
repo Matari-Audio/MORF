@@ -2,7 +2,7 @@
 //! segmented choices (and their tab form).
 
 use morf::prelude::{
-    A11y, Align, Color, El, Id, IntoEl, Justify, Key, Len, block, col, row, stack,
+    A11y, Align, Color, Cursor, El, Id, IntoEl, Justify, Key, Len, block, col, row, stack,
 };
 use morf::raw::{CanvasKey, MemoToken};
 use morf_kit::paint::box_fade;
@@ -250,6 +250,14 @@ fn resolve_button_surface(b: &Button<'_>) -> plane::Surface {
         tone_override,
     );
     match b.variant {
+        Variant::Ghost if b.role == "link" => {
+            let base = t.tone(b.tone);
+            surf.ink = if b.hover > 0.0 {
+                base.mix(t.tone(Tone::Ink), 0.35 * b.hover)
+            } else {
+                base
+            };
+        }
         Variant::Ghost if b.icon_on => surf.ink = t.tone(b.tone),
         Variant::Ghost => {
             surf.ink = surf.muted.mix(t.tone(b.tone), b.hover);
@@ -276,12 +284,19 @@ fn build_button(b: Button<'_>, surf: plane::Surface) -> El {
     if let Some(ch) = b.icon {
         parts.push(glyph(t, ch, ink, side));
     }
+    let is_link = matches!(b.variant, Variant::Ghost) && b.role == "link";
     if let Some(s) = b.text {
         let mut txt = ink_text(t, s, b.ty, b.face, ink);
         if matches!(b.variant, Variant::DualGradient(_, _)) {
             txt = txt.axes(&[("wght", 600.0)]);
         }
-        parts.push(txt);
+        if is_link {
+            let underline = block(Len::Pct(100.0), t.stroke.hairline)
+                .fill(ink.with_alpha(0.35 + 0.65 * b.hover));
+            parts.push(col([txt, underline]).align(Align::Stretch));
+        } else {
+            parts.push(txt);
+        }
     }
     let icon_only = parts.len() == 1 && b.icon.is_some() && b.content.is_none();
     if let Some(c) = b.content {
@@ -316,7 +331,12 @@ fn build_button(b: Button<'_>, surf: plane::Surface) -> El {
     } else if !b.inline && !icon_only {
         el = el.h(t.size.control).pad((t.space.s, 0.0));
     }
-    el.control(A11y::new(b.name, b.role)).id(b.id)
+    let el = el.control(A11y::new(b.name, b.role)).id(b.id);
+    if is_link {
+        el.cursor(Cursor::Pointer)
+    } else {
+        el
+    }
 }
 
 impl IntoEl for Button<'_> {
@@ -341,7 +361,9 @@ impl IntoEl for Button<'_> {
             .bool(self.inline)
             .bool(icon_only)
             .f32(t.space.xs);
-        if let Variant::DualGradient(start, end) = self.variant {
+        if matches!(self.variant, Variant::Ghost) && self.role == "link" {
+            k = k.u64(2).f32(self.hover).f32(t.stroke.hairline);
+        } else if let Variant::DualGradient(start, end) = self.variant {
             k = k
                 .u64(1)
                 .color(t.tone(start))
@@ -956,5 +978,45 @@ impl IntoEl for Segmented<'_, '_> {
         }
         self.memo
             .memo(slot, k.finish(), move || build_segmented(self, res))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::prelude::Input;
+    use morf_kit::testing::{Bench, centre};
+
+    #[test]
+    fn ghost_link_renders_accent_at_rest_and_highlights_on_hover() {
+        let t = Tokens::default();
+        let mut bench = Bench::new((240.0, 80.0));
+        let ink = std::cell::Cell::new(Color::TRANSPARENT);
+        let mut build = |ui: &mut morf::Ui| {
+            let b = button(ui, &t, "link", "Website")
+                .label("Website")
+                .variant(Variant::Ghost)
+                .tone(Tone::Accent)
+                .inline()
+                .role("link");
+            ink.set(b.ink());
+            b.el()
+        };
+        bench.frame(Input::default(), &mut build);
+        assert_eq!(
+            ink.get(),
+            t.tone(Tone::Accent),
+            "link must use Accent at rest"
+        );
+        let pos = centre(bench.rect("link"));
+        for _ in 0..8 {
+            bench.hover(pos, &mut build);
+        }
+        assert_ne!(
+            ink.get(),
+            t.tone(Tone::Accent),
+            "link ink must shift on hover"
+        );
+        assert_eq!(bench.ui.cursor(), Cursor::Pointer);
     }
 }

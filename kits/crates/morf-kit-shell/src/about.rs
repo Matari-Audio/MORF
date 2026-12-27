@@ -1,6 +1,7 @@
 //! About modal surface: two-column build info + cached O(releases) scrollable changelog,
 //! optional brand attribution, external links, and a unified 1.5s [`CopyFlash`] clipboard latch.
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::sheet;
@@ -219,22 +220,19 @@ fn strip_commit_prefix(s: &str) -> String {
 fn strip_markdown(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(open) = rest.find('[') {
-        let (before, after) = rest.split_at(open);
-        out.push_str(before);
-        let link = after
-            .find("](")
-            .and_then(|c| Some((c, c + after[c..].find(')')?)));
-        match link {
-            Some((c, end)) => {
-                out.push_str(after.get(1..c).unwrap_or_default());
-                rest = after.get(end + 1..).unwrap_or_default();
-            }
-            None => {
-                out.push('[');
-                rest = after.get(1..).unwrap_or_default();
-            }
-        }
+    while let Some(close) = rest.find("](") {
+        let Some(open) = rest[..close].rfind('[') else {
+            out.push_str(&rest[..close + 2]);
+            rest = &rest[close + 2..];
+            continue;
+        };
+        let Some(end_rel) = rest[close + 2..].find(')') else {
+            break;
+        };
+        let end = close + 2 + end_rel;
+        out.push_str(&rest[..open]);
+        out.push_str(&rest[open + 1..close]);
+        rest = &rest[end + 1..];
     }
     out.push_str(rest);
     out.replace("**", "")
@@ -318,6 +316,14 @@ impl AboutModal {
             logo: None,
             nameplate: false,
         }
+    }
+
+    /// Returns `true` when this About modal has non-empty changelog markdown to display.
+    #[must_use]
+    pub fn has_changelog(&self) -> bool {
+        self.changelog_md
+            .as_deref()
+            .is_some_and(|md| !md.is_empty())
     }
 
     /// Overrides the modal element id (defaults to `"about"`).
@@ -469,37 +475,117 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-#[derive(Debug, Default)]
+/// Maximum number of newest releases that extract clickable Accent link rows beneath their body,
+/// keeping very large changelogs bounded well below MORF's text cache cap.
+const RICH_CHANGELOG_RELEASES: usize = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedRelease {
+    heading: String,
+    body: String,
+    links: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
 struct ChangelogCache {
     source_len: usize,
     source_hash: u64,
     initialized: bool,
-    entries: Vec<(String, String)>,
+    entries: Rc<[CachedRelease]>,
+}
+
+impl Default for ChangelogCache {
+    fn default() -> Self {
+        Self {
+            source_len: 0,
+            source_hash: 0,
+            initialized: false,
+            entries: Rc::from([]),
+        }
+    }
+}
+
+fn extract_markdown_links(s: &str, out: &mut Vec<(String, String)>) {
+    let mut rest = s;
+    while let Some(close) = rest.find("](") {
+        let Some(open) = rest[..close].rfind('[') else {
+            rest = &rest[close + 2..];
+            continue;
+        };
+        let Some(end_rel) = rest[close + 2..].find(')') else {
+            break;
+        };
+        let end = close + 2 + end_rel;
+        let label = strip_markdown(&rest[open + 1..close]);
+        let url = rest[close + 2..end].trim();
+        let valid_url = url.starts_with("https://") || url.starts_with("http://");
+        if !label.is_empty() && valid_url && !out.iter().any(|(_, existing)| existing == url) {
+            out.push((label, url.to_owned()));
+        }
+        rest = &rest[end + 1..];
+    }
+}
+
+fn parse_changelog_cached(md: &str) -> Rc<[CachedRelease]> {
+    let mut raw_releases: Vec<(String, Vec<String>)> = Vec::new();
+    for raw in md.lines() {
+        if let Some(h) = raw.strip_prefix("## ") {
+            raw_releases.push((strip_markdown(h), Vec::new()));
+            continue;
+        }
+        let Some((_, lines)) = raw_releases.last_mut() else {
+            continue;
+        };
+        if let Some(item) = raw.strip_prefix("- ").or_else(|| raw.strip_prefix("* ")) {
+            let trimmed = strip_commit_prefix(item.trim());
+            if !trimmed.is_empty() {
+                lines.push(trimmed);
+            }
+        } else if raw.starts_with("  ")
+            && !raw.trim().is_empty()
+            && let Some(last) = lines.last_mut()
+        {
+            last.push(' ');
+            last.push_str(raw.trim());
+        }
+    }
+    raw_releases
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (heading, lines))| {
+            let mut links = Vec::new();
+            let mut plain_lines = Vec::with_capacity(lines.len());
+            for line in &lines {
+                if idx < RICH_CHANGELOG_RELEASES {
+                    extract_markdown_links(line, &mut links);
+                }
+                let clean = strip_commit_prefix(&strip_markdown(line));
+                if !clean.is_empty() {
+                    plain_lines.push(format!("•  {clean}"));
+                }
+            }
+            CachedRelease {
+                heading,
+                body: plain_lines.join("\n"),
+                links,
+            }
+        })
+        .collect::<Vec<_>>()
+        .into()
 }
 
 impl ChangelogCache {
-    fn get_or_parse(&mut self, md: &str) -> &[(String, String)] {
+    fn get_or_parse(&mut self, md: &str) -> Rc<[CachedRelease]> {
         let len = md.len();
         let hash = fnv1a64(md.as_bytes());
         if self.initialized && self.source_len == len && self.source_hash == hash {
-            return &self.entries;
+            return Rc::clone(&self.entries);
         }
         self.source_len = len;
         self.source_hash = hash;
         self.initialized = true;
-        self.entries = parse_changelog(md)
-            .into_iter()
-            .map(|rel| {
-                let body = rel
-                    .lines
-                    .iter()
-                    .map(|l| format!("•  {l}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (rel.heading, body)
-            })
-            .collect();
-        &self.entries
+        self.entries = parse_changelog_cached(md);
+        Rc::clone(&self.entries)
     }
 }
 
@@ -667,7 +753,7 @@ pub fn about_modal(
             .min_h(0.0)
             .grow(1.0)
     } else {
-        left.max_w(t.text.body * 28.0)
+        left.max_w(t.text.body * 26.0)
     };
 
     let header = row([
@@ -678,9 +764,14 @@ pub fn about_modal(
     .gap(t.space.s)
     .align(Align::Center);
 
+    let (max_w, max_h) = if changelog.is_some() {
+        (t.text.body * 56.0, t.text.body * 38.0)
+    } else {
+        (t.text.body * 28.0, t.text.body * 26.0)
+    };
     let el = sheet(t, [header, body])
-        .max_w(t.text.body * 56.0)
-        .max_h(t.text.body * 38.0)
+        .max_w(max_w)
+        .max_h(max_h)
         .min_w(0.0)
         .min_h(0.0)
         .elevation(Elevation::Floating)
@@ -730,25 +821,63 @@ fn changelog_column(
     }
     let log_id = format!("{id}.changelog");
     let entries = ui.local::<ChangelogCache>(&log_id).get_or_parse(md);
-    let releases = entries.iter().map(|(heading, body)| {
-        let mut nodes = vec![
-            ink_text(t, heading, Type::Label, Face::Head, t.tone(Tone::Ink))
-                .lines(1)
-                .min_w(0.0),
-        ];
-        if !body.is_empty() {
-            nodes.push(
-                ink_text(t, body, Type::Caption, Face::Body, t.tone(Tone::Ink))
-                    .wrap_text()
-                    .w(Len::Pct(100.0))
+    let mut link_idx = 0usize;
+    let releases: Vec<El> = entries
+        .iter()
+        .map(|rel| {
+            let mut nodes = vec![
+                ink_text(t, &rel.heading, Type::Label, Face::Head, t.tone(Tone::Ink))
+                    .lines(1)
                     .min_w(0.0),
-            );
-        }
-        col(nodes).gap(t.space.xxs).align(Align::Stretch)
-    });
+            ];
+            if !rel.body.is_empty() {
+                nodes.push(
+                    ink_text(t, &rel.body, Type::Caption, Face::Body, t.tone(Tone::Ink))
+                        .wrap_text()
+                        .w(Len::Pct(100.0))
+                        .min_w(0.0),
+                );
+            }
+            if !rel.links.is_empty() {
+                let mut link_els: Vec<El> = Vec::with_capacity(rel.links.len());
+                for (idx, (label, url)) in rel.links.iter().enumerate() {
+                    let lid = format!("{id}.changelog.link.{link_idx}");
+                    link_idx += 1;
+                    let b = button(ui, t, &lid, label)
+                        .label(label)
+                        .ty(Type::Caption)
+                        .variant(Variant::Ghost)
+                        .tone(Tone::Accent)
+                        .inline()
+                        .role("link");
+                    if b.clicked() {
+                        *open_url = Some(url.clone());
+                    }
+                    let dot = (idx + 1 < rel.links.len()).then(|| {
+                        ink_text(t, "·", Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1)
+                    });
+                    link_els.push(
+                        row(std::iter::once(b.el()).chain(dot))
+                            .gap(t.space.xs)
+                            .align(Align::Center)
+                            .fixed(),
+                    );
+                }
+                nodes.push(
+                    row(link_els)
+                        .gap(t.space.xs)
+                        .wrap()
+                        .w(Len::Pct(100.0))
+                        .min_w(0.0),
+                );
+            }
+            col(nodes).gap(t.space.xxs).align(Align::Stretch)
+        })
+        .collect();
     let releases = col(releases).gap(t.space.l).align(Align::Stretch);
     let log = col([releases])
         .align(Align::Stretch)
+        .pad((0.0, t.space.l, 0.0, 0.0))
         .scroll()
         .id(log_id)
         .min_h(0.0)
@@ -954,5 +1083,35 @@ Preamble text
                 "Unprefixed release note",
             ]
         );
+    }
+
+    #[test]
+    fn changelog_renders_clickable_markdown_links() {
+        let tokens = Tokens::default();
+        let mut state = AboutState::default();
+        let mut bench = Bench::new((760.0, 520.0));
+        let mut opened = None;
+        let md = "## 1.2.3\n- Fixed arr[0] and see [Release Notes](https://example.org/notes) for details\n";
+        let mut links = Vec::new();
+        extract_markdown_links(md, &mut links);
+        assert_eq!(
+            links,
+            vec![(
+                "Release Notes".to_owned(),
+                "https://example.org/notes".to_owned()
+            )]
+        );
+        let mut build = |ui: &mut Ui| {
+            let out = AboutModal::new("SynthBox", "1.2.3", "")
+                .changelog(md)
+                .show(ui, &tokens, &mut state);
+            opened = out.open_url;
+            out.el
+        };
+        bench.frame(Input::default(), &mut build);
+        let link = bench.rect("about.changelog.link.0");
+        assert!(link.w > 0.0 && link.h > 0.0);
+        bench.click(centre(link), &mut build);
+        assert_eq!(opened.as_deref(), Some("https://example.org/notes"));
     }
 }

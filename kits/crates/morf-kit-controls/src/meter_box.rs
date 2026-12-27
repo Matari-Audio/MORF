@@ -68,7 +68,7 @@ impl fmt::Debug for MeterBox<'_> {
 }
 
 /// Creates a [`MeterBox`] for `channels` using [`MeterOrientation::Vertical`] and
-/// [`MeterPalette::Studio`].
+/// [`MeterPalette::Accent`].
 pub fn meter_box<'a>(channels: MeterChannels) -> MeterBox<'a> {
     MeterBox::new(channels)
 }
@@ -80,7 +80,7 @@ impl<'a> MeterBox<'a> {
             channels,
             id: None,
             orientation: MeterOrientation::Vertical,
-            palette: MeterPalette::Studio,
+            palette: MeterPalette::Accent,
             muted: false,
             bypassed: false,
             db_scale: None,

@@ -123,12 +123,12 @@ impl Ballistics {
 /// values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MeterPalette {
-    /// Calibrated studio green / amber / red ramp derived from
-    /// `Tokens::tone(Tone::{Success, Warning, Danger})`.
-    #[default]
-    Studio,
     /// Theme accent ramp (`Tone::Accent` -> `Tone::Warning` -> `Tone::Danger`).
+    #[default]
     Accent,
+    /// Opt-in classic studio green / amber / red ramp derived from
+    /// `Tokens::tone(Tone::{Success, Warning, Danger})`.
+    Studio,
     /// Calm neutral ramp derived from `Tone::Ink` and `Tone::Dim`.
     Neutral,
     /// Custom token-driven ramp tones (`low`, `mid`, `hot`, `clip`).
@@ -308,8 +308,8 @@ pub struct Meter<'t> {
 }
 
 /// Single-channel peak meter rail with the default theme-accent ramp (backwards-compatible entry
-/// point; prefer [`Meter::new`], [`Meter::mono`], or [`Meter::stereo`] for calibrated
-/// [`MeterPalette::Studio`] defaults).
+/// point; prefer [`Meter::new`], [`Meter::mono`], or [`Meter::stereo`] for unified
+/// [`MeterPalette::Accent`] defaults).
 #[must_use]
 pub fn meter(t: &Tokens, b: Ballistics) -> Meter<'_> {
     Meter {
@@ -327,11 +327,11 @@ pub fn meter(t: &Tokens, b: Ballistics) -> Meter<'_> {
 }
 
 impl<'t> Meter<'t> {
-    /// Creates a unified meter for `channels` using [`MeterPalette::Studio`] and
+    /// Creates a unified meter for `channels` using [`MeterPalette::Accent`] and
     /// [`MeterOrientation::Vertical`].
     #[must_use]
     pub fn new(t: &'t Tokens, channels: MeterChannels) -> Self {
-        let palette = MeterPalette::Studio;
+        let palette = MeterPalette::default();
         Self {
             t,
             channels,
@@ -346,13 +346,13 @@ impl<'t> Meter<'t> {
         }
     }
 
-    /// Creates a mono unified meter with [`MeterPalette::Studio`].
+    /// Creates a mono unified meter with [`MeterPalette::Accent`].
     #[must_use]
     pub fn mono(t: &'t Tokens, b: Ballistics) -> Self {
         Self::new(t, MeterChannels::Mono(b))
     }
 
-    /// Creates a stereo unified meter with [`MeterPalette::Studio`].
+    /// Creates a stereo unified meter with [`MeterPalette::Accent`].
     #[must_use]
     pub fn stereo(t: &'t Tokens, lr: [Ballistics; 2]) -> Self {
         Self::new(t, MeterChannels::Stereo(lr))

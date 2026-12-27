@@ -21,6 +21,12 @@ impl ShellHost {
     };
 }
 
+/// Default native popup window size for a two-column About modal (with changelog).
+pub const ABOUT_WINDOW: (u32, u32) = (680, 460);
+
+/// Compact native popup window size for a single-column About modal (no changelog).
+pub const ABOUT_COMPACT_WINDOW: (u32, u32) = (380, 260);
+
 /// What a plugin shows in its surfaces, whichever window they are in.
 pub trait Pages: 'static {
     /// The look of a window, with its fonts and colours set in `ui`.
@@ -32,7 +38,7 @@ pub trait Pages: 'static {
     /// The first size of the window of `modal`, or `None` to keep it over the plugin.
     fn window(&self, modal: ShellModal) -> Option<(u32, u32)> {
         Some(match modal {
-            ShellModal::About => (680, 460),
+            ShellModal::About => ABOUT_WINDOW,
             ShellModal::Diagnostics => (520, 400),
             _ => (440, 420),
         })
@@ -46,6 +52,7 @@ pub struct ShellWindows<P> {
     windows: EditorWindows,
     popups: PopupWindowHost<ShellModal>,
     shared: Rc<RefCell<Shared<P>>>,
+    about_compact: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -69,6 +76,7 @@ impl<P: Pages> ShellWindows<P> {
                 pages,
                 acted: false,
             })),
+            about_compact: None,
         }
     }
 
@@ -99,10 +107,25 @@ impl<P: Pages> ShellWindows<P> {
     pub fn show(&mut self, ui: &mut Ui, t: &Tokens) -> Option<El> {
         self.poll();
         let modal = self.active();
-        let size = modal
+        if modal != ShellModal::About {
+            self.about_compact = None;
+        }
+        let mut size = modal
             .is_open()
             .then(|| self.shared.borrow().pages.window(modal))
             .flatten();
+        if modal == ShellModal::About && size == Some(ABOUT_WINDOW) {
+            let compact = *self.about_compact.get_or_insert_with(|| {
+                let mut shared = self.shared.borrow_mut();
+                matches!(
+                    shared.pages.page(ui, t, ShellModal::About),
+                    ShellPage::About(about) if !about.has_changelog()
+                )
+            });
+            if compact {
+                size = Some(ABOUT_COMPACT_WINDOW);
+            }
+        }
         let spec = size.map(|size| (modal, self.spec(modal, size)));
         let shared = &self.shared;
         let native = self.popups.sync(&self.windows, spec.as_slice(), |modal| {
@@ -288,9 +311,15 @@ mod tests {
         h.frame(Input::default());
         assert!(windows.flush_into(&mut manager, &owner));
         assert_eq!(manager.count(), 1);
+        let about_id = (1u32..=16)
+            .filter_map(moose_morf::WindowId::new)
+            .find(|&id| manager.is_open(id))
+            .expect("about popup window id");
+        assert_eq!(manager.logical_size(about_id), Some(ABOUT_COMPACT_WINDOW));
 
-        let mut about = Harness::new(window(&h, ShellModal::About), (680, 460));
+        let mut about = Harness::new(window(&h, ShellModal::About), ABOUT_COMPACT_WINDOW);
         about.frame(Input::default());
+        about.assert_inside(&["about", "about.copy"]);
         about.key(Key::Escape);
         assert!(!h.view.0.active().is_open());
         h.frame(Input::default());

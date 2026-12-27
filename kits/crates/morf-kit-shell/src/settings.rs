@@ -624,8 +624,11 @@ pub fn settings_panel(
     if !open {
         floating = None;
     }
+    // Reserve right gutter padding (t.space.l = 12 px on Spectrum 2) so MORF's overlay scrollbar
+    // (6 px hover thumb + 2 px margin, 10 px hit gutter) never paints over right-aligned controls.
     let scroll_body = col([active_body])
         .align(Align::Stretch)
+        .pad((0.0, t.space.l, 0.0, 0.0))
         .scroll()
         .id(format!("{}.body.{active_id}", spec.id))
         .min_h(0.0)
@@ -1364,6 +1367,28 @@ mod tests {
         assert!(
             tall_footer.y + tall_footer.h <= 360.5,
             "footer must remain visible inside tall welded sidebar: {tall_footer:?}"
+        );
+    }
+
+    #[test]
+    fn settings_scroll_body_reserves_scrollbar_gutter_and_modal_card_hugs_content() {
+        let tokens = Tokens::default();
+        let mut state = SettingsState::default();
+        let mut bench = Bench::new((720.0, 560.0));
+        bench.frame(Input::default(), &mut |ui| {
+            let panel = settings_panel(ui, &tokens, &mut state, SettingsSpec::compact("settings"));
+            col([panel.el]).center().full()
+        });
+        let body = bench.rect("settings.body.common");
+        let scale_btn = bench.rect("settings.common.scale");
+        assert!(
+            body.x + body.w - (scale_btn.x + scale_btn.w) >= 10.0 - 0.5,
+            "right-aligned control must clear MORF's 10 px scrollbar gutter: body={body:?} scale={scale_btn:?}"
+        );
+        let card = bench.rect("settings");
+        assert!(
+            card.h < 500.0,
+            "compact ModalCard should hug content height when it fits viewport: {card:?}"
         );
     }
 }

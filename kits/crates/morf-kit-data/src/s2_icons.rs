@@ -56,7 +56,7 @@ macro_rules! define_s2_icons {
 
 define_s2_icons! {
     // Navigation & chrome
-    Settings => '\u{E000}', "Settings";
+    Sliders => '\u{E000}', "Sliders";
     Close => '\u{E001}', "Close";
     CloseCircle => '\u{E002}', "CloseCircle";
     Add => '\u{E003}', "Add";
@@ -125,7 +125,7 @@ define_s2_icons! {
     PinOff => '\u{E03F}', "PinOff";
     Grid => '\u{E040}', "Grid";
     GridsAndRulers => '\u{E041}', "GridsAndRulers";
-    PluginGear => '\u{E042}', "PluginGear";
+    Settings => '\u{E042}', "Settings";
     SpeedFast => '\u{E043}', "SpeedFast";
     Clock => '\u{E044}', "Clock";
     Contrast => '\u{E045}', "Contrast";
@@ -336,6 +336,16 @@ mod tests {
             );
         }
 
+        assert_eq!(
+            S2Icon::Settings.codepoint(),
+            '\u{E042}',
+            "Settings icon must map to the bundled cog glyph"
+        );
+        assert_eq!(
+            S2Icon::Sliders.codepoint(),
+            '\u{E000}',
+            "Sliders icon keeps the 3-horizontal-sliders glyph"
+        );
         assert_eq!(
             map.len(),
             S2Icon::ALL.len(),

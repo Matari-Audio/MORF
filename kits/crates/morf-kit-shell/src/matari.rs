@@ -111,21 +111,17 @@ pub fn about_unlisted(name: &str, version: &str, summary: &str) -> AboutModal {
 pub fn about_with(
     name: &str,
     version: &str,
-    summary: &str,
+    _summary: &str,
     url: impl Fn(Page) -> String,
 ) -> AboutModal {
-    AboutModal::new(name, version, summary)
+    AboutModal::new(name, version, "")
         .nameplate()
         .target(format!(
             "{} {}",
             std::env::consts::OS,
             std::env::consts::ARCH
         ))
-        .brand(
-            AboutBrand::new("Matari Audio")
-                .tagline("Made for producers who would rather keep creating.")
-                .url(url(Page::Home)),
-        )
+        .brand(AboutBrand::new("Matari Audio").url(url(Page::Home)))
         .link("Website", url(Page::Product))
         .link("Support", url(Page::Support))
         .link("Discord", DISCORD)
@@ -147,13 +143,18 @@ mod tests {
         let mut opened = None;
         let mut bench = Bench::new((1000.0, 700.0));
         let mut build = |ui: &mut Ui| {
-            let out = about("TEST TONE", "1.0.0", "A tone.").show(ui, &t, &mut state);
+            let out = about(
+                "TEST TONE",
+                "1.0.0",
+                "Verbose marketing summary that must not render.",
+            )
+            .show(ui, &t, &mut state);
             opened = out.open_url;
             col([out.el]).center().full()
         };
         bench.frame(Input::default(), &mut build);
         let card = bench.rect("about");
-        assert!(card.w < 420.0 && card.h < 320.0, "{card:?}");
+        assert!(card.w < 420.0 && card.h < 260.0, "{card:?}");
         bench.click(centre(bench.rect("about.link.1")), &mut build);
         let url = opened.expect("a link opens");
         assert!(url.starts_with("https://matari-audio.com/support?utm_source=test-tone"));

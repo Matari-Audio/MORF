@@ -318,7 +318,9 @@ impl<'a> ShellBar<'a> {
             let settings_btn = button(ui, t, part, "Settings")
                 .variant(Variant::Soft)
                 .tone(Tone::Ink)
-                .picture(t.size.control, |t, ink| symbol(t, Symbol::Sliders, ink));
+                .picture(t.size.control, |t, ink| {
+                    s2_glyph(t, S2Icon::Settings, ink, t.size.icon)
+                });
             if settings_btn.clicked() {
                 action = Some(ShellAction::Settings);
             }
@@ -507,5 +509,67 @@ impl<'a> PluginShell<'a> {
             .fill(t.tone(Tone::Canvas))
             .full()
             .id(self.id.join("frame"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::dsl::CanvasContent;
+    use morf::prelude::{ElKind, Input};
+    use morf_kit::testing::Bench;
+
+    fn find_by_id(el: &El, id: Id) -> Option<&El> {
+        if el.id == Some(id) {
+            return Some(el);
+        }
+        el.children.iter().find_map(|c| find_by_id(c, id))
+    }
+
+    fn canvas_key(el: &El) -> Option<u64> {
+        if let ElKind::Canvas(CanvasContent::Keyed(key, _)) = el.kind {
+            return Some(key);
+        }
+        el.children.iter().find_map(canvas_key)
+    }
+
+    #[test]
+    fn shell_bar_settings_uses_cog_glyph_not_sliders() {
+        let t = Tokens::default();
+        let mut bench = Bench::new((640.0, 48.0));
+        let mut got = None;
+        let mut expected_cog = None;
+        let mut sliders = None;
+        bench.frame(Input::default(), &mut |ui| {
+            let out = shell_bar("bar", "TEST").settings().show(ui, &t);
+            got = find_by_id(&out.el, Id::of("bar").join("settings")).and_then(canvas_key);
+            let cog_btn = button(ui, &t, "ref_cog", "Settings")
+                .variant(Variant::Soft)
+                .tone(Tone::Ink)
+                .picture(t.size.control, |t, ink| {
+                    s2_glyph(t, S2Icon::Settings, ink, t.size.icon)
+                })
+                .el();
+            let sliders_btn = button(ui, &t, "ref_sliders", "Settings")
+                .variant(Variant::Soft)
+                .tone(Tone::Ink)
+                .picture(t.size.control, |t, ink| symbol(t, Symbol::Sliders, ink))
+                .el();
+            expected_cog = canvas_key(&cog_btn);
+            sliders = canvas_key(&sliders_btn);
+            out.el
+        });
+        assert!(
+            got.is_some(),
+            "settings button must render a keyed canvas glyph"
+        );
+        assert_eq!(
+            got, expected_cog,
+            "shell_bar().settings() must render S2Icon::Settings cog (U+E042)"
+        );
+        assert_ne!(
+            got, sliders,
+            "shell_bar().settings() must not render Symbol::Sliders"
+        );
     }
 }

@@ -25,6 +25,7 @@ fn close_rgb(got: [u8; 4], want: morf::Color) -> bool {
 
 #[test]
 fn meter_palettes_derive_strictly_from_tokens_across_themes() {
+    assert_eq!(MeterPalette::default(), MeterPalette::Accent);
     for t in [Tokens::studio(), Tokens::graphite()] {
         let bal = lit_ballistics(-24.0);
         for (palette, low_tone) in [
