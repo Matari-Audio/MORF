@@ -1,7 +1,7 @@
 //! Standalone top-level window backend on top of `morf-os`.
 //!
 //! Implements [`moose_core::editor::StandaloneWindowHost`] using [`morf_os::NativeWindow`]
-//! so `moose-standalone` drives native X11, Win32, and AppKit application windows without
+//! so `moose-standalone` drives native Wayland, X11, Win32, and AppKit application windows without
 //! `moose` depending on MORF.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -53,6 +53,11 @@ impl StandaloneWindowHost for MorfStandaloneWindowHost {
         )
         .map_err(|e| format!("failed to open standalone window: {e}"))?;
 
+        let mut backdrop = matches!(
+            win.raw_surface_handle(),
+            Some(RawSurfaceHandle::Wayland { .. })
+        )
+        .then(WaylandBackdrop::default);
         let mut ctx = MorfWindowContext { win };
         let mut handler = build(&mut ctx);
         let mut events = Vec::with_capacity(32);
@@ -62,6 +67,12 @@ impl StandaloneWindowHost for MorfStandaloneWindowHost {
             let _ = ctx.win.wait_events_timeout(Some(STANDALONE_TICK_MS));
             events.clear();
             ctx.win.poll_events(&mut events);
+
+            if let Some(backdrop) = &mut backdrop {
+                backdrop
+                    .update(&mut ctx.win, &events)
+                    .map_err(|e| format!("failed to present Wayland standalone parent: {e}"))?;
+            }
 
             for ev in events.drain(..) {
                 let Some(mapped) = map_event(&ctx.win, ev) else {
@@ -83,6 +94,50 @@ impl StandaloneWindowHost for MorfStandaloneWindowHost {
         // Drop the handler (and its embedded plugin Editor) before the outer NativeWindow.
         drop(handler);
         drop(ctx);
+        Ok(())
+    }
+}
+
+/// A subsurface can only be mapped once its parent has a buffer. The editor
+/// draws the child independently, so the outer window only needs a transparent
+/// backing buffer on first configure and when its physical extent changes.
+#[derive(Default)]
+struct WaylandBackdrop {
+    presented: Option<(u32, u32)>,
+    pixels: Vec<u8>,
+}
+
+impl WaylandBackdrop {
+    fn update(
+        &mut self,
+        win: &mut NativeWindow,
+        events: &[NativeEvent],
+    ) -> Result<(), morf_os::WindowError> {
+        // poll_events updates the Wayland backend, but NativeWindow::size also
+        // needs to track compositor resizes as well as resize_logical calls.
+        if let Some((w, h)) = events.iter().rev().find_map(|ev| match *ev {
+            NativeEvent::Resize(w, h) if w > 0 && h > 0 => Some((w, h)),
+            _ => None,
+        }) {
+            win.sync_configured_size(w, h);
+        }
+        let (w, h) = win.size();
+        if !win.surface_ready() || self.presented == Some((w, h)) {
+            return Ok(());
+        }
+
+        let len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(morf_os::WindowError::InvalidDimensions)?;
+        self.pixels
+            .try_reserve(len.saturating_sub(self.pixels.len()))
+            .map_err(|_| morf_os::WindowError::InvalidDimensions)?;
+        self.pixels.resize(len, 0);
+        win.present_rgba8(w, h, &self.pixels)?;
+        if !win.cpu_present_deferred() {
+            self.presented = Some((w, h));
+        }
         Ok(())
     }
 }
@@ -317,6 +372,38 @@ fn firewall<R>(what: &str, f: impl FnOnce() -> R) -> Option<R> {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn wayland_backdrop_waits_for_configure_and_retries_deferred_resize() {
+        let mut win = NativeWindow::open(ParentWindow::Headless, 12, 8, "parent").unwrap();
+        let mut backdrop = WaylandBackdrop::default();
+        win.set_headless_surface_ready(false);
+        backdrop.update(&mut win, &[]).unwrap();
+        assert_eq!(backdrop.presented, None);
+        win.set_headless_surface_ready(true);
+        backdrop.update(&mut win, &[]).unwrap();
+        assert_eq!(backdrop.presented, Some((12, 8)));
+        assert_eq!(win.headless_pixels().unwrap(), &[0; 12 * 8 * 4]);
+
+        // A steady-state tick must leave the existing buffer alone.
+        win.present_rgba8(12, 8, &[42; 12 * 8 * 4]).unwrap();
+        backdrop.update(&mut win, &[]).unwrap();
+        assert_eq!(win.headless_pixels().unwrap()[0], 42);
+
+        win.set_headless_cpu_present_deferred(true);
+        backdrop
+            .update(&mut win, &[NativeEvent::Resize(16, 10)])
+            .unwrap();
+        assert_eq!(backdrop.presented, Some((12, 8)));
+        win.set_headless_cpu_present_deferred(false);
+        backdrop.update(&mut win, &[]).unwrap();
+        assert_eq!(backdrop.presented, Some((16, 10)));
+        assert_eq!(win.headless_pixels().unwrap(), &[0; 16 * 10 * 4]);
+
+        win.resize_logical(20, 15);
+        backdrop.update(&mut win, &[]).unwrap();
+        assert_eq!(backdrop.presented, Some((20, 15)));
+    }
 
     #[test]
     fn linux_standalone_prefers_wayland_when_wayland_display_is_set_with_x11_fallback() {
