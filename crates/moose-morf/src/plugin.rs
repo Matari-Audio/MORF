@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -1331,6 +1331,40 @@ struct MailboxSizeState {
     host_gen: u64,
 }
 
+struct PendingHostKey {
+    event: moose_core::HostKeyEvent,
+    reply: HostKeyReplyGuard,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// Panic-safe guard stored inside [`PendingHostKey`] guaranteeing every queued or drained
+/// host-key waiter wakes immediately with `false` even if an earlier item panics in `apply_to`.
+struct HostKeyReplyGuard {
+    reply: Option<Arc<(Mutex<Option<bool>>, Condvar)>>,
+}
+
+impl HostKeyReplyGuard {
+    fn new(reply: Arc<(Mutex<Option<bool>>, Condvar)>) -> Self {
+        Self { reply: Some(reply) }
+    }
+
+    fn finish(mut self, consumed: bool) {
+        if let Some(reply) = self.reply.take() {
+            *lock_unpoison(&reply.0) = Some(consumed);
+            reply.1.notify_all();
+        }
+    }
+}
+
+impl Drop for HostKeyReplyGuard {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            *lock_unpoison(&reply.0) = Some(false);
+            reply.1.notify_all();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct EditorMailbox {
     stop: AtomicBool,
@@ -1348,6 +1382,7 @@ pub(crate) struct EditorMailbox {
     granted_backdrop: AtomicU8,
     plugin_window_count: AtomicUsize,
     cold: Mutex<ColdCommands>,
+    host_keys: Mutex<VecDeque<PendingHostKey>>,
 }
 
 impl EditorMailbox {
@@ -1484,6 +1519,85 @@ impl EditorMailbox {
         if cold.6 {
             let _ = ed.handle_event(morf_os::NativeEvent::CloseRequested);
         }
+        let host_keys: Vec<PendingHostKey> = {
+            let mut q = lock_unpoison(&self.host_keys);
+            q.drain(..).collect()
+        };
+        for req in host_keys {
+            if req.cancelled.load(Ordering::Acquire) {
+                req.reply.finish(false);
+                continue;
+            }
+            let consumed = ed.handle_host_key(req.event);
+            req.reply.finish(consumed);
+        }
+    }
+
+    /// Synchronously routes a host-dispatched key event to a threaded editor with a bounded wait
+    /// so Linux X11 VST3 `IPlugView::onKeyDown`/`onKeyUp` works without risking a host deadlock
+    /// if the editor thread is exiting.
+    fn send_host_key(&self, event: moose_core::HostKeyEvent, wake: &WakeHandle) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let reply = Arc::new((Mutex::new(None), Condvar::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let mut q = lock_unpoison(&self.host_keys);
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            q.push_back(PendingHostKey {
+                event,
+                reply: HostKeyReplyGuard::new(Arc::clone(&reply)),
+                cancelled: Arc::clone(&cancelled),
+            });
+        }
+        wake.wake();
+
+        let deadline = Instant::now() + HOST_KEY_REPLY_TIMEOUT;
+        let mut slot = lock_unpoison(&reply.0);
+        let outcome = loop {
+            if let Some(consumed) = *slot {
+                break Some(consumed);
+            }
+            if self.stop.load(Ordering::Acquire) {
+                break None;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break None;
+            };
+            if rem.is_zero() {
+                break None;
+            }
+            let (guard, res) = reply
+                .1
+                .wait_timeout(slot, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            slot = guard;
+            if res.timed_out() {
+                break *slot;
+            }
+        };
+        drop(slot);
+        match outcome {
+            Some(consumed) => consumed,
+            None => {
+                cancelled.store(true, Ordering::Release);
+                let mut q = lock_unpoison(&self.host_keys);
+                q.retain(|item| !Arc::ptr_eq(&item.cancelled, &cancelled));
+                false
+            }
+        }
+    }
+
+    /// Unblocks any host thread waiting on [`Self::send_host_key`] during close or thread exit.
+    fn cancel_pending_host_keys(&self) {
+        let pending: Vec<PendingHostKey> = {
+            let mut q = lock_unpoison(&self.host_keys);
+            q.drain(..).collect()
+        };
+        drop(pending);
     }
 }
 
@@ -2012,13 +2126,21 @@ const EDITOR_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 const EDITOR_THREAD_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded wait for background editor thread teardown so close never deadlocks the host UI thread.
 const EDITOR_THREAD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded wait for a threaded editor to answer a synchronous host `on_host_key` query
+/// without risking a deadlock if the editor thread is exiting or blocked.
+const HOST_KEY_REPLY_TIMEOUT: Duration = Duration::from_millis(250);
 
-struct ThreadExitSignal(Arc<(Mutex<bool>, Condvar)>);
+struct ThreadExitSignal {
+    done: Arc<(Mutex<bool>, Condvar)>,
+    mailbox: Arc<EditorMailbox>,
+}
 
 impl Drop for ThreadExitSignal {
     fn drop(&mut self) {
-        *lock_unpoison(&self.0.0) = true;
-        self.0.1.notify_all();
+        self.mailbox.stop.store(true, Ordering::Release);
+        self.mailbox.cancel_pending_host_keys();
+        *lock_unpoison(&self.done.0) = true;
+        self.done.1.notify_all();
     }
 }
 
@@ -3003,7 +3125,10 @@ impl PluginEditor {
             .name(format!("{}-editor", self.title.to_lowercase()))
             .stack_size(EDITOR_THREAD_STACK_SIZE)
             .spawn(move || {
-                let _exit = ThreadExitSignal(done_worker);
+                let _exit = ThreadExitSignal {
+                    done: done_worker,
+                    mailbox: Arc::clone(&mb),
+                };
                 let run_editor = || {
                     let (pw, ph) = phys_size(opts.editor.size, opts.editor.scale);
                     let win_opts = WindowOpenOptions {
@@ -3591,7 +3716,10 @@ impl Editor for PluginEditor {
                     consumed
                 })
                 .unwrap_or(false),
-            _ => false,
+            Some(ActiveEditor::Threaded { mailbox, wake, .. }) => {
+                mailbox.send_host_key(event, wake)
+            }
+            None => false,
         }
     }
     fn set_visible(&mut self, visible: bool) -> bool {
@@ -3745,6 +3873,7 @@ impl Editor for PluginEditor {
                 done,
             } => {
                 mailbox.stop.store(true, Ordering::Release);
+                mailbox.cancel_pending_host_keys();
                 wake.wake();
                 if wait_thread_done(&done, EDITOR_THREAD_SHUTDOWN_TIMEOUT) {
                     let _ = thread.join();
@@ -5788,5 +5917,185 @@ mod child_window_tests {
             });
         }
         editor.close();
+    }
+
+    #[test]
+    fn threaded_on_host_key_routes_claimed_and_unclaimed_keys_and_never_hangs_when_stopped() {
+        struct ThreadedHostKeyView {
+            focus_text: Arc<AtomicBool>,
+            dirty: Arc<AtomicBool>,
+            text_focused: Arc<AtomicBool>,
+            value: Arc<Mutex<String>>,
+            text: String,
+        }
+
+        impl View for ThreadedHostKeyView {
+            fn changed(&mut self) -> bool {
+                self.dirty.swap(false, Ordering::AcqRel)
+            }
+
+            fn build(&mut self, ui: &mut Ui) -> El {
+                if self.focus_text.load(Ordering::Acquire) {
+                    ui.focus("threaded_note");
+                } else {
+                    ui.blur();
+                }
+                let mut value = self.text.clone();
+                let el =
+                    crate::testing::probe::text(ui, "threaded_note", &mut value, (240.0, 32.0));
+                self.text_focused
+                    .store(ui.focused("threaded_note"), Ordering::Release);
+                if value != self.text {
+                    self.text = value.clone();
+                    *lock_unpoison(&self.value) = value;
+                }
+                el
+            }
+        }
+
+        let focus_text = Arc::new(AtomicBool::new(false));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let text_focused = Arc::new(AtomicBool::new(false));
+        let value = Arc::new(Mutex::new(String::new()));
+        let focus_view = Arc::clone(&focus_text);
+        let dirty_view = Arc::clone(&dirty);
+        let text_focused_view = Arc::clone(&text_focused);
+        let value_view = Arc::clone(&value);
+
+        let mut editor = PluginEditor::new("ThreadedHostKey", (320, 120), (160, 80), move |_| {
+            ThreadedHostKeyView {
+                focus_text: Arc::clone(&focus_view),
+                dirty: Arc::clone(&dirty_view),
+                text_focused: Arc::clone(&text_focused_view),
+                value: Arc::clone(&value_view),
+                text: String::new(),
+            }
+        });
+        editor.open_headless(empty_test_ctx());
+        assert!(
+            matches!(editor.active, Some(ActiveEditor::Threaded { .. })),
+            "open_headless must run as ActiveEditor::Threaded"
+        );
+
+        // 1. Unfocused Space must NOT be claimed (passes through to DAW transport).
+        let space = moose_core::HostKeyEvent {
+            character: Some(' '),
+            virtual_key: Some(moose_core::HostVirtualKey::Space),
+            modifiers: moose_core::HostKeyModifiers::default(),
+            pressed: true,
+        };
+        assert!(
+            !editor.on_host_key(space),
+            "unfocused Space must return false on ActiveEditor::Threaded"
+        );
+
+        // 2. Focus the text field via view dirty-change + wake and wait until focused.
+        focus_text.store(true, Ordering::Release);
+        dirty.store(true, Ordering::Release);
+        if let Some(ActiveEditor::Threaded { wake, .. }) = &editor.active {
+            wake.wake();
+        }
+        let focus_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < focus_deadline && !text_focused.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            text_focused.load(Ordering::Acquire),
+            "threaded view text field must report focused before host-key test"
+        );
+
+        // Focused text field claims Ctrl/Cmd+V (`0x16` + `kCommandKey`) and printable input.
+        let kcommand = moose_core::HostKeyModifiers {
+            command: true,
+            ..moose_core::HostKeyModifiers::default()
+        };
+        assert!(
+            editor.on_host_key(moose_core::HostKeyEvent {
+                character: Some('\u{0016}'),
+                virtual_key: None,
+                modifiers: kcommand,
+                pressed: true,
+            }),
+            "focused text field on ActiveEditor::Threaded must claim VST3 kCommandKey + 0x16"
+        );
+        assert!(
+            editor.on_host_key(moose_core::HostKeyEvent {
+                character: Some('X'),
+                virtual_key: None,
+                modifiers: moose_core::HostKeyModifiers::default(),
+                pressed: true,
+            }),
+            "focused text field on ActiveEditor::Threaded must claim printable character"
+        );
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && lock_unpoison(&value).as_str() != "X" {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            lock_unpoison(&value).as_str(),
+            "X",
+            "claimed host key must reach the threaded view state"
+        );
+
+        // 3. Stopped / closed threaded editor returns false immediately without hanging.
+        if let Some(ActiveEditor::Threaded { mailbox, .. }) = &editor.active {
+            mailbox.stop.store(true, Ordering::Release);
+            mailbox.cancel_pending_host_keys();
+        }
+        let t0 = Instant::now();
+        assert!(
+            !editor.on_host_key(moose_core::HostKeyEvent {
+                character: Some('\u{0016}'),
+                virtual_key: None,
+                modifiers: kcommand,
+                pressed: true,
+            }),
+            "stopped threaded editor must return false immediately"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "stopped threaded editor must not wait for timeout (elapsed {:?})",
+            t0.elapsed()
+        );
+
+        editor.close();
+        assert!(
+            !editor.on_host_key(space),
+            "closed editor must return false immediately"
+        );
+
+        // 4. Timeout removes & cancels queued host key so a timed-out Space cannot fire later,
+        //    and dropping a drained batch immediately notifies all remaining waiters on unwind.
+        let idle_mb = EditorMailbox::new((320, 120));
+        let headless =
+            NativeWindow::open(ParentWindow::Headless, 320, 120, "Idle").expect("headless");
+        let wake = headless.wake_handle();
+        assert!(
+            !idle_mb.send_host_key(space, &wake),
+            "undrained mailbox must time out cleanly with false"
+        );
+        assert!(
+            lock_unpoison(&idle_mb.host_keys).is_empty(),
+            "timed-out PendingHostKey must be removed from host_keys"
+        );
+
+        let r1 = Arc::new((Mutex::new(None), Condvar::new()));
+        let r2 = Arc::new((Mutex::new(None), Condvar::new()));
+        let batch = vec![
+            PendingHostKey {
+                event: space,
+                reply: HostKeyReplyGuard::new(Arc::clone(&r1)),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            PendingHostKey {
+                event: space,
+                reply: HostKeyReplyGuard::new(Arc::clone(&r2)),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+        ];
+        drop(batch);
+        assert_eq!(*lock_unpoison(&r1.0), Some(false));
+        assert_eq!(*lock_unpoison(&r2.0), Some(false));
     }
 }

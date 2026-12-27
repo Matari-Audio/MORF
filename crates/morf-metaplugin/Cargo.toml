@@ -40,5 +40,9 @@ moose-test = { git = "https://github.com/Matari-Audio/moose" }
 name = "os_host_interaction"
 harness = false
 
+[[test]]
+name = "host_contract"
+harness = false
+
 [lints]
 workspace = true
