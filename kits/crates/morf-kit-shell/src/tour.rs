@@ -20,18 +20,21 @@
 //! }
 //! ```
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use morf::Ui;
 use morf::prelude::{
-    A11y, Align, El, GridTrack, Id, Justify, Key, Mods, Rect, block, col, grid, row, spacer, stack,
+    A11y, Align, Color, El, GridTrack, Id, Justify, Key, Len, Mods, Rect, block, col, grid, row,
+    spacer, stack,
 };
 use morf::raw::MemoToken;
 use morf_kit::{Face, RadiusRole, Shape, Tokens, Tone, Type, activated, art, container, ink_text};
 use morf_kit_controls::{Variant, button, close_btn};
 
 /// Preferred size of the coach card. It is as high as its text, and scrolls where it has to.
-const CARD: (f32, f32) = (392.0, 248.0);
+const CARD: (f32, f32) = (436.0, 280.0);
 /// The least room worth docking the card in.
 const CARD_MIN: (f32, f32) = (280.0, 168.0);
 /// The least width of a region that had to make room for the card.
@@ -40,7 +43,7 @@ const SPOT_MIN: f32 = 48.0;
 const GAP: f32 = 16.0;
 const CARET: f32 = 8.0;
 /// Width of the headings of a card's points.
-const HEADING: f32 = 76.0;
+const HEADING: f32 = 104.0;
 /// How dark everything but the region is.
 const VEIL: f32 = 0.72;
 /// How much wider than its rest the frame starts on a new region.
@@ -177,7 +180,17 @@ fn parse_env_bool(name: &str) -> Option<bool> {
     }
 }
 
+/// Process-local record of seen-marker paths already closed in this session so subsequent
+/// `TourState::with_first_run` calls in the same process never race against background disk writes.
+fn seen_in_session() -> &'static Mutex<HashSet<PathBuf>> {
+    static SEEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 fn read_seen_flag(path: &Path) -> bool {
+    if seen_in_session().lock().is_ok_and(|set| set.contains(path)) {
+        return true;
+    }
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
@@ -317,12 +330,29 @@ impl TourState {
             false
         }
     }
-    /// Persists the first-run seen marker (when configured via [`Self::with_first_run`]) and
-    /// clears any queued auto-open.
+    /// Persists the first-run seen marker once per session (when configured via
+    /// [`Self::with_first_run`]) and clears any queued auto-open.
+    ///
+    /// Disk persistence runs on a detached background thread outside unit tests so clicking
+    /// `Done`, `Skip`, or `Close` never stalls the UI main thread on `fsync` / `sync_dir`.
     pub fn mark_seen(&mut self) {
         self.pending_auto_open = false;
-        if let Some(path) = &self.seen_file {
-            let _ = moose_core::file::write(path, "seen = true\n");
+        if let Some(path) = self.seen_file.take() {
+            if let Ok(mut set) = seen_in_session().lock() {
+                set.insert(path.clone());
+            }
+            #[cfg(test)]
+            {
+                let _ = moose_core::file::write(&path, "seen = true\n");
+            }
+            #[cfg(not(test))]
+            {
+                let _ = std::thread::Builder::new()
+                    .name("morf-tour-seen".into())
+                    .spawn(move || {
+                        let _ = moose_core::file::write(&path, "seen = true\n");
+                    });
+            }
         }
     }
     /// Closes the tour and persists the first-run seen marker if configured.
@@ -803,6 +833,281 @@ fn caret(
     Some(art(t, vec![lead, tip], size, size, false).pass_through())
 }
 
+/// Parsed inline rich-text span for guided tour copy (`step.summary`, `point.heading`,
+/// `point.detail`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RichSpan<'a> {
+    /// Plain prose text (may contain spaces; split on whitespace when wrapping alongside chips).
+    Text(&'a str),
+    /// Bracketed keycap or control chip (`[A]`, `[B]`, `[?]`, `[Right-click]`, `[Double-click]`).
+    Keycap(&'a str),
+    /// Backticked semantic term highlight (`` `Dyn` ``, `` `Hyb` ``, `` `Red` ``, `` `Rescue` ``).
+    Term(&'a str),
+}
+
+/// Parses a single line of tour copy into inline [`RichSpan`] tokens.
+///
+/// Unclosed `[` or `` ` `` delimiters and empty `[]` / `` `` `` pairs fall back safely to
+/// [`RichSpan::Text`] without panicking.
+#[must_use]
+pub fn parse_rich_line(line: &str) -> Vec<RichSpan<'_>> {
+    let mut spans = Vec::new();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut plain_start = 0;
+    let mut i = 0;
+
+    while i < len {
+        match bytes[i] {
+            b'[' => {
+                // Empty `[]`: consume both literal brackets so neither can be re-parsed against a
+                // subsequent `[Key]` chip.
+                if bytes.get(i + 1) == Some(&b']') {
+                    i += 2;
+                    continue;
+                }
+                // Find the next `]` without crossing another `[` so an unclosed `[` earlier on
+                // the line never swallows a valid `[A]` chip later on the same line.
+                let mut close = None;
+                let mut j = i + 1;
+                while j < len {
+                    match bytes[j] {
+                        b']' => {
+                            close = Some(j);
+                            break;
+                        }
+                        b'[' => break,
+                        _ => j += 1,
+                    }
+                }
+                if let Some(end) = close {
+                    if plain_start < i {
+                        spans.push(RichSpan::Text(&line[plain_start..i]));
+                    }
+                    spans.push(RichSpan::Keycap(&line[i + 1..end]));
+                    i = end + 1;
+                    plain_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            b'`' => {
+                // Empty `` `` ``: consume both literal backticks so the second one is never
+                // re-parsed as an opening delimiter for a subsequent `` `Term` ``.
+                if bytes.get(i + 1) == Some(&b'`') {
+                    i += 2;
+                    continue;
+                }
+                if let Some(rel) = line[i + 1..].find('`') {
+                    let end = i + 1 + rel;
+                    if plain_start < i {
+                        spans.push(RichSpan::Text(&line[plain_start..i]));
+                    }
+                    spans.push(RichSpan::Term(&line[i + 1..end]));
+                    i = end + 1;
+                    plain_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                let step = line[i..].chars().next().map_or(1, char::len_utf8);
+                i += step;
+            }
+        }
+    }
+    if plain_start < len {
+        spans.push(RichSpan::Text(&line[plain_start..]));
+    }
+    spans
+}
+
+/// Splits multi-line tour copy on `'\n'` and parses each line with [`parse_rich_line`].
+#[must_use]
+pub fn parse_rich_lines(text: &str) -> Vec<Vec<RichSpan<'_>>> {
+    text.split('\n').map(parse_rich_line).collect()
+}
+
+/// Groups a parsed line into whitespace-delimited inline clusters so punctuation adjacent to a
+/// chip or badge (e.g. `` `Dyn`: ``, `[A],`, `` (`Ahead`) ``) stays glued with zero gap.
+fn group_inline_clusters<'a>(spans: &[RichSpan<'a>]) -> Vec<Vec<RichSpan<'a>>> {
+    let mut clusters: Vec<Vec<RichSpan<'a>>> = Vec::new();
+    let mut current: Vec<RichSpan<'a>> = Vec::new();
+
+    for &span in spans {
+        match span {
+            RichSpan::Keycap(_) | RichSpan::Term(_) => current.push(span),
+            RichSpan::Text(txt) => {
+                let starts_ws = txt.chars().next().is_some_and(char::is_whitespace);
+                let ends_ws = txt.chars().next_back().is_some_and(char::is_whitespace);
+                if starts_ws && !current.is_empty() {
+                    clusters.push(std::mem::take(&mut current));
+                }
+                let words: Vec<&str> = txt.split_whitespace().collect();
+                if words.is_empty() {
+                    continue;
+                }
+                let mut idx = 0;
+                if !starts_ws && !current.is_empty() {
+                    current.push(RichSpan::Text(words[0]));
+                    if words.len() > 1 || ends_ws {
+                        clusters.push(std::mem::take(&mut current));
+                    }
+                    idx = 1;
+                }
+                for (offset, &word) in words[idx..].iter().enumerate() {
+                    let is_last = idx + offset + 1 == words.len();
+                    if is_last && !ends_ws {
+                        current.push(RichSpan::Text(word));
+                    } else {
+                        clusters.push(vec![RichSpan::Text(word)]);
+                    }
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        clusters.push(current);
+    }
+    clusters
+}
+
+fn keycap_chip(t: &Tokens, label: &str) -> El {
+    let is_single_char = label.chars().count() == 1;
+    let (bg, border, ink) = if is_single_char {
+        let accent = t.tone(Tone::Accent);
+        (accent.with_alpha(0.16), accent.with_alpha(0.45), accent)
+    } else {
+        (
+            t.tone(Tone::Raised),
+            t.tone(Tone::Hairline),
+            t.tone(Tone::Ink),
+        )
+    };
+    let r = t.radius.control.min(t.space.xs);
+    let text = if is_single_char {
+        ink_text(t, label, Type::Caption, Face::Mono, ink).lines(1)
+    } else {
+        ink_text(t, label, Type::Caption, Face::Mono, ink)
+            .wrap_text()
+            .min_w(0.0)
+    };
+    let chip = row([text])
+        .align(Align::Center)
+        .pad((t.space.xs, t.space.hair))
+        .fill(bg)
+        .stroke(border, t.stroke.hairline)
+        .radius(r);
+    if is_single_char {
+        chip.fixed()
+    } else {
+        chip.min_w(0.0)
+    }
+}
+
+fn term_badge(t: &Tokens, term: &str) -> El {
+    let is_single_char = term.chars().count() == 1;
+    let (bg, ink) = match term {
+        "Red" => (t.tone(Tone::Danger).with_alpha(0.16), t.tone(Tone::Danger)),
+        "Green" => (
+            t.tone(Tone::Success).with_alpha(0.16),
+            t.tone(Tone::Success),
+        ),
+        "Amber" => (
+            t.tone(Tone::Warning).with_alpha(0.16),
+            t.tone(Tone::Warning),
+        ),
+        _ => (t.tone(Tone::Accent).with_alpha(0.14), t.tone(Tone::Ink)),
+    };
+    let r = t.radius.control.min(t.space.xs);
+    let text = if is_single_char {
+        ink_text(t, term, Type::Caption, Face::Body, ink).lines(1)
+    } else {
+        ink_text(t, term, Type::Caption, Face::Body, ink)
+            .wrap_text()
+            .min_w(0.0)
+    };
+    let badge = row([text])
+        .align(Align::Center)
+        .pad((t.space.xs, t.space.hair))
+        .fill(bg)
+        .radius(r);
+    if is_single_char {
+        badge.fixed()
+    } else {
+        badge.min_w(0.0)
+    }
+}
+
+fn render_rich_line(t: &Tokens, line: &str, text_color: Color) -> El {
+    let spans = parse_rich_line(line);
+    let has_rich = spans
+        .iter()
+        .any(|s| matches!(s, RichSpan::Keycap(_) | RichSpan::Term(_)));
+    if !has_rich {
+        return ink_text(t, line, Type::Caption, Face::Body, text_color)
+            .wrap_text()
+            .min_w(0.0);
+    }
+
+    let clusters = group_inline_clusters(&spans);
+    let word_gap = t.space.xxs + t.space.hair;
+    let els: Vec<El> = clusters
+        .into_iter()
+        .map(|cluster| {
+            if cluster.len() == 1 {
+                match cluster[0] {
+                    RichSpan::Text(w) => ink_text(t, w, Type::Caption, Face::Body, text_color)
+                        .lines(1)
+                        .min_w(0.0),
+                    RichSpan::Keycap(k) => keycap_chip(t, k),
+                    RichSpan::Term(m) => term_badge(t, m),
+                }
+            } else {
+                let has_wrappable = cluster.iter().any(|s| match s {
+                    RichSpan::Keycap(k) => k.chars().count() > 1,
+                    RichSpan::Term(m) => m.chars().count() > 1,
+                    RichSpan::Text(_) => false,
+                });
+                let parts: Vec<El> = cluster
+                    .into_iter()
+                    .map(|span| match span {
+                        RichSpan::Text(w) => ink_text(t, w, Type::Caption, Face::Body, text_color)
+                            .lines(1)
+                            .fixed(),
+                        RichSpan::Keycap(k) => keycap_chip(t, k),
+                        RichSpan::Term(m) => term_badge(t, m),
+                    })
+                    .collect();
+                let glued = row(parts).gap(0.0).align(Align::Center);
+                if has_wrappable {
+                    glued.min_w(0.0)
+                } else {
+                    glued.fixed()
+                }
+            }
+        })
+        .collect();
+
+    row(els)
+        .gap(word_gap)
+        .line_gap(t.space.xxs)
+        .align(Align::Center)
+        .wrap()
+        .min_w(0.0)
+}
+
+fn rich_text(t: &Tokens, text: &str, text_color: Color) -> El {
+    if !text.contains('\n') {
+        return render_rich_line(t, text, text_color);
+    }
+    let lines: Vec<El> = text
+        .split('\n')
+        .map(|line| render_rich_line(t, line, text_color))
+        .collect();
+    col(lines).gap(t.space.xs).align(Align::Stretch).min_w(0.0)
+}
+
 /// The coach card of the current step.
 fn card(
     ui: &mut Ui,
@@ -818,33 +1123,41 @@ fn card(
     let header = container::strip_nowrap(
         t,
         [
+            ink_text(t, step.title, Type::Body, Face::Body, t.tone(Tone::Ink))
+                .lines(1)
+                .min_w(0.0),
             ink_text(t, count, Type::Caption, Face::Mono, t.tone(Tone::Dim))
                 .lines(1)
                 .fixed(),
-            ink_text(t, step.title, Type::Title, Face::Head, t.tone(Tone::Ink))
-                .lines(1)
-                .min_w(0.0),
             spacer(),
             close.fixed(),
         ],
     );
 
-    let ink = |s: &str, tone| ink_text(t, s, Type::Caption, Face::Body, t.tone(tone));
-    let mut body = vec![ink(step.summary, Tone::Ink).wrap_text().min_w(0.0)];
+    let summary_col = t.tone(Tone::Ink).mix(t.tone(Tone::Dim), 0.3);
+    let mut body = vec![rich_text(t, step.summary, summary_col)];
     if !step.points.is_empty() {
-        let mut cells = Vec::with_capacity(step.points.len() * 2);
-        for p in step.points {
-            cells.push(ink(p.heading, Tone::Accent).wrap_text().min_w(0.0));
-            cells.push(ink(p.detail, Tone::Dim).wrap_text().min_w(0.0));
-        }
-        // A grid, not rows: wrapped detail lines are measured at the column width they get.
-        body.push(
-            grid(2, cells)
+        let mut rows = Vec::with_capacity(step.points.len() * 2);
+        let divider_col = t.tone(Tone::Hairline).with_alpha(0.5);
+        for (idx, p) in step.points.iter().enumerate() {
+            if idx > 0 {
+                rows.push(block(Len::Fill, t.stroke.hairline).fill(divider_col));
+            }
+            // A 2-column grid row: wrapped detail lines are measured at the exact column width.
+            rows.push(
+                grid(
+                    2,
+                    [
+                        rich_text(t, p.heading, t.tone(Tone::Accent)),
+                        rich_text(t, p.detail, t.tone(Tone::Dim)),
+                    ],
+                )
                 .grid_tracks([GridTrack::Px(HEADING), GridTrack::Fr(1.0)])
-                .gap(t.rhythm().peer)
-                .line_gap(t.space.xs)
+                .gap(t.space.s)
                 .align(Align::Start),
-        );
+            );
+        }
+        body.push(col(rows).gap(t.space.xs).align(Align::Stretch));
     }
     body.extend(action(ui, now).map(|el| row([el, spacer()])));
     let body = container::group(t, body)
@@ -902,4 +1215,36 @@ fn footer(ui: &mut Ui, t: &Tokens, now: usize, tour: &TourConfig) -> El {
     let steps = row(steps).align(Align::Center);
     let ways = container::cells(t, ways);
     container::strip_nowrap(t, [steps, spacer(), ways])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mark_seen_consumes_seen_file_once_and_persists_synchronously_in_unit_tests() {
+        let dir = std::env::temp_dir().join(format!("morf-tour-mark-seen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let marker = dir.join("seen.txt");
+
+        let mut state = TourState::with_first_run(Some(marker.clone()), None);
+        assert!(state.seen_file.is_some());
+        state.close();
+        assert!(
+            state.seen_file.is_none(),
+            "mark_seen must consume seen_file so subsequent closes do not repeat disk I/O"
+        );
+        let content = std::fs::read_to_string(&marker).expect("marker written on first close");
+        assert!(content.contains("seen = true"));
+
+        // Removing the file and calling close() again must NOT rewrite it.
+        std::fs::remove_file(&marker).expect("remove marker");
+        state.close();
+        assert!(
+            !marker.exists(),
+            "second close must not perform redundant disk write"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -10,7 +10,8 @@ use morf::prelude::{
 use morf_kit::testing::{Bench, centre, pixel};
 use morf_kit::{Tokens, Tone};
 use morf_kit_shell::tour::{
-    TourConfig, TourPoint, TourSide, TourState, TourStep, inspect_pressed, place, tour_overlay,
+    RichSpan, TourConfig, TourPoint, TourSide, TourState, TourStep, inspect_pressed,
+    parse_rich_line, parse_rich_lines, place, tour_overlay,
 };
 
 const SIZE: (f32, f32) = (900.0, 500.0);
@@ -543,4 +544,196 @@ fn tour_state_lifecycle_helpers_persist_first_run_and_handle_shortcuts() {
     assert!(!state.is_open());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rich_text_parser_handles_keycaps_terms_multiline_and_unclosed_delimiters() {
+    // 1. Toggle keycaps `[A]` and multi-word keycaps `[Right-click]` with attached punctuation.
+    assert_eq!(
+        parse_rich_line("Toggle [A], then [Right-click] to solo."),
+        vec![
+            RichSpan::Text("Toggle "),
+            RichSpan::Keycap("A"),
+            RichSpan::Text(", then "),
+            RichSpan::Keycap("Right-click"),
+            RichSpan::Text(" to solo."),
+        ]
+    );
+
+    // 2. Semantic backtick terms `` `Dyn` ``, `` `Red` ``, `` `Green` ``, `` `Amber` ``.
+    assert_eq!(
+        parse_rich_line("`Dyn`: 0 ms (`Ahead` off). `Red` cancels, `Green` on, `Amber` solo."),
+        vec![
+            RichSpan::Term("Dyn"),
+            RichSpan::Text(": 0 ms ("),
+            RichSpan::Term("Ahead"),
+            RichSpan::Text(" off). "),
+            RichSpan::Term("Red"),
+            RichSpan::Text(" cancels, "),
+            RichSpan::Term("Green"),
+            RichSpan::Text(" on, "),
+            RichSpan::Term("Amber"),
+            RichSpan::Text(" solo."),
+        ]
+    );
+
+    // 3. Multi-line `\n` splitting preserves each line cleanly.
+    assert_eq!(
+        parse_rich_lines("Line 1 with [B]\nLine 2 with `Rescue`"),
+        vec![
+            vec![RichSpan::Text("Line 1 with "), RichSpan::Keycap("B")],
+            vec![RichSpan::Text("Line 2 with "), RichSpan::Term("Rescue")],
+        ]
+    );
+
+    // 4. Unclosed delimiters and empty `[]` / `` `` `` fall back safely to plain text.
+    assert_eq!(
+        parse_rich_line("Unclosed [bracket and `backtick stay safe"),
+        vec![RichSpan::Text("Unclosed [bracket and `backtick stay safe")]
+    );
+    assert_eq!(
+        parse_rich_line("Empty [] and `` stay plain"),
+        vec![RichSpan::Text("Empty [] and `` stay plain")]
+    );
+    assert_eq!(
+        parse_rich_line("Empty `` then `Dyn`"),
+        vec![RichSpan::Text("Empty `` then "), RichSpan::Term("Dyn"),]
+    );
+    assert_eq!(
+        parse_rich_line("Empty [] then [A]"),
+        vec![RichSpan::Text("Empty [] then "), RichSpan::Keycap("A"),]
+    );
+    assert_eq!(
+        parse_rich_line("Stray [open before [?] recovers"),
+        vec![
+            RichSpan::Text("Stray [open before "),
+            RichSpan::Keycap("?"),
+            RichSpan::Text(" recovers"),
+        ]
+    );
+
+    // 5. Plain text compatibility (UTF-8 punctuation/symbols intact).
+    assert_eq!(
+        parse_rich_line("Plain copy (20 Hz → 20 kHz, ±12 dB)."),
+        vec![RichSpan::Text("Plain copy (20 Hz → 20 kHz, ±12 dB).")]
+    );
+}
+
+#[test]
+fn rich_tour_card_renders_chips_terms_and_multiline_points_without_clipping() {
+    const RICH_POINTS: &[TourPoint] = &[
+        TourPoint::new(
+            "Phase Modes",
+            "`Dyn`: 0 ms (`Ahead` off).\n`Hyb` short delay, `Lin` zero phase, `FFT` high precision.",
+        ),
+        TourPoint::new(
+            "Timing [A]",
+            "Toggle [A] for auto timing, [Right-click] to solo (`Amber`), [Double-click] to reset.",
+        ),
+        TourPoint::new(
+            "Status",
+            "`Blue` sums cleanly, `Red` cancels, `Green` is active. Unclosed [ok",
+        ),
+    ];
+    const RICH_STEPS: &[TourStep] = &[TourStep::new(
+        "Phase Modes, Timing & Precision",
+        "Use `Dyn` or `Lin` and press [?] anytime for context help.",
+    )
+    .target("top")
+    .points(RICH_POINTS)];
+    const RICH_TOUR: TourConfig = TourConfig::new("rich", RICH_STEPS);
+
+    let mut b = Bench::new(SIZE);
+    let mut state = TourState::default();
+    state.open_at(0);
+    for _ in 0..60 {
+        b.frame(Input::default(), &mut |ui| {
+            let t = Tokens::studio();
+            let top = put("top", (20.0, 10.0, 160.0, 24.0), &t);
+            let out = tour_overlay(ui, &t, &mut state, &RICH_TOUR, |_, _| None);
+            stack([top].into_iter().chain(out.el))
+                .fill(t.tone(Tone::Canvas))
+                .full()
+        });
+    }
+
+    let card = b.rect("rich::card");
+    let body = b.rect("rich::body");
+    let next = b.rect("rich::next");
+    let close = b.rect("rich::close");
+    assert!(
+        within(card, SIZE),
+        "rich tour card must stay inside viewport: {card:?}"
+    );
+    assert!(
+        card.w >= 420.0 && card.w <= 440.0,
+        "widened tour card should be ~436px wide: {card:?}"
+    );
+    assert!(
+        body.h >= 100.0,
+        "multi-line rich points must expand card body height without clipping: {body:?}"
+    );
+    for (name, r) in [("body", body), ("next", next), ("close", close)] {
+        assert!(
+            r.x >= card.x - 0.5
+                && r.x + r.w <= card.x + card.w + 0.5
+                && r.y >= card.y - 0.5
+                && r.y + r.h <= card.y + card.h + 0.5,
+            "rich card part `{name}` ({r:?}) must fit inside card ({card:?})"
+        );
+    }
+
+    // Verify rendering succeeds cleanly to a pixmap with zero panics.
+    let _px = b.render(1.0);
+}
+
+#[test]
+fn long_multi_char_heading_chip_wraps_cleanly_inside_heading_column() {
+    const LONG_HEADING_POINTS: &[TourPoint] = &[
+        TourPoint::new(
+            "Tolerance [Scroll / Right-click]",
+            "[Scroll] widens the global corridor. [Right-click] a knot for per-point tolerance.",
+        ),
+        TourPoint::new(
+            "Points & Snap [Double-click / Alt]",
+            "[Double-click] adds or removes a knot; hold [Alt] to fine-drag.",
+        ),
+    ];
+    const LONG_STEPS: &[TourStep] = &[TourStep::new(
+        "Drawing Your Target",
+        "Check long multi-char chips inside the 104 px heading column.",
+    )
+    .target("top")
+    .points(LONG_HEADING_POINTS)];
+    const LONG_TOUR: TourConfig = TourConfig::new("longhead", LONG_STEPS);
+
+    let mut b = Bench::new(SIZE);
+    let mut state = TourState::default();
+    state.open_at(0);
+    for _ in 0..60 {
+        b.frame(Input::default(), &mut |ui| {
+            let t = Tokens::studio();
+            let top = put("top", (20.0, 10.0, 160.0, 24.0), &t);
+            let out = tour_overlay(ui, &t, &mut state, &LONG_TOUR, |_, _| None);
+            stack([top].into_iter().chain(out.el))
+                .fill(t.tone(Tone::Canvas))
+                .full()
+        });
+    }
+
+    let card = b.rect("longhead::card");
+    let body = b.rect("longhead::body");
+    assert!(
+        within(card, SIZE),
+        "card with long heading chips must stay within viewport: {card:?}"
+    );
+    assert!(
+        body.h >= 90.0,
+        "wrapped multi-char heading chips must expand height rather than clipping: {body:?}"
+    );
+    assert!(
+        body.x >= card.x - 0.5 && body.x + body.w <= card.x + card.w + 0.5,
+        "body with long heading chips must not overflow card width: body={body:?}, card={card:?}"
+    );
+    let _px = b.render(1.0);
 }
