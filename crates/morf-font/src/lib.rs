@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! `morf-font`: Pure-Rust OpenType (`.ttf` / `.otf`) font engine supporting
 //! `cmap` Formats 4 & 12, TrueType `glyf`/`loca`, `CFF ` Type 2 CharStrings,
 //! variable fonts (`fvar`/`gvar`/`HVAR`), `GSUB` Type 4 ligatures, `GPOS`
@@ -421,22 +421,42 @@ impl FontFace {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, FontError> {
-        Self::parse_with(bytes, false)
+        Self::parse_with(bytes, false, 0)
     }
 
     /// Parses a font file of this computer. Its outlines stay in the file's bytes.
     pub(crate) fn parse_system(bytes: &[u8]) -> Result<Self, FontError> {
-        Self::parse_with(bytes, true)
+        Self::parse_with(bytes, true, 0)
     }
 
-    fn parse_with(bytes: &[u8], system: bool) -> Result<Self, FontError> {
+    /// Parses a font file of this computer at TrueType Collection index `face_index`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn parse_system_at(bytes: &[u8], face_index: u32) -> Result<Self, FontError> {
+        Self::parse_with(bytes, true, face_index)
+    }
+
+    fn parse_with(bytes: &[u8], system: bool, requested_index: u32) -> Result<Self, FontError> {
         let mut r = Reader::new(bytes);
         let mut ver = r.u32()?;
-        // A collection (`.ttc`) lists its fonts; take the first.
+        let mut resolved_index = 0u32;
+        // A collection (`.ttc`) lists its fonts; pick `requested_index` when in range, else 0.
         if ver == 0x7474_6366 {
-            r.seek(12)?;
-            let first = r.u32()? as usize;
-            r.seek(first)?;
+            r.seek(8)?;
+            let num_fonts = r.u32()?;
+            if num_fonts == 0 {
+                return Err(FontError::MalformedTable("ttc numFonts"));
+            }
+            resolved_index = if requested_index < num_fonts {
+                requested_index
+            } else {
+                0
+            };
+            let entry_off = 12usize
+                .checked_add((resolved_index as usize).saturating_mul(4))
+                .ok_or(FontError::UnexpectedEof)?;
+            r.seek(entry_off)?;
+            let face_off = r.u32()? as usize;
+            r.seek(face_off)?;
             ver = r.u32()?;
         }
         if ver != 0x0001_0000 && ver != 0x7472_7565 && ver != 0x4F54_544F {
@@ -560,7 +580,7 @@ impl FontFace {
             y_max,
             content_hash: fnv1a_64(bytes),
             raw_bytes: Arc::from(bytes),
-            face_index: 0,
+            face_index: resolved_index,
             hint_cache: HintCache::default(),
             hmtx,
             cmap,

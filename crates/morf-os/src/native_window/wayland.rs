@@ -35,6 +35,10 @@ use wayland_protocols::wp::text_input::zv3::client::{
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+    zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+};
 use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1,
 };
@@ -249,6 +253,13 @@ pub(super) struct WlInputState {
     pub(super) events: NativeInputQueue,
     pub(super) keys: crate::keys::KeyGate,
     raw_mods: u32,
+    /// Interactive CSD fallback targets (`xdg_toplevel` & `wl_seat`) for compositors without SSD.
+    xdg_toplevel: Ptr,
+    seat: Ptr,
+    csd_active: bool,
+    csd_resizable: bool,
+    csd_maximized_or_fullscreen: bool,
+    logical_size: (f32, f32),
 }
 
 impl WlInputState {
@@ -297,6 +308,12 @@ impl WlInputState {
             events: NativeInputQueue::new(),
             keys: crate::keys::KeyGate::default(),
             raw_mods: 0,
+            xdg_toplevel: null_mut(),
+            seat: null_mut(),
+            csd_active: false,
+            csd_resizable: false,
+            csd_maximized_or_fullscreen: false,
+            logical_size: (0.0, 0.0),
         }
     }
 
@@ -474,6 +491,68 @@ unsafe extern "C" fn wl_ptr_button(d: Ptr, _: Ptr, serial: u32, time: u32, btn: 
     let Some(b) = wayland_button(btn) else {
         return;
     };
+    if state == 1
+        && serial != 0
+        && st.csd_active
+        && !st.xdg_toplevel.is_null()
+        && !st.seat.is_null()
+    {
+        match b {
+            NativeButton::Primary => {
+                if st.mods.alt {
+                    // Alt+Left-drag interactive move fallback when CSD is active.
+                    unsafe {
+                        (st.marshal_flags)(st.xdg_toplevel, 5, null(), 1, 0, st.seat, serial)
+                    };
+                    return;
+                }
+                if st.csd_resizable
+                    && !st.csd_maximized_or_fullscreen
+                    && let WaylandCsdHit::Resize(edge) = hit_test_wayland_csd(
+                        st.px,
+                        st.py,
+                        st.logical_size.0,
+                        st.logical_size.1,
+                        true,
+                        WAYLAND_CSD_BORDER_PX,
+                        0.0,
+                    )
+                {
+                    unsafe {
+                        (st.marshal_flags)(
+                            st.xdg_toplevel,
+                            6,
+                            null(),
+                            1,
+                            0,
+                            st.seat,
+                            serial,
+                            edge.wire_bits(),
+                        )
+                    };
+                    return;
+                }
+            }
+            NativeButton::Secondary if st.mods.alt => {
+                // Alt+Right-click window menu fallback when CSD is active.
+                unsafe {
+                    (st.marshal_flags)(
+                        st.xdg_toplevel,
+                        4,
+                        null(),
+                        1,
+                        0,
+                        st.seat,
+                        serial,
+                        st.px.round() as i32,
+                        st.py.round() as i32,
+                    )
+                };
+                return;
+            }
+            _ => {}
+        }
+    }
     let s = st.scale_f32();
     let (x, y) = (st.px * s, st.py * s);
     if b == NativeButton::Primary && state == 1 && st.buttons_down.contains(NativeButton::Primary) {
@@ -1091,6 +1170,16 @@ struct XdgToplevelListener {
     wm_capabilities: unsafe extern "C" fn(Ptr, Ptr, Ptr),
 }
 #[repr(C)]
+struct WlArray {
+    size: usize,
+    alloc: usize,
+    data: Ptr,
+}
+#[repr(C)]
+struct ZxdgToplevelDecorationListener {
+    configure: unsafe extern "C" fn(Ptr, Ptr, u32),
+}
+#[repr(C)]
 struct ClapEmbeddedListener {
     position: unsafe extern "C" fn(Ptr, Ptr, i32, i32),
     closed: unsafe extern "C" fn(Ptr, Ptr),
@@ -1361,6 +1450,181 @@ pub(super) enum WaylandTeardownPhase {
     LibraryClose,
 }
 
+/// Logical border thickness (in points) for interactive CSD resize hit areas on Wayland.
+pub(super) const WAYLAND_CSD_BORDER_PX: f32 = 6.0;
+
+/// Effective decoration mode negotiated for a standalone Wayland `xdg_toplevel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaylandDecorationMode {
+    /// Client-Side Decorations (no `zxdg_decoration_manager_v1` or compositor forced `client_side`).
+    ClientSide,
+    /// Server-Side Decorations (`zxdg_toplevel_decoration_v1::mode::server_side`).
+    ServerSide,
+}
+
+/// Pure state machine for `zxdg_decoration_manager_v1` SSD/CSD negotiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WaylandDecorationState {
+    manager_available: bool,
+    requested: WaylandDecorationMode,
+    configured: Option<WaylandDecorationMode>,
+}
+
+impl WaylandDecorationState {
+    pub(super) const fn new(manager_available: bool, request_ssd: bool) -> Self {
+        Self {
+            manager_available,
+            requested: if manager_available && request_ssd {
+                WaylandDecorationMode::ServerSide
+            } else {
+                WaylandDecorationMode::ClientSide
+            },
+            configured: None,
+        }
+    }
+
+    /// Processes a `zxdg_toplevel_decoration_v1::configure(mode)` event (`1=client_side`, `2=server_side`).
+    pub(super) fn on_compositor_configure(&mut self, raw_mode: u32) -> WaylandDecorationMode {
+        let mode = match raw_mode {
+            2 => WaylandDecorationMode::ServerSide,
+            _ => WaylandDecorationMode::ClientSide,
+        };
+        self.configured = Some(mode);
+        mode
+    }
+
+    /// Returns the effective decoration mode (compositor configure is authoritative once received).
+    #[must_use]
+    pub(super) const fn effective(&self) -> WaylandDecorationMode {
+        match self.configured {
+            Some(mode) => mode,
+            None => {
+                if self.manager_available {
+                    self.requested
+                } else {
+                    WaylandDecorationMode::ClientSide
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when CSD fallback chrome/interactive resize-edge handling should be active.
+    #[must_use]
+    pub(super) const fn needs_csd_chrome(&self) -> bool {
+        matches!(self.effective(), WaylandDecorationMode::ClientSide)
+    }
+}
+
+/// Valid `xdg_toplevel::resize_edge` bitmask values (`xdg-shell.xml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub(super) enum WaylandResizeEdge {
+    Top = 1,
+    Bottom = 2,
+    Left = 4,
+    TopLeft = 5,
+    BottomLeft = 6,
+    Right = 8,
+    TopRight = 9,
+    BottomRight = 10,
+}
+
+impl WaylandResizeEdge {
+    #[must_use]
+    pub(super) const fn wire_bits(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Result of hit-testing a logical pointer coordinate against a Wayland CSD frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaylandCsdHit {
+    None,
+    Move,
+    Resize(WaylandResizeEdge),
+}
+
+/// Pure CSD border & titlebar hit-test in logical surface coordinates.
+///
+/// Guarantees a valid `xdg_toplevel::resize_edge` (never returns invalid opposite-edge combinations
+/// even on very small windows where `2 * border_px >= lw`).
+#[must_use]
+pub(super) fn hit_test_wayland_csd(
+    lx: f32,
+    ly: f32,
+    lw: f32,
+    lh: f32,
+    resizable: bool,
+    border_px: f32,
+    titlebar_px: f32,
+) -> WaylandCsdHit {
+    if !lx.is_finite()
+        || !ly.is_finite()
+        || !lw.is_finite()
+        || !lh.is_finite()
+        || lw <= 0.0
+        || lh <= 0.0
+        || lx < 0.0
+        || ly < 0.0
+        || lx > lw
+        || ly > lh
+    {
+        return WaylandCsdHit::None;
+    }
+    if resizable && border_px.is_finite() && border_px > 0.0 {
+        let bx = border_px.min(lw * 0.5);
+        let by = border_px.min(lh * 0.5);
+        let left = lx < bx;
+        let right = !left && lx >= lw - bx;
+        let top = ly < by;
+        let bottom = !top && ly >= lh - by;
+        let edge = match (left, right, top, bottom) {
+            (true, false, true, false) => Some(WaylandResizeEdge::TopLeft),
+            (false, true, true, false) => Some(WaylandResizeEdge::TopRight),
+            (true, false, false, true) => Some(WaylandResizeEdge::BottomLeft),
+            (false, true, false, true) => Some(WaylandResizeEdge::BottomRight),
+            (true, false, false, false) => Some(WaylandResizeEdge::Left),
+            (false, true, false, false) => Some(WaylandResizeEdge::Right),
+            (false, false, true, false) => Some(WaylandResizeEdge::Top),
+            (false, false, false, true) => Some(WaylandResizeEdge::Bottom),
+            _ => None,
+        };
+        if let Some(e) = edge {
+            return WaylandCsdHit::Resize(e);
+        }
+    }
+    if titlebar_px.is_finite() && titlebar_px > 0.0 && ly < titlebar_px.min(lh) {
+        return WaylandCsdHit::Move;
+    }
+    WaylandCsdHit::None
+}
+
+/// Checks whether a Wayland `xdg_toplevel::configure` `states` (`wl_array` of `u32`) contains
+/// `maximized` (`1`) or `fullscreen` (`2`) per `xdg-shell.xml`.
+fn wl_array_has_maximized_or_fullscreen(states: Ptr) -> bool {
+    const XDG_TOPLEVEL_STATE_MAXIMIZED: u32 = 1;
+    const XDG_TOPLEVEL_STATE_FULLSCREEN: u32 = 2;
+    if states.is_null() {
+        return false;
+    }
+    // SAFETY: `states` is a compositor-provided `const struct wl_array*` for the duration of
+    // `xdg_toplevel::configure`, whose elements are `u32` `xdg_toplevel::state` entries.
+    let arr = unsafe { &*states.cast::<WlArray>() };
+    if arr.data.is_null() || arr.size < std::mem::size_of::<u32>() {
+        return false;
+    }
+    let count = arr.size / std::mem::size_of::<u32>();
+    let base = arr.data.cast::<u32>();
+    for i in 0..count {
+        // SAFETY: `i < arr.size / 4`, so `base.add(i)` lies within `[arr.data, arr.data + arr.size)`.
+        let state = unsafe { std::ptr::read_unaligned(base.add(i)) };
+        if state == XDG_TOPLEVEL_STATE_MAXIMIZED || state == XDG_TOPLEVEL_STATE_FULLSCREEN {
+            return true;
+        }
+    }
+    false
+}
+
 struct WlXdgState {
     marshal_flags: WlMarshalFlagsFn,
     surface: Ptr,
@@ -1377,6 +1641,7 @@ struct WlXdgState {
     output_refresh_hz: f64,
     ext_bg_caps: u32,
     layer_configured: Option<(u32, u32)>,
+    decoration: WaylandDecorationState,
 }
 
 unsafe extern "C" fn xdg_wm_base_ping(data: Ptr, wm_base: Ptr, serial: u32) {
@@ -1400,13 +1665,25 @@ unsafe extern "C" fn xdg_surface_configure(data: Ptr, xdg_surf: Ptr, serial: u32
         (st.marshal_flags)(xdg_surf, 4, null(), 1, 0, serial);
     }
 }
-unsafe extern "C" fn xdg_toplevel_configure(data: Ptr, _: Ptr, w: i32, h: i32, _: Ptr) {
-    if data.is_null() || w <= 0 || h <= 0 {
+unsafe extern "C" fn xdg_toplevel_configure(data: Ptr, _: Ptr, w: i32, h: i32, states: Ptr) {
+    if data.is_null() {
         return;
     }
     let st = unsafe { &mut *data.cast::<WlXdgState>() };
+    let max_or_fs = wl_array_has_maximized_or_fullscreen(states);
+    if !st.input.is_null() {
+        unsafe {
+            (*st.input).csd_maximized_or_fullscreen = max_or_fs;
+        }
+    }
+    if w <= 0 || h <= 0 {
+        return;
+    }
     let s = if !st.input.is_null() {
-        unsafe { (*st.input).scale_state.effective() }
+        unsafe {
+            (*st.input).logical_size = (w as f32, h as f32);
+            (*st.input).scale_state.effective()
+        }
     } else {
         st.scale
     };
@@ -1438,6 +1715,18 @@ unsafe extern "C" fn xdg_toplevel_bounds(data: Ptr, _: Ptr, w: i32, h: i32) {
     }
 }
 unsafe extern "C" fn xdg_toplevel_caps(_: Ptr, _: Ptr, _: Ptr) {}
+unsafe extern "C" fn zxdg_toplevel_decoration_configure(data: Ptr, _: Ptr, mode: u32) {
+    if data.is_null() {
+        return;
+    }
+    let st = unsafe { &mut *data.cast::<WlXdgState>() };
+    let _ = st.decoration.on_compositor_configure(mode);
+    if !st.input.is_null() {
+        unsafe {
+            (*st.input).csd_active = st.decoration.needs_csd_chrome();
+        }
+    }
+}
 unsafe extern "C" fn clap_embedded_pos(_: Ptr, _: Ptr, _: i32, _: i32) {}
 unsafe extern "C" fn clap_embedded_closed(data: Ptr, _: Ptr) {
     if !data.is_null() {
@@ -1590,6 +1879,10 @@ static XDG_TOPLEVEL_LISTENER: XdgToplevelListener = XdgToplevelListener {
     configure_bounds: xdg_toplevel_bounds,
     wm_capabilities: xdg_toplevel_caps,
 };
+static ZXDG_TOPLEVEL_DECORATION_LISTENER: ZxdgToplevelDecorationListener =
+    ZxdgToplevelDecorationListener {
+        configure: zxdg_toplevel_decoration_configure,
+    };
 static CLAP_EMBEDDED_LISTENER: ClapEmbeddedListener = ClapEmbeddedListener {
     position: clap_embedded_pos,
     closed: clap_embedded_closed,
@@ -1651,6 +1944,7 @@ struct WlRegState {
     data_version: u32,
     xdg_version: u32,
     xdg_wm_base: Ptr,
+    xdg_decoration_mgr: Ptr,
     clap_embed: Ptr,
     zxdg_importer: Ptr,
     xdg_activation: Ptr,
@@ -1800,6 +2094,12 @@ unsafe extern "C" fn wl_registry_global(
             protocol_interface::<wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase>(),
             c"xdg_wm_base",
             st.xdg_version,
+        );
+    } else if iface_bytes == b"zxdg_decoration_manager_v1" && st.xdg_decoration_mgr.is_null() {
+        st.xdg_decoration_mgr = bind_custom(
+            protocol_interface::<ZxdgDecorationManagerV1>(),
+            c"zxdg_decoration_manager_v1",
+            1,
         );
     } else if st.want_nested
         && iface_bytes == b"clap_surface_embedding_v1"
@@ -2245,6 +2545,7 @@ pub(super) struct WaylandWindow {
     shm_backpressure_waiting: Arc<AtomicBool>,
     shm_redraw_ready: Arc<AtomicBool>,
     layer_surface: Ptr,
+    xdg_decoration: Ptr,
     xdg_toplevel: Ptr,
     xdg_surface: Ptr,
     clap_embedded: Ptr,
@@ -2268,6 +2569,7 @@ pub(super) struct WaylandWindow {
     xdg_output_mgr: Ptr,
     layer_shell: Ptr,
     layer_shell_ver: u32,
+    xdg_decoration_mgr: Ptr,
     xdg_wm_base: Ptr,
     clap_embed: Ptr,
     zxdg_importer: Ptr,
@@ -2358,6 +2660,7 @@ impl WaylandWindow {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_inner(
         parent_dpy: Option<usize>,
         parent_surf: usize,
@@ -2446,9 +2749,11 @@ impl WaylandWindow {
             text_input_mgr: null_mut(),
             surface: null_mut(),
             subsurface: null_mut(),
+            xdg_decoration_mgr: null_mut(),
             xdg_wm_base: null_mut(),
             xdg_surface: null_mut(),
             xdg_toplevel: null_mut(),
+            xdg_decoration: null_mut(),
             layer_shell: null_mut(),
             layer_shell_ver: 0,
             layer_surface: null_mut(),
@@ -2487,6 +2792,7 @@ impl WaylandWindow {
                 output_refresh_hz: 60.0,
                 ext_bg_caps: 0,
                 layer_configured: None,
+                decoration: WaylandDecorationState::new(false, false),
             })),
             input: null_mut(),
             frame_cb: Box::into_raw(Box::new(WlFrameCallbackState::new(proxy_destroy))),
@@ -2570,6 +2876,7 @@ impl WaylandWindow {
             seat_ver: 1,
             outputs: Vec::new(),
             xdg_wm_base: null_mut(),
+            xdg_decoration_mgr: null_mut(),
             clap_embed: null_mut(),
             zxdg_importer: null_mut(),
             xdg_activation: null_mut(),
@@ -2602,6 +2909,7 @@ impl WaylandWindow {
             win.data_manager = reg.data_manager;
             win.text_input_mgr = reg.text_input_mgr;
             win.xdg_wm_base = reg.xdg_wm_base;
+            win.xdg_decoration_mgr = reg.xdg_decoration_mgr;
             win.clap_embed = reg.clap_embed;
             win.zxdg_importer = reg.zxdg_importer;
             win.xdg_activation = reg.xdg_activation;
@@ -2643,6 +2951,7 @@ impl WaylandWindow {
                 win.data_manager,
                 win.text_input_mgr,
                 win.xdg_wm_base,
+                win.xdg_decoration_mgr,
                 win.clap_embed,
                 win.zxdg_importer,
                 win.xdg_activation,
@@ -2816,6 +3125,12 @@ impl WaylandWindow {
                     crate::keys::KeyGate::default()
                 },
                 raw_mods: 0,
+                xdg_toplevel: null_mut(),
+                seat: win.seat,
+                csd_active: false,
+                csd_resizable: options.resizable,
+                csd_maximized_or_fullscreen: false,
+                logical_size: (w.max(1) as f32, h.max(1) as f32),
             }));
             unsafe {
                 let device = (*win.input).drops.device;
@@ -3047,6 +3362,7 @@ impl WaylandWindow {
                     win.surface,
                 );
                 if !xdg_surf.is_null() {
+                    win.assign_queue(xdg_surf);
                     win.xdg_surface = xdg_surf;
                     proxy_add_listener(
                         xdg_surf,
@@ -3064,6 +3380,7 @@ impl WaylandWindow {
                         null::<c_void>(),
                     );
                     if !toplevel.is_null() {
+                        win.assign_queue(toplevel);
                         win.xdg_toplevel = toplevel;
                         proxy_add_listener(
                             toplevel,
@@ -3072,6 +3389,43 @@ impl WaylandWindow {
                         );
                         if let Ok(ttl) = std::ffi::CString::new(title) {
                             marshal_flags(toplevel, 2, null(), 1, 0, ttl.as_ptr());
+                        }
+                        if !win.xdg_decoration_mgr.is_null() {
+                            let deco = marshal_flags(
+                                win.xdg_decoration_mgr,
+                                1,
+                                protocol_interface::<ZxdgToplevelDecorationV1>(),
+                                1,
+                                0,
+                                null::<c_void>(),
+                                toplevel,
+                            );
+                            if !deco.is_null() {
+                                win.assign_queue(deco);
+                                win.xdg_decoration = deco;
+                                proxy_add_listener(
+                                    deco,
+                                    (&ZXDG_TOPLEVEL_DECORATION_LISTENER
+                                        as *const ZxdgToplevelDecorationListener)
+                                        .cast(),
+                                    win.xdg_state.cast(),
+                                );
+                                // Request Server-Side Decorations (`mode = 2`) before initial commit.
+                                marshal_flags(deco, 1, null(), 1, 0, 2u32);
+                                (*win.xdg_state).decoration =
+                                    WaylandDecorationState::new(true, true);
+                            } else {
+                                (*win.xdg_state).decoration =
+                                    WaylandDecorationState::new(false, false);
+                            }
+                        } else {
+                            (*win.xdg_state).decoration = WaylandDecorationState::new(false, false);
+                        }
+                        if !win.input.is_null() {
+                            (*win.input).xdg_toplevel = toplevel;
+                            (*win.input).csd_active =
+                                (*win.xdg_state).decoration.needs_csd_chrome();
+                            (*win.input).csd_resizable = options.resizable;
                         }
                     }
                     marshal_flags(win.surface, 6, null(), win.compositor_ver, 0);
@@ -3858,6 +4212,7 @@ impl WaylandWindow {
             &super::WindowOpenOptions {
                 dock: None,
                 backdrop: granted,
+                resizable: req.resizable,
                 ..super::WindowOpenOptions::default()
             },
         )?;
@@ -3998,6 +4353,12 @@ impl WaylandWindow {
                     (*self.xdg_state).scale = eff;
                 }
             }
+            if !self.input.is_null() {
+                let (lw, lh) = wayland_surface_logical_extent(self.buf_w, self.buf_h, eff);
+                unsafe {
+                    (*self.input).logical_size = (lw as f32, lh as f32);
+                }
+            }
             self.pending_surface_geometry = true;
         }
     }
@@ -4013,6 +4374,12 @@ impl WaylandWindow {
         if !self.xdg_state.is_null() {
             unsafe {
                 (*self.xdg_state).scale = eff;
+            }
+        }
+        if !self.input.is_null() {
+            let (lw, lh) = wayland_surface_logical_extent(self.buf_w, self.buf_h, eff);
+            unsafe {
+                (*self.input).logical_size = (lw as f32, lh as f32);
             }
         }
         self.pending_surface_geometry = true;
@@ -4696,6 +5063,12 @@ impl WaylandWindow {
         if w != self.buf_w || h != self.buf_h {
             self.buf_w = w;
             self.buf_h = h;
+            if !self.input.is_null() {
+                let (lw, lh) = wayland_surface_logical_extent(w, h, self.scale);
+                unsafe {
+                    (*self.input).logical_size = (lw as f32, lh as f32);
+                }
+            }
             self.pending_surface_geometry = true;
         }
     }
@@ -4890,6 +5263,21 @@ impl WaylandWindow {
             if !self.clap_embed.is_null() {
                 mf(self.clap_embed, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
                 self.clap_embed = null_mut();
+            }
+            // Destroy `zxdg_toplevel_decoration_v1` BEFORE `xdg_toplevel` (avoids `orphaned` error).
+            if !self.xdg_decoration.is_null() {
+                mf(self.xdg_decoration, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
+                self.xdg_decoration = null_mut();
+            }
+            if !self.xdg_decoration_mgr.is_null() {
+                mf(
+                    self.xdg_decoration_mgr,
+                    0,
+                    null(),
+                    1,
+                    WL_MARSHAL_FLAG_DESTROY,
+                );
+                self.xdg_decoration_mgr = null_mut();
             }
             if !self.xdg_toplevel.is_null() {
                 mf(self.xdg_toplevel, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
@@ -6515,6 +6903,7 @@ mod tests {
             output_refresh_hz: 60.0,
             ext_bg_caps: 0,
             layer_configured: None,
+            decoration: WaylandDecorationState::new(false, false),
         };
         unsafe {
             xdg_surface_configure((&raw mut st).cast(), dummy_xdg, 42);
@@ -6585,6 +6974,7 @@ mod tests {
             output_refresh_hz: 60.0,
             ext_bg_caps: 0,
             layer_configured: None,
+            decoration: WaylandDecorationState::new(false, false),
         });
 
         let mut slot0 = ShmSlot::empty();
@@ -6602,6 +6992,7 @@ mod tests {
             shm_backpressure_waiting: Arc::new(AtomicBool::new(false)),
             shm_redraw_ready: Arc::new(AtomicBool::new(false)),
             layer_surface: null_mut(),
+            xdg_decoration: null_mut(),
             xdg_toplevel: dummy_toplevel,
             xdg_surface: dummy_xdg,
             clap_embedded: null_mut(),
@@ -6626,6 +7017,7 @@ mod tests {
             layer_shell: null_mut(),
             layer_shell_ver: 0,
             xdg_wm_base: null_mut(),
+            xdg_decoration_mgr: null_mut(),
             clap_embed: null_mut(),
             zxdg_importer: null_mut(),
             xdg_activation: null_mut(),
@@ -6890,6 +7282,7 @@ mod tests {
             shm_backpressure_waiting: Arc::new(AtomicBool::new(false)),
             shm_redraw_ready: Arc::new(AtomicBool::new(false)),
             layer_surface: null_mut(),
+            xdg_decoration: null_mut(),
             xdg_toplevel: null_mut(),
             xdg_surface: null_mut(),
             clap_embedded: null_mut(),
@@ -6914,6 +7307,7 @@ mod tests {
             layer_shell: null_mut(),
             layer_shell_ver: 0,
             xdg_wm_base: null_mut(),
+            xdg_decoration_mgr: null_mut(),
             clap_embed: null_mut(),
             zxdg_importer: null_mut(),
             xdg_activation: null_mut(),
@@ -7097,5 +7491,278 @@ mod tests {
                 drop(Box::from_raw(extra_rel));
             }
         }
+    }
+
+    #[test]
+    fn wayland_decoration_negotiation_handles_ssd_csd_and_compositor_override() {
+        // Compositor does NOT advertise zxdg_decoration_manager_v1 (e.g., GNOME Mutter).
+        let gnome = WaylandDecorationState::new(false, true);
+        assert_eq!(gnome.effective(), WaylandDecorationMode::ClientSide);
+        assert!(gnome.needs_csd_chrome());
+
+        // Compositor advertises zxdg_decoration_manager_v1 (e.g., KDE/Sway/Hyprland).
+        let mut kde = WaylandDecorationState::new(true, true);
+        assert_eq!(kde.effective(), WaylandDecorationMode::ServerSide);
+        assert!(!kde.needs_csd_chrome());
+        // Compositor confirms SSD (mode=2).
+        assert_eq!(
+            kde.on_compositor_configure(2),
+            WaylandDecorationMode::ServerSide
+        );
+        assert_eq!(kde.effective(), WaylandDecorationMode::ServerSide);
+        assert!(!kde.needs_csd_chrome());
+        // Compositor switches/forces CSD (mode=1) — authoritative override.
+        assert_eq!(
+            kde.on_compositor_configure(1),
+            WaylandDecorationMode::ClientSide
+        );
+        assert_eq!(kde.effective(), WaylandDecorationMode::ClientSide);
+        assert!(kde.needs_csd_chrome());
+        // Unknown wire mode safely degrades to ClientSide.
+        assert_eq!(
+            kde.on_compositor_configure(99),
+            WaylandDecorationMode::ClientSide
+        );
+        assert!(kde.needs_csd_chrome());
+    }
+
+    #[test]
+    fn wayland_csd_hit_testing_covers_edges_corners_titlebar_and_tiny_windows() {
+        let (lw, lh) = (400.0, 300.0);
+        assert_eq!(
+            hit_test_wayland_csd(2.0, 2.0, lw, lh, true, 6.0, 28.0),
+            WaylandCsdHit::Resize(WaylandResizeEdge::TopLeft)
+        );
+        assert_eq!(
+            hit_test_wayland_csd(398.0, 2.0, lw, lh, true, 6.0, 28.0),
+            WaylandCsdHit::Resize(WaylandResizeEdge::TopRight)
+        );
+        assert_eq!(
+            hit_test_wayland_csd(2.0, 298.0, lw, lh, true, 6.0, 28.0),
+            WaylandCsdHit::Resize(WaylandResizeEdge::BottomLeft)
+        );
+        assert_eq!(
+            hit_test_wayland_csd(398.0, 298.0, lw, lh, true, 6.0, 28.0),
+            WaylandCsdHit::Resize(WaylandResizeEdge::BottomRight)
+        );
+        assert_eq!(
+            hit_test_wayland_csd(200.0, 2.0, lw, lh, true, 6.0, 28.0),
+            WaylandCsdHit::Resize(WaylandResizeEdge::Top)
+        );
+        assert_eq!(
+            hit_test_wayland_csd(200.0, 298.0, lw, lh, true, 6.0, 28.0),
+            WaylandCsdHit::Resize(WaylandResizeEdge::Bottom)
+        );
+        assert_eq!(
+            hit_test_wayland_csd(2.0, 150.0, lw, lh, true, 6.0, 28.0),
+            WaylandCsdHit::Resize(WaylandResizeEdge::Left)
+        );
+        assert_eq!(
+            hit_test_wayland_csd(398.0, 150.0, lw, lh, true, 6.0, 28.0),
+            WaylandCsdHit::Resize(WaylandResizeEdge::Right)
+        );
+        // Titlebar interior triggers Move; body interior triggers None.
+        assert_eq!(
+            hit_test_wayland_csd(120.0, 14.0, lw, lh, true, WAYLAND_CSD_BORDER_PX, 28.0),
+            WaylandCsdHit::Move
+        );
+        assert_eq!(
+            hit_test_wayland_csd(120.0, 140.0, lw, lh, true, 6.0, 28.0),
+            WaylandCsdHit::None
+        );
+        // Non-resizable disables border resize edges while keeping titlebar Move.
+        assert_eq!(
+            hit_test_wayland_csd(2.0, 2.0, lw, lh, false, 6.0, 28.0),
+            WaylandCsdHit::Move
+        );
+        assert_eq!(
+            hit_test_wayland_csd(2.0, 298.0, lw, lh, false, 6.0, 28.0),
+            WaylandCsdHit::None
+        );
+        // Tiny window where 2*border >= lw must still produce valid single/corner edges (never Left|Right).
+        for (px, py) in [(1.0, 1.0), (7.0, 1.0), (1.0, 7.0), (7.0, 7.0)] {
+            match hit_test_wayland_csd(px, py, 8.0, 8.0, true, 6.0, 28.0) {
+                WaylandCsdHit::Resize(edge) => {
+                    assert!(matches!(edge.wire_bits(), 1 | 2 | 4 | 5 | 6 | 8 | 9 | 10));
+                }
+                other => panic!("expected valid corner resize hit on tiny window, got {other:?}"),
+            }
+        }
+        // Out-of-bounds / NaN / non-positive dimensions safely return None.
+        assert_eq!(
+            hit_test_wayland_csd(-1.0, 10.0, lw, lh, true, 6.0, 28.0),
+            WaylandCsdHit::None
+        );
+        assert_eq!(
+            hit_test_wayland_csd(f32::NAN, 10.0, lw, lh, true, 6.0, 28.0),
+            WaylandCsdHit::None
+        );
+        assert_eq!(
+            hit_test_wayland_csd(10.0, 10.0, 0.0, lh, true, 6.0, 28.0),
+            WaylandCsdHit::None
+        );
+    }
+
+    #[test]
+    fn wayland_decoration_configure_and_live_csd_pointer_handlers_respect_maximized_and_serial() {
+        thread_local! {
+            static OPS: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn record_mf(
+            proxy: Ptr,
+            opcode: u32,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+            _: ...
+        ) -> Ptr {
+            OPS.with(|v| v.borrow_mut().push((proxy as usize, opcode)));
+            null_mut()
+        }
+        unsafe extern "C" fn dummy_destroy(_: Ptr) {}
+        unsafe extern "C" fn dummy_add_listener(_: Ptr, _: *const *const c_void, _: Ptr) -> c_int {
+            0
+        }
+        OPS.with(|v| v.borrow_mut().clear());
+
+        let dummy_toplevel = 0x3100usize as Ptr;
+        let dummy_seat = 0x3200usize as Ptr;
+        let mut input = WlInputState::new_for_test(dummy_destroy, record_mf, dummy_add_listener);
+        input.xdg_toplevel = dummy_toplevel;
+        input.seat = dummy_seat;
+        input.csd_resizable = true;
+        input.logical_size = (400.0, 300.0);
+
+        let mut xdg = WlXdgState {
+            marshal_flags: record_mf,
+            surface: null_mut(),
+            compositor_ver: 4,
+            input: &raw mut input,
+            scale: 1.0,
+            configured: false,
+            configure_seq: 0,
+            close_pending: false,
+            pending_resize: None,
+            bounds_logical: None,
+            output_phys: None,
+            output_scale: 1,
+            output_refresh_hz: 60.0,
+            ext_bg_caps: 0,
+            layer_configured: None,
+            decoration: WaylandDecorationState::new(true, true),
+        };
+
+        // Compositor configures client_side (1) -> flips input.csd_active to true.
+        unsafe { zxdg_toplevel_decoration_configure((&raw mut xdg).cast(), null_mut(), 1) };
+        assert_eq!(
+            xdg.decoration.effective(),
+            WaylandDecorationMode::ClientSide
+        );
+        assert!(input.csd_active);
+
+        // Zero serial must emit zero requests.
+        input.px = 2.0;
+        input.py = 2.0;
+        unsafe { wl_ptr_button((&raw mut input).cast(), null_mut(), 0, 1, 0x110, 1) };
+        assert!(OPS.with(|v| v.borrow().is_empty()));
+
+        // Valid serial at top-left border emits xdg_toplevel::resize (opcode 6).
+        unsafe { wl_ptr_button((&raw mut input).cast(), null_mut(), 71, 2, 0x110, 1) };
+        // Alt+Left-click emits xdg_toplevel::move (opcode 5).
+        input.px = 200.0;
+        input.py = 150.0;
+        input.mods.alt = true;
+        unsafe { wl_ptr_button((&raw mut input).cast(), null_mut(), 72, 3, 0x110, 1) };
+        // Alt+Right-click emits xdg_toplevel::show_window_menu (opcode 4).
+        unsafe { wl_ptr_button((&raw mut input).cast(), null_mut(), 73, 4, 0x111, 1) };
+        input.mods.alt = false;
+        assert_eq!(
+            OPS.with(|v| v.borrow().clone()),
+            vec![
+                (dummy_toplevel as usize, 6),
+                (dummy_toplevel as usize, 5),
+                (dummy_toplevel as usize, 4),
+            ]
+        );
+        OPS.with(|v| v.borrow_mut().clear());
+
+        // Maximized state (xdg_toplevel::state::maximized = 1) disables CSD border resize hits.
+        let mut max_states: [u32; 1] = [1];
+        let max_arr = WlArray {
+            size: std::mem::size_of_val(&max_states),
+            alloc: std::mem::size_of_val(&max_states),
+            data: max_states.as_mut_ptr().cast(),
+        };
+        unsafe {
+            xdg_toplevel_configure(
+                (&raw mut xdg).cast(),
+                null_mut(),
+                1280,
+                720,
+                (&raw const max_arr).cast_mut().cast(),
+            );
+        }
+        assert!(input.csd_maximized_or_fullscreen);
+        input.px = 2.0;
+        input.py = 2.0;
+        unsafe { wl_ptr_button((&raw mut input).cast(), null_mut(), 74, 5, 0x110, 1) };
+        assert!(
+            OPS.with(|v| v.borrow().is_empty()),
+            "maximized toplevel must skip CSD border resize hit-testing"
+        );
+
+        // Fullscreen state (2) also disables CSD border resize hits even on 0x0 configure.
+        let mut fs_states: [u32; 1] = [2];
+        let fs_arr = WlArray {
+            size: std::mem::size_of_val(&fs_states),
+            alloc: std::mem::size_of_val(&fs_states),
+            data: fs_states.as_mut_ptr().cast(),
+        };
+        unsafe {
+            xdg_toplevel_configure(
+                (&raw mut xdg).cast(),
+                null_mut(),
+                0,
+                0,
+                (&raw const fs_arr).cast_mut().cast(),
+            );
+        }
+        assert!(input.csd_maximized_or_fullscreen);
+        unsafe { wl_ptr_button((&raw mut input).cast(), null_mut(), 75, 6, 0x110, 1) };
+        assert!(OPS.with(|v| v.borrow().is_empty()));
+
+        // Restored (activated = 4 only) re-enables CSD border resize hit-testing.
+        let mut restored_states: [u32; 1] = [4];
+        let restored_arr = WlArray {
+            size: std::mem::size_of_val(&restored_states),
+            alloc: std::mem::size_of_val(&restored_states),
+            data: restored_states.as_mut_ptr().cast(),
+        };
+        unsafe {
+            xdg_toplevel_configure(
+                (&raw mut xdg).cast(),
+                null_mut(),
+                800,
+                600,
+                (&raw const restored_arr).cast_mut().cast(),
+            );
+        }
+        assert!(!input.csd_maximized_or_fullscreen);
+        unsafe { wl_ptr_button((&raw mut input).cast(), null_mut(), 76, 7, 0x110, 1) };
+        assert_eq!(
+            OPS.with(|v| v.borrow().clone()),
+            vec![(dummy_toplevel as usize, 6)]
+        );
+        OPS.with(|v| v.borrow_mut().clear());
+
+        // Compositor configures server_side (2) -> flips input.csd_active to false (disables CSD).
+        unsafe { zxdg_toplevel_decoration_configure((&raw mut xdg).cast(), null_mut(), 2) };
+        assert_eq!(
+            xdg.decoration.effective(),
+            WaylandDecorationMode::ServerSide
+        );
+        assert!(!input.csd_active);
+        unsafe { wl_ptr_button((&raw mut input).cast(), null_mut(), 77, 8, 0x110, 1) };
+        assert!(OPS.with(|v| v.borrow().is_empty()));
     }
 }
