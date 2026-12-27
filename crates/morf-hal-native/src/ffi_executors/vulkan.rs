@@ -157,22 +157,71 @@ impl Drop for AcquiredImageGuard {
     }
 }
 
-/// Sticky device-loss latch that promotes GPU fence timeouts (`VK_TIMEOUT`) and
-/// `VK_ERROR_DEVICE_LOST` into fatal device loss and skips unbounded `vkDeviceWaitIdle`
-/// calls once the device is known to be lost or timed out.
+/// Outcome of a best-effort teardown idle drain on [`DeviceLossGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeardownIdleState {
+    /// All GPU work completed cleanly; handles may be destroyed synchronously.
+    Idle,
+    /// The Vulkan driver returned `VK_ERROR_DEVICE_LOST`; handles may be destroyed synchronously
+    /// without calling `vkDeviceWaitIdle`.
+    DriverLost,
+    /// A fence timed out (`VK_TIMEOUT`) without driver-confirmed device loss; GPU work may still
+    /// reference handles, so teardown MUST deliberately leak this retired Vulkan generation
+    /// (device, instance, swapchain/surface, and `libvulkan`) rather than destroying in-use
+    /// handles (`VUID-05149`) or spawning a detached thread that could outlive the display or `.so`.
+    TimedOutInFlight,
+}
+
+#[derive(Debug, Default)]
+struct DeviceLossInner {
+    /// True ONLY when the Vulkan driver itself returned `VK_ERROR_DEVICE_LOST`.
+    driver_lost: AtomicBool,
+    /// True when a bounded `vkWaitForFences` timed out (`VK_TIMEOUT`).
+    timed_out: AtomicBool,
+}
+
+/// Sticky device-loss / fence-timeout latch that retires the device immediately from rendering on
+/// either `VK_ERROR_DEVICE_LOST` or `VK_TIMEOUT`, while distinguishing driver-confirmed device loss
+/// from still-in-flight fence timeouts so teardown never destroys in-use GPU objects (`VUID-05149`).
 #[derive(Debug, Clone, Default)]
-struct DeviceLossGate(Arc<AtomicBool>);
+struct DeviceLossGate(Arc<DeviceLossInner>);
 
 impl DeviceLossGate {
     #[inline]
     #[must_use]
+    fn is_driver_lost(&self) -> bool {
+        self.0.driver_lost.load(AtomicOrdering::Acquire)
+    }
+
+    #[inline]
+    #[must_use]
+    fn is_timed_out(&self) -> bool {
+        self.0.timed_out.load(AtomicOrdering::Acquire)
+    }
+
+    /// True when the device is retired from rendering (driver-confirmed loss OR fence timeout).
+    #[inline]
+    #[must_use]
     fn is_lost(&self) -> bool {
-        self.0.load(AtomicOrdering::Acquire)
+        self.is_driver_lost() || self.is_timed_out()
+    }
+
+    /// True when teardown must deliberately leak the retired Vulkan generation because a fence
+    /// timed out without driver-confirmed `VK_ERROR_DEVICE_LOST`.
+    #[inline]
+    #[must_use]
+    pub(super) fn should_leak_on_teardown(&self) -> bool {
+        self.is_timed_out() && !self.is_driver_lost()
     }
 
     #[inline]
     fn mark_lost(&self) {
-        self.0.store(true, AtomicOrdering::Release);
+        self.0.driver_lost.store(true, AtomicOrdering::Release);
+    }
+
+    #[inline]
+    fn mark_timed_out(&self) {
+        self.0.timed_out.store(true, AtomicOrdering::Release);
     }
 
     /// Records `VK_ERROR_DEVICE_LOST` when returned by a Vulkan call.
@@ -194,9 +243,11 @@ impl DeviceLossGate {
         res.map_err(|e| self.record_vk_err(call, e))
     }
 
-    /// Interprets a `vkWaitForFences` result under `call`: both `VK_TIMEOUT` and
-    /// `VK_ERROR_DEVICE_LOST` permanently mark the device lost and surface `VK_ERROR_DEVICE_LOST`
-    /// so callers retire the hung device cleanly instead of wedging on subsequent waits.
+    /// Interprets a `vkWaitForFences` result under `call`:
+    /// - `VK_ERROR_DEVICE_LOST` latches driver-confirmed device loss.
+    /// - `VK_TIMEOUT` latches `timed_out` (distinct from driver-confirmed loss so teardown leaks
+    ///   the retired generation instead of destroying in-use handles under `VUID-05149`), while
+    ///   still surfacing fatal `VK_ERROR_DEVICE_LOST` so callers retire this generation immediately.
     #[inline]
     fn check_fence_wait_call(
         &self,
@@ -208,24 +259,27 @@ impl DeviceLossGate {
         }
         match res {
             Ok(()) => Ok(()),
-            Err(vk::Result::TIMEOUT | vk::Result::ERROR_DEVICE_LOST) => {
+            Err(vk::Result::ERROR_DEVICE_LOST) => {
                 self.mark_lost();
+                Err(vk_err(call, vk::Result::ERROR_DEVICE_LOST))
+            }
+            Err(vk::Result::TIMEOUT) => {
+                self.mark_timed_out();
                 Err(vk_err(call, vk::Result::ERROR_DEVICE_LOST))
             }
             Err(e) => Err(vk_err(call, e)),
         }
     }
 
-    /// Interprets a `vkWaitForFences` result: both `VK_TIMEOUT` and `VK_ERROR_DEVICE_LOST`
-    /// permanently mark the device lost and surface `VK_ERROR_DEVICE_LOST` so callers retire
-    /// the hung device cleanly instead of wedging on subsequent waits.
+    /// Interprets a `vkWaitForFences` result: retires the generation immediately on both
+    /// `VK_TIMEOUT` and `VK_ERROR_DEVICE_LOST`, while keeping the two states distinct for teardown.
     #[inline]
     fn check_fence_wait(&self, res: ash::prelude::VkResult<()>) -> Result<(), FfiError> {
         self.check_fence_wait_call("vkWaitForFences", res)
     }
 
     /// Drains submitted GPU work with a bounded fence wait (`drain_fences`) before invoking
-    /// `wait_idle` (`vkDeviceWaitIdle`). When the device is already lost—or `drain_fences`
+    /// `wait_idle` (`vkDeviceWaitIdle`). When the device is already retired—or `drain_fences`
     /// observes a fence timeout / device loss—returns `VK_ERROR_DEVICE_LOST` immediately and
     /// never calls `wait_idle`.
     fn wait_idle_bounded(
@@ -245,21 +299,31 @@ impl DeviceLossGate {
 
     /// Best-effort bounded idle drain for teardown paths (`detach_surface`, `Drop`).
     /// Skips both `drain_fences` and `wait_idle` once the device is lost or timed out, while
-    /// still invoking `wait_idle` if `drain_fences` fails with a non-loss error (such as host OOM)
-    /// so healthy teardown drains GPU/presentation work before destroying handles.
+    /// returning [`TeardownIdleState::TimedOutInFlight`] when a fence timed out without
+    /// driver-confirmed device loss so callers defer object destruction off the UI thread.
     fn wait_idle_for_teardown(
         &self,
         drain_fences: impl FnOnce() -> Result<(), FfiError>,
         wait_idle: impl FnOnce() -> ash::prelude::VkResult<()>,
-    ) {
-        if self.is_lost() {
-            return;
+    ) -> TeardownIdleState {
+        if self.is_driver_lost() {
+            return TeardownIdleState::DriverLost;
+        }
+        if self.is_timed_out() {
+            return TeardownIdleState::TimedOutInFlight;
         }
         let _ = drain_fences();
-        if self.is_lost() {
-            return;
+        if self.is_driver_lost() {
+            return TeardownIdleState::DriverLost;
         }
-        let _ = self.check_vk_result("vkDeviceWaitIdle", wait_idle());
+        if self.is_timed_out() {
+            return TeardownIdleState::TimedOutInFlight;
+        }
+        match self.check_vk_result("vkDeviceWaitIdle", wait_idle()) {
+            Ok(()) => TeardownIdleState::Idle,
+            Err(_) if self.is_driver_lost() => TeardownIdleState::DriverLost,
+            Err(_) => TeardownIdleState::Idle,
+        }
     }
 }
 
@@ -601,6 +665,18 @@ const MISSES_BEFORE_REBUILD: u32 = 20;
 /// Software Vulkan rasterizers (e.g. lavapipe) under SyncVal + GPU-AV run orders of magnitude slower than
 /// hardware GPUs; give `DeviceType::Cpu` adapters a generous wait budget while keeping the 2 s hardware guard.
 const SOFTWARE_FENCE_TIMEOUT_NS: u64 = 60_000_000_000;
+
+/// Returns the `vkAcquireNextImageKHR` timeout in nanoseconds.
+///
+/// WSI image acquisition ALWAYS stays short (`<= ACQUIRE_TIMEOUT_NS`, 100 ms) across every
+/// adapter type — including CPU/software rasterizers — so a stalled compositor never freezes
+/// the DAW UI thread. Software shader/fence completion budgets live solely in
+/// [`fence_timeout_for_device_type`].
+#[inline]
+#[must_use]
+const fn acquire_timeout_for_missed(missed: u32) -> u64 {
+    if missed > 0 { 0 } else { ACQUIRE_TIMEOUT_NS }
+}
 
 /// Returns the `vkWaitForFences` timeout in nanoseconds for `device_type`.
 #[inline]
@@ -962,6 +1038,18 @@ struct Swapchain {
     missed: u32,
     presents: u64,
     rebuilds: u32,
+}
+
+impl Swapchain {
+    /// True only when this swapchain generation holds a live handle, at least one image view,
+    /// and a full set of non-null acquire semaphores (preventing `VUID-01780`).
+    #[inline]
+    #[must_use]
+    fn is_ready_for_acquire(&self) -> bool {
+        !self.handle.is_null()
+            && !self.images.is_empty()
+            && self.acquire.iter().all(|a| !a.is_null())
+    }
 }
 
 /// Selects a `VkCompositeAlphaFlagBitsKHR` value from `supported`.
@@ -1518,7 +1606,7 @@ const fn max1(v: u32) -> u32 {
 
 /// Offscreen Vulkan 1.1+ device selected through [`AdapterFilter`]. All resources are released on drop.
 pub struct VulkanDevice {
-    _entry: ash::Entry,
+    _entry: Option<ash::Entry>,
     instance: ash::Instance,
     device: Option<ash::Device>,
     queue: vk::Queue,
@@ -1896,7 +1984,7 @@ impl VulkanDevice {
         let wayland =
             has_wayland.then(|| ash::khr::wayland_surface::Instance::new(&entry, &instance));
         let mut dev = Self {
-            _entry: entry,
+            _entry: Some(entry),
             instance,
             device: None,
             queue: vk::Queue::null(),
@@ -2465,12 +2553,10 @@ impl VulkanDevice {
     }
 
     /// How long the next acquire may wait. Once an image was missed, later frames only ask.
+    /// Always bounded to `<= ACQUIRE_TIMEOUT_NS` (100 ms) even on CPU/software Vulkan adapters.
     fn acquire_timeout_ns(&self) -> u64 {
-        match &self.swapchain {
-            Some(s) if s.missed > 0 => 0,
-            _ if self.adapter.device_type == DeviceType::Cpu => SOFTWARE_FENCE_TIMEOUT_NS,
-            _ => ACQUIRE_TIMEOUT_NS,
-        }
+        let missed = self.swapchain.as_ref().map_or(0, |s| s.missed);
+        acquire_timeout_for_missed(missed)
     }
 
     fn wait_device_idle_bounded(&mut self, d: &ash::Device) -> Result<(), FfiError> {
@@ -2484,7 +2570,7 @@ impl VulkanDevice {
         )
     }
 
-    fn wait_device_idle_for_teardown(&mut self, d: &ash::Device) {
+    fn wait_device_idle_for_teardown(&mut self, d: &ash::Device) -> TeardownIdleState {
         let gate = self.device_loss.clone();
         gate.wait_idle_for_teardown(
             || self.finish(),
@@ -2492,7 +2578,7 @@ impl VulkanDevice {
                 // SAFETY: live device; `finish()` already drained every submitted frame fence.
                 unsafe { d.device_wait_idle() }
             },
-        );
+        )
     }
 
     /// Waits for frame slot `k` (if it was submitted), resets its fence, and reads its timestamps.
@@ -3538,6 +3624,30 @@ impl VulkanDevice {
         }
     }
 
+    fn destroy_staging(&mut self, d: &ash::Device) {
+        // SAFETY: buffer and memory belong to this device, are idle, and are destroyed once; freeing unmaps.
+        unsafe {
+            if !self.staging.buffer.is_null() {
+                d.destroy_buffer(self.staging.buffer, None);
+            }
+            if !self.staging_memory.is_null() {
+                d.free_memory(self.staging_memory, None);
+            }
+        }
+        (self.staging, self.staging_memory) = (
+            VulkanStaging {
+                buffer: vk::Buffer::null(),
+                ptr: null_mut(),
+                ring_capacity: 0,
+                atlas_offset: 0,
+                capacity: 0,
+            },
+            vk::DeviceMemory::null(),
+        );
+        let ring = core::mem::take(&mut self.device_ring);
+        self.destroy_buffer(d, ring);
+    }
+
     pub(super) fn create_device_buffer(
         &self,
         d: &ash::Device,
@@ -3628,30 +3738,6 @@ impl VulkanDevice {
         self.retire_buffer(d, old_staging);
         let ring = core::mem::take(&mut self.device_ring);
         self.retire_buffer(d, ring);
-    }
-
-    fn destroy_staging(&mut self, d: &ash::Device) {
-        // SAFETY: buffer and memory belong to this device, are idle, and are destroyed once; freeing unmaps.
-        unsafe {
-            if !self.staging.buffer.is_null() {
-                d.destroy_buffer(self.staging.buffer, None);
-            }
-            if !self.staging_memory.is_null() {
-                d.free_memory(self.staging_memory, None);
-            }
-        }
-        (self.staging, self.staging_memory) = (
-            VulkanStaging {
-                buffer: vk::Buffer::null(),
-                ptr: null_mut(),
-                ring_capacity: 0,
-                atlas_offset: 0,
-                capacity: 0,
-            },
-            vk::DeviceMemory::null(),
-        );
-        let ring = core::mem::take(&mut self.device_ring);
-        self.destroy_buffer(d, ring);
     }
 
     /// Ensures a mapped staging buffer whose ring region holds `ring_len` bytes plus
@@ -5156,7 +5242,13 @@ impl VulkanDevice {
     /// Evicts transient post-chain, blur-scratch, and layer-pool allocations under memory pressure
     /// (`VK_ERROR_OUT_OF_HOST_MEMORY` / `VK_ERROR_OUT_OF_DEVICE_MEMORY`) for bounded OOM recovery.
     pub fn shrink_caches_for_oom(&mut self) {
-        let _ = self.finish();
+        if self.device_loss.should_leak_on_teardown() {
+            return;
+        }
+        if self.finish().is_err() && !self.device_loss.is_driver_lost() {
+            // Do not destroy potentially in-flight layer/post resources after a fence timeout (`VUID-05149`).
+            return;
+        }
         for img in core::mem::take(&mut self.post.bloom)
             .into_iter()
             .chain([core::mem::take(&mut self.post.output)])
@@ -5720,11 +5812,13 @@ impl VulkanDevice {
             };
             if need_rebuild {
                 if let Err(e) = self.rebuild_swapchain() {
-                    if is_fatal_vulkan_error(&e) {
-                        return Err(e);
-                    }
                     if let Some(s) = self.swapchain.as_mut() {
                         s.dirty = true;
+                    }
+                    if is_fatal_vulkan_error(&e)
+                        || matches!(e.classify(), GpuErrorClass::OutOfMemory)
+                    {
+                        return Err(e);
                     }
                 } else if immediate
                     && let Some(s) = self.swapchain.as_mut()
@@ -5766,9 +5860,9 @@ impl VulkanDevice {
         for attempt in 0..2 {
             let timeout = self.acquire_timeout_ns();
             let (sc_format, sc_copy_dst) = match self.swapchain.as_ref() {
-                Some(s) if !s.handle.is_null() && self.sc.is_some() => (s.format, s.copy_dst),
+                Some(s) if s.is_ready_for_acquire() && self.sc.is_some() => (s.format, s.copy_dst),
                 Some(s) => {
-                    if s.handle.is_null() {
+                    if s.handle.is_null() && s.extent.contains(&0) {
                         fallback_outcome = morf_hal_core::PresentOutcome::Hidden;
                     }
                     break;
@@ -5793,17 +5887,21 @@ impl VulkanDevice {
             let (Some(sc), Some(s)) = (self.sc.clone(), self.swapchain.as_mut()) else {
                 break;
             };
-            if s.handle.is_null() {
-                fallback_outcome = morf_hal_core::PresentOutcome::Hidden;
+            if !s.is_ready_for_acquire() {
+                if s.handle.is_null() && s.extent.contains(&0) {
+                    fallback_outcome = morf_hal_core::PresentOutcome::Hidden;
+                }
                 break;
             }
+            let acquire_sem = s.acquire[slot];
             let hook = self.stage_hook.clone();
-            // SAFETY: live swapchain and unsignalled acquire semaphore of this device.
+            // SAFETY: `is_ready_for_acquire()` guarantees a live swapchain and a non-null,
+            // unsignalled acquire semaphore for this slot (`VUID-01780`).
             let r = morf_hal_core::with_hal_stage(
                 hook.as_deref(),
                 morf_hal_core::HalWatchdogStage::NextDrawable,
                 || unsafe {
-                    sc.acquire_next_image(s.handle, timeout, s.acquire[slot], vk::Fence::null())
+                    sc.acquire_next_image(s.handle, timeout, acquire_sem, vk::Fence::null())
                 },
             );
             match apply_acquire_result(s, &self.device_loss, attempt, r)? {
@@ -6342,7 +6440,7 @@ impl VulkanDevice {
     }
 
     /// Toggles transparent swapchain compositing on an attached surface (rebuilds on next frame).
-    pub fn set_surface_transparent(&mut self, transparent: bool) {
+    pub fn set_surface_transparent(&mut self, transparent: bool) -> Result<(), FfiError> {
         if let Some(s) = self.swapchain.as_mut()
             && s.transparent != transparent
         {
@@ -6350,9 +6448,13 @@ impl VulkanDevice {
             s.dirty = true;
             self.ages.invalidate();
         }
+        Ok(())
     }
 
     /// Destroys the swapchain and surface; later frames render offscreen.
+    /// If a fence timed out without driver-confirmed device loss, deliberately leaks the swapchain
+    /// and surface handles rather than destroying potentially in-use objects (`VUID-05149`) or
+    /// deferring destruction past native X11/Wayland display teardown.
     pub fn detach_surface(&mut self) {
         let (Some(mut s), Some(sc), Some(wsi), Ok(d)) = (
             self.swapchain.take(),
@@ -6362,10 +6464,14 @@ impl VulkanDevice {
         ) else {
             return;
         };
-        self.wait_device_idle_for_teardown(&d);
-        self.release_swapchain_images(&d, &mut s);
+        let idle_state = self.wait_device_idle_for_teardown(&d);
         self.ages.reset(1, self.post.extent);
-        // SAFETY: both handles belong to this device / instance, are idle, and are destroyed once (swapchain first).
+        if idle_state == TeardownIdleState::TimedOutInFlight {
+            return;
+        }
+        self.release_swapchain_images(&d, &mut s);
+        // SAFETY: both handles belong to this device / instance, are idle (or driver confirmed lost),
+        // and are destroyed once (swapchain first).
         unsafe {
             if !s.handle.is_null() {
                 sc.destroy_swapchain(s.handle, None);
@@ -6563,10 +6669,17 @@ impl VulkanDevice {
         Ok((caps, extent))
     }
 
-    /// Recreates the swapchain from the surface capabilities: UNORM BGRA/RGBA when offered, MAILBOX else
-    /// FIFO, the window's extent (or `requested`). A zero extent (minimised) leaves no swapchain. Images are
-    /// not clipped: a partial present keeps every pixel it does not redraw, covered or not.
-    /// Automatically recovers once from `VK_ERROR_SURFACE_LOST_KHR` by recreating `VkSurfaceKHR`.
+    /// Recreates the swapchain transactionally from the surface capabilities: UNORM BGRA/RGBA when
+    /// offered, MAILBOX else FIFO, the window's extent (or `requested`). A zero extent (minimised)
+    /// leaves no swapchain. Images are not clipped: a partial present keeps every pixel it does not
+    /// redraw, covered or not.
+    ///
+    /// Fallible surface/format queries run BEFORE releasing old image views/semaphores so a failed
+    /// query leaves an existing swapchain intact. Once `oldSwapchain` is retired, the replacement
+    /// swapchain + acquire semaphores + image views + render-done semaphores are constructed into a
+    /// staged bundle and only committed once complete (cleaning up any partial allocations and
+    /// leaving `s.handle = VK_NULL_HANDLE` on error so `vkAcquireNextImageKHR` can never observe
+    /// null semaphores / `VUID-01780`).
     fn build_swapchain(
         &mut self,
         wsi: &ash::khr::surface::Instance,
@@ -6577,9 +6690,6 @@ impl VulkanDevice {
         for attempt in 0..2 {
             if s.surface_lost || s.surface.is_null() {
                 self.recreate_surface(&d, wsi, sc, s)?;
-            } else {
-                self.wait_device_idle_bounded(&d)?;
-                self.release_swapchain_images(&d, s);
             }
             let (caps, extent) = match self.surface_extent(wsi, s) {
                 Ok(v) => v,
@@ -6610,6 +6720,10 @@ impl VulkanDevice {
                 .or(formats.first())
                 .copied()
                 .ok_or(FfiError::Backend("surface reports no formats"))?;
+            // All fallible surface/format queries succeeded; now drain the device and retire the
+            // old generation atomically before invoking `vkCreateSwapchainKHR`.
+            self.wait_device_idle_bounded(&d)?;
+            self.release_swapchain_images(&d, s);
             let mut old = core::mem::take(&mut s.handle);
             s.extent = extent;
             let composite_alpha =
@@ -6677,44 +6791,81 @@ impl VulkanDevice {
                     }
                 },
             };
-            s.dirty = false;
-            apply_built_swapchain_extent(s, caps.current_extent.width, extent);
             if handle.is_null() {
+                s.dirty = false;
+                apply_built_swapchain_extent(s, caps.current_extent.width, extent);
                 return Ok(());
             }
-            (
-                s.handle,
-                s.format,
-                s.srgb_hw,
-                s.copy_dst,
-                s.composite_alpha,
-                s.present_mode,
-                s.rebuilds,
-            ) = (
-                handle,
-                fmt.format,
-                matches!(
-                    fmt.format,
-                    vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB
-                ),
-                cfg.copy_dst(),
-                composite_alpha,
-                cfg.present_mode,
-                s.rebuilds + 1,
-            );
-            for a in &mut s.acquire {
-                *a = self.semaphore(&d)?;
-            }
-            // SAFETY: live swapchain on `d`.
-            let images = unsafe { sc.get_swapchain_images(handle) }.unwrap_or_default();
-            for image in images {
-                let view = self.image_view(&d, image, fmt.format)?;
-                s.images.push((image, view, vk::Semaphore::null()));
-                let done = self.semaphore(&d)?;
-                if let Some(last) = s.images.last_mut() {
-                    last.2 = done;
+            // Stage every semaphore, image, and image view BEFORE publishing `s.handle` so any
+            // allocation error rolls back cleanly and leaves `s.handle == VK_NULL_HANDLE`.
+            let mut staged_acquire = [vk::Semaphore::null(); FRAMES_IN_FLIGHT];
+            let mut staged_images: Vec<(vk::Image, vk::ImageView, vk::Semaphore)> = Vec::new();
+            let staged_res = (|| -> Result<(), FfiError> {
+                for a in &mut staged_acquire {
+                    *a = self.semaphore(&d)?;
                 }
+                // SAFETY: `handle` is a newly created live swapchain on `d`.
+                let images = self
+                    .device_loss
+                    .check_vk_result("vkGetSwapchainImagesKHR", unsafe {
+                        sc.get_swapchain_images(handle)
+                    })?;
+                if images.is_empty() {
+                    return Err(FfiError::Backend("swapchain returned no images"));
+                }
+                staged_images.reserve(images.len());
+                for image in images {
+                    let view = self.image_view(&d, image, fmt.format)?;
+                    let done = match self.semaphore(&d) {
+                        Ok(sem) => sem,
+                        Err(e) => {
+                            // SAFETY: `view` was just created on `d` and never used.
+                            unsafe { d.destroy_image_view(view, None) };
+                            return Err(e);
+                        }
+                    };
+                    staged_images.push((image, view, done));
+                }
+                Ok(())
+            })();
+            if let Err(e) = staged_res {
+                // Roll back all partial allocations and destroy `handle`; `s.handle` stays null.
+                // SAFETY: staged handles belong to `d` and were never submitted to any queue.
+                unsafe {
+                    for (_, view, sem) in staged_images.drain(..) {
+                        if !view.is_null() {
+                            d.destroy_image_view(view, None);
+                        }
+                        if !sem.is_null() {
+                            d.destroy_semaphore(sem, None);
+                        }
+                    }
+                    for a in staged_acquire {
+                        if !a.is_null() {
+                            d.destroy_semaphore(a, None);
+                        }
+                    }
+                    sc.destroy_swapchain(handle, None);
+                }
+                s.handle = vk::SwapchainKHR::null();
+                s.dirty = true;
+                return Err(e);
             }
+            // Commit the complete, validated generation atomically.
+            s.handle = handle;
+            s.format = fmt.format;
+            s.srgb_hw = matches!(
+                fmt.format,
+                vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB
+            );
+            s.copy_dst = cfg.copy_dst();
+            s.composite_alpha = composite_alpha;
+            s.present_mode = cfg.present_mode;
+            s.rebuilds += 1;
+            s.acquire = staged_acquire;
+            s.images = staged_images;
+            s.dirty = false;
+            apply_built_swapchain_extent(s, caps.current_extent.width, extent);
             return Ok(());
         }
         Err(vk_err(
@@ -6991,10 +7142,20 @@ impl Drop for VulkanDevice {
     fn drop(&mut self) {
         self.detach_surface();
         // Drain any remaining offscreen in-flight fences with a bounded timeout before taking
-        // `self.device`. If the device is already lost or times out here, skip unbounded
-        // `vkDeviceWaitIdle` below so teardown never wedges on a hung GPU.
+        // `self.device`. If a fence timed out without driver-confirmed `VK_ERROR_DEVICE_LOST`,
+        // deliberately leak this retired Vulkan generation (device, instance, swapchain/surface,
+        // and `libvulkan`) so in-use GPU objects are never destroyed (`VUID-05149`) and no
+        // background thread can outlive native display teardown or plugin `.so` unload.
         if !self.device_loss.is_lost() {
             let _ = self.finish();
+        }
+        if self.device_loss.should_leak_on_teardown() {
+            eprintln!(
+                "[morf-hal-vulkan] fence timed out without driver-confirmed DEVICE_LOST; \
+                 retaining retired Vulkan generation to avoid destroying in-flight GPU resources"
+            );
+            core::mem::forget(self._entry.take());
+            return;
         }
         if let Some(d) = self.device.take() {
             let pipes = [
@@ -7030,7 +7191,7 @@ impl Drop for VulkanDevice {
             if let Some(mut s3d) = self.scene3d.take() {
                 s3d.destroy(self, &d);
             }
-            // SAFETY: every handle below was created on `d`, is destroyed exactly once, and the device is idle.
+            // SAFETY: every handle below was created on `d`, is destroyed exactly once, and the device is idle (or driver confirmed lost).
             unsafe {
                 for p in pipes {
                     if !p.is_null() {
@@ -10429,7 +10590,7 @@ mod composite_alpha_tests {
     fn fixed_extent_recheck_converges_without_wayland_spin_and_restores_zero_extent() {
         use morf_hal_core::PresentOutcome;
 
-        let gate = DeviceLossGate(Arc::new(AtomicBool::new(false)));
+        let gate = DeviceLossGate::default();
 
         // 1. Fixed-extent WSI lag: viewport grows 800x600 -> 900x600 while X11/Win32 still reports 800x600.
         let mut sc = Swapchain {
@@ -10676,5 +10837,80 @@ mod composite_alpha_tests {
                 result: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
             }
         );
+    }
+
+    #[test]
+    fn vulkan_swapchain_readiness_timeout_separation_and_acquire_budget() {
+        // VK1: Swapchain must NEVER be considered ready for vkAcquireNextImageKHR when handle is
+        // non-null but acquire semaphores or images are missing (prevents VUID-01780).
+        let mut sc = Swapchain {
+            handle: vk::SwapchainKHR::from_raw(42),
+            ..Swapchain::default()
+        };
+        assert!(
+            !sc.is_ready_for_acquire(),
+            "non-null swapchain with null acquire semaphores and empty images must not acquire"
+        );
+        sc.images.push((
+            vk::Image::from_raw(1),
+            vk::ImageView::from_raw(2),
+            vk::Semaphore::from_raw(3),
+        ));
+        assert!(
+            !sc.is_ready_for_acquire(),
+            "non-null swapchain with null acquire semaphores must not acquire"
+        );
+        sc.acquire = [vk::Semaphore::from_raw(10), vk::Semaphore::from_raw(11)];
+        assert!(sc.is_ready_for_acquire());
+        sc.acquire[1] = vk::Semaphore::null();
+        assert!(!sc.is_ready_for_acquire());
+
+        // VK2: Fence timeout (VK_TIMEOUT) retires the device for rendering while remaining distinct
+        // from driver-confirmed VK_ERROR_DEVICE_LOST so teardown deliberately leaks the retired
+        // generation instead of destroying in-use objects (`VUID-05149`) or spawning a thread that
+        // could outlive native display teardown.
+        let timeout_gate = DeviceLossGate::default();
+        let _ = timeout_gate
+            .check_fence_wait(Err(vk::Result::TIMEOUT))
+            .expect_err("fence timeout retires generation");
+        assert!(timeout_gate.is_lost());
+        assert!(timeout_gate.is_timed_out());
+        assert!(!timeout_gate.is_driver_lost());
+        assert!(timeout_gate.should_leak_on_teardown());
+        let mut wait_idle_calls = 0usize;
+        assert_eq!(
+            timeout_gate.wait_idle_for_teardown(
+                || Ok(()),
+                || {
+                    wait_idle_calls += 1;
+                    Ok(())
+                }
+            ),
+            TeardownIdleState::TimedOutInFlight
+        );
+        assert_eq!(wait_idle_calls, 0);
+
+        let driver_lost_gate = DeviceLossGate::default();
+        let _ = driver_lost_gate.record_vk_err("vkQueueSubmit", vk::Result::ERROR_DEVICE_LOST);
+        assert!(driver_lost_gate.is_lost());
+        assert!(driver_lost_gate.is_driver_lost());
+        assert!(!driver_lost_gate.should_leak_on_teardown());
+        assert_eq!(
+            driver_lost_gate.wait_idle_for_teardown(|| Ok(()), || Ok(())),
+            TeardownIdleState::DriverLost
+        );
+
+        // VK3: WSI acquire timeout stays bounded to <= 100 ms across ALL adapter types (including
+        // CPU/software adapters), separate from the 60 s software fence completion budget.
+        assert_eq!(acquire_timeout_for_missed(0), ACQUIRE_TIMEOUT_NS);
+        assert_eq!(acquire_timeout_for_missed(1), 0);
+        const {
+            assert!(ACQUIRE_TIMEOUT_NS <= 100_000_000);
+        }
+        assert_eq!(
+            fence_timeout_for_device_type(DeviceType::Cpu),
+            SOFTWARE_FENCE_TIMEOUT_NS
+        );
+        assert!(acquire_timeout_for_missed(0) < SOFTWARE_FENCE_TIMEOUT_NS);
     }
 }

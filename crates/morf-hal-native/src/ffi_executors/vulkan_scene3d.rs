@@ -1357,7 +1357,9 @@ impl Scene3dExecutor for VulkanDevice {
     }
 
     fn destroy_scene3d_target(&mut self, id: Scene3dTargetId) {
-        if self.scene3d.as_ref().is_some_and(|s3d| s3d.fence_timed_out) {
+        if self.device_loss.should_leak_on_teardown()
+            || self.scene3d.as_ref().is_some_and(|s3d| s3d.fence_timed_out)
+        {
             return;
         }
         let has = self
@@ -1367,7 +1369,11 @@ impl Scene3dExecutor for VulkanDevice {
         if !has {
             return;
         }
-        let _ = self.finish();
+        if self.finish().is_err() && !self.device_loss.is_driver_lost() {
+            // Fence wait timed out or failed without driver-confirmed device loss: skip
+            // synchronous destroy so in-flight GPU work never hits `VUID-05149`.
+            return;
+        }
         let Ok(d) = self.dev().cloned() else {
             return;
         };
@@ -1428,7 +1434,9 @@ impl Scene3dExecutor for VulkanDevice {
     }
 
     fn destroy_mesh_buffer(&mut self, id: MeshBufferId) {
-        if self.scene3d.as_ref().is_some_and(|s3d| s3d.fence_timed_out) {
+        if self.device_loss.should_leak_on_teardown()
+            || self.scene3d.as_ref().is_some_and(|s3d| s3d.fence_timed_out)
+        {
             return;
         }
         let has = self
@@ -1438,7 +1446,9 @@ impl Scene3dExecutor for VulkanDevice {
         if !has {
             return;
         }
-        let _ = self.finish();
+        if self.finish().is_err() && !self.device_loss.is_driver_lost() {
+            return;
+        }
         let Ok(d) = self.dev().cloned() else {
             return;
         };
@@ -1588,7 +1598,9 @@ impl Scene3dExecutor for VulkanDevice {
     }
 
     fn destroy_scene3d_pipeline(&mut self, id: Scene3dPipelineId) {
-        if self.scene3d.as_ref().is_some_and(|s3d| s3d.fence_timed_out) {
+        if self.device_loss.should_leak_on_teardown()
+            || self.scene3d.as_ref().is_some_and(|s3d| s3d.fence_timed_out)
+        {
             return;
         }
         let has = self
@@ -1598,7 +1610,9 @@ impl Scene3dExecutor for VulkanDevice {
         if !has {
             return;
         }
-        let _ = self.finish();
+        if self.finish().is_err() && !self.device_loss.is_driver_lost() {
+            return;
+        }
         let Ok(d) = self.dev().cloned() else {
             return;
         };

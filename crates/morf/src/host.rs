@@ -71,6 +71,9 @@ pub struct Driver<V: View> {
     pending: VecDeque<crate::Input>,
     dirty_build: bool,
     dirty_layout: bool,
+    /// Unconsumed elapsed wall time accumulated across idle `advance()` skips that returned `None`,
+    /// so short host ticks (e.g. 16 ms) still advance past caret-blink and tooltip deadlines.
+    idle_dt: f64,
     last_grow_state: Option<(f64, [u32; 2])>,
     last_floor_request: Option<(u32, u32, [u32; 2])>,
 }
@@ -110,6 +113,7 @@ impl<V: View> Driver<V> {
             pending: VecDeque::new(),
             dirty_build: true,
             dirty_layout: false,
+            idle_dt: 0.0,
             last_grow_state: None,
             last_floor_request: None,
         }
@@ -235,7 +239,7 @@ impl<V: View> Driver<V> {
     #[inline]
     #[must_use]
     pub fn blink_wait_s(&self) -> Option<f64> {
-        let now = self.ui.clock_s();
+        let now = self.ui.clock_s() + self.idle_dt;
         let blink = self.ui.next_blink_deadline().map(|dl| (dl - now).max(0.0));
         let tip = self
             .ui
@@ -390,27 +394,36 @@ impl<V: View> Driver<V> {
             );
             self.view.viewport_changed(&self.viewport);
         }
+        let safe_dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let blink_dl = self.ui.next_blink_deadline();
+        let tip_dl = self.ui.next_tooltip_deadline();
+        let has_timer = blink_dl.is_some() || tip_dl.is_some();
+        if !has_timer {
+            self.idle_dt = 0.0;
+        }
+        let total_dt = self.idle_dt + safe_dt;
         let (changed, wants) = (self.view.changed(), self.view.wants_frame());
-        let blink_due = self
-            .ui
-            .next_blink_deadline()
-            .is_some_and(|dl| self.ui.clock_s() + dt >= dl);
-        let tip_due = self
-            .ui
-            .next_tooltip_deadline()
-            .is_some_and(|dl| self.ui.clock_s() + dt >= dl);
+        let blink_due = blink_dl.is_some_and(|dl| self.ui.clock_s() + total_dt >= dl);
+        let tip_due = tip_dl.is_some_and(|dl| self.ui.clock_s() + total_dt >= dl);
         let timer_due = blink_due || tip_due;
         let lanes_dirty = self.ui.has_dirty_lanes();
         let any_dirty = self.dirty_build || self.dirty_layout;
         if !any_dirty && !changed && !wants && !timer_due && !lanes_dirty && self.pending.is_empty()
         {
+            if has_timer {
+                self.idle_dt = total_dt;
+            }
             return None;
         }
         if !any_dirty && !changed && !wants && !timer_due && lanes_dirty && self.pending.is_empty()
         {
             if self.ui.flush_geometry_lanes() > 0 {
-                self.ui.tick_clock_only(dt);
+                self.idle_dt = 0.0;
+                self.ui.tick_clock_only(total_dt);
                 return Some(self.ui.current_frame());
+            }
+            if has_timer {
+                self.idle_dt = total_dt;
             }
             return None;
         }
@@ -449,12 +462,18 @@ impl<V: View> Driver<V> {
                 }
                 self.pending.clear();
                 if lanes_dirty && self.ui.flush_geometry_lanes() > 0 {
-                    self.ui.tick_clock_only(dt);
+                    self.idle_dt = 0.0;
+                    self.ui.tick_clock_only(total_dt);
                     return Some(self.ui.current_frame());
+                }
+                if has_timer {
+                    self.idle_dt = total_dt;
                 }
                 return None;
             }
         }
+        self.idle_dt = 0.0;
+        let dt = total_dt;
 
         let logical = crate::Size::new(
             (f64::from(self.size.w) / self.zoom) as f32,
@@ -1442,6 +1461,60 @@ mod tests {
             drv.view().seen_canvas_widths.last().copied().flatten(),
             Some(720.0),
             "corrective follow-up frame must deliver post-breakpoint 720px rect"
+        );
+    }
+
+    #[test]
+    fn short_idle_ticks_accumulate_past_blink_deadline_without_stalling() {
+        struct BlinkTextView;
+        impl View for BlinkTextView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                crate::dsl::block(120.0, 28.0)
+                    .control(crate::A11y::new("blink_field", "textbox"))
+                    .id("blink_field")
+            }
+        }
+
+        let mut drv = Driver::new(
+            BlinkTextView,
+            Ui::new(Look::StudioDark),
+            Size::new(320.0, 120.0),
+            1.0,
+        );
+        assert!(drv.advance(0.0).is_some(), "initial build");
+        drv.ui_mut().focus("blink_field");
+        assert!(drv.ui().focus_is_text(), "text field must hold focus");
+
+        let initial_wait = drv
+            .blink_wait_s()
+            .expect("focused text input must schedule caret blink deadline");
+        assert!(
+            initial_wait > 0.25,
+            "expected ~0.5 s blink wait, got {initial_wait}"
+        );
+
+        // Repeated 16 ms idle ticks MUST accumulate unconsumed elapsed time and trigger a frame
+        // once the deadline elapses instead of stalling forever with `clock_s + 0.016 < dl`.
+        let mut fired_on_tick = None;
+        let mut saw_shrinking_wait = false;
+        for step in 1..=60 {
+            if drv.advance(0.016).is_some() {
+                fired_on_tick = Some(step);
+                break;
+            }
+            if let Some(rem) = drv.blink_wait_s()
+                && rem < initial_wait - 0.05
+            {
+                saw_shrinking_wait = true;
+            }
+        }
+        assert!(
+            saw_shrinking_wait,
+            "blink_wait_s() must shrink across idle ticks as idle_dt accumulates"
+        );
+        assert!(
+            fired_on_tick.is_some_and(|n| (15..=40).contains(&n)),
+            "caret blink must fire after ~32x16 ms idle ticks, got {fired_on_tick:?}"
         );
     }
 }

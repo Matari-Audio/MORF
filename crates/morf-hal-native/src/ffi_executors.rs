@@ -665,6 +665,11 @@ pub struct GpuPresenter {
     last_driver_reprobe_at: Option<std::time::Instant>,
     /// Last real hardware adapter fingerprint captured before a fatal device loss dropped the backend to CPU.
     last_hw_fingerprint: Option<DriverFingerprint>,
+    /// Backend snapshotted immediately before [`Self::retire_native_device`] drops a failed native
+    /// device to `ParallelCpu`, so Diagnostics v2 attributes fatal failures to the real GPU backend.
+    last_error_backend: Option<GpuActiveBackend>,
+    /// `(domain, frame_no)` snapshotted from the native device immediately before retirement.
+    last_error_meta: Option<(&'static str, Option<u64>)>,
     /// Filter used for initial hardware probe, reused when rebuilding a lost backend during recovery.
     adapter_filter: crate::AdapterFilter,
     /// Last configured offscreen/HDR present config so rebuilt backends preserve offscreen mode.
@@ -712,6 +717,8 @@ fn rebuild_presenter_backend(presenter: &mut GpuPresenter) -> Result<bool, FfiEr
                 presenter.device = Some(Box::new(dev));
                 let fp = presenter.driver_fingerprint();
                 presenter.last_hw_fingerprint = Some(fp.clone());
+                presenter.last_error_backend = None;
+                presenter.last_error_meta = None;
                 presenter.last_failure_at = None;
                 presenter.last_driver_reprobe_at = None;
                 presenter.retry_gate = GpuRetryGate::new(fp, 3, 500, 8_000);
@@ -785,6 +792,8 @@ impl GpuPresenter {
             last_failure_at: None,
             last_driver_reprobe_at: None,
             last_hw_fingerprint: None,
+            last_error_backend: None,
+            last_error_meta: None,
             adapter_filter: *filter,
             present_config: None,
             last_present_outcome: crate::PresentOutcome::Shown,
@@ -845,13 +854,21 @@ impl GpuPresenter {
         }
     }
 
-    /// Preserves the real pre-drop hardware fingerprint before clearing a lost native GPU device.
+    /// Preserves the real pre-drop hardware fingerprint and error diagnostics metadata before
+    /// clearing a lost native GPU device.
     fn retire_native_device(&mut self) {
         if self.caps.backend != GpuActiveBackend::ParallelCpu {
+            self.last_error_backend = Some(self.caps.backend);
             let fp = self.driver_fingerprint();
             if fp.is_hardware_identified() || self.last_hw_fingerprint.is_none() {
                 self.last_hw_fingerprint = Some(fp);
             }
+        }
+        if let Some(meta) = self
+            .gpu_device_mut()
+            .and_then(GpuDevice::take_last_error_domain_and_frame)
+        {
+            self.last_error_meta = Some(meta);
         }
         #[cfg(any(
             all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
@@ -1239,6 +1256,22 @@ impl GpuPresenter {
         }
     }
 
+    /// Returns `true` when the active GPU backend has latched an unconsumed asynchronous command
+    /// buffer error that requires an immediate recovery redraw.
+    #[must_use]
+    pub fn has_pending_async_error(&self) -> bool {
+        self.gpu_device()
+            .is_some_and(GpuDevice::has_pending_async_error)
+    }
+
+    /// Monotonic count of GPU-completed, non-occluded presented frames on asynchronous-present
+    /// backends (such as Metal), or `None` when submit-time `PresentOutcome::Shown` is synchronous.
+    #[must_use]
+    pub fn confirmed_present_frames(&self) -> Option<u64> {
+        self.gpu_device()
+            .and_then(GpuDevice::confirmed_present_frames)
+    }
+
     /// Installs an optional fine-grained HAL watchdog stage hook on the active GPU device.
     pub fn set_stage_hook(&mut self, hook: Option<std::sync::Arc<dyn crate::HalStageHook>>) {
         self.stage_hook = DebugStageHook(hook.clone());
@@ -1247,11 +1280,26 @@ impl GpuPresenter {
         }
     }
 
-    /// Takes and clears optional `(domain, frame_no)` metadata for the most recent backend error.
+    /// Takes and clears optional `(domain, frame_no)` metadata for the most recent backend error,
+    /// falling back to the snapshot captured before fatal device retirement.
     #[must_use]
     pub fn take_last_error_domain_and_frame(&mut self) -> Option<(&'static str, Option<u64>)> {
         self.gpu_device_mut()
             .and_then(GpuDevice::take_last_error_domain_and_frame)
+            .or_else(|| self.last_error_meta.take())
+    }
+
+    /// Returns and clears the GPU backend responsible for the most recent submit error, preserving
+    /// the original native backend (`Vulkan`/`Metal`/`D3d11`) even when fatal retirement already
+    /// switched [`Self::capabilities`] to [`GpuActiveBackend::ParallelCpu`].
+    #[must_use]
+    pub fn take_last_error_backend(&mut self) -> GpuActiveBackend {
+        if self.caps.backend != GpuActiveBackend::ParallelCpu {
+            self.last_error_backend = None;
+            self.caps.backend
+        } else {
+            self.last_error_backend.take().unwrap_or(self.caps.backend)
+        }
     }
 
     /// Current CPU-side staging ring capacity in bytes (for structured GPU error diagnostics).
@@ -1315,10 +1363,11 @@ impl GpuPresenter {
         res
     }
     /// Updates swapchain transparency on an already-attached surface (rebuilding the swapchain if needed).
-    pub fn set_surface_transparent(&mut self, transparent: bool) {
+    pub fn set_surface_transparent(&mut self, transparent: bool) -> Result<(), FfiError> {
         if let Some(dev) = self.gpu_device_mut() {
-            dev.set_surface_transparent(transparent);
+            dev.set_surface_transparent(transparent)?;
         }
+        Ok(())
     }
     /// Destroys the swapchain and surface (no-op when none is attached); rendering continues offscreen.
     pub fn detach_surface(&mut self) {
@@ -1420,6 +1469,9 @@ impl GpuPresenter {
             self.device = dev;
             if retire {
                 self.retire_native_device();
+            } else if res.is_ok() {
+                self.last_error_backend = None;
+                self.last_error_meta = None;
             }
             res
         }
@@ -2554,7 +2606,9 @@ mod backdrop_merge_tests {
             ) -> Result<(), FfiError> {
                 Ok(())
             }
-            fn set_surface_transparent(&mut self, _transparent: bool) {}
+            fn set_surface_transparent(&mut self, _transparent: bool) -> Result<(), FfiError> {
+                Ok(())
+            }
             fn detach_surface(&mut self) {}
             fn keeps_target(&self, _viewport: [u32; 2]) -> bool {
                 true
@@ -2852,7 +2906,9 @@ mod backdrop_merge_tests {
         ) -> Result<(), FfiError> {
             Ok(())
         }
-        fn set_surface_transparent(&mut self, _transparent: bool) {}
+        fn set_surface_transparent(&mut self, _transparent: bool) -> Result<(), FfiError> {
+            Ok(())
+        }
         fn detach_surface(&mut self) {}
         fn warm_shaders(&mut self, _shaders: &[crate::GpuShader<'_>]) -> Result<(), FfiError> {
             Ok(())
@@ -3180,5 +3236,39 @@ mod backdrop_merge_tests {
             dev.seen_bakes[2].is_none(),
             "frame 3 should reuse warm glyph cache once invalidation was consumed"
         );
+    }
+
+    #[test]
+    fn fatal_retire_preserves_original_gpu_backend_and_error_meta() {
+        let mut presenter = GpuPresenter::probe();
+        presenter.caps = GpuCapabilities {
+            backend: GpuActiveBackend::Metal,
+            driver_loaded: true,
+            device_name: "Metal 3",
+        };
+        presenter.last_error_meta = Some(("MTLCommandBufferErrorDomain", Some(77)));
+        presenter.retire_native_device();
+
+        assert_eq!(
+            presenter.capabilities().backend,
+            GpuActiveBackend::ParallelCpu,
+            "retired presenter must fall back to ParallelCpu capabilities"
+        );
+        assert_eq!(
+            presenter.take_last_error_backend(),
+            GpuActiveBackend::Metal,
+            "M09: fatal error attribution must report original GPU backend, not ParallelCpu"
+        );
+        assert_eq!(
+            presenter.take_last_error_domain_and_frame(),
+            Some(("MTLCommandBufferErrorDomain", Some(77))),
+            "M09: fatal error attribution must preserve (domain, frame_no) across retirement"
+        );
+        // Consumed once: subsequent take returns current fallback backend / None.
+        assert_eq!(
+            presenter.take_last_error_backend(),
+            GpuActiveBackend::ParallelCpu
+        );
+        assert_eq!(presenter.take_last_error_domain_and_frame(), None);
     }
 }

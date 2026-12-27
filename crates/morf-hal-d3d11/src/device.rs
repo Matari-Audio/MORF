@@ -669,20 +669,20 @@ impl D3d11Device {
         Ok(())
     }
 
-    pub fn set_surface_transparent(&mut self, transparent: bool) {
+    pub fn set_surface_transparent(&mut self, transparent: bool) -> Result<(), FfiError> {
         let Some(sc) = self.swapchain.as_ref() else {
-            return;
+            return Ok(());
         };
         if sc.requested_transparent == transparent {
-            return;
+            return Ok(());
         }
         let (hwnd, [w, h]) = (sc.hwnd, sc.extent);
-        let _ = self.attach_surface_with_alpha(
+        self.attach_surface_with_alpha(
             NativeSurface::Win32 { hinstance: 0, hwnd },
             w,
             h,
             transparent,
-        );
+        )
     }
 
     pub fn detach_surface(&mut self) {
