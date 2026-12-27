@@ -4,6 +4,14 @@ All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documente
 
 ## Unreleased
 
+## 2.3.0 (2026-12-27)
+
+- feat: Added `morf_kit_data::poly_fill` keyed closed-polygon primitive for vertical spectrometers and filled data regions.
+- improvement: Map Settings icon to the cog glyph, reserve scrollbar gutter padding in Settings, tighten About sizing with Accent links and clickable changelog URLs, and default level meters to the theme-matched Accent palette.
+- improvement: Upgraded BandFocusOverlay with horizontal and vertical orientations, full-length draggable boundary hit strips with knot hit-testing priority, prominent Studio/Spectrum-2 resting bracket grip tabs, hover/drag thickening, and optional boundary readout pills.
+- fix: Prevent out-of-bounds memo_spans slice panic when splicing retained slots across memo boundaries
+- fix: Replace blocky gated scope envelope in Shape::Body and Shape::Level with dual-polarity zero-crossing PCHIP pseudo-waveforms for smooth, full-bodied, high-resolution traces at all zooms.
+
 ## 2.2.1 (2026-12-27)
 
 - fix: Fix live window resize tracking and jitter on Linux X11 and Windows, fix invisible standalone windows on KDE Wayland, and improve Metal/D3D11 GPU fallback reliability.
