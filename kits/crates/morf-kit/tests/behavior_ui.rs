@@ -315,7 +315,8 @@ fn lists_payloads_boxes_and_views_work_through_element_ids() {
             i.wheel(
                 Vec2::new(0.0, -80.0),
                 Mods {
-                    ctrl: true,
+                    ctrl: !cfg!(target_os = "macos"),
+                    meta: cfg!(target_os = "macos"),
                     ..Mods::default()
                 },
             )
@@ -409,7 +410,8 @@ fn non_primary_escape_cancels_pan_zoom_and_inline_edit_on_real_ui() {
             i.wheel(
                 Vec2::new(0.0, -80.0),
                 Mods {
-                    ctrl: true,
+                    ctrl: !cfg!(target_os = "macos"),
+                    meta: cfg!(target_os = "macos"),
                     ..Mods::default()
                 },
             )

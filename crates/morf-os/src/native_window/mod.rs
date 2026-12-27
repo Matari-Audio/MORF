@@ -270,6 +270,28 @@ pub struct NativeMods {
     pub meta: bool,
 }
 
+impl NativeMods {
+    /// OS-appropriate command modifier (`Cmd` without `Alt` on macOS; `Ctrl` without `Alt` on
+    /// Windows and Linux). `Ctrl+Alt` (`AltGr`) is never a command.
+    #[inline]
+    #[must_use]
+    pub const fn command(self) -> bool {
+        self.command_for_os(cfg!(target_os = "macos"))
+    }
+
+    /// Evaluates [`Self::command`] for an explicit OS target (`is_macos = true` selects macOS
+    /// `Cmd`/`meta`, `false` selects Windows/Linux `Ctrl`), always excluding `Alt`/`AltGr`.
+    #[inline]
+    #[must_use]
+    pub const fn command_for_os(self, is_macos: bool) -> bool {
+        if is_macos {
+            self.meta && !self.alt
+        } else {
+            self.ctrl && !self.alt
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeKey {
     Char(char),
@@ -2097,6 +2119,57 @@ pub(super) fn win32_scale_for_dpi(dpi: u32) -> f64 {
     (f64::from(dpi) / 96.0).clamp(0.25, 8.0)
 }
 
+/// Reconciles a re-polled Win32 window DPI against `scale` (used in monitor polling on
+/// `poll_events`/`refresh_hz` for child HWNDs inside PMv1 DAW hosts that never receive
+/// `WM_WINDOWPOSCHANGED` or `WM_DPICHANGED_AFTERPARENT`, as well as `WM_WINDOWPOSCHANGED`,
+/// `WM_DISPLAYCHANGE`, and `WM_DPICHANGED*`).
+///
+/// Ignores `None` / zero DPI readings so query failures never snap scale to `1.0` or `0.25`,
+/// respects any active host DPI override via [`ScaleState::on_os_scale`], and returns
+/// `Some(new_scale)` only when the effective scale actually changed (preventing `SetWindowPos` ->
+/// `WM_WINDOWPOSCHANGED` feedback loops).
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn win32_sync_dpi_change(scale: &mut ScaleState, dpi: Option<u32>) -> Option<f64> {
+    let dpi = dpi.filter(|&d| d > 0)?;
+    scale.on_os_scale(win32_scale_for_dpi(dpi), f64::EPSILON)
+}
+
+/// Checks whether a window moved to a different monitor (`current_monitor != *last_monitor`) and
+/// reconciles its DPI when either the monitor changed or `always_check_dpi` is set.
+///
+/// Returns `(monitor_changed, dpi_scale_changed)`. When `current_monitor == 0` (lookup failed),
+/// `last_monitor` is left untouched.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn win32_poll_monitor_dpi(
+    last_monitor: &mut usize,
+    current_monitor: usize,
+    scale: &mut ScaleState,
+    always_check_dpi: bool,
+    query_dpi: impl FnOnce() -> Option<u32>,
+) -> (bool, Option<f64>) {
+    let mon_changed = current_monitor != 0 && current_monitor != *last_monitor;
+    if mon_changed {
+        *last_monitor = current_monitor;
+    }
+    let scale_changed = if mon_changed || always_check_dpi {
+        win32_sync_dpi_change(scale, query_dpi())
+    } else {
+        None
+    };
+    (mon_changed, scale_changed)
+}
+
+/// Returns `true` when `WM_NCCREATE` should call `EnableNonClientDpiScaling(hwnd)`.
+///
+/// `EnableNonClientDpiScaling` is only valid for top-level windows (`(style & WS_CHILD) == 0`);
+/// embedded child HWNDs must not invoke it.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(super) const fn win32_should_enable_non_client_dpi_scaling(style: u32) -> bool {
+    const WS_CHILD: u32 = 0x4000_0000;
+    (style & WS_CHILD) == 0
+}
+
 /// Embedded Win32 child window styles: `WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN` with
 /// `WS_EX_NOPARENTNOTIFY` to prevent synchronous `WM_PARENTNOTIFY` deadlocks against DAW hosts.
 #[cfg(any(target_os = "windows", test))]
@@ -2186,6 +2259,66 @@ pub(super) fn filter_macos_event_chars(s: &str) -> String {
         .collect()
 }
 
+/// Raw Win32 `GetKeyState` modifier snapshot used to build [`NativeMods`] while filtering
+/// Windows' synthetic `VK_LCONTROL` (`0xA2`) + `VK_RMENU` (`0xA5`) AltGr pair on keyboard layouts
+/// that actually expose an AltGr layer.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Win32KeyStates {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub lctrl: bool,
+    pub rctrl: bool,
+    pub alt: bool,
+    pub lalt: bool,
+    pub ralt: bool,
+    pub meta: bool,
+    /// True when the active Win32 keyboard layout maps at least one character via `Ctrl+Alt`
+    /// (`AltGr`), e.g. European / Polish / German / French / UK-Extended layouts.
+    pub has_altgr_layout: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Win32KeyStates {
+    /// True when the active layout has AltGr and `VK_RMENU` (Right Alt / AltGr) is held together
+    /// with Windows' synthetic `VK_LCONTROL` without a physical `VK_RCONTROL`.
+    #[inline]
+    pub(super) const fn is_altgr_active(self) -> bool {
+        self.has_altgr_layout && self.ralt && self.lctrl && !self.rctrl
+    }
+
+    /// Resolves [`NativeMods`], stripping both synthetic `VK_LCONTROL` and AltGr `VK_RMENU` when
+    /// AltGr is active (matching Linux X11/Wayland `ISO_Level3_Shift`, so AltGr never misfires as
+    /// `Ctrl` toggle or plain `Alt+Z` Redo / `Alt+Shift`), while preserving physical `Left Alt`,
+    /// `Left Ctrl + Left Alt`, `Right Ctrl + AltGr`, and non-AltGr (US) `Left Ctrl + Right Alt`.
+    #[inline]
+    pub(super) const fn to_native_mods(self) -> NativeMods {
+        if self.is_altgr_active() {
+            NativeMods {
+                shift: self.shift,
+                ctrl: false,
+                alt: self.lalt,
+                meta: self.meta,
+            }
+        } else {
+            NativeMods {
+                shift: self.shift,
+                ctrl: self.ctrl || self.lctrl || self.rctrl,
+                alt: self.alt || self.lalt || self.ralt,
+                meta: self.meta,
+            }
+        }
+    }
+}
+
+/// Returns `true` if a Win32 `VkKeyScanExW` result indicates `Ctrl+Alt` (`AltGr`, high-byte bits
+/// `0x02 | 0x04 == 0x06`) for the queried character.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(super) const fn win32_vk_key_scan_indicates_altgr(scan: i16) -> bool {
+    scan != -1 && (((scan >> 8) & 0x06) == 0x06)
+}
+
 /// Merges Win32 mouse/wheel message `wParam` modifier flags (`MK_SHIFT`, `MK_CONTROL`) into the
 /// key-state modifiers read from `GetKeyState`.
 ///
@@ -2200,6 +2333,53 @@ pub(super) const fn win32_merge_mouse_mods(mut mods: NativeMods, wparam: usize) 
     mods.shift |= (wparam & MK_SHIFT) != 0;
     mods.ctrl |= (wparam & MK_CONTROL) != 0;
     mods
+}
+
+/// Merges `MK_SHIFT` / `MK_CONTROL` mouse flags with a [`Win32KeyStates`] snapshot without
+/// re-introducing Windows' synthetic AltGr `VK_LCONTROL` bit carried in `MK_CONTROL`.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(super) const fn win32_merge_mouse_mods_from_keys(
+    keys: Win32KeyStates,
+    wparam: usize,
+) -> NativeMods {
+    const MK_SHIFT: usize = 0x0004;
+    let mods = keys.to_native_mods();
+    if keys.is_altgr_active() {
+        NativeMods {
+            shift: mods.shift || (wparam & MK_SHIFT) != 0,
+            ..mods
+        }
+    } else {
+        win32_merge_mouse_mods(mods, wparam)
+    }
+}
+
+/// Detects the synthetic non-extended `VK_CONTROL` (`0x11`) key message Windows queues immediately
+/// before an extended `VK_MENU` (`0x12`, Right Alt / AltGr) message with the exact same timestamp.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) const fn win32_is_synthetic_altgr_lctrl_pair(
+    msg: u32,
+    vk: u32,
+    lparam: isize,
+    time: u32,
+    next_msg: u32,
+    next_vk: u32,
+    next_lparam: isize,
+    next_time: u32,
+) -> bool {
+    const VK_CONTROL: u32 = 0x11;
+    const VK_MENU: u32 = 0x12;
+    const EXTENDED_KEY_BIT: usize = 1usize << 24;
+    let is_down = matches!(msg, 0x0100 | 0x0104);
+    let is_up = matches!(msg, 0x0101 | 0x0105);
+    let next_matches_dir = (is_down && matches!(next_msg, 0x0100 | 0x0104))
+        || (is_up && matches!(next_msg, 0x0101 | 0x0105));
+    let lctrl = vk == VK_CONTROL && ((lparam as usize) & EXTENDED_KEY_BIT) == 0;
+    let ralt = next_vk == VK_MENU && ((next_lparam as usize) & EXTENDED_KEY_BIT) != 0;
+    next_matches_dir && lctrl && ralt && time == next_time
 }
 
 /// Resolves macOS `NativeKey` preferring `charactersIgnoringModifiers` for shortcut fidelity
@@ -5772,5 +5952,228 @@ mod tests {
         assert_eq!(win32_modal_sizemove_interval_ms(30.0), 16);
         assert_eq!(win32_modal_sizemove_interval_ms(0.0), 16);
         assert_eq!(win32_modal_sizemove_interval_ms(f64::NAN), 16);
+    }
+
+    #[test]
+    fn win32_sync_dpi_change_detects_cross_monitor_moves_without_loops_or_override_clobber() {
+        let mut scale = ScaleState::new(1.0);
+        // Same DPI -> no event, zero feedback loop.
+        assert_eq!(win32_sync_dpi_change(&mut scale, Some(96)), None);
+        // Query failure (`None`) or invalid zero reading must NOT snap scale to 1.0 or 0.25.
+        assert_eq!(win32_sync_dpi_change(&mut scale, Some(144)), Some(1.5));
+        assert_eq!(win32_sync_dpi_change(&mut scale, None), None);
+        assert_eq!(win32_sync_dpi_change(&mut scale, Some(0)), None);
+        assert_eq!(scale.effective(), 1.5);
+        // Subsequent WM_WINDOWPOSCHANGED from resize at the same 144 DPI does not re-emit.
+        assert_eq!(win32_sync_dpi_change(&mut scale, Some(144)), None);
+
+        // PMv1 child monitor-drag polling path (when parent drags across monitors without moving
+        // the child's parent-relative rect, so WM_WINDOWPOSCHANGED never fires on the child):
+        let mut last_mon = 0x1001usize;
+        let mut polled = false;
+        assert_eq!(
+            win32_poll_monitor_dpi(&mut last_mon, 0x1001, &mut scale, false, || {
+                polled = true;
+                Some(192)
+            }),
+            (false, None),
+            "same monitor with always_check_dpi=false skips DPI query"
+        );
+        assert!(!polled);
+        // Monitor handle changes -> polls DPI and emits ScaleChanged(2.0).
+        assert_eq!(
+            win32_poll_monitor_dpi(&mut last_mon, 0x2002, &mut scale, false, || Some(192)),
+            (true, Some(2.0))
+        );
+        assert_eq!(last_mon, 0x2002);
+        // Failed DPI query on monitor change preserves existing scale instead of snapping to 1.0.
+        assert_eq!(
+            win32_poll_monitor_dpi(&mut last_mon, 0x3003, &mut scale, true, || None),
+            (true, None)
+        );
+        assert_eq!(scale.effective(), 2.0);
+        // Same monitor after a transient `None` (or delayed Windows DPI update): `always_check_dpi`
+        // re-polls and emits `ScaleChanged` as soon as DPI updates, while unchanged DPI emits None.
+        let mut delayed = ScaleState::new(1.5);
+        let mut delayed_mon = 0x4004usize;
+        assert_eq!(
+            win32_poll_monitor_dpi(&mut delayed_mon, 0x5005, &mut delayed, true, || None),
+            (true, None)
+        );
+        assert_eq!(delayed.effective(), 1.5);
+        assert_eq!(
+            win32_poll_monitor_dpi(&mut delayed_mon, 0x5005, &mut delayed, true, || Some(192)),
+            (false, Some(2.0)),
+            "same monitor recovering from None -> Some(192) must emit ScaleChanged(2.0)"
+        );
+        assert_eq!(
+            win32_poll_monitor_dpi(&mut delayed_mon, 0x5005, &mut delayed, true, || Some(192)),
+            (false, None),
+            "same monitor with unchanged DPI must not re-emit ScaleChanged"
+        );
+        assert_eq!(
+            win32_poll_monitor_dpi(&mut delayed_mon, 0x5005, &mut delayed, true, || Some(120)),
+            (false, Some(1.25)),
+            "same monitor transitioning old DPI -> new DPI must emit ScaleChanged(1.25)"
+        );
+        // Null monitor lookup leaves last_monitor intact.
+        assert_eq!(
+            win32_poll_monitor_dpi(&mut last_mon, 0, &mut scale, false, || Some(96)),
+            (false, None)
+        );
+        assert_eq!(last_mon, 0x3003);
+
+        // Active host DPI override suppresses ScaleChanged while still tracking underlying OS DPI.
+        let _ = scale.set_host_override(Some(2.0));
+        assert_eq!(win32_sync_dpi_change(&mut scale, Some(192)), None);
+        assert_eq!(scale.effective(), 2.0);
+        assert_eq!(scale.os(), 2.0);
+        assert_eq!(win32_sync_dpi_change(&mut scale, Some(120)), None);
+        assert_eq!(scale.os(), 1.25);
+        // Clearing host override restores the latest polled OS DPI.
+        assert_eq!(scale.set_host_override(None), 1.25);
+    }
+
+    #[test]
+    fn win32_non_client_dpi_scaling_applies_only_to_top_level_windows() {
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+        const WS_POPUP: u32 = 0x8000_0000;
+        assert!(win32_should_enable_non_client_dpi_scaling(
+            WS_OVERLAPPEDWINDOW
+        ));
+        assert!(win32_should_enable_non_client_dpi_scaling(WS_POPUP));
+        assert!(!win32_should_enable_non_client_dpi_scaling(WS_CHILD));
+        assert!(!win32_should_enable_non_client_dpi_scaling(
+            win32_embedded_window_styles().0
+        ));
+    }
+
+    #[test]
+    fn win32_altgr_filters_both_ctrl_and_alt_only_on_altgr_layouts() {
+        // VkKeyScanExW layout detection: Ctrl+Alt (bits 0x06) indicates an AltGr layout.
+        assert!(!win32_vk_key_scan_indicates_altgr(-1));
+        assert!(!win32_vk_key_scan_indicates_altgr(0x0041)); // plain 'a'
+        assert!(!win32_vk_key_scan_indicates_altgr(0x0141)); // Shift+'a'
+        assert!(!win32_vk_key_scan_indicates_altgr(0x0241)); // Ctrl only
+        assert!(!win32_vk_key_scan_indicates_altgr(0x0441)); // Alt only
+        assert!(win32_vk_key_scan_indicates_altgr(0x065A)); // AltGr+Z -> 'ż' (Polish)
+        assert!(win32_vk_key_scan_indicates_altgr(0x075A)); // Shift+AltGr+Z -> 'Ż'
+
+        // AltGr on EU/Polish keyboard: VK_RMENU + synthetic VK_LCONTROL (no VK_RCONTROL).
+        // Strips BOTH ctrl and alt so Polish AltGr+Z ('ż') never fires Alt+Z Redo or Ctrl+Z Undo,
+        // AltGr+Shift never fires AltShift, and marquee drag never fires Ctrl toggle.
+        let altgr = Win32KeyStates {
+            ctrl: true,
+            lctrl: true,
+            alt: true,
+            ralt: true,
+            has_altgr_layout: true,
+            ..Win32KeyStates::default()
+        };
+        assert!(altgr.is_altgr_active());
+        let mods = altgr.to_native_mods();
+        assert!(!mods.ctrl, "AltGr must strip synthetic VK_LCONTROL");
+        assert!(
+            !mods.alt,
+            "AltGr must not masquerade as plain Alt (prevents Alt+Z Redo / AltShift misfires)"
+        );
+
+        // Mouse messages with AltGr held carry MK_CONTROL (0x0008) due to synthetic VK_LCONTROL:
+        // must NOT re-inject ctrl, while still honoring MK_SHIFT (0x0004).
+        let mouse_altgr = win32_merge_mouse_mods_from_keys(altgr, 0x0008 | 0x0004);
+        assert!(!mouse_altgr.ctrl && !mouse_altgr.alt && mouse_altgr.shift);
+
+        // US English keyboard (has_altgr_layout = false): physical Left Ctrl + Right Alt MUST
+        // preserve both ctrl and alt!
+        let us_lctrl_ralt = Win32KeyStates {
+            ctrl: true,
+            lctrl: true,
+            alt: true,
+            ralt: true,
+            has_altgr_layout: false,
+            ..Win32KeyStates::default()
+        };
+        assert!(!us_lctrl_ralt.is_altgr_active());
+        let mods = us_lctrl_ralt.to_native_mods();
+        assert!(mods.ctrl && mods.alt, "US LCtrl+RAlt must keep ctrl+alt");
+
+        // Real Left Ctrl + Left Alt on an AltGr layout keeps both ctrl and alt.
+        let lctrl_lalt = Win32KeyStates {
+            ctrl: true,
+            lctrl: true,
+            alt: true,
+            lalt: true,
+            has_altgr_layout: true,
+            ..Win32KeyStates::default()
+        };
+        assert!(!lctrl_lalt.is_altgr_active());
+        let mods = lctrl_lalt.to_native_mods();
+        assert!(mods.ctrl && mods.alt);
+
+        // Physical Right Ctrl + AltGr keeps ctrl+alt because VK_RCONTROL is down.
+        let rctrl_altgr = Win32KeyStates {
+            ctrl: true,
+            lctrl: true,
+            rctrl: true,
+            alt: true,
+            ralt: true,
+            has_altgr_layout: true,
+            ..Win32KeyStates::default()
+        };
+        assert!(!rctrl_altgr.is_altgr_active());
+        let mods = rctrl_altgr.to_native_mods();
+        assert!(mods.ctrl && mods.alt);
+
+        // Plain Left Ctrl keeps ctrl and honors mouse MK_CONTROL.
+        let lctrl_only = Win32KeyStates {
+            ctrl: true,
+            lctrl: true,
+            has_altgr_layout: true,
+            ..Win32KeyStates::default()
+        };
+        assert!(lctrl_only.to_native_mods().ctrl);
+        assert!(win32_merge_mouse_mods_from_keys(Win32KeyStates::default(), 0x0008).ctrl);
+
+        // Paired synthetic VK_LCONTROL + extended VK_RMENU at same timestamp is detected on down & up.
+        let ext_lparam = (1usize << 24) as isize;
+        assert!(win32_is_synthetic_altgr_lctrl_pair(
+            0x0100, 0x11, 0, 1234, 0x0100, 0x12, ext_lparam, 1234
+        ));
+        assert!(win32_is_synthetic_altgr_lctrl_pair(
+            0x0101, 0x11, 0, 5678, 0x0105, 0x12, ext_lparam, 5678
+        ));
+        // Different timestamps, non-extended VK_MENU (Left Alt), or extended VK_CONTROL (Right Ctrl) are NOT synthetic pairs.
+        assert!(!win32_is_synthetic_altgr_lctrl_pair(
+            0x0100, 0x11, 0, 1234, 0x0100, 0x12, ext_lparam, 1235
+        ));
+        assert!(!win32_is_synthetic_altgr_lctrl_pair(
+            0x0100, 0x11, 0, 1234, 0x0100, 0x12, 0, 1234
+        ));
+        assert!(!win32_is_synthetic_altgr_lctrl_pair(
+            0x0100, 0x11, ext_lparam, 1234, 0x0100, 0x12, ext_lparam, 1234
+        ));
+    }
+
+    #[test]
+    fn native_mods_command_matches_os_convention() {
+        let ctrl = NativeMods {
+            ctrl: true,
+            ..NativeMods::default()
+        };
+        let meta = NativeMods {
+            meta: true,
+            ..NativeMods::default()
+        };
+        let altgr = NativeMods {
+            ctrl: true,
+            alt: true,
+            ..NativeMods::default()
+        };
+        assert!(meta.command_for_os(true));
+        assert!(!ctrl.command_for_os(true));
+        assert!(ctrl.command_for_os(false));
+        assert!(!meta.command_for_os(false));
+        assert!(!altgr.command_for_os(true) && !altgr.command_for_os(false));
     }
 }

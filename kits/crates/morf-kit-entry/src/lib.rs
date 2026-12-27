@@ -993,11 +993,21 @@ mod tests {
         step(&mut ui, key_text(true, true, false, "ą"), &mut value);
         assert_eq!(value, "abcą");
 
-        // Ctrl+A and Cmd+A select all so subsequent text replaces the entire value.
-        step(&mut ui, key_text(true, false, false, "x"), &mut value);
+        // Platform Command+A (Cmd+A on macOS, Ctrl+A on Windows/Linux) selects all so subsequent
+        // text replaces the entire value; the off-platform modifier does not select all.
+        let (cmd_ctrl, cmd_meta) = (!cfg!(target_os = "macos"), cfg!(target_os = "macos"));
+        step(
+            &mut ui,
+            key_text(cmd_ctrl, false, cmd_meta, "x"),
+            &mut value,
+        );
         assert_eq!(value, "x");
-        step(&mut ui, key_text(false, false, true, "y"), &mut value);
-        assert_eq!(value, "y");
+        step(
+            &mut ui,
+            key_text(!cmd_ctrl, false, !cmd_meta, "y"),
+            &mut value,
+        );
+        assert_eq!(value, "xy");
     }
 
     #[test]

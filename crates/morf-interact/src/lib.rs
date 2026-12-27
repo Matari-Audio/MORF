@@ -172,12 +172,123 @@ pub struct Mods {
     pub meta: bool,
 }
 impl Mods {
-    /// Ctrl or Cmd is held for a command. Ctrl+Alt is not: `AltGr` arrives as that and types text.
+    /// OS-appropriate command modifier (`Cmd` without `Alt` on macOS; `Ctrl` without `Alt` on
+    /// Windows and Linux). `Ctrl+Alt` (`AltGr`) is never a command.
     #[inline]
     #[must_use]
     pub const fn command(self) -> bool {
-        (self.ctrl || self.meta) && !self.alt
+        self.command_for_os(cfg!(target_os = "macos"))
     }
+
+    /// Evaluates [`Self::command`] for an explicit OS target (`is_macos = true` selects macOS
+    /// `Cmd`/`meta`, `false` selects Windows/Linux `Ctrl`), always excluding `Alt`/`AltGr`.
+    #[inline]
+    #[must_use]
+    pub const fn command_for_os(self, is_macos: bool) -> bool {
+        if is_macos {
+            self.meta && !self.alt
+        } else {
+            self.ctrl && !self.alt
+        }
+    }
+}
+
+/// Layout-independent US-ANSI physical key position derived from OS hardware scancodes.
+///
+/// Allows shortcuts and computer-keyboard MIDI mappings to follow physical key positions
+/// across QWERTY, AZERTY, QWERTZ, and Dvorak layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PhysicalKey {
+    KeyA,
+    KeyB,
+    KeyC,
+    KeyD,
+    KeyE,
+    KeyF,
+    KeyG,
+    KeyH,
+    KeyI,
+    KeyJ,
+    KeyK,
+    KeyL,
+    KeyM,
+    KeyN,
+    KeyO,
+    KeyP,
+    KeyQ,
+    KeyR,
+    KeyS,
+    KeyT,
+    KeyU,
+    KeyV,
+    KeyW,
+    KeyX,
+    KeyY,
+    KeyZ,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    Space,
+    Enter,
+    Escape,
+    Backspace,
+    Tab,
+    Insert,
+    Delete,
+    Minus,
+    Equal,
+    BracketLeft,
+    BracketRight,
+    Backslash,
+    Semicolon,
+    Quote,
+    Backquote,
+    Comma,
+    Period,
+    Slash,
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+    ArrowDown,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    NumpadDecimal,
+    NumpadAdd,
+    NumpadSubtract,
+    NumpadMultiply,
+    NumpadDivide,
+    NumpadEnter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -225,6 +336,70 @@ pub struct KeyPress {
     pub mods: Mods,
 }
 
+/// A keyboard press event carrying both logical [`Key`] and layout-independent [`PhysicalKey`],
+/// active modifiers, and OS auto-repeat state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub key: Key,
+    pub code: Option<PhysicalKey>,
+    pub mods: Mods,
+    pub repeat: bool,
+}
+
+impl KeyEvent {
+    /// Constructs a non-repeating key event without a physical scancode.
+    #[inline]
+    #[must_use]
+    pub const fn new(key: Key, mods: Mods) -> Self {
+        Self {
+            key,
+            code: None,
+            mods,
+            repeat: false,
+        }
+    }
+
+    /// Attaches a layout-independent hardware [`PhysicalKey`].
+    #[inline]
+    #[must_use]
+    pub const fn with_code(mut self, code: Option<PhysicalKey>) -> Self {
+        self.code = code;
+        self
+    }
+
+    /// Marks whether this event is an OS auto-repeat rather than an initial key press.
+    #[inline]
+    #[must_use]
+    pub const fn with_repeat(mut self, repeat: bool) -> Self {
+        self.repeat = repeat;
+        self
+    }
+
+    /// Projects this event down to the lightweight `(key, mods)` [`KeyPress`].
+    #[inline]
+    #[must_use]
+    pub const fn press(self) -> KeyPress {
+        KeyPress {
+            key: self.key,
+            mods: self.mods,
+        }
+    }
+}
+
+impl From<KeyPress> for KeyEvent {
+    #[inline]
+    fn from(press: KeyPress) -> Self {
+        Self::new(press.key, press.mods)
+    }
+}
+
+impl From<KeyEvent> for KeyPress {
+    #[inline]
+    fn from(event: KeyEvent) -> Self {
+        event.press()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ime {
     Preedit(String),
@@ -246,7 +421,11 @@ pub struct Input {
     pub pointer: PointerInput,
     pub wheel: Vec2,
     pub keys: Vec<KeyPress>,
+    /// Rich key press events carrying hardware [`PhysicalKey`] scancodes and auto-repeat flags.
+    pub key_events: Vec<KeyEvent>,
     pub keys_up: Vec<Key>,
+    /// Hardware [`PhysicalKey`] scancodes released this frame.
+    pub keys_up_codes: Vec<PhysicalKey>,
     pub text: String,
     pub paste: Option<String>,
     pub clipboard: Option<String>,
@@ -265,6 +444,21 @@ pub struct Input {
     pub wheel_momentum: bool,
     /// True when the OS inverts scroll direction ("Natural scrolling" on macOS).
     pub wheel_inverted: bool,
+}
+
+impl Input {
+    /// Canonical key press events for this frame.
+    ///
+    /// Prefers [`Self::key_events`] whenever populated; otherwise promotes legacy [`Self::keys`]
+    /// entries so `keys` and `key_events` can never diverge.
+    #[must_use]
+    pub fn resolved_key_events(&self) -> Vec<KeyEvent> {
+        if !self.key_events.is_empty() {
+            self.key_events.clone()
+        } else {
+            self.keys.iter().copied().map(KeyEvent::from).collect()
+        }
+    }
 }
 
 /// Terminal outcome of an outbound OS file drag started via `Ui::drag_files`.
@@ -404,6 +598,18 @@ impl InputState {
         mods: Mods,
         paste: Option<String>,
     ) -> Input {
+        self.key_event(key, None, text, mods, false, paste)
+    }
+    /// A key press carrying hardware [`PhysicalKey`] scancode and OS auto-repeat metadata.
+    pub fn key_event(
+        &mut self,
+        key: Option<Key>,
+        code: Option<PhysicalKey>,
+        text: String,
+        mods: Mods,
+        repeat: bool,
+        paste: Option<String>,
+    ) -> Input {
         self.mods = mods;
         let text = if mods.meta || (mods.ctrl && !mods.alt) {
             String::new()
@@ -419,8 +625,15 @@ impl InputState {
         };
         Input {
             pointer: self.pointer(),
-            keys: key
-                .map(|key| vec![KeyPress { key, mods }])
+            key_events: key
+                .map(|key| {
+                    vec![KeyEvent {
+                        key,
+                        code,
+                        mods,
+                        repeat,
+                    }]
+                })
                 .unwrap_or_default(),
             text,
             clipboard: paste.clone(),
@@ -430,10 +643,20 @@ impl InputState {
     }
     /// A key release, carrying the released key so `Ui` can track held keys accurately.
     pub fn key_up(&mut self, key: Option<Key>, mods: Mods) -> Input {
+        self.key_up_event(key, None, mods)
+    }
+    /// A key release carrying both logical [`Key`] and hardware [`PhysicalKey`] scancode.
+    pub fn key_up_event(
+        &mut self,
+        key: Option<Key>,
+        code: Option<PhysicalKey>,
+        mods: Mods,
+    ) -> Input {
         self.mods = mods;
         Input {
             pointer: self.pointer(),
             keys_up: key.into_iter().collect(),
+            keys_up_codes: code.into_iter().collect(),
             ..Input::default()
         }
     }
@@ -862,6 +1085,132 @@ mod tests {
         assert!(pure_ctrl.text.is_empty(), "pure Ctrl must drop text");
         let meta = st.key(Some(Key::Char('q')), "@".into(), meta_altgr, None);
         assert!(meta.text.is_empty(), "Meta must always drop text");
+    }
+
+    #[test]
+    fn mods_command_is_os_appropriate_and_excludes_altgr() {
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let meta = Mods {
+            meta: true,
+            ..Mods::default()
+        };
+        let altgr = Mods {
+            ctrl: true,
+            alt: true,
+            ..Mods::default()
+        };
+        let meta_alt = Mods {
+            meta: true,
+            alt: true,
+            ..Mods::default()
+        };
+
+        assert!(
+            meta.command_for_os(true),
+            "macOS command_for_os must accept Meta/Cmd"
+        );
+        assert!(
+            !ctrl.command_for_os(true),
+            "macOS command_for_os must reject Ctrl"
+        );
+        assert!(
+            ctrl.command_for_os(false),
+            "non-macOS command_for_os must accept Ctrl"
+        );
+        assert!(
+            !meta.command_for_os(false),
+            "non-macOS command_for_os must reject Meta/Super"
+        );
+        assert!(!altgr.command_for_os(true) && !altgr.command_for_os(false));
+        assert!(!meta_alt.command_for_os(true) && !meta_alt.command_for_os(false));
+
+        if cfg!(target_os = "macos") {
+            assert!(meta.command(), "macOS command must accept Meta/Cmd");
+            assert!(!ctrl.command(), "macOS command must reject Ctrl");
+        } else {
+            assert!(ctrl.command(), "non-macOS command must accept Ctrl");
+            assert!(!meta.command(), "non-macOS command must reject Meta/Super");
+        }
+        assert!(!altgr.command(), "AltGr (Ctrl+Alt) must never be a command");
+        assert!(!meta_alt.command(), "Meta+Alt must never be a command");
+    }
+
+    #[test]
+    fn input_state_key_event_preserves_physical_key_and_repeat_metadata() {
+        let mut st = InputState::default();
+        let mods = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let initial = st.key_event(
+            Some(Key::Char('w')),
+            Some(PhysicalKey::KeyZ),
+            "W".into(),
+            mods,
+            false,
+            None,
+        );
+        assert!(
+            initial.keys.is_empty(),
+            "InputState::key_event writes only canonical key_events"
+        );
+        assert_eq!(
+            initial.key_events,
+            vec![KeyEvent {
+                key: Key::Char('w'),
+                code: Some(PhysicalKey::KeyZ),
+                mods,
+                repeat: false,
+            }]
+        );
+        assert_eq!(initial.resolved_key_events(), initial.key_events);
+        assert_eq!(initial.text, "W");
+
+        // Legacy struct-literal callers populating only `Input.keys` still promote cleanly.
+        let legacy = Input {
+            keys: vec![KeyPress {
+                key: Key::Enter,
+                mods,
+            }],
+            ..Input::default()
+        };
+        assert_eq!(
+            legacy.resolved_key_events(),
+            vec![KeyEvent::new(Key::Enter, mods)]
+        );
+
+        let repeated = st.key_event(
+            Some(Key::Char('w')),
+            Some(PhysicalKey::KeyZ),
+            "W".into(),
+            mods,
+            true,
+            None,
+        );
+        assert_eq!(repeated.key_events.len(), 1);
+        assert!(repeated.key_events[0].repeat);
+        assert_eq!(repeated.key_events[0].code, Some(PhysicalKey::KeyZ));
+
+        let released = st.key_up_event(Some(Key::Char('w')), Some(PhysicalKey::KeyZ), mods);
+        assert_eq!(released.keys_up, vec![Key::Char('w')]);
+        assert_eq!(released.keys_up_codes, vec![PhysicalKey::KeyZ]);
+
+        let converted = KeyEvent::from(KeyPress {
+            key: Key::Space,
+            mods,
+        });
+        assert_eq!(converted.code, None);
+        assert!(!converted.repeat);
+        assert_eq!(
+            KeyPress::from(converted),
+            KeyPress {
+                key: Key::Space,
+                mods
+            }
+        );
     }
 
     #[test]

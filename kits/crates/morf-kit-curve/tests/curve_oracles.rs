@@ -529,20 +529,21 @@ fn segment_bend_skew_and_straighten() {
 
     // 3. Cmd/Ctrl/Alt drag acts as pure-skew-lock (locks bend, moves skew cleanly).
     let seg_now = px(&state, &model, 0.5, model.eval(0.5));
-    let ctrl = Mods {
-        ctrl: true,
+    let cmd = Mods {
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
         ..Mods::default()
     };
-    state.process_input(&mut model, RECT, &press_at(seg_now, ctrl));
+    state.process_input(&mut model, RECT, &press_at(seg_now, cmd));
     state.process_input(
         &mut model,
         RECT,
-        &move_held(Point::new(seg_now.x - 60.0, seg_now.y + 80.0), ctrl),
+        &move_held(Point::new(seg_now.x - 60.0, seg_now.y + 80.0), cmd),
     );
     let act = state.process_input(
         &mut model,
         RECT,
-        &release_at(Point::new(seg_now.x - 60.0, seg_now.y + 80.0), ctrl),
+        &release_at(Point::new(seg_now.x - 60.0, seg_now.y + 80.0), cmd),
     );
     assert!(matches!(act, CurveAction::Commit(_)));
     assert!(
@@ -660,8 +661,9 @@ fn segment_bend_skew_and_straighten() {
 
 #[test]
 fn segment_drag_horizontal_and_vertical_visual_directions_match_pointer() {
-    let ctrl = Mods {
-        ctrl: true,
+    let cmd = Mods {
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
         ..Mods::default()
     };
 
@@ -673,8 +675,8 @@ fn segment_drag_horizontal_and_vertical_visual_directions_match_pointer() {
         for (mode_name, mods, dx) in [
             ("2D right", Mods::default(), 60.0_f32),
             ("2D left", Mods::default(), -60.0_f32),
-            ("Ctrl skew-lock right", ctrl, 60.0_f32),
-            ("Ctrl skew-lock left", ctrl, -60.0_f32),
+            ("Cmd/Ctrl skew-lock right", cmd, 60.0_f32),
+            ("Cmd/Ctrl skew-lock left", cmd, -60.0_f32),
         ] {
             let mut model = CurveModel::new(
                 vec![

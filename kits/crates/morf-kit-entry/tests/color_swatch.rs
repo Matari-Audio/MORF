@@ -271,7 +271,8 @@ fn color_picker_popup_live_hex_and_oklch_entry_and_escape_dismiss() {
     let mut color = Color::from_rgba8(0x20, 0x40, 0x60, 255);
     let mut b = Bench::new((360.0, 320.0));
     let accel = Mods {
-        ctrl: true,
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
         ..Mods::default()
     };
     let select_all = || Input {

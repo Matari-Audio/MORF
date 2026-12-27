@@ -51,8 +51,8 @@ pub use renderer::{
 pub use runtime::{
     AccessNode, Axis, Button, Buttons, Clipboard, DEFAULT_DOUBLE_CLICK_MAX_PX,
     DEFAULT_DOUBLE_CLICK_MAX_SECS, DRAG_THRESHOLD, Edit, FileDrag, Frame, FrameStages, HitTarget,
-    Ime, Input, InputState, Key, KeyPress, Mods, MotionPolicy, OutboundDragEvent,
-    OutboundDragOutcome, PointerInput, TipPolicy, Ui, Vec2,
+    Ime, Input, InputState, Key, KeyEvent, KeyPress, Mods, MotionPolicy, OutboundDragEvent,
+    OutboundDragOutcome, PhysicalKey, PointerInput, TipPolicy, Ui, Vec2,
 };
 pub use shader::{
     ParamField, ShaderCpuOverride, ShaderData, ShaderDesc, ShaderFill, ShaderInput, ShaderParams,
@@ -81,8 +81,8 @@ pub mod prelude {
     pub use crate::host::{Driver, Shared, View, lock};
     pub use crate::runtime::{
         Axis, Button, Buttons, Clipboard, DRAG_THRESHOLD, Edit, FINE_DRAG, FileDrag, Frame, Ime,
-        Input, Key, KeyPress, Mods, MotionPolicy, OutboundDragEvent, OutboundDragOutcome,
-        PointerInput, TipPolicy, Ui, Vec2, dialog, popover,
+        Input, Key, KeyEvent, KeyPress, Mods, MotionPolicy, OutboundDragEvent, OutboundDragOutcome,
+        PhysicalKey, PointerInput, TipPolicy, Ui, Vec2, dialog, popover,
     };
     pub use crate::symbols as sym;
     pub use crate::ux::{

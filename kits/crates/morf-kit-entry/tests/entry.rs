@@ -8,13 +8,14 @@ use morf_kit_entry::{
     ColorPickerMode, EntryOpts, color_picker, color_picker_oklch, color_picker_with_mode, entry,
 };
 
-fn press_key(b: &mut Bench, key: Key, ctrl: bool, build: &mut dyn FnMut(&mut Ui) -> El) {
+fn press_key(b: &mut Bench, key: Key, cmd: bool, build: &mut dyn FnMut(&mut Ui) -> El) {
     b.frame(
         Input {
             keys: vec![KeyPress {
                 key,
                 mods: Mods {
-                    ctrl,
+                    ctrl: !cfg!(target_os = "macos") && cmd,
+                    meta: cfg!(target_os = "macos") && cmd,
                     ..Mods::default()
                 },
             }],

@@ -292,21 +292,34 @@ mod tests {
         let _ = b.event(&mut s, &mut v, &Event::Text("ą"), &g);
         assert_eq!(s.draft(), Some("abcą"));
 
-        // Ctrl+A and Cmd+A still trigger Select All.
-        for mods in [
-            Mods {
-                ctrl: true,
-                ..Mods::default()
-            },
-            Mods {
-                meta: true,
-                ..Mods::default()
-            },
-        ] {
-            let _ = b.event(&mut s, &mut v, &Event::key(Key::Right), &g);
-            let _ = b.event(&mut s, &mut v, &key(Key::Char('a'), mods, false), &g);
-            assert!(s.selects_all(), "mods {mods:?} + A must select all");
-        }
+        // Platform Command+A (Cmd+A on macOS, Ctrl+A on Windows/Linux) selects all; the
+        // off-platform modifier (Ctrl on macOS, Meta/Super on Windows/Linux) does not.
+        let cmd = Mods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        let off_platform = Mods {
+            ctrl: cfg!(target_os = "macos"),
+            meta: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        let _ = b.event(&mut s, &mut v, &Event::key(Key::Right), &g);
+        let _ = b.event(
+            &mut s,
+            &mut v,
+            &key(Key::Char('a'), off_platform, false),
+            &g,
+        );
+        assert!(
+            !s.selects_all(),
+            "off-platform {off_platform:?} + A must not select all"
+        );
+        let _ = b.event(&mut s, &mut v, &key(Key::Char('a'), cmd, false), &g);
+        assert!(
+            s.selects_all(),
+            "platform command {cmd:?} + A must select all"
+        );
         let _ = b.event(&mut s, &mut v, &Event::Text("z"), &g);
         assert_eq!(s.draft(), Some("z"));
     }
@@ -324,7 +337,13 @@ mod tests {
             ..Mods::default()
         };
         let cmd = Mods {
-            meta: true,
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        let off_platform = Mods {
+            ctrl: cfg!(target_os = "macos"),
+            meta: !cfg!(target_os = "macos"),
             ..Mods::default()
         };
         let shift = Mods {
@@ -337,22 +356,23 @@ mod tests {
         assert_eq!(s.draft(), Some("12.5"));
         assert!(s.selects_all());
 
-        // Ctrl+C and Cmd+C copy the buffer without modifying draft.
-        for mods in [ctrl, cmd] {
-            let flow = b.event(&mut s, &mut v, &key(Key::Char('c'), mods), &g);
-            assert!(flow.consumed);
-            assert_eq!(s.take_clipboard().as_deref(), Some("12.5"));
-            assert_eq!(s.draft(), Some("12.5"));
-        }
+        // Platform Command+C copies the buffer without modifying draft; off-platform does not.
+        let flow = b.event(&mut s, &mut v, &key(Key::Char('c'), off_platform), &g);
+        assert!(!flow.consumed);
+        assert_eq!(s.take_clipboard(), None);
+        let flow = b.event(&mut s, &mut v, &key(Key::Char('c'), cmd), &g);
+        assert!(flow.consumed);
+        assert_eq!(s.take_clipboard().as_deref(), Some("12.5"));
+        assert_eq!(s.draft(), Some("12.5"));
 
         // Ctrl+Insert copies the buffer too.
         let flow = b.event(&mut s, &mut v, &key(Key::Insert, ctrl), &g);
         assert!(flow.consumed);
         assert_eq!(s.take_clipboard().as_deref(), Some("12.5"));
 
-        // Ctrl+V and Shift+Insert request clipboard when no Event::Paste arrived yet,
+        // Platform Command+V and Shift+Insert request clipboard when no Event::Paste arrived yet,
         // and Event::Paste replaces the selection while stripping control characters.
-        for (k, mods) in [(Key::Char('v'), ctrl), (Key::Insert, shift)] {
+        for (k, mods) in [(Key::Char('v'), cmd), (Key::Insert, shift)] {
             let flow = b.event(&mut s, &mut v, &key(k, mods), &g);
             assert!(flow.consumed);
             assert!(s.take_clipboard_request());
@@ -367,8 +387,8 @@ mod tests {
         let _ = b.event(&mut s, &mut v, &Event::Paste(" dB"), &g);
         assert_eq!(s.draft(), Some("-6.25 dB"));
 
-        // Ctrl+X cuts the buffer to clipboard and clears draft.
-        let flow = b.event(&mut s, &mut v, &key(Key::Char('x'), ctrl), &g);
+        // Platform Command+X cuts the buffer to clipboard and clears draft.
+        let flow = b.event(&mut s, &mut v, &key(Key::Char('x'), cmd), &g);
         assert!(flow.consumed);
         assert_eq!(s.take_clipboard().as_deref(), Some("-6.25 dB"));
         assert_eq!(s.draft(), Some(""));
@@ -398,7 +418,8 @@ mod tests {
         let mut bench = Bench::new((160.0, 40.0));
         let mut text = "100 Hz".to_owned();
         let ctrl = Mods {
-            ctrl: true,
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
             ..Mods::default()
         };
         let shift = Mods {

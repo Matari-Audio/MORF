@@ -29,8 +29,8 @@ use crate::ux::{DEFAULT_TOOLTIP_DELAY_SECS, TooltipController};
 
 pub use morf_interact::{
     Ancestry, Axis, Button, Buttons, DRAG_THRESHOLD, Edit, FINE_DRAG, FileDrag, Gesture, Ime,
-    Input, InputState, Key, KeyPress, Mods, OutboundDragEvent, OutboundDragOutcome, PointerInput,
-    Vec2,
+    Input, InputState, Key, KeyEvent, KeyPress, Mods, OutboundDragEvent, OutboundDragOutcome,
+    PhysicalKey, PointerInput, Vec2,
 };
 
 /// Converts an OS-layer outbound file-drag event into the platform-independent [`OutboundDragEvent`].
@@ -271,8 +271,11 @@ pub struct Ui {
     last_click: Option<LastClick>,
     last_mods: Mods,
     last_keys: Vec<KeyPress>,
+    last_key_events: Vec<KeyEvent>,
     last_keys_up: Vec<Key>,
+    last_keys_up_codes: Vec<PhysicalKey>,
     held_keys: Vec<Key>,
+    held_physical_keys: Vec<PhysicalKey>,
     last_wheel: Vec2,
     last_wheel_raw: Vec2,
     wheel_consumed_by_scroll: bool,
@@ -823,8 +826,11 @@ impl Ui {
             last_click: None,
             last_mods: Mods::default(),
             last_keys: Vec::new(),
+            last_key_events: Vec::new(),
             last_keys_up: Vec::new(),
+            last_keys_up_codes: Vec::new(),
             held_keys: Vec::new(),
+            held_physical_keys: Vec::new(),
             last_wheel: Vec2::ZERO,
             last_wheel_raw: Vec2::ZERO,
             wheel_consumed_by_scroll: false,
@@ -2342,20 +2348,40 @@ impl Ui {
     pub fn keys(&self) -> &[KeyPress] {
         &self.last_keys
     }
+    /// Full key press events delivered this frame, including hardware [`PhysicalKey`] and repeat state.
+    #[inline]
+    pub fn key_events(&self) -> &[KeyEvent] {
+        &self.last_key_events
+    }
     /// Keys released this frame (`NativeEvent::KeyUp`).
     #[inline]
     pub fn keys_up(&self) -> &[Key] {
         &self.last_keys_up
+    }
+    /// Hardware [`PhysicalKey`] scancodes released this frame.
+    #[inline]
+    pub fn keys_up_codes(&self) -> &[PhysicalKey] {
+        &self.last_keys_up_codes
     }
     /// Whether `key` was pressed this frame.
     #[inline]
     pub fn key_down(&self, key: Key) -> bool {
         self.last_keys.iter().any(|k| k.key == key)
     }
+    /// Whether `code` was pressed this frame (layout-independent hardware scancode).
+    #[inline]
+    pub fn physical_key_down(&self, code: PhysicalKey) -> bool {
+        self.last_key_events.iter().any(|k| k.code == Some(code))
+    }
     /// Whether `key` is currently held down (cleared on `KeyUp` and on focus loss / `cancel()`).
     #[inline]
     pub fn key_held(&self, key: Key) -> bool {
         self.held_keys.contains(&key)
+    }
+    /// Whether `code` is currently held down (cleared on `KeyUp` and on focus loss / `cancel()`).
+    #[inline]
+    pub fn physical_key_held(&self, code: PhysicalKey) -> bool {
+        self.held_physical_keys.contains(&code)
     }
     /// Outbound OS file-drag lifecycle events delivered this frame.
     #[inline]
@@ -2369,6 +2395,15 @@ impl Ui {
             &[]
         } else {
             &self.last_keys
+        }
+    }
+    /// Rich key events for global shortcuts (with [`PhysicalKey`] and `repeat`); empty while a text input has focus.
+    #[inline]
+    pub fn shortcut_events(&self) -> &[KeyEvent] {
+        if self.focus_is_text() {
+            &[]
+        } else {
+            &self.last_key_events
         }
     }
     /// Non-momentum frame scroll wheel delta (`Vec2::ZERO` during OS inertial trackpad coasting so
@@ -2521,19 +2556,40 @@ impl Ui {
         self.text_buf.clear();
         self.animating_requested = false;
         self.pointer_pos_read.set(false);
+        // `key_events` is canonical whenever populated; `keys` is always derived from it so the
+        // two views (`Ui::key_events` and `Ui::keys`) can never disagree.
+        let key_events = input.resolved_key_events();
+        let keys: Vec<KeyPress> = key_events.iter().copied().map(KeyPress::from).collect();
         (
             self.last_keys,
+            self.last_key_events,
             self.last_keys_up,
+            self.last_keys_up_codes,
             self.last_wheel,
             self.last_mods,
-        ) = (input.keys, input.keys_up, input.wheel, input.pointer.mods);
-        for kp in &self.last_keys {
-            if !self.held_keys.contains(&kp.key) {
-                self.held_keys.push(kp.key);
+        ) = (
+            keys,
+            key_events,
+            input.keys_up,
+            input.keys_up_codes,
+            input.wheel,
+            input.pointer.mods,
+        );
+        for ev in &self.last_key_events {
+            if !self.held_keys.contains(&ev.key) {
+                self.held_keys.push(ev.key);
+            }
+            if let Some(code) = ev.code
+                && !self.held_physical_keys.contains(&code)
+            {
+                self.held_physical_keys.push(code);
             }
         }
         for k in &self.last_keys_up {
             self.held_keys.retain(|h| h != k);
+        }
+        for code in &self.last_keys_up_codes {
+            self.held_physical_keys.retain(|h| h != code);
         }
         (
             self.paste_text,
@@ -5183,6 +5239,7 @@ impl Ui {
     pub fn cancel(&mut self) {
         self.gesture.cancel();
         self.held_keys.clear();
+        self.held_physical_keys.clear();
         (self.focused, self.focus_visible) = (None, false);
         self.held_by = [None; 3];
         self.last_click = None;
