@@ -916,3 +916,93 @@ fn memo_and_memo_token_invalidate_when_theme_gen_changes_and_cache_otherwise() {
         "memos must stay cached once rebuilt under the new theme_gen"
     );
 }
+
+#[test]
+fn toggling_overlay_inside_outer_memo_never_panics_on_child_memo_span_splice() {
+    let mut memo_ui = Ui::new(morf::Look::StudioDark);
+    let mut twin_ui = Ui::new(morf::Look::StudioDark);
+    let vp = Size::new(400.0, 220.0);
+
+    // Sequence of (show_overlay, outer_key, dirty_b_key):
+    // 0-1: overlay present -> outer memo is passthrough; child container records >=2 inner memo spans.
+    // 2-3: overlay dismissed -> outer memo collapses to 1 memo_span; clean child must not splice with
+    //      stale inside_memo=false ranges.
+    // 4-5: overlay returns while outer & sibling rebuild and clean inner memo splices -> must stay in
+    //      bounds of prev.memo_spans and match the unmemoized twin.
+    let frames = [
+        (true, 1u64, 1u64),
+        (true, 1, 1),
+        (false, 2, 1),
+        (false, 2, 1),
+        (true, 3, 2),
+        (true, 4, 3),
+        (false, 5, 3),
+        (true, 6, 4),
+    ];
+
+    for (f, &(show_overlay, outer_key, b_key)) in frames.iter().enumerate() {
+        memo_ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
+        let root_m = memo_ui.memo(950, outer_key, |ui| {
+            let inner_a = ui.memo(951, 0xA001, |_| {
+                block(80.0, 40.0)
+                    .fill(Color::oklch(0.62, 0.16, 200.0))
+                    .id("inner_a")
+            });
+            let inner_b = ui.memo(952, b_key, |_| {
+                block(80.0, 40.0)
+                    .fill(Color::oklch(0.55, 0.16, 40.0 + b_key as f32 * 5.0))
+                    .id("inner_b")
+            });
+            let inner_c = ui.memo(953, 0xC001, |_| {
+                block(80.0, 40.0)
+                    .fill(Color::oklch(0.58, 0.14, 140.0))
+                    .id("inner_c")
+            });
+            let group = row([inner_a, inner_b, inner_c]).gap(6.0).id("inner_group");
+            let mut children = vec![group];
+            if show_overlay {
+                children.push(
+                    block(24.0, 14.0)
+                        .fill(Color::oklch(0.75, 0.15, 120.0))
+                        .overlay()
+                        .id("toggle_ov"),
+                );
+            }
+            stack(children).size(400.0, 220.0).id("outer_stack")
+        });
+        memo_ui.end_frame(root_m);
+
+        twin_ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
+        let mut twin_children = vec![
+            row([
+                block(80.0, 40.0)
+                    .fill(Color::oklch(0.62, 0.16, 200.0))
+                    .id("inner_a"),
+                block(80.0, 40.0)
+                    .fill(Color::oklch(0.55, 0.16, 40.0 + b_key as f32 * 5.0))
+                    .id("inner_b"),
+                block(80.0, 40.0)
+                    .fill(Color::oklch(0.58, 0.14, 140.0))
+                    .id("inner_c"),
+            ])
+            .gap(6.0)
+            .id("inner_group"),
+        ];
+        if show_overlay {
+            twin_children.push(
+                block(24.0, 14.0)
+                    .fill(Color::oklch(0.75, 0.15, 120.0))
+                    .overlay()
+                    .id("toggle_ov"),
+            );
+        }
+        let root_t = stack(twin_children).size(400.0, 220.0).id("outer_stack");
+        twin_ui.end_frame(root_t);
+
+        assert_eq!(
+            format!("{:?}", memo_ui.scene().commands),
+            format!("{:?}", twin_ui.scene().commands),
+            "frame {f} (show_overlay={show_overlay}): commands diverged from unmemoized twin",
+        );
+    }
+}
