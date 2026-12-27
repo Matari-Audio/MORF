@@ -259,6 +259,12 @@ pub struct Input {
     pub files: Option<FileDrag>,
     /// Outbound OS file-drag lifecycle events delivered this frame.
     pub outbound_drags: Vec<OutboundDragEvent>,
+    /// True when `wheel` came from OS-synthesized inertial momentum coasting (e.g. macOS trackpad
+    /// `momentumPhase != None` after fingers lift). Scroll containers still coast smoothly, while
+    /// parameter controls (`Ui::wheel`) ignore momentum so coasting never spins knobs.
+    pub wheel_momentum: bool,
+    /// True when the OS inverts scroll direction ("Natural scrolling" on macOS).
+    pub wheel_inverted: bool,
 }
 
 /// Terminal outcome of an outbound OS file drag started via `Ui::drag_files`.
@@ -370,10 +376,22 @@ impl InputState {
         self.pointer().into()
     }
     pub fn wheel(&mut self, delta: Vec2, mods: Mods) -> Input {
+        self.wheel_with_meta(delta, mods, false, false)
+    }
+
+    pub fn wheel_with_meta(
+        &mut self,
+        delta: Vec2,
+        mods: Mods,
+        wheel_momentum: bool,
+        wheel_inverted: bool,
+    ) -> Input {
         self.mods = mods;
         Input {
             pointer: self.pointer(),
             wheel: delta,
+            wheel_momentum,
+            wheel_inverted,
             ..Input::default()
         }
     }

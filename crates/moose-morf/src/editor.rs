@@ -2664,12 +2664,13 @@ impl<V: View> MorfEditor<V> {
     pub(crate) fn handle_event(&mut self, ev: NativeEvent) -> Result<bool, WindowError> {
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
-        if matches!(ev, NativeEvent::PointerMove(..) | NativeEvent::Wheel(..))
-            || matches!(
-                ev,
-                NativeEvent::PointerDown(btn, ..) if map_button(btn).is_some()
-            )
-        {
+        if matches!(
+            ev,
+            NativeEvent::PointerMove(..) | NativeEvent::Wheel(..) | NativeEvent::Scroll { .. }
+        ) || matches!(
+            ev,
+            NativeEvent::PointerDown(btn, ..) if map_button(btn).is_some()
+        ) {
             self.pointer_events = self.pointer_events.saturating_add(1);
         }
         match ev {
@@ -2736,6 +2737,14 @@ impl<V: View> MorfEditor<V> {
                 self.input
                     .wheel(Vec2::new(dx * 40.0, -dy * 40.0), map_mods(mods)),
             ),
+            NativeEvent::Scroll { dx, dy, mods, meta } => {
+                self.driver.push_input(self.input.wheel_with_meta(
+                    Vec2::new(dx * 40.0, -dy * 40.0),
+                    map_mods(mods),
+                    meta.is_momentum(),
+                    meta.direction_inverted,
+                ))
+            }
             NativeEvent::KeyDown {
                 key, text, mods, ..
             } => {

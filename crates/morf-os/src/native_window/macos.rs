@@ -1,5 +1,10 @@
 //! Native macOS AppKit / CoreGraphics window backend (typed `objc2` / `objc2-app-kit` / `objc2-foundation` / `objc2-quartz-core`).
 
+use super::macos_logic::{
+    KeyEquivDedup, MacImeShadowBuffer, OcclusionState, OcclusionTransition, PerformKeyEquivPlan,
+    ime_consumed_keydown_after_handle_event, macos_scroll_event, plan_insert_text,
+    plan_perform_key_equivalent, should_pause_pump_for_occlusion, should_sync_drawable_size,
+};
 use super::{
     NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue,
     NativeKey, NativeMods, RawSurfaceHandle, ResetReason, WindowError, apply_pointer_reset,
@@ -18,12 +23,13 @@ use objc2_app_kit::{
     NSDraggingInfo, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSPanel, NSPasteboard,
     NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
-    NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSDate, NSDefaultRunLoopMode, NSNotFound,
     NSNumber, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSURL,
 };
+use objc2_quartz_core::CATransaction;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_int, c_void};
@@ -452,6 +458,7 @@ pub(super) struct MacPumpShared {
     id: u64,
     active: AtomicBool,
     closing: AtomicBool,
+    occluded: AtomicBool,
     refs: OnceLock<MacPumpRefs>,
     pending_init: Mutex<Option<PumpInit>>,
 }
@@ -577,12 +584,16 @@ fn pump_drive_on_main(shared: &MacPumpShared) {
             pump_detach_cf(shared);
             return;
         }
-        let next_fire = match step_res {
-            super::MainThreadStep::Idle => FAR_FUTURE_CFA,
-            super::MainThreadStep::After(dur) => unsafe {
-                CFAbsoluteTimeGetCurrent() + dur.as_secs_f64().max(0.0)
-            },
-            super::MainThreadStep::Close => FAR_FUTURE_CFA,
+        let next_fire = if shared.occluded.load(Ordering::Acquire) {
+            FAR_FUTURE_CFA
+        } else {
+            match step_res {
+                super::MainThreadStep::Idle => FAR_FUTURE_CFA,
+                super::MainThreadStep::After(dur) => unsafe {
+                    CFAbsoluteTimeGetCurrent() + dur.as_secs_f64().max(0.0)
+                },
+                super::MainThreadStep::Close => FAR_FUTURE_CFA,
+            }
         };
         if let Some(refs) = shared.refs.get() {
             unsafe { CFRunLoopTimerSetNextFireDate(refs.timer, next_fire) };
@@ -606,6 +617,7 @@ impl MacPumpShared {
             id,
             active: AtomicBool::new(true),
             closing: AtomicBool::new(false),
+            occluded: AtomicBool::new(false),
             refs: OnceLock::new(),
             pending_init: Mutex::new(None),
         });
@@ -715,13 +727,40 @@ impl MacPumpShared {
         }
     }
 
+    #[inline]
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn set_occluded(&self, occluded: bool) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let was_occluded = self.occluded.swap(occluded, Ordering::AcqRel);
+        if occluded {
+            if let Some(refs) = self.refs.get() {
+                // SAFETY: `refs` are live until `self` drops; disarming pauses 60-120 Hz wakes.
+                unsafe {
+                    CFRunLoopTimerSetNextFireDate(refs.timer, FAR_FUTURE_CFA);
+                }
+            }
+        } else if was_occluded {
+            // Immediately wake the run loop so the newly visible window repaints without delay.
+            self.signal();
+        }
+    }
+
     pub(super) fn set_next_fire(&self, after: Option<Duration>) {
         if self.closing.load(Ordering::Acquire) {
             return;
         }
-        let fire = after.map_or(FAR_FUTURE_CFA, |d| unsafe {
-            CFAbsoluteTimeGetCurrent() + d.as_secs_f64().max(0.0)
-        });
+        let fire = if self.occluded.load(Ordering::Acquire) {
+            FAR_FUTURE_CFA
+        } else {
+            after.map_or(FAR_FUTURE_CFA, |d| unsafe {
+                CFAbsoluteTimeGetCurrent() + d.as_secs_f64().max(0.0)
+            })
+        };
         if let Some(refs) = self.refs.get() {
             unsafe {
                 CFRunLoopTimerSetNextFireDate(refs.timer, fire);
@@ -823,7 +862,10 @@ fn should_sync_layer_scale(layer_scale: f64, target_scale: f64) -> bool {
         && (!layer_scale.is_finite() || (layer_scale - target_scale).abs() > 1e-4)
 }
 
-/// Whether `keyDown:` should be routed through AppKit's `interpretKeyEvents:` for dead keys and IME.
+/// Whether `keyDown:` / `performKeyEquivalent:` should be routed through AppKit's
+/// `NSTextInputContext` for dead keys, press-and-hold accents, and IME.
+/// Command shortcuts (`mods.meta`) always bypass IME so host DAW shortcuts (`Cmd+S`, `Cmd+Q`)
+/// are never swallowed during composition.
 #[inline]
 const fn should_route_keydown_to_ime(
     field_claim: crate::FieldClaim,
@@ -831,38 +873,13 @@ const fn should_route_keydown_to_ime(
     has_marked_text: bool,
     mods: NativeMods,
 ) -> bool {
+    if mods.meta {
+        return false;
+    }
     if has_marked_text {
         return true;
     }
-    (matches!(field_claim, crate::FieldClaim::Text) || has_ime_rect) && !mods.ctrl && !mods.meta
-}
-
-/// Whether a key pressed while IME preedit was active belongs to the candidate window and must not
-/// leak as a raw `NativeEvent::KeyDown`.
-#[inline]
-const fn is_ime_candidate_control_key(key: NativeKey) -> bool {
-    matches!(
-        key,
-        NativeKey::Left
-            | NativeKey::Right
-            | NativeKey::Up
-            | NativeKey::Down
-            | NativeKey::Space
-            | NativeKey::Tab
-            | NativeKey::Escape
-            | NativeKey::Enter
-    )
-}
-
-/// Whether `keyDown:` should be treated as consumed by IME after `interpretKeyEvents:`.
-#[inline]
-const fn ime_consumed_keydown(
-    was_marked: bool,
-    ime_handled: bool,
-    has_marked_now: bool,
-    key: NativeKey,
-) -> bool {
-    ime_handled || (was_marked && (is_ime_candidate_control_key(key) || has_marked_now))
+    (matches!(field_claim, crate::FieldClaim::Text) || has_ime_rect) && !mods.ctrl
 }
 
 /// Whether `set_cursor` should invoke `NSCursor::set()` immediately rather than relying solely on
@@ -871,6 +888,60 @@ const fn ime_consumed_keydown(
 #[inline]
 const fn should_apply_cursor_immediately(pointer_inside: bool, active_drag: bool) -> bool {
     pointer_inside || active_drag
+}
+
+/// RAII `CATransaction` scope disabling implicit CoreAnimation animations during live resize
+/// and backing-layer geometry updates (`[CATransaction begin]; [CATransaction setDisableActions:YES];
+/// ... [CATransaction commit];`).
+struct DisableActionsTransaction;
+
+impl DisableActionsTransaction {
+    #[inline]
+    fn begin() -> Self {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        Self
+    }
+}
+
+impl Drop for DisableActionsTransaction {
+    #[inline]
+    fn drop(&mut self) {
+        CATransaction::commit();
+    }
+}
+
+/// Synchronizes `view.layer()` backing scale and (when backed by a `CAMetalLayer` and `phys_size`
+/// is supplied) `drawableSize` atomically inside a non-animated `CATransaction`.
+fn sync_view_layer_geometry(view: &NSView, scale: f64, phys_size: Option<(u32, u32)>) {
+    let Some(layer) = view.layer() else {
+        return;
+    };
+    let need_scale = should_sync_layer_scale(layer.contentsScale(), scale);
+    let need_drawable = phys_size.and_then(|(pw, ph)| {
+        if !layer.respondsToSelector(sel!(setDrawableSize:))
+            || !layer.respondsToSelector(sel!(drawableSize))
+        {
+            return None;
+        }
+        let obj: &AnyObject = &layer;
+        // SAFETY: `layer` confirmed it responds to `drawableSize` (e.g. `CAMetalLayer`).
+        let cur: NSSize = unsafe { msg_send![obj, drawableSize] };
+        should_sync_drawable_size(cur.width, cur.height, pw, ph).then_some((pw, ph))
+    });
+    if !need_scale && need_drawable.is_none() {
+        return;
+    }
+    let _tx = DisableActionsTransaction::begin();
+    if need_scale {
+        layer.setContentsScale(scale);
+    }
+    if let Some((pw, ph)) = need_drawable {
+        let obj: &AnyObject = &layer;
+        let sz = NSSize::new(f64::from(pw.max(1)), f64::from(ph.max(1)));
+        // SAFETY: `layer` confirmed it responds to `setDrawableSize:`.
+        let _: () = unsafe { msg_send![obj, setDrawableSize: sz] };
+    }
 }
 
 pub(super) struct AppKitEventQueue {
@@ -888,15 +959,22 @@ pub(super) struct AppKitEventQueue {
     last_pos: (f32, f32),
     last_input_ms: u32,
     keys: crate::keys::KeyGate,
+    key_equiv_dedup: KeyEquivDedup,
     field_claim: crate::FieldClaim,
     last_mods: NativeMods,
     ime_rect: Option<crate::LogicalRect>,
     marked_text: String,
+    ime_shadow: MacImeShadowBuffer,
+    interpret_keydown_text: Option<String>,
     ime_handled_keydown: bool,
+    ime_deferred_to_keydown: bool,
+    ime_did_command: bool,
+    occlusion: OcclusionState,
     dock: Option<crate::shell::DockOptions>,
     owned_panel: Option<*mut NSWindow>,
     observing_screen_params: bool,
     observing_window_resign_key: bool,
+    observing_window_occlusion: bool,
 }
 
 impl AppKitEventQueue {
@@ -905,7 +983,13 @@ impl AppKitEventQueue {
         let mut cancelled = false;
         if reason.resets_keyboard() {
             self.keys.clear_held();
+            self.key_equiv_dedup.clear();
             self.last_mods = NativeMods::default();
+            self.ime_shadow.clear();
+            self.interpret_keydown_text = None;
+            self.ime_handled_keydown = false;
+            self.ime_deferred_to_keydown = false;
+            self.ime_did_command = false;
             if !self.marked_text.is_empty() {
                 self.marked_text.clear();
                 self.events.push_ime(NativeImeEvent::Clear);
@@ -1103,6 +1187,7 @@ fn handle_pointer_button(view: &NSView, ev: &NSEvent, btn: NativeButton, down: b
         q.last_mods = mods;
         q.last_pos = (x, y);
         if down {
+            q.ime_shadow.clear();
             q.pointer_inside = true;
             q.pointer_buttons_down.insert(btn);
             if btn == NativeButton::Primary {
@@ -1246,14 +1331,16 @@ extern "C-unwind" fn scroll_wheel_imp(view: *const NSView, _cmd: Sel, ev: *const
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
         return;
     };
-    let unit = if ev.hasPreciseScrollingDeltas() {
-        10.0
-    } else {
-        1.0
-    };
-    let x = -ev.scrollingDeltaX() as f32 / unit;
-    let y = ev.scrollingDeltaY() as f32 / unit;
-    push_view_event(view, NativeEvent::Wheel(x, y, ns_mods(ev)));
+    let scroll_ev = macos_scroll_event(
+        ev.scrollingDeltaX(),
+        ev.scrollingDeltaY(),
+        ev.hasPreciseScrollingDeltas(),
+        ev.phase().0,
+        ev.momentumPhase().0,
+        ev.isDirectionInvertedFromDevice(),
+        ns_mods(ev),
+    );
+    push_view_event(view, scroll_ev);
 }
 
 /// A trackpad pinch zooms like Ctrl with the wheel, as Windows sends it by itself.
@@ -1303,13 +1390,17 @@ extern "C-unwind" fn set_frame_size_imp(view: *const NSView, _cmd: Sel, size: NS
     let Some(view) = (unsafe { view.as_ref() }) else {
         return;
     };
-    // SAFETY: `view` is a subclass of `NSView`; forwarding `setFrameSize:` to `NSView` superclass.
-    let _: () = unsafe { msg_send![super(view, NSView::class()), setFrameSize: size] };
     let s = view_scale(view);
     let (pw, ph) = (
         (size.width * s).round().max(1.0) as u32,
         (size.height * s).round().max(1.0) as u32,
     );
+    {
+        let _tx = DisableActionsTransaction::begin();
+        // SAFETY: `view` is a subclass of `NSView`; forwarding `setFrameSize:` to `NSView` superclass.
+        let _: () = unsafe { msg_send![super(view, NSView::class()), setFrameSize: size] };
+        sync_view_layer_geometry(view, s, view.inLiveResize().then_some((pw, ph)));
+    }
     with_view(view, |q| {
         q.last_phys_size = (pw, ph);
         q.events.push(NativeEvent::Resize(pw, ph));
@@ -1338,11 +1429,79 @@ extern "C-unwind" fn backing_changed_imp(view: *const NSView, _cmd: Sel) {
         q.events.push(NativeEvent::ScaleChanged(scale));
         q.events.push(NativeEvent::Resize(pw, ph));
     });
-    if let Some(layer) = view.layer()
-        && should_sync_layer_scale(layer.contentsScale(), scale)
-    {
-        layer.setContentsScale(scale);
+    sync_view_layer_geometry(view, scale, Some((pw, ph)));
+}
+
+/// Synchronizes a `MacPumpShared`'s occlusion state from all live views sharing that pump.
+fn sync_pump_occlusion_for_waker(waker: &super::MainThreadWaker) {
+    let Some(pump) = waker.mac_pump_shared() else {
+        return;
+    };
+    let pump_id = pump.id();
+    let states: Vec<bool> = VIEWS
+        .try_with(|views| {
+            views
+                .borrow()
+                .values()
+                .filter(|q| {
+                    q.event_waker
+                        .as_ref()
+                        .and_then(|w| w.mac_pump_shared())
+                        .is_some_and(|p| p.id() == pump_id)
+                })
+                .map(|q| q.occlusion.is_occluded())
+                .collect()
+        })
+        .unwrap_or_default();
+    pump.set_occluded(should_pause_pump_for_occlusion(&states));
+}
+
+/// Updates occlusion state for `view`, pauses/resumes any attached `MainThreadPump`, and emits
+/// `NativeEvent::Expose` on occluded -> visible transitions so the window repaints immediately.
+fn apply_window_occlusion(view: &NSView, now_occluded: bool) {
+    let outcome = with_view(view, |q| {
+        let transition = q.occlusion.update(now_occluded);
+        if matches!(transition, OcclusionTransition::BecameVisible) {
+            q.events.push(NativeEvent::Expose);
+        }
+        (transition, q.event_waker.clone())
+    });
+    if let Some((transition, Some(waker))) = outcome {
+        sync_pump_occlusion_for_waker(&waker);
+        if matches!(transition, OcclusionTransition::BecameVisible) {
+            waker.wake();
+        }
     }
+}
+
+extern "C-unwind" fn view_will_move_to_window_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    new_window: *const NSWindow,
+) {
+    // SAFETY: AppKit invokes `viewWillMoveToWindow:` with a live `NSView` subclass receiver.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
+    unregister_window_resign_key_observer(view);
+    unregister_window_occlusion_observer(view);
+    let detached_waker = with_view(view, |q| {
+        q.observing_window_resign_key = false;
+        q.observing_window_occlusion = false;
+        if new_window.is_null() {
+            let _ = q.occlusion.update(false);
+            q.event_waker.clone()
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(waker) = detached_waker {
+        sync_pump_occlusion_for_waker(&waker);
+    }
+    // SAFETY: `view` is a subclass of `NSView`; forwarding `viewWillMoveToWindow:` to superclass.
+    let _: () =
+        unsafe { msg_send![super(view, NSView::class()), viewWillMoveToWindow: new_window] };
 }
 
 extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel) {
@@ -1353,14 +1512,26 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
     // SAFETY: `view` is a subclass of `NSView`; forwarding `viewDidMoveToWindow` to superclass.
     let _: () = unsafe { msg_send![super(view, NSView::class()), viewDidMoveToWindow] };
     unregister_window_resign_key_observer(view);
+    unregister_window_occlusion_observer(view);
     let Some(win) = view.window() else {
-        with_view(view, |q| {
+        let detached_waker = with_view(view, |q| {
             q.observing_window_resign_key = false;
+            q.observing_window_occlusion = false;
+            let _ = q.occlusion.update(false);
             let _ = q.reset_input(ResetReason::Unmapped);
-        });
+            q.event_waker.clone()
+        })
+        .flatten();
+        if let Some(waker) = detached_waker {
+            sync_pump_occlusion_for_waker(&waker);
+        }
         return;
     };
     let observing_resign = register_window_resign_key_observer(view, &win);
+    let observing_occlusion = register_window_occlusion_observer(view, &win);
+    let is_occluded = !win
+        .occlusionState()
+        .contains(NSWindowOcclusionState::Visible);
     let scale = query_scale(view);
     let r = view.bounds();
     let (pw, ph) = (
@@ -1369,6 +1540,7 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
     );
     let _ = with_view(view, |q| {
         q.observing_window_resign_key = observing_resign;
+        q.observing_window_occlusion = observing_occlusion;
         let sc = (q.scale - scale).abs() > 1e-4;
         if sc {
             q.scale = scale;
@@ -1379,12 +1551,44 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
             q.events.push(NativeEvent::Resize(pw, ph));
         }
     });
-    if let Some(layer) = view.layer()
-        && should_sync_layer_scale(layer.contentsScale(), scale)
-    {
-        layer.setContentsScale(scale);
-    }
+    apply_window_occlusion(view, is_occluded);
+    sync_view_layer_geometry(view, scale, None);
     win.invalidateCursorRectsForView(view);
+}
+
+extern "C-unwind" fn window_did_change_occlusion_state_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    _notif: *const AnyObject,
+) {
+    // SAFETY: `NSNotificationCenter` invokes selector on main thread while observer is registered.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
+    let Some(win) = view.window() else {
+        return;
+    };
+    let is_occluded = !win
+        .occlusionState()
+        .contains(NSWindowOcclusionState::Visible);
+    apply_window_occlusion(view, is_occluded);
+}
+
+extern "C-unwind" fn dealloc_imp(view: *const NSView, _cmd: Sel) {
+    // SAFETY: AppKit invokes `dealloc` on our `NSView` subclass when its last strong reference drops.
+    if let Some(view_ref) = unsafe { view.as_ref() } {
+        let key = view_key(view_ref);
+        let removed_waker = VIEWS
+            .try_with(|views| views.borrow_mut().remove(&key).and_then(|q| q.event_waker))
+            .ok()
+            .flatten();
+        unregister_all_notification_observers(view_ref);
+        if let Some(waker) = removed_waker {
+            sync_pump_occlusion_for_waker(&waker);
+        }
+        // SAFETY: `view_ref` is a live `NSView` subclass being deallocated; forwarding to superclass.
+        let _: () = unsafe { msg_send![super(view_ref, NSView::class()), dealloc] };
+    }
 }
 
 extern "C-unwind" fn screen_params_changed_imp(
@@ -1435,8 +1639,8 @@ extern "C-unwind" fn screen_params_changed_imp(
             true
         })
         .unwrap_or(false);
-        if scale_changed && let Some(layer) = view.layer() {
-            layer.setContentsScale(new_scale);
+        if scale_changed {
+            sync_view_layer_geometry(view, new_scale, None);
         }
         let target = NSRect::new(NSPoint::new(fx, fy), NSSize::new(fw, fh));
         if panel.frame() != target {
@@ -1681,8 +1885,11 @@ extern "C-unwind" fn drag_performed_imp(
     )
 }
 
-/// Intercepts Cmd/Ctrl key equivalents (e.g. Cmd+C/V/X/Z/A) when this view is first responder
-/// and `KeyClaims` claims them, preventing the host DAW's menu bar from stealing them.
+/// Intercepts claimed Cmd/Ctrl shortcuts AND unmodified special keys (`Backspace`, `Delete`,
+/// arrows, `Home`/`End`, `PageUp`/`PageDown`, `Return`, `Escape`, `Tab`) when this view is first
+/// responder and `KeyClaims` (or active IME composition) claims them, preventing the host DAW's
+/// menu bar (e.g. `Edit -> Delete`) from stealing them while deduplicating any re-dispatched
+/// `keyDown:` for the exact same `NSEvent`.
 extern "C-unwind" fn perform_key_equivalent_imp(
     view: *const NSView,
     _cmd: Sel,
@@ -1692,47 +1899,102 @@ extern "C-unwind" fn perform_key_equivalent_imp(
     let (Some(view), Some(ev)) = (unsafe { view.as_ref() }, unsafe { ev.as_ref() }) else {
         return Bool::NO;
     };
-    let mods = ns_mods(ev);
-    let is_first = view
-        .window()
-        .and_then(|win| win.firstResponder())
-        .is_some_and(|fr| {
-            std::ptr::eq(
-                Retained::as_ptr(&fr).cast::<AnyObject>(),
-                std::ptr::from_ref(view).cast::<AnyObject>(),
-            )
-        });
-    if is_first && (mods.meta || mods.ctrl) {
+    if ev.r#type() == NSEventType::KeyDown {
+        let mods = ns_mods(ev);
+        let is_first = view
+            .window()
+            .and_then(|win| win.firstResponder())
+            .is_some_and(|fr| {
+                std::ptr::eq(
+                    Retained::as_ptr(&fr).cast::<AnyObject>(),
+                    std::ptr::from_ref(view).cast::<AnyObject>(),
+                )
+            });
         let code = ev.keyCode();
         let unmodified = ns_event_chars_ignoring_mods(ev);
         let typed = ns_event_chars(ev);
         let raw_key = macos_key_from_parts(code, &unmodified, &typed);
-        let is_repeat = ev.r#type() == NSEventType::KeyDown && ev.isARepeat();
-        let (kept, key) = with_view(view, |q| {
-            q.last_mods = mods;
-            q.keys.admit_and_resolve_key(
-                Some(u32::from(code)),
+        let is_repeat = ev.isARepeat();
+        let timestamp = ev.timestamp();
+
+        let initial = with_view(view, |q| {
+            let marked = !q.marked_text.is_empty();
+            let route =
+                should_route_keydown_to_ime(q.field_claim, q.ime_rect.is_some(), marked, mods);
+            let plan = plan_perform_key_equivalent(
+                is_first,
                 raw_key,
+                code,
                 &typed,
                 mods,
-                true,
                 is_repeat,
-            )
-        })
-        .unwrap_or((false, raw_key));
-        if kept {
-            record_event_time(view, ev);
-            push_view_event(
-                view,
-                NativeEvent::KeyDown {
-                    key,
-                    code: crate::keys::physical_key_from_macos_keycode(code),
-                    text: typed,
-                    mods,
-                    repeat: is_repeat,
-                },
+                timestamp,
+                route,
+                marked,
+                &mut q.keys,
+                &mut q.key_equiv_dedup,
             );
-            return Bool::YES;
+            if !matches!(plan, PerformKeyEquivPlan::ForwardToSuper) {
+                q.last_mods = mods;
+            }
+            (plan, route, marked)
+        });
+
+        if let Some((mut plan, route_to_ime, was_marked)) = initial {
+            let mut already_interpreted = false;
+            if matches!(plan, PerformKeyEquivPlan::RouteToImeFirst) {
+                already_interpreted = true;
+                if interpret_keydown_with_ime(view, ev, was_marked, raw_key, &typed) {
+                    with_view(view, |q| {
+                        q.last_mods = mods;
+                        let _ = q.keys.admit_composing(u32::from(code), is_repeat);
+                        q.key_equiv_dedup.record(timestamp, code, mods);
+                    });
+                    record_event_time(view, ev);
+                    return Bool::YES;
+                }
+                // IME did not consume the key; fall back to `KeyGate` via the shared planner.
+                plan = with_view(view, |q| {
+                    q.last_mods = mods;
+                    plan_perform_key_equivalent(
+                        is_first,
+                        raw_key,
+                        code,
+                        &typed,
+                        mods,
+                        is_repeat,
+                        timestamp,
+                        false,
+                        false,
+                        &mut q.keys,
+                        &mut q.key_equiv_dedup,
+                    )
+                })
+                .unwrap_or(PerformKeyEquivPlan::ForwardToSuper);
+            }
+
+            if let PerformKeyEquivPlan::HandleKeyDown(key) = plan {
+                record_event_time(view, ev);
+                if route_to_ime
+                    && !already_interpreted
+                    && interpret_keydown_with_ime(view, ev, was_marked, key, &typed)
+                {
+                    return Bool::YES;
+                }
+                with_view(view, |q| {
+                    if matches!(q.field_claim, crate::FieldClaim::Text) || q.ime_rect.is_some() {
+                        q.ime_shadow.note_keydown(key, &typed, mods);
+                    }
+                    q.events.push(NativeEvent::KeyDown {
+                        key,
+                        code: crate::keys::physical_key_from_macos_keycode(code),
+                        text: typed,
+                        mods,
+                        repeat: is_repeat,
+                    });
+                });
+                return Bool::YES;
+            }
         }
     }
     // SAFETY: `view` is a subclass of `NSView`; forwarding `performKeyEquivalent:` to superclass.
@@ -1800,23 +2062,56 @@ fn admit_key(
     None
 }
 
+struct InterpretKeyEventsGuard<'a>(&'a NSView);
+
+impl Drop for InterpretKeyEventsGuard<'_> {
+    fn drop(&mut self) {
+        let _ = with_view(self.0, |q| {
+            q.interpret_keydown_text = None;
+        });
+    }
+}
+
 fn interpret_keydown_with_ime(
     view: &NSView,
     ev: &NSEvent,
     was_marked: bool,
     key: NativeKey,
+    raw_text: &str,
 ) -> bool {
-    with_view(view, |q| q.ime_handled_keydown = false);
-    let arr = NSArray::from_slice(&[ev]);
-    view.interpretKeyEvents(&arr);
-    let (handled, has_marked_now) = with_view(view, |q| {
+    with_view(view, |q| {
+        q.ime_handled_keydown = false;
+        q.ime_deferred_to_keydown = false;
+        q.ime_did_command = false;
+        q.interpret_keydown_text = Some(raw_text.to_owned());
+    });
+    let _guard = InterpretKeyEventsGuard(view);
+    let handle_event_returned_yes = if let Some(ic) = view.inputContext() {
+        ic.handleEvent(ev)
+    } else {
+        let arr = NSArray::from_slice(&[ev]);
+        view.interpretKeyEvents(&arr);
+        false
+    };
+    drop(_guard);
+    let (handled, deferred, did_command, has_marked_now) = with_view(view, |q| {
         (
             std::mem::take(&mut q.ime_handled_keydown),
+            std::mem::take(&mut q.ime_deferred_to_keydown),
+            std::mem::take(&mut q.ime_did_command),
             !q.marked_text.is_empty(),
         )
     })
-    .unwrap_or((false, false));
-    ime_consumed_keydown(was_marked, handled, has_marked_now, key)
+    .unwrap_or((false, false, false, false));
+    ime_consumed_keydown_after_handle_event(
+        was_marked,
+        handle_event_returned_yes,
+        handled,
+        deferred,
+        did_command,
+        has_marked_now,
+        key,
+    )
 }
 
 extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
@@ -1825,10 +2120,18 @@ extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSE
         return;
     };
     let raw_code = ev.keyCode();
+    let raw_mods = ns_mods(ev);
+    let already_handled = with_view(view, |q| {
+        q.key_equiv_dedup
+            .take_if_matches(ev.timestamp(), raw_code, raw_mods)
+    })
+    .unwrap_or(false);
+    if already_handled {
+        return;
+    }
     let unmodified = ns_event_chars_ignoring_mods(ev);
     let raw_text = ns_event_chars(ev);
     let raw_key = macos_key_from_parts(raw_code, &unmodified, &raw_text);
-    let raw_mods = ns_mods(ev);
     let (route_to_ime, was_marked) = with_view(view, |q| {
         let marked = !q.marked_text.is_empty();
         let route =
@@ -1842,7 +2145,7 @@ extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSE
     let mut already_interpreted = false;
     if route_to_ime && (was_marked || matches!(raw_key, NativeKey::Unknown(_))) {
         already_interpreted = true;
-        if interpret_keydown_with_ime(view, ev, was_marked, raw_key) {
+        if interpret_keydown_with_ime(view, ev, was_marked, raw_key, &raw_text) {
             let is_repeat = ev.r#type() == NSEventType::KeyDown && ev.isARepeat();
             with_view(view, |q| {
                 q.last_mods = raw_mods;
@@ -1856,20 +2159,24 @@ extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSE
     let Some((key, code, text, mods, repeat)) = admit_key(view, ev, true) else {
         return;
     };
-    if route_to_ime && !already_interpreted && interpret_keydown_with_ime(view, ev, was_marked, key)
+    if route_to_ime
+        && !already_interpreted
+        && interpret_keydown_with_ime(view, ev, was_marked, key, &text)
     {
         return;
     }
-    push_view_event(
-        view,
-        NativeEvent::KeyDown {
+    with_view(view, |q| {
+        if matches!(q.field_claim, crate::FieldClaim::Text) || q.ime_rect.is_some() {
+            q.ime_shadow.note_keydown(key, &text, mods);
+        }
+        q.events.push(NativeEvent::KeyDown {
             key,
             code,
             text,
             mods,
             repeat,
-        },
-    );
+        });
+    });
 }
 
 extern "C-unwind" fn key_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
@@ -1888,7 +2195,7 @@ extern "C-unwind" fn insert_text_imp(
     view: *const NSView,
     _cmd: Sel,
     text_obj: *const AnyObject,
-    _replacement: NSRange,
+    replacement: NSRange,
 ) {
     // SAFETY: AppKit invokes `insertText:replacementRange:` with a live `NSView` and optional text object.
     let Some(view) = (unsafe { view.as_ref() }) else {
@@ -1898,15 +2205,43 @@ extern "C-unwind" fn insert_text_imp(
     let text = filter_macos_event_chars(&ns_string_or_attributed_to_rust(unsafe {
         text_obj.as_ref()
     }));
+    let replacement_range = (replacement.location != NSNotFound as usize && replacement.length > 0)
+        .then_some((replacement.location, replacement.length));
     with_view(view, |q| {
         let was_marked = !q.marked_text.is_empty();
         q.marked_text.clear();
-        if was_marked {
+        let plan = plan_insert_text(
+            &text,
+            replacement_range,
+            was_marked,
+            q.interpret_keydown_text.as_deref(),
+            &mut q.ime_shadow,
+        );
+        if plan.clear_marked {
             q.events.push_ime(NativeImeEvent::Clear);
         }
-        if !text.is_empty() && (was_marked || text.chars().count() > 1 || !text.is_ascii()) {
-            q.events.push_ime(NativeImeEvent::Commit(text));
+        for _ in 0..plan.delete_chars {
+            q.events.push(NativeEvent::KeyDown {
+                key: NativeKey::Backspace,
+                code: Some(crate::PhysicalKey::Backspace),
+                text: String::new(),
+                mods: NativeMods::default(),
+                repeat: false,
+            });
+            q.events.push(NativeEvent::KeyUp {
+                key: NativeKey::Backspace,
+                code: Some(crate::PhysicalKey::Backspace),
+                mods: NativeMods::default(),
+            });
+        }
+        if let Some(commit) = plan.commit {
+            q.events.push_ime(NativeImeEvent::Commit(commit));
+        }
+        if plan.ime_handled_keydown {
             q.ime_handled_keydown = true;
+        }
+        if plan.deferred_to_keydown {
+            q.ime_deferred_to_keydown = true;
         }
     });
 }
@@ -1961,27 +2296,29 @@ extern "C-unwind" fn has_marked_text_imp(view: *const NSView, _cmd: Sel) -> Bool
 
 extern "C-unwind" fn marked_range_imp(view: *const NSView, _cmd: Sel) -> NSRange {
     // SAFETY: AppKit invokes `markedRange` with a live `NSView` receiver.
-    let len = unsafe { view.as_ref() }
-        .and_then(|v| with_view(v, |q| q.marked_text.encode_utf16().count()))
-        .unwrap_or(0);
-    if len == 0 {
-        NSRange {
+    let range = unsafe { view.as_ref() }
+        .and_then(|v| {
+            with_view(v, |q| {
+                q.ime_shadow
+                    .marked_range(q.marked_text.encode_utf16().count())
+            })
+        })
+        .flatten();
+    match range {
+        Some((location, length)) => NSRange { location, length },
+        None => NSRange {
             location: NSNotFound as usize,
             length: 0,
-        }
-    } else {
-        NSRange {
-            location: 0,
-            length: len,
-        }
+        },
     }
 }
 
-extern "C-unwind" fn selected_range_imp(_view: *const NSView, _cmd: Sel) -> NSRange {
-    NSRange {
-        location: 0,
-        length: 0,
-    }
+extern "C-unwind" fn selected_range_imp(view: *const NSView, _cmd: Sel) -> NSRange {
+    // SAFETY: AppKit invokes `selectedRange` with a live `NSView` receiver.
+    let (location, length) = unsafe { view.as_ref() }
+        .and_then(|v| with_view(v, |q| q.ime_shadow.selected_range()))
+        .unwrap_or((0, 0));
+    NSRange { location, length }
 }
 
 extern "C-unwind" fn valid_attrs_imp(
@@ -1992,12 +2329,36 @@ extern "C-unwind" fn valid_attrs_imp(
 }
 
 extern "C-unwind" fn attr_substring_imp(
-    _view: *const NSView,
+    view: *const NSView,
     _cmd: Sel,
-    _range: NSRange,
-    _actual: NSRangePointer,
+    range: NSRange,
+    actual: NSRangePointer,
 ) -> *mut NSAttributedString {
-    null_mut()
+    if range.location == NSNotFound as usize || range.length == 0 {
+        return null_mut();
+    }
+    // SAFETY: AppKit invokes `attributedSubstringForProposedRange:actualRange:` with a live `NSView`.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return null_mut();
+    };
+    let Some((sub, act_loc, act_len)) = with_view(view, |q| {
+        q.ime_shadow
+            .substring_for_utf16_range(range.location, range.length)
+    })
+    .flatten() else {
+        return null_mut();
+    };
+    if !actual.is_null() {
+        // SAFETY: `actual` is a valid non-null `NSRangePointer` out-parameter provided by AppKit.
+        unsafe {
+            *actual = NSRange {
+                location: act_loc,
+                length: act_len,
+            };
+        }
+    }
+    let ns_str = NSString::from_str(&sub);
+    Retained::autorelease_return(NSAttributedString::from_nsstring(&ns_str))
 }
 
 extern "C-unwind" fn first_rect_for_range_imp(
@@ -2034,7 +2395,14 @@ extern "C-unwind" fn char_index_for_point_imp(
     0
 }
 
-extern "C-unwind" fn do_command_by_sel_imp(_view: *const NSView, _cmd: Sel, _sel: Sel) {}
+extern "C-unwind" fn do_command_by_sel_imp(view: *const NSView, _cmd: Sel, _sel: Sel) {
+    // SAFETY: AppKit invokes `doCommandBySelector:` with a live `NSView` receiver.
+    if let Some(view) = unsafe { view.as_ref() } {
+        with_view(view, |q| {
+            q.ime_did_command = true;
+        });
+    }
+}
 
 extern "C-unwind" fn cancel_operation_imp(
     view: *const NSView,
@@ -2218,8 +2586,22 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
                 backing_changed_imp as extern "C-unwind" fn(*const NSView, Sel),
             );
             builder.add_method(
+                sel!(viewWillMoveToWindow:),
+                view_will_move_to_window_imp
+                    as extern "C-unwind" fn(*const NSView, Sel, *const NSWindow),
+            );
+            builder.add_method(
                 sel!(viewDidMoveToWindow),
                 view_did_move_to_window_imp as extern "C-unwind" fn(*const NSView, Sel),
+            );
+            builder.add_method(
+                sel!(morfWindowDidChangeOcclusionState:),
+                window_did_change_occlusion_state_imp
+                    as extern "C-unwind" fn(*const NSView, Sel, *const AnyObject),
+            );
+            builder.add_method(
+                sel!(dealloc),
+                dealloc_imp as extern "C-unwind" fn(*const NSView, Sel),
             );
             builder.add_method(
                 sel!(morfScreenParamsChanged:),
@@ -2506,6 +2888,61 @@ fn unregister_window_resign_key_observer(view: &NSView) {
     }
 }
 
+fn register_window_occlusion_observer(view: &NSView, win: &NSWindow) -> bool {
+    let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") else {
+        return false;
+    };
+    let notif_name = NSString::from_str("NSWindowDidChangeOcclusionStateNotification");
+    // SAFETY: `NSNotificationCenter.defaultCenter` is valid on main thread; observer is removed in
+    // `viewWillMoveToWindow:`, `viewDidMoveToWindow`, `teardown_appkit_on_main`, and `dealloc`.
+    unsafe {
+        let center: *mut AnyObject = msg_send![nc_cls, defaultCenter];
+        if center.is_null() {
+            return false;
+        }
+        let _: () = msg_send![
+            center,
+            addObserver: view,
+            selector: sel!(morfWindowDidChangeOcclusionState:),
+            name: &*notif_name,
+            object: win
+        ];
+    }
+    true
+}
+
+fn unregister_window_occlusion_observer(view: &NSView) {
+    let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") else {
+        return;
+    };
+    let notif_name = NSString::from_str("NSWindowDidChangeOcclusionStateNotification");
+    // SAFETY: Passing `object: nil` removes any `NSWindowDidChangeOcclusionStateNotification` observation for `view`.
+    unsafe {
+        let center: *mut AnyObject = msg_send![nc_cls, defaultCenter];
+        if !center.is_null() {
+            let _: () = msg_send![
+                center,
+                removeObserver: view,
+                name: &*notif_name,
+                object: null::<AnyObject>()
+            ];
+        }
+    }
+}
+
+fn unregister_all_notification_observers(view: &NSView) {
+    let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") else {
+        return;
+    };
+    // SAFETY: Removes all `NSNotificationCenter` observations for `view` before `dealloc`.
+    unsafe {
+        let center: *mut AnyObject = msg_send![nc_cls, defaultCenter];
+        if !center.is_null() {
+            let _: () = msg_send![center, removeObserver: view];
+        }
+    }
+}
+
 fn alloc_custom_view(
     cls: &'static AnyClass,
     frame: NSRect,
@@ -2567,15 +3004,22 @@ fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
                 } else {
                     crate::keys::KeyGate::default()
                 },
+                key_equiv_dedup: KeyEquivDedup::default(),
                 field_claim: crate::FieldClaim::None,
                 last_mods: NativeMods::default(),
                 ime_rect: None,
                 marked_text: String::new(),
+                ime_shadow: MacImeShadowBuffer::default(),
+                interpret_keydown_text: None,
                 ime_handled_keydown: false,
+                ime_deferred_to_keydown: false,
+                ime_did_command: false,
+                occlusion: OcclusionState::default(),
                 dock: None,
                 owned_panel: None,
                 observing_screen_params: false,
                 observing_window_resign_key: false,
+                observing_window_occlusion: false,
             },
         );
     });
@@ -2666,24 +3110,36 @@ fn teardown_appkit_on_main(
     autoreleasepool(|_| {
         // Invalidate Rust callback state first so no nested AppKit notification during
         // close/removeFromSuperview can observe half-torn-down state.
-        let (was_observing_screen, was_observing_resign) = VIEWS
-            .try_with(|views| {
-                views
-                    .borrow_mut()
-                    .remove(&key)
-                    .map_or((false, false), |mut q| {
-                        q.owned_panel = None;
-                        q.drag_event = None;
-                        q.event_waker = None;
-                        (q.observing_screen_params, q.observing_window_resign_key)
-                    })
-            })
-            .unwrap_or((false, false));
+        let (was_observing_screen, was_observing_resign, was_observing_occlusion, old_waker) =
+            VIEWS
+                .try_with(|views| {
+                    views
+                        .borrow_mut()
+                        .remove(&key)
+                        .map_or((false, false, false, None), |mut q| {
+                            q.owned_panel = None;
+                            q.drag_event = None;
+                            let waker = q.event_waker.take();
+                            (
+                                q.observing_screen_params,
+                                q.observing_window_resign_key,
+                                q.observing_window_occlusion,
+                                waker,
+                            )
+                        })
+                })
+                .unwrap_or((false, false, false, None));
         if was_observing_screen {
             unregister_screen_params_observer(&view);
         }
         if was_observing_resign {
             unregister_window_resign_key_observer(&view);
+        }
+        if was_observing_occlusion {
+            unregister_window_occlusion_observer(&view);
+        }
+        if let Some(waker) = old_waker {
+            sync_pump_occlusion_for_waker(&waker);
         }
         view.unregisterDraggedTypes();
         let areas = view.trackingAreas();
@@ -3079,7 +3535,30 @@ impl AppKitWindow {
             self.wake.set_pump_waker(waker.clone());
         }
         if let Some(view) = self.view.as_deref() {
-            with_view(view, |q| q.event_waker = waker);
+            let new_id = waker
+                .as_ref()
+                .and_then(|w| w.mac_pump_shared())
+                .map(|p| p.id());
+            let changed = with_view(view, |q| {
+                let prev_id = q
+                    .event_waker
+                    .as_ref()
+                    .and_then(|w| w.mac_pump_shared())
+                    .map(|p| p.id());
+                if prev_id == new_id {
+                    return None;
+                }
+                Some(std::mem::replace(&mut q.event_waker, waker.clone()))
+            })
+            .flatten();
+            if let Some(prev) = changed {
+                if let Some(prev_waker) = prev {
+                    sync_pump_occlusion_for_waker(&prev_waker);
+                }
+                if let Some(new_waker) = &waker {
+                    sync_pump_occlusion_for_waker(new_waker);
+                }
+            }
         }
     }
 
@@ -3103,9 +3582,7 @@ impl AppKitWindow {
         if scale.is_finite() && scale > 0.0 {
             let clamped = scale.clamp(0.25, 8.0);
             with_view(view, |q| q.scale = clamped);
-            if let Some(layer) = view.layer() {
-                layer.setContentsScale(clamped);
-            }
+            sync_view_layer_geometry(view, clamped, None);
         }
     }
 
@@ -3114,10 +3591,9 @@ impl AppKitWindow {
             return;
         }
         let scale = self.scale_factor().max(1.0);
-        if let Some(layer) = self.view.as_deref().and_then(|v| v.layer()) {
-            layer.setContentsScale(scale);
+        if let Some(view) = self.view.as_deref() {
+            sync_view_layer_geometry(view, scale, Some((w.max(1), h.max(1))));
         }
-        let _ = (w, h);
     }
 
     pub(super) fn last_input_stamp(&self) -> (u32, u32) {
@@ -3374,6 +3850,9 @@ impl AppKitWindow {
         };
         let hosted = self.parent.is_some();
         with_view(view, |q| {
+            if q.field_claim != claims.field {
+                q.ime_shadow.clear();
+            }
             q.field_claim = claims.field;
             q.keys.set(claims, hosted);
         });
@@ -3548,9 +4027,12 @@ impl AppKitWindow {
         };
         with_view(view, |q| {
             q.ime_rect = rect;
-            if rect.is_none() && !q.marked_text.is_empty() {
-                q.marked_text.clear();
-                q.events.push_ime(NativeImeEvent::Clear);
+            if rect.is_none() {
+                q.ime_shadow.clear();
+                if !q.marked_text.is_empty() {
+                    q.marked_text.clear();
+                    q.events.push_ime(NativeImeEvent::Clear);
+                }
             }
         });
         if let Some(ic) = view.inputContext() {
@@ -3766,6 +4248,7 @@ impl AppKitWindow {
         }
         let scale = self.scale_factor().max(0.25);
         let size = NSSize::new(f64::from(w) / scale, f64::from(h) / scale);
+        let _tx = DisableActionsTransaction::begin();
         if let Some(panel) = self.panel.as_deref() {
             panel.setContentSize(size);
         } else if let Some(view) = self.view.as_deref() {
@@ -3773,6 +4256,9 @@ impl AppKitWindow {
                 view.setFrameOrigin(NSPoint::ZERO);
             }
             view.setFrameSize(size);
+        }
+        if let Some(view) = self.view.as_deref() {
+            sync_view_layer_geometry(view, scale, Some((w.max(1), h.max(1))));
         }
     }
 
@@ -3970,7 +4456,15 @@ mod tests {
             false,
             ctrl
         ));
+        // Active marked text routes unmodified / Option keys to IME, but Cmd shortcuts still
+        // bypass IME so host DAW shortcuts (`Cmd+S`, `Cmd+Q`) are never swallowed.
         assert!(should_route_keydown_to_ime(
+            crate::FieldClaim::None,
+            false,
+            true,
+            none
+        ));
+        assert!(!should_route_keydown_to_ime(
             crate::FieldClaim::None,
             false,
             true,
@@ -3994,19 +4488,58 @@ mod tests {
             NativeKey::Escape,
             NativeKey::Enter,
         ] {
-            assert!(ime_consumed_keydown(true, false, false, k));
-            assert!(!ime_consumed_keydown(false, false, false, k));
+            assert!(ime_consumed_keydown_after_handle_event(
+                true, false, false, false, false, false, k
+            ));
+            assert!(!ime_consumed_keydown_after_handle_event(
+                false, false, false, false, false, false, k
+            ));
         }
-        assert!(ime_consumed_keydown(
+        assert!(ime_consumed_keydown_after_handle_event(
             false,
             true,
+            true,
+            false,
+            false,
             false,
             NativeKey::Unknown(0)
         ));
-        assert!(ime_consumed_keydown(
+        assert!(ime_consumed_keydown_after_handle_event(
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            NativeKey::Char('a')
+        ));
+        // Press-and-hold / IME silent intercept: `handleEvent:` returned YES without `doCommandBySelector:`
+        // or deferred single-ASCII `insertText:`.
+        assert!(ime_consumed_keydown_after_handle_event(
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            NativeKey::Left
+        ));
+        assert!(!ime_consumed_keydown_after_handle_event(
+            false,
+            true,
+            false,
+            false,
+            true,
+            false,
+            NativeKey::Left
+        ));
+        assert!(!ime_consumed_keydown_after_handle_event(
+            false,
             true,
             false,
             true,
+            false,
+            false,
             NativeKey::Char('a')
         ));
     }

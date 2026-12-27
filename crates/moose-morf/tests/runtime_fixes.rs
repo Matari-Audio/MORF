@@ -1542,3 +1542,64 @@ fn plugin_window_manager_propagates_owner_hidpi_scale_to_child_window() {
         "child physical (50, 25) @ 0.5x must map to logical (100, 50), got {pos_sub:?}"
     );
 }
+
+#[test]
+fn native_scroll_event_propagates_momentum_and_direction_inverted_to_ui() {
+    struct ScrollSpy {
+        last: Arc<Mutex<(Vec2, bool, bool)>>,
+    }
+    impl View for ScrollSpy {
+        fn build(&mut self, ui: &mut Ui) -> El {
+            *self.last.lock().unwrap() = (
+                ui.wheel(),
+                ui.wheel_momentum(),
+                ui.wheel_direction_inverted(),
+            );
+            block(200.0, 200.0).id("knob")
+        }
+    }
+
+    let last = Arc::new(Mutex::new((Vec2::ZERO, false, false)));
+    let mut ed = MorfEditor::open(
+        ParentWindow::Headless,
+        200,
+        200,
+        1.0,
+        "ScrollSpy",
+        ScrollSpy {
+            last: Arc::clone(&last),
+        },
+    )
+    .expect("open headless");
+    let _ = ed.tick(1.0 / 60.0);
+
+    // 1. Direct finger scroll (`momentum_phase: None`, `direction_inverted: true`) delivers wheel delta.
+    ed.window_mut().push_event(NativeEvent::Scroll {
+        dx: 0.0,
+        dy: 1.5,
+        mods: NativeMods::default(),
+        meta: morf_os::ScrollMeta {
+            phase: morf_os::ScrollPhase::Changed,
+            momentum_phase: morf_os::ScrollPhase::None,
+            direction_inverted: true,
+            precise: true,
+        },
+    });
+    let _ = ed.tick(1.0 / 60.0);
+    assert_eq!(*last.lock().unwrap(), (Vec2::new(0.0, -60.0), false, true));
+
+    // 2. Inertial coasting (`momentum_phase: Changed`) suppresses knob `ui.wheel()` while exposing metadata.
+    ed.window_mut().push_event(NativeEvent::Scroll {
+        dx: 0.0,
+        dy: 1.5,
+        mods: NativeMods::default(),
+        meta: morf_os::ScrollMeta {
+            phase: morf_os::ScrollPhase::None,
+            momentum_phase: morf_os::ScrollPhase::Changed,
+            direction_inverted: true,
+            precise: true,
+        },
+    });
+    let _ = ed.tick(1.0 / 60.0);
+    assert_eq!(*last.lock().unwrap(), (Vec2::ZERO, true, true));
+}

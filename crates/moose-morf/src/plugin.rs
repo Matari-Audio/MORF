@@ -1955,13 +1955,20 @@ impl EmbeddedEditor {
                     .ok();
                 }
                 if let Some(pump) = &self.mac_child_pump {
+                    let waker = pump.waker();
+                    // Attach the shared pump waker to the main embedded editor view too so
+                    // occlusion tracking sees the main editor's visibility and a covered child
+                    // popup never pauses a visible main editor's shared pump.
+                    self.ed
+                        .window_mut()
+                        .set_main_thread_waker(Some(waker.clone()));
                     if self.mgr.count() > 0 {
-                        let waker = pump.waker();
                         self.mgr.attach_main_thread_waker(&waker);
                     }
                     pump.set_next_fire(wake_delay);
                 }
             } else {
+                self.ed.window_mut().set_main_thread_waker(None);
                 self.mac_child_pump = None;
             }
         }
@@ -2006,6 +2013,7 @@ impl EmbeddedEditor {
         }
         #[cfg(target_os = "macos")]
         {
+            self.ed.window_mut().set_main_thread_waker(None);
             self.mac_child_pump = None;
         }
         self.ed.window_mut().set_embedded_wake_callback(None);

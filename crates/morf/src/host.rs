@@ -137,6 +137,8 @@ impl<V: View> Driver<V> {
                 && is_pure_wheel(prev)
                 && prev.pointer.down == input.pointer.down
                 && prev.pointer.mods == input.pointer.mods
+                && prev.wheel_momentum == input.wheel_momentum
+                && prev.wheel_inverted == input.wheel_inverted
             {
                 prev.wheel.x += input.wheel.x;
                 prev.wheel.y += input.wheel.y;

@@ -16,6 +16,8 @@ mod headless;
 mod macos;
 #[cfg(target_os = "macos")]
 mod macos_access;
+#[cfg(any(target_os = "macos", test))]
+mod macos_logic;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
     high_contrast as macos_high_contrast, reduced_motion as macos_reduced_motion,
@@ -725,6 +727,42 @@ impl ScaleState {
     }
 }
 
+/// Trackpad / touch scroll gesture or inertial momentum phase.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ScrollPhase {
+    /// No active gesture or momentum phase (e.g. discrete mouse wheel).
+    #[default]
+    None,
+    MayBegin,
+    Began,
+    Changed,
+    Stationary,
+    Ended,
+    Cancelled,
+}
+
+/// Platform scroll metadata accompanying high-precision / trackpad scroll events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ScrollMeta {
+    /// Direct finger gesture phase (`NSEvent.phase` on macOS).
+    pub phase: ScrollPhase,
+    /// Inertial coasting phase after fingers lift (`NSEvent.momentumPhase` on macOS).
+    pub momentum_phase: ScrollPhase,
+    /// True when the OS inverts scroll direction ("Natural scrolling" on macOS).
+    pub direction_inverted: bool,
+    /// True for pixel/trackpad deltas (`hasPreciseScrollingDeltas` on macOS).
+    pub precise: bool,
+}
+
+impl ScrollMeta {
+    /// Returns `true` when this scroll event is OS-synthesized inertial momentum coasting
+    /// after fingers lifted off the trackpad.
+    #[must_use]
+    pub const fn is_momentum(self) -> bool {
+        !matches!(self.momentum_phase, ScrollPhase::None)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum NativeEvent {
     Resize(u32, u32),
@@ -738,6 +776,14 @@ pub enum NativeEvent {
     /// `WM_POINTERCAPTURECHANGED`, focus/grab cancel). Must release capture without synthesizing a click.
     PointerCancel,
     Wheel(f32, f32, NativeMods),
+    /// Scroll wheel / trackpad event carrying gesture phase, inertial momentum phase, and
+    /// natural-scroll inversion metadata.
+    Scroll {
+        dx: f32,
+        dy: f32,
+        mods: NativeMods,
+        meta: ScrollMeta,
+    },
     KeyDown {
         key: NativeKey,
         code: Option<crate::PhysicalKey>,
@@ -865,6 +911,7 @@ impl NativeInputQueue {
             | NativeEvent::PointerUp(..)
             | NativeEvent::PointerCancel
             | NativeEvent::Wheel(..)
+            | NativeEvent::Scroll { .. }
             | NativeEvent::KeyDown { .. }
             | NativeEvent::KeyUp { .. }
             | NativeEvent::ModifiersChanged(_)
@@ -1865,6 +1912,11 @@ impl MainThreadWaker {
         Self {
             inner: Some(shared),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_pump_shared(&self) -> Option<&Arc<macos::MacPumpShared>> {
+        self.inner.as_ref()
     }
 
     /// Signals `CFRunLoopSource` and wakes `CFRunLoopGetMain()` from any thread (no-op if closed or non-macOS).

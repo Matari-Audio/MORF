@@ -1259,3 +1259,76 @@ fn scroll_container_and_inner_wheel_control_never_double_mutate_on_same_wheel() 
     assert!((outer_knob_val - 0.1).abs() < 1e-6);
     let _ = ui.end_frame(build());
 }
+
+#[test]
+fn trackpad_momentum_scrolls_containers_without_spinning_knobs() {
+    let mut ui = Ui::default();
+    let vp = Size::new(220.0, 120.0);
+    let build = || {
+        let pane = col([block(80.0, 240.0).id("content")])
+            .w(100.0)
+            .h(120.0)
+            .scroll()
+            .id("pane");
+        let knob = block(80.0, 80.0).id("knob").focusable();
+        row([pane, knob]).w(220.0).h(120.0)
+    };
+
+    ui.begin_frame(Input::default(), vp, 0.016);
+    let _ = ui.end_frame(build());
+
+    // 1. Direct trackpad gesture over `knob`: `ui.wheel()` delivers delta normally.
+    let direct_knob = Input {
+        pointer: PointerInput {
+            pos: Some(Vec2::new(140.0, 40.0)),
+            ..PointerInput::default()
+        },
+        wheel: Vec2::new(0.0, -40.0),
+        wheel_momentum: false,
+        wheel_inverted: true,
+        ..Input::default()
+    };
+    ui.begin_frame(direct_knob, vp, 0.016);
+    assert_eq!(ui.wheel(), Vec2::new(0.0, -40.0));
+    assert_eq!(ui.wheel_raw(), Vec2::new(0.0, -40.0));
+    assert!(!ui.wheel_momentum());
+    assert!(ui.wheel_direction_inverted());
+    let _ = ui.end_frame(build());
+
+    // 2. Inertial momentum coasting over `knob`: `ui.wheel()` MUST be zero so knobs do not spin,
+    // while `ui.wheel_raw()` preserves the raw delta for custom scrollers.
+    let momentum_knob = Input {
+        pointer: PointerInput {
+            pos: Some(Vec2::new(140.0, 40.0)),
+            ..PointerInput::default()
+        },
+        wheel: Vec2::new(0.0, -40.0),
+        wheel_momentum: true,
+        wheel_inverted: true,
+        ..Input::default()
+    };
+    ui.begin_frame(momentum_knob, vp, 0.016);
+    assert_eq!(ui.wheel(), Vec2::ZERO);
+    assert_eq!(ui.wheel_raw(), Vec2::new(0.0, -40.0));
+    assert_eq!(ui.wheel_over("knob"), Vec2::ZERO);
+    assert!(ui.wheel_momentum());
+    assert!(ui.wheel_direction_inverted());
+    let _ = ui.end_frame(build());
+
+    // 3. Inertial momentum coasting over scrollable `pane`: container STILL coasts smoothly!
+    let momentum_pane = Input {
+        pointer: PointerInput {
+            pos: Some(Vec2::new(40.0, 40.0)),
+            ..PointerInput::default()
+        },
+        wheel: Vec2::new(0.0, 50.0),
+        wheel_momentum: true,
+        wheel_inverted: true,
+        ..Input::default()
+    };
+    ui.begin_frame(momentum_pane, vp, 0.016);
+    assert!((ui.scroll_y("pane") - 50.0).abs() < 0.01);
+    assert_eq!(ui.wheel(), Vec2::ZERO);
+    assert_eq!(ui.wheel_raw(), Vec2::new(0.0, 50.0));
+    let _ = ui.end_frame(build());
+}
