@@ -4,6 +4,8 @@
 //! parts of a pixel. The GPU and the CPU renderer each run the same source by their own route.
 //! Grid, axes, handles and playheads are elements over or under it, so they do not redraw with it.
 
+use std::collections::VecDeque;
+
 use morf::geometry::{Point, Rect};
 use morf::prelude::{Color, El, Len, block};
 use morf::raw::{CanvasKey, ColorStop, Draw, Path, canvas_keyed};
@@ -224,6 +226,32 @@ pub struct SignalScope<'a> {
     pub upright: bool,
 }
 
+/// Cached shader uniform, grid data, and optional colour ramp for a [`SignalScope`].
+#[derive(Clone)]
+pub(crate) struct SignalScopeParts {
+    scope: Scope,
+    data: ShaderData,
+    ramp: Option<Vec<ColorStop>>,
+}
+
+impl SignalScopeParts {
+    #[must_use]
+    pub(crate) fn el(&self) -> El {
+        let el = block(Len::Fill, Len::Fill)
+            .shader(&SCOPE, self.scope)
+            .shader_data(self.data.clone());
+        match &self.ramp {
+            Some(stops) => el.shader_ramp(stops.clone()),
+            None => el,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn data(&self) -> &ShaderData {
+        &self.data
+    }
+}
+
 impl<'a> SignalScope<'a> {
     #[must_use]
     pub const fn new(id: &'a str, view: View, look: Look) -> Self {
@@ -302,40 +330,44 @@ impl<'a> SignalScope<'a> {
         (width / pitch).round().clamp(2.0, 8192.0) as usize
     }
 
-    /// The picture, as large as its parent.
-    #[must_use]
-    pub fn el(&self) -> El {
-        let place = block(Len::Fill, Len::Fill);
+    /// Builds the reusable shader uniform, packed data grid, and optional tint ramp.
+    pub(crate) fn build_parts(&self) -> Option<SignalScopeParts> {
         let count = self.view.len();
         let lines = &self.lines[..self.lines.len().min(TRACES)];
         if lines.is_empty() || lines.iter().any(|line| line.trace.lo.len() != count) {
-            return place;
+            return None;
         }
         // How far to each side the shader looks: a line two columns, the glow at most 23.
         let near = if self.look.glow != Glow::Off { 24 } else { 3 };
         let wide = count.next_multiple_of(128).min(FOLD);
         let folds = count.div_ceil(wide);
         let mut data = vec![0.0; wide * folds * LANES * lines.len()];
+        let mut deque = VecDeque::with_capacity(2 * near + 2);
         for (lanes, line) in data.chunks_exact_mut(wide * folds * LANES).zip(lines) {
             let mut lanes = lanes.chunks_exact_mut(wide * folds);
-            let mut put = |values: &mut dyn Iterator<Item = f32>| {
+            let put = |lanes: &mut std::slice::ChunksExactMut<'_, f32>,
+                       values: &mut dyn Iterator<Item = f32>| {
                 if let Some(lane) = lanes.next() {
                     lane.iter_mut().zip(values).for_each(|(to, x)| *to = x);
                 }
             };
             let Trace { lo, hi, rms, .. } = line.trace;
-            put(&mut lo.iter().copied());
-            put(&mut hi.iter().copied());
+            put(&mut lanes, &mut lo.iter().copied());
+            put(&mut lanes, &mut hi.iter().copied());
             for ends in [lo, hi] {
-                put(&mut around(ends, near, f32::INFINITY, f32::min));
-                put(&mut around(ends, near, f32::NEG_INFINITY, f32::max));
+                if let Some(lane) = lanes.next() {
+                    around_into(ends, near, false, lane, &mut deque);
+                }
+                if let Some(lane) = lanes.next() {
+                    around_into(ends, near, true, lane, &mut deque);
+                }
             }
-            put(&mut rms.iter().copied());
+            put(&mut lanes, &mut rms.iter().copied());
             match line.tint {
-                Some(tint) => put(&mut tint.iter().copied()),
-                None => put(&mut std::iter::repeat(-1.0)),
+                Some(tint) => put(&mut lanes, &mut tint.iter().copied()),
+                None => put(&mut lanes, &mut std::iter::repeat(-1.0)),
             }
-            put(&mut crowding(hi));
+            put(&mut lanes, &mut crowding(hi));
         }
         let four = |of: fn(&Line<'_>) -> f32| -> [f32; 4] {
             std::array::from_fn(|i| lines.get(i).map_or(0.0, of))
@@ -405,19 +437,28 @@ impl<'a> SignalScope<'a> {
             ],
         };
         let size = [wide as u32, (folds * LANES * lines.len()) as u32];
-        let el = place.shader(&SCOPE, scope).shader_data(ShaderData::with_id(
-            slot(self.id),
-            &data,
-            size,
-        ));
-        if !tinted {
-            return el;
-        }
-        let stop = |&(offset, color): &(f32, Color)| ColorStop {
-            offset,
-            rgba: rgba(color),
-        };
-        el.shader_ramp(self.tint.iter().map(stop).collect::<Vec<_>>())
+        let shader_data = ShaderData::with_id_owned(slot(self.id), data, size);
+        let ramp = tinted.then(|| {
+            self.tint
+                .iter()
+                .map(|&(offset, color)| ColorStop {
+                    offset,
+                    rgba: rgba(color),
+                })
+                .collect()
+        });
+        Some(SignalScopeParts {
+            scope,
+            data: shader_data,
+            ramp,
+        })
+    }
+
+    /// The picture, as large as its parent.
+    #[must_use]
+    pub fn el(&self) -> El {
+        self.build_parts()
+            .map_or_else(|| block(Len::Fill, Len::Fill), |parts| parts.el())
     }
 }
 
@@ -483,20 +524,54 @@ fn rgba(color: Color) -> [f32; 4] {
     color.to_linear_rgba().to_array()
 }
 
-/// The least or the greatest of the columns up to `near` away, without blank ones.
-fn around(
+/// The least (`is_max == false`) or greatest (`is_max == true`) of the columns up to `near` away,
+/// without blank ones (`|x| >= 8.0` or non-finite), computed in `O(N)` via a monotonic deque.
+fn around_into(
     ends: &[f32],
     near: usize,
-    none: f32,
-    pick: fn(f32, f32) -> f32,
-) -> impl Iterator<Item = f32> + '_ {
-    (0..ends.len()).map(move |i| {
-        ends[i.saturating_sub(near)..(i + near + 1).min(ends.len())]
-            .iter()
-            .filter(|x| x.abs() < 8.0)
-            .fold(none, |a, x| pick(a, *x))
-            .clamp(-9.0, 9.0)
-    })
+    is_max: bool,
+    out: &mut [f32],
+    deque: &mut VecDeque<(usize, f32)>,
+) {
+    deque.clear();
+    let n = ends.len().min(out.len());
+    if n == 0 {
+        return;
+    }
+    let fallback = if is_max { -9.0 } else { 9.0 };
+    let push = |deque: &mut VecDeque<(usize, f32)>, j: usize| {
+        let x = ends[j];
+        if x.abs() < 8.0 {
+            while let Some(&(_, back)) = deque.back() {
+                if if is_max { back <= x } else { back >= x } {
+                    deque.pop_back();
+                } else {
+                    break;
+                }
+            }
+            deque.push_back((j, x));
+        }
+    };
+    let seed_end = near.min(n);
+    for j in 0..seed_end {
+        push(deque, j);
+    }
+    for (i, dst) in out.iter_mut().enumerate().take(n) {
+        if let Some(r) = i.checked_add(near)
+            && r < n
+        {
+            push(deque, r);
+        }
+        let lo_bound = i.saturating_sub(near);
+        while let Some(&(idx, _)) = deque.front() {
+            if idx < lo_bound {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
+        *dst = deque.front().map_or(fallback, |&(_, v)| v);
+    }
 }
 
 /// How crowded the turns of a line are around each column: 0 for a wave that has room, 1 where
@@ -520,4 +595,147 @@ fn slot(id: &str) -> u64 {
     (id.bytes()).fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_around(ends: &[f32], near: usize, is_max: bool) -> Vec<f32> {
+        let none = if is_max {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        };
+        let pick: fn(f32, f32) -> f32 = if is_max { f32::max } else { f32::min };
+        (0..ends.len())
+            .map(|i| {
+                ends[i.saturating_sub(near)..(i + near + 1).min(ends.len())]
+                    .iter()
+                    .filter(|x| x.abs() < 8.0)
+                    .fold(none, |a, x| pick(a, *x))
+                    .clamp(-9.0, 9.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn around_monotonic_deque_matches_naive_oracle_bit_exact() {
+        // Deterministic LCG pseudo-waveform with blanks, NaN, infinities, boundary ±8.0, and spikes.
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let mut next_f32 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let bits = (seed >> 32) as u32;
+            match bits % 23 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                3 => 8.0,
+                4 => -8.0,
+                5 => 9.0,
+                6 => -9.0,
+                7 => 7.999_999,
+                8 => -7.999_999,
+                9 => 0.0,
+                10 => -0.0,
+                _ => ((bits as f32 / u32::MAX as f32) * 14.0) - 7.0,
+            }
+        };
+        let large: Vec<f32> = (0..1700).map(|_| next_f32()).collect();
+        let asc: Vec<f32> = (0..128).map(|i| -6.0 + i as f32 * 0.09).collect();
+        let desc: Vec<f32> = asc.iter().rev().copied().collect();
+        let cases: &[&[f32]] = &[
+            &[],
+            &[0.5],
+            &[9.0],
+            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 8.0, -8.0],
+            &[9.0, -1.25, 9.0, 9.0, 2.5, 9.0, f32::NAN, -0.5],
+            &[1.0, 1.0, 1.0, -1.0, -1.0, 0.0, -0.0, 0.0],
+            &asc,
+            &desc,
+            &large,
+        ];
+        // IEEE-754 `f32::min`/`f32::max` leaves the sign bit of `±0.0` unspecified across
+        // optimization levels, so canonicalize signed zero while checking all other values bit-exact.
+        let canon = |v: f32| {
+            if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        let mut deque = VecDeque::new();
+        for (ci, &ends) in cases.iter().enumerate() {
+            for near in [0usize, 1, 3, 24, 64] {
+                for is_max in [false, true] {
+                    let expected = naive_around(ends, near, is_max);
+                    let mut actual = vec![123.0_f32; ends.len()];
+                    around_into(ends, near, is_max, &mut actual, &mut deque);
+                    assert_eq!(actual.len(), expected.len());
+                    for (i, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+                        assert_eq!(
+                            canon(got),
+                            canon(want),
+                            "case={ci} near={near} is_max={is_max} idx={i}: got={got} ({:#x}) want={want} ({:#x})",
+                            got.to_bits(),
+                            want.to_bits()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_width_line_with_inner_glow_renders_visible_glow() {
+        use crate::trace::Sound;
+        use morf::prelude::Input;
+        use morf_kit::testing::Bench;
+
+        let samples: Vec<f32> = (0..512).map(|i| (i as f32 * 0.08).sin() * 0.75).collect();
+        let columns = View::new(128.0, 128.0, 128);
+        let mut trace = Trace::default();
+        trace.read_by(Sound::samples(&samples, 0), &columns, |c| {
+            (c as f64 / columns.len() as f64) * samples.len() as f64
+        });
+        let glow_only = Look {
+            fill: 0.0,
+            envelope: 0.0,
+            core: 0.0,
+            glow: Glow::Inner,
+            glow_radius: 6.0,
+            ..Look::CLEAN
+        };
+        let mut bench = Bench::new((160.0, 80.0));
+        bench.frame(Input::default(), &mut |_| {
+            let mut scope = SignalScope::new("zero-width-halo-glow", columns, glow_only);
+            scope.lines.push(
+                Line::new(&trace, Color::from_rgba8(80, 220, 255, 255))
+                    .width(0.0)
+                    .fill(0.0),
+            );
+            scope.el()
+        });
+        let px = bench.render(1.0);
+        let bg = px.pixel(0, 0);
+        let mut lit = 0usize;
+        for y in 0..px.height() {
+            for x in 0..px.width() {
+                let p = px.pixel(x, y);
+                if p[0].abs_diff(bg[0]) as u32
+                    + p[1].abs_diff(bg[1]) as u32
+                    + p[2].abs_diff(bg[2]) as u32
+                    > 8
+                {
+                    lit += 1;
+                }
+            }
+        }
+        assert!(
+            lit > 32,
+            "width(0.0) trace under Glow::Inner must render non-zero glow pixels; got only {lit}"
+        );
+    }
 }

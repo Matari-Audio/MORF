@@ -1,5 +1,6 @@
-//! Procedural `16×16` studio vector audio icons ([`audio_glyph`]) with zero boxed backplates.
-//! Designed for DSP controls where generic UI icon fonts lose precision or legibility.
+//! Procedural studio vector audio icons ([`audio_glyph`]) with zero boxed backplates.
+//! Designed on a `16×16` vector grid and sized from [`Tokens::size`](morf_kit::Tokens::size)
+//! (`t.size.icon`) for DSP controls where generic UI icon fonts lose precision or legibility.
 
 use morf::geometry::Point;
 use morf::prelude::El;
@@ -26,12 +27,13 @@ pub enum AudioGlyph {
     Stereo,
 }
 
-/// Renders a crisp `16×16` procedural vector audio icon with zero boxed backplate.
+/// Renders a crisp procedural vector audio icon sized to `t.size.icon` with zero boxed backplate.
 ///
 /// Idle icons paint in [`Tone::Dim`] at `1.35×` stroke weight; active icons shift to
 /// [`Tone::Accent`] at `1.7×` stroke weight.
 #[must_use]
 pub fn audio_glyph(t: &Tokens, kind: AudioGlyph, active: bool) -> El {
+    let side = t.size.icon;
     let base = if active {
         t.tone(Tone::Accent)
     } else {
@@ -48,6 +50,7 @@ pub fn audio_glyph(t: &Tokens, kind: AudioGlyph, active: bool) -> El {
         .color(base)
         .f32(base_a)
         .f32(power_w)
+        .u64(u64::from(side.to_bits()))
         .finish();
     canvas_keyed(key, move |r| {
         if r.w <= 0.0 || r.h <= 0.0 {
@@ -249,7 +252,7 @@ pub fn audio_glyph(t: &Tokens, kind: AudioGlyph, active: bool) -> El {
             }
         }
     })
-    .size(16.0, 16.0)
+    .size(side, side)
     .fixed()
 }
 
@@ -301,5 +304,77 @@ mod tests {
         assert_ne!(rendered[0], rendered[1], "Polarity and Mono must differ");
         assert_ne!(rendered[1], rendered[2], "Mono and Stereo must differ");
         assert_ne!(rendered[0], rendered[2], "Polarity and Stereo must differ");
+    }
+
+    #[test]
+    fn audio_glyph_sits_centered_inside_picture_button_at_control_20_without_overflow() {
+        use crate::button::{Variant, button};
+
+        let mut compact = Tokens::studio();
+        compact.size.control = 20.0;
+
+        for t in [compact, Tokens::studio()] {
+            let mut b = Bench::new((80.0, 40.0));
+            b.frame(Input::default(), &mut |ui| {
+                let btn = button(ui, &t, "btn", "Polarity")
+                    .variant(Variant::Soft)
+                    .tone(Tone::Ink)
+                    .role("switch")
+                    .picture(t.size.control, |inner, _| {
+                        audio_glyph(inner, AudioGlyph::Polarity, true).id("glyph")
+                    })
+                    .el();
+                row([btn]).align(Align::Center).justify(Justify::Center)
+            });
+            let btn_r = b.rect("btn");
+            let glyph_r = b.rect("glyph");
+            let expected_icon = t.in_box(t.size.control).size.icon;
+            assert!(
+                (glyph_r.w - expected_icon).abs() <= 0.5
+                    && (glyph_r.h - expected_icon).abs() <= 0.5,
+                "audio_glyph must size from t.size.icon={expected_icon} (control={}); got {glyph_r:?}",
+                t.size.control
+            );
+            assert!(
+                glyph_r.x >= btn_r.x - 0.5
+                    && glyph_r.x + glyph_r.w <= btn_r.x + btn_r.w + 0.5
+                    && glyph_r.y >= btn_r.y - 0.5
+                    && glyph_r.y + glyph_r.h <= btn_r.y + btn_r.h + 0.5,
+                "audio_glyph must not overflow button bounds (control={}): btn={btn_r:?} glyph={glyph_r:?}",
+                t.size.control
+            );
+            let left_margin = glyph_r.x - btn_r.x;
+            let right_margin = (btn_r.x + btn_r.w) - (glyph_r.x + glyph_r.w);
+            assert!(
+                (left_margin - right_margin).abs() <= 0.5,
+                "audio_glyph must be horizontally centered inside button (control={}): left={left_margin} right={right_margin} btn={btn_r:?} glyph={glyph_r:?}",
+                t.size.control
+            );
+        }
+    }
+
+    #[test]
+    fn audio_glyph_rerasterizes_when_icon_size_changes() {
+        let mut small = Tokens::studio();
+        small.size.icon = 12.0;
+        let mut large = Tokens::studio();
+        large.size.icon = 18.0;
+
+        let render = |t: &Tokens| {
+            let mut b = Bench::new((24.0, 24.0));
+            b.frame(Input::default(), &mut |_| {
+                row([audio_glyph(t, AudioGlyph::Polarity, true)])
+                    .align(Align::Center)
+                    .justify(Justify::Center)
+                    .fill(t.tone(Tone::Surface))
+                    .size(24.0, 24.0)
+            });
+            b.render(2.0)
+        };
+        assert_ne!(
+            render(&small).data(),
+            render(&large).data(),
+            "audio_glyph must re-rasterize when t.size.icon changes"
+        );
     }
 }

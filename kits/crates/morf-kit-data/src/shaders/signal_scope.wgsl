@@ -41,9 +41,10 @@ fn near(q: vec2<f32>, i: f32, row: f32, pitch: f32, amp: f32, limit: f32, g: vec
     var best = limit;
     var left = cell(i, row, g);
     var right = left;
+    let max_steps = min(25.0, ceil(limit / max(pitch, 0.0001)) + 1.0);
     for (var j = 0; j < 25; j++) {
         let x = f32(j);
-        if x * pitch - q.x > best { break; }
+        if x >= max_steps || x * pitch - q.x > best { break; }
         let after = cell(i + x + 1.0, row, g);
         if abs(right) < 8.0 && abs(after) < 8.0 {
             best = min(best, reach(q, vec2<f32>(x * pitch, right * amp), vec2<f32>((x + 1.0) * pitch, after * amp)));
@@ -191,11 +192,14 @@ fn shade(in: Input, p: Params) -> vec4<f32> {
                 // The deep inside of a wide shape has neither line nor light, so it needs no search.
                 let limit = hw + max(light_px, 1.0);
                 var d = limit;
-                if y > hi_least - limit && y < hi_most + limit {
-                    d = near(q, i, row + 1.0, pitch, amp, d, g);
-                }
-                if !twin && y > lo_least - limit && y < lo_most + limit {
-                    d = near(q, i, row, pitch, amp, d, g);
+                let need_glow = light_px > 0.0 && !(p.mode.y > 0.5 && n == 0);
+                if (hw > 0.0 || need_glow) && ink.w > 0.0 {
+                    if y > hi_least - limit && y < hi_most + limit {
+                        d = near(q, i, row + 1.0, pitch, amp, d, g);
+                    }
+                    if !twin && y > lo_least - limit && y < lo_most + limit {
+                        d = near(q, i, row, pitch, amp, d, g);
+                    }
                 }
                 line = min(clamp(hw + 0.5 - d, 0.0, 1.0), hw * 2.0);
                 if d < limit {

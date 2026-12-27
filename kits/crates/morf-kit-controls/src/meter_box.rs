@@ -144,7 +144,7 @@ impl<'a> MeterBox<'a> {
     }
 
     /// Explicit width for a vertical rail and its attached dock. Defaults to the exact flush width
-    /// for two padded icon dock buttons plus their inner gap (`2 * max(control, icon + 2 * xs) + xs`).
+    /// for two square dock buttons plus their inner gap (`2 * control + xs`).
     pub const fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
         self
@@ -194,11 +194,7 @@ impl<'a> MeterBox<'a> {
         let horizontal = self.orientation == MeterOrientation::Horizontal;
         let effective_muted = self.muted || self.bypassed;
         let show_scale = self.db_scale.unwrap_or(!horizontal);
-        let btn_w = t
-            .size
-            .control
-            .max(t.in_box(t.size.control).size.icon + 2.0 * t.space.xs);
-        let width = self.width.unwrap_or(2.0 * btn_w + t.space.xs);
+        let width = self.width.unwrap_or(2.0 * t.size.control + t.space.xs);
         let handle_w = self.handle_thickness.unwrap_or(t.stroke.bold);
         let any_clip = match self.channels {
             MeterChannels::Mono(_) => self.clip[0],
@@ -329,12 +325,14 @@ impl<'a> MeterBox<'a> {
                 .align(Align::Center)
                 .w(Len::Fill)
         } else {
-            let dock = row(dock_btns)
-                .gap(t.space.xs)
-                .align(Align::Center)
-                .justify(Justify::Center)
-                .w(width)
-                .fixed();
+            let dock = row(dock_btns
+                .into_iter()
+                .map(|btn| btn.basis(0.0).grow(1.0).min_w(0.0)))
+            .gap(t.space.xs)
+            .align(Align::Center)
+            .justify(Justify::Center)
+            .w(width)
+            .fixed();
             col([meter_el.grow(1.0).basis(0.0).min_h(0.0), dock])
                 .gap(t.space.xs)
                 .align(Align::Stretch)
