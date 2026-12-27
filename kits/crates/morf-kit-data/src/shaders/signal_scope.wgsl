@@ -16,7 +16,7 @@ struct Params {
     cut: vec4<f32>,
     kept: vec4<f32>,
     place: vec4<f32>,  // 1: the shapes stand on the floor; columns from sample to sample (0: no stems), the first one, width of a stem
-    turn: vec4<f32>,   // 1: time runs from the floor up, 1: fills are `added` above the centre and `cut` below it; unused
+    turn: vec4<f32>,   // 1: time runs from the floor up, 1: fills are `added` above the centre and `cut` below it, 1: Body shape; unused
 }
 
 fn cell(i: f32, row: f32, g: vec4<f32>) -> f32 {
@@ -243,7 +243,10 @@ fn shade(in: Input, p: Params) -> vec4<f32> {
                 out = over(paint(body, lobe * p.body.x * depth * fill), out);
             }
             let inner = select(ink, kept, p.mode.y > 0.5 && n == 1);
-            out = over(paint(inner, band * p.body.y * beam * fill), out);
+            // In before_after Body mode, `band` equals `lobe` everywhere and would wash out `added`
+            // and `before_line`, whereas single-trace Body (e.g. Look::PHOSPHOR) keeps `band`.
+            let band_alpha = select(band * p.body.y * beam * fill, 0.0, p.mode.y > 0.5 && n == 1 && p.turn.z > 0.5);
+            out = over(paint(inner, band_alpha), out);
             out = over(paint(inner, core * p.body.z * fill), out);
             out = over(paint(ink, glow), out);
             out = over(paint(ink, line), out);

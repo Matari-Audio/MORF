@@ -432,7 +432,7 @@ impl<'a> SignalScope<'a> {
             turn: [
                 f32::from(u8::from(self.upright)),
                 f32::from(u8::from(sides.is_some())),
-                0.0,
+                f32::from(u8::from(self.shape == Shape::Body)),
                 0.0,
             ],
         };

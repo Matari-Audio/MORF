@@ -18,11 +18,18 @@ const PHASES: usize = 256;
 /// Below this many samples per column the sound between samples is rebuilt, not joined up.
 const REBUILD_BELOW: f64 = 4.0;
 
-/// The least time, in seconds, that a [`Shape`] without polarity bridges from peak to peak. It
-/// holds every cycle down to 63 Hz, and down to 31 Hz where plus and minus are alike.
+/// The least time, in seconds, that a [`Shape`] without polarity bridges across cycles. It holds
+/// every cycle down to 63 Hz, and down to 31 Hz where plus and minus are alike.
 pub const BRIDGE_S: f64 = 0.016;
-/// What it reads before a view, in bridges, so that it takes the same peaks wherever it starts.
-const LEAD: f64 = 8.0;
+/// Half-width of the symmetric peak-envelope kernel (`2 * ENVELOPE_RADIUS_S == BRIDGE_S`).
+const ENVELOPE_RADIUS_S: f64 = 0.5 * BRIDGE_S;
+/// Half-width of the finite-support fast-attack gate that prevents transient pre-smearing.
+const ATTACK_RADIUS_S: f64 = 0.00045;
+/// Maximum working-grid cells per envelope radius, bounding deep-zoom CPU and memory to `O(1)`.
+const MAX_ENVELOPE_RADIUS_CELLS: f64 = 512.0;
+/// Minimum working-grid cells per envelope radius while bridging (`step_s <= ENVELOPE_RADIUS_S / 3`),
+/// preventing unbridged low-frequency ripple at wide zooms below `BRIDGE_S`.
+const MIN_ENVELOPE_RADIUS_CELLS: f64 = 3.0;
 
 /// What a trace shows of a sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -113,16 +120,23 @@ impl View {
     /// how many samples (or bins) make a second.
     #[must_use]
     pub fn reads(&self, shape: Shape, rate: f64) -> (u64, u64) {
-        let reach = TAPS as f64 + self.per_column * (PAD + 1) as f64;
-        let bridge = if shape == Shape::Wave {
-            0.0
-        } else {
-            BRIDGE_S * rate
-        };
-        let reach = reach + bridge;
+        let base = TAPS as f64 + self.per_column * (PAD + 1) as f64;
+        if shape == Shape::Wave {
+            return (
+                (self.start() - base).floor().max(0.0) as u64,
+                (self.end + base).ceil().max(0.0) as u64,
+            );
+        }
+        let plan = EnvelopePlan::new(self, rate);
+        let left = base
+            + ((plan.pad_left as f64 + 2.0) * plan.step_world)
+                .max((plan.rms_near as f64 + 1.0) * self.per_column);
+        let right = base
+            + ((plan.pad_right as f64 + 2.0) * plan.step_world)
+                .max((plan.rms_near as f64 + 1.0) * self.per_column);
         (
-            (self.start() - reach - LEAD * bridge).floor().max(0.0) as u64,
-            (self.end + reach).ceil().max(0.0) as u64,
+            (self.start() - left).floor().max(0.0) as u64,
+            (self.end + right).ceil().max(0.0) as u64,
         )
     }
 }
@@ -205,15 +219,49 @@ impl<'a> Sound<'a> {
     }
 }
 
+/// Scratch buffers reused across frames by [`Trace::shape`] to avoid per-frame allocations.
+#[derive(Debug, Clone, Default)]
+struct EnvelopeScratch {
+    peak: Vec<f32>,
+    valid: Vec<bool>,
+    rms_pad: Vec<f32>,
+    rms_valid: Vec<bool>,
+    work_a: Vec<f32>,
+    work_b: Vec<f32>,
+    work_c: Vec<f32>,
+    env_main: Vec<f32>,
+    env_gate: Vec<f32>,
+    prefix: Vec<f64>,
+    prefix_count: Vec<u32>,
+    deque: std::collections::VecDeque<usize>,
+}
+
 /// The columns of one sound in a [`View`], [`View::len`] of each.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Trace {
     /// The lower and the upper end. A column without sound has a lower end above its upper one.
     pub lo: Vec<f32>,
     pub hi: Vec<f32>,
     /// The effective value where many samples share a column, down to 0 where few do.
     pub rms: Vec<f32>,
-    level: Vec<f32>,
+    scratch: EnvelopeScratch,
+}
+
+impl Clone for Trace {
+    fn clone(&self) -> Self {
+        Self {
+            lo: self.lo.clone(),
+            hi: self.hi.clone(),
+            rms: self.rms.clone(),
+            scratch: EnvelopeScratch::default(),
+        }
+    }
+}
+
+impl PartialEq for Trace {
+    fn eq(&self, other: &Self) -> bool {
+        self.lo == other.lo && self.hi == other.hi && self.rms == other.rms
+    }
 }
 
 /// The ends of a column without any sound.
@@ -232,27 +280,138 @@ impl Trace {
 
     /// [`Self::read`] for a `shape`. `rate` is how many samples (or bins) make a second.
     pub fn shape(&mut self, sound: Sound<'_>, view: &View, shape: Shape, rate: f64) {
-        self.read(sound, view);
         if shape == Shape::Wave {
+            self.read(sound, view);
             return;
         }
-        let mut rms = std::mem::take(&mut self.rms);
-        settle(
-            &mut rms,
-            (0.5 * BRIDGE_S * rate / view.per_column).ceil() as usize,
-        );
-        let mut level = std::mem::take(&mut self.level);
-        bridge(sound, (BRIDGE_S * rate).ceil() as usize, &mut level);
-        // Straight lines from peak to peak, so there is nothing to rebuild between samples.
-        self.read(Sound::bins(&level, &level, sound.start, 2.0), view);
-        if shape == Shape::Body {
-            for (lo, hi) in self.lo.iter_mut().zip(&self.hi) {
-                if *lo <= *hi {
-                    *lo = -hi;
+        let plan = EnvelopePlan::new(view, rate);
+        let count = view.len();
+        let mut scratch = std::mem::take(&mut self.scratch);
+
+        if plan.grid == GridMode::Direct {
+            let pad_l = plan.pad_left.max(plan.rms_near);
+            let pad_r = plan.pad_right.max(plan.rms_near);
+            let total = pad_l + count + pad_r;
+            let first = view.first() - pad_l as i64;
+            extract_peaks_and_rms(
+                sound,
+                total,
+                |col| (first + col as i64) as f64 * view.per_column,
+                &mut scratch.peak,
+                &mut scratch.valid,
+                &mut scratch.rms_pad,
+            );
+            compute_gated_envelope(&plan, &mut scratch);
+            settle_valid(
+                &mut scratch.rms_pad,
+                &scratch.valid,
+                plan.rms_near,
+                &mut scratch.prefix,
+                &mut scratch.prefix_count,
+            );
+
+            for lane in [&mut self.lo, &mut self.hi, &mut self.rms] {
+                lane.clear();
+                lane.reserve(count);
+            }
+            for i in 0..count {
+                let idx = pad_l + i;
+                if !scratch.valid[idx] {
+                    self.lo.push(BLANK[0]);
+                    self.hi.push(BLANK[1]);
+                    self.rms.push(0.0);
+                    continue;
                 }
+                let hi = scratch.env_main[idx].max(scratch.peak[idx]);
+                self.lo.push(if shape == Shape::Body { -hi } else { hi });
+                self.hi.push(hi);
+                self.rms.push(scratch.rms_pad[idx]);
+            }
+        } else {
+            // World-snapped working grid: coarser at ultra-deep zoom (bounds O(1) cost), or finer
+            // at wide zooms below `BRIDGE_S` (keeps `m >= 2` so 63 Hz / 31 Hz stay ripple-free).
+            let view_first = view.first();
+            let view_left = view_first as f64 * view.per_column;
+            let view_right = (view_first + count as i64) as f64 * view.per_column;
+            let grid_first =
+                (view_left / plan.step_world).floor() as i64 - 1 - plan.pad_left as i64;
+            let grid_end = (view_right / plan.step_world).ceil() as i64 + 1 + plan.pad_right as i64;
+            let grid_len = (grid_end - grid_first).max(1) as usize;
+            extract_peaks_and_rms(
+                sound,
+                grid_len,
+                |cell| (grid_first + cell as i64) as f64 * plan.step_world,
+                &mut scratch.peak,
+                &mut scratch.valid,
+                &mut scratch.work_c,
+            );
+            compute_gated_envelope(&plan, &mut scratch);
+
+            let rms_pad = plan.rms_near;
+            let rms_total = count + 2 * rms_pad;
+            let rms_first = view_first - rms_pad as i64;
+            extract_peaks_and_rms(
+                sound,
+                rms_total,
+                |col| (rms_first + col as i64) as f64 * view.per_column,
+                &mut scratch.work_a,
+                &mut scratch.rms_valid,
+                &mut scratch.rms_pad,
+            );
+            settle_valid(
+                &mut scratch.rms_pad,
+                &scratch.rms_valid,
+                plan.rms_near,
+                &mut scratch.prefix,
+                &mut scratch.prefix_count,
+            );
+
+            for lane in [&mut self.lo, &mut self.hi, &mut self.rms] {
+                lane.clear();
+                lane.reserve(count);
+            }
+            let last_cell = grid_len - 1;
+            for i in 0..count {
+                let r_idx = rms_pad + i;
+                if !scratch.rms_valid[r_idx] {
+                    self.lo.push(BLANK[0]);
+                    self.hi.push(BLANK[1]);
+                    self.rms.push(0.0);
+                    continue;
+                }
+                let sampled = match plan.grid {
+                    GridMode::Coarser => {
+                        let center_world = ((view_first + i as i64) as f64 + 0.5) * view.per_column;
+                        let pos = (center_world / plan.step_world - grid_first as f64 - 0.5)
+                            .clamp(0.0, last_cell as f64);
+                        let c0 = pos.floor() as usize;
+                        let c1 = (c0 + 1).min(last_cell);
+                        let t = (pos - c0 as f64) as f32;
+                        scratch.env_main[c0] + t * (scratch.env_main[c1] - scratch.env_main[c0])
+                    }
+                    GridMode::Finer => {
+                        let col_left = (view_first + i as i64) as f64 * view.per_column;
+                        let col_right = (view_first + i as i64 + 1) as f64 * view.per_column;
+                        let k0 = ((col_left / plan.step_world).floor() as i64 - grid_first)
+                            .clamp(0, last_cell as i64) as usize;
+                        let k1 = ((col_right / plan.step_world).ceil() as i64 - grid_first)
+                            .clamp((k0 + 1) as i64, grid_len as i64)
+                            as usize;
+                        scratch.env_main[k0..k1]
+                            .iter()
+                            .copied()
+                            .fold(0.0_f32, f32::max)
+                    }
+                    GridMode::Direct => unreachable!(),
+                };
+                let hi = sampled.max(scratch.work_a[r_idx]);
+                self.lo.push(if shape == Shape::Body { -hi } else { hi });
+                self.hi.push(hi);
+                self.rms.push(scratch.rms_pad[r_idx]);
             }
         }
-        (self.level, self.rms) = (level, rms);
+
+        self.scratch = scratch;
     }
 
     /// Reduces `sound` to the columns of `view`. Takes the place of what was there, and
@@ -388,54 +547,382 @@ fn loudness(loud: Vec<f32>, near: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The level of `sound`: a string pulled tight over its peaks, plus and minus alike, that takes no
-/// step longer than `most`. It is never below the sound, and waits for the start of a loud part.
-fn bridge(sound: Sound<'_>, most: usize, level: &mut Vec<f32>) {
-    level.clear();
-    let ends = sound.lo.iter().zip(sound.hi);
-    level.extend(ends.map(|(lo, hi)| finite(*lo).abs().max(finite(*hi).abs())));
-    let last = level.len().saturating_sub(1);
-    let mut from = 0;
-    while from < last {
-        let here = level[from];
-        let far = (from + most.max(1)).min(last);
-        let slope = |to: usize| (level[to] - here) / (to - from) as f32;
-        let (mut next, mut steepest) = (far, slope(far));
-        for to in from + 1..far {
-            let peak = level[to] >= level[to - 1] && level[to] >= level[to + 1];
-            if peak && slope(to) > steepest {
-                (next, steepest) = (to, slope(to));
-            }
+/// How the envelope working grid relates to the view's columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GridMode {
+    /// Working cells match the view's columns 1:1 (normal zoom and wide `col_s >= BRIDGE_S`).
+    Direct,
+    /// Coarser world-snapped grid at ultra-deep zoom (`col_s < ENVELOPE_RADIUS_S / 512`).
+    Coarser,
+    /// Finer world-snapped grid at wide zoom below `BRIDGE_S` (`step_s <= ENVELOPE_RADIUS_S / 3`).
+    Finer,
+}
+
+/// Exact finite-support envelope geometry shared between [`View::reads`] and [`Trace::shape`].
+#[derive(Debug, Clone, Copy)]
+struct EnvelopePlan {
+    step_world: f64,
+    grid: GridMode,
+    m: usize,
+    frac_m: f32,
+    a: usize,
+    frac_a: f32,
+    gate_left: usize,
+    pad_left: usize,
+    pad_right: usize,
+    rms_near: usize,
+}
+
+impl EnvelopePlan {
+    fn new(view: &View, rate: f64) -> Self {
+        if !rate.is_finite()
+            || rate <= 0.0
+            || !view.per_column.is_finite()
+            || view.per_column <= 0.0
+        {
+            return Self {
+                step_world: view.per_column.max(1e-6),
+                grid: GridMode::Direct,
+                m: 0,
+                frac_m: 0.0,
+                a: 0,
+                frac_a: 0.0,
+                gate_left: 0,
+                pad_left: 0,
+                pad_right: 0,
+                rms_near: 0,
+            };
         }
-        let there = level[next];
-        // From silence it goes up where the sound does, not before.
-        let quiet = 0.02 * there;
-        if here < quiet && level[from + 1] < quiet {
-            from += 1;
-            continue;
+        let col_s = view.per_column / rate;
+        let min_step_s = ENVELOPE_RADIUS_S / MAX_ENVELOPE_RADIUS_CELLS;
+        let max_step_s = ENVELOPE_RADIUS_S / MIN_ENVELOPE_RADIUS_CELLS;
+        let (grid, step_s, step_world) = if col_s >= BRIDGE_S {
+            (GridMode::Direct, col_s, view.per_column)
+        } else if col_s < min_step_s {
+            (GridMode::Coarser, min_step_s, min_step_s * rate)
+        } else if col_s > max_step_s {
+            (GridMode::Finer, max_step_s, max_step_s * rate)
+        } else {
+            (GridMode::Direct, col_s, view.per_column)
+        };
+        let rem_s = if col_s >= BRIDGE_S {
+            0.0
+        } else {
+            (ENVELOPE_RADIUS_S - 0.5 * step_s).max(0.0)
+        };
+        let r_cells = rem_s / step_s;
+        let m = r_cells.floor() as usize;
+        let frac_m = (r_cells - m as f64) as f32;
+        let m_hi = m + usize::from(frac_m > 0.0);
+
+        let att_s = ATTACK_RADIUS_S.min(rem_s);
+        let att_cells = att_s / step_s;
+        let a = att_cells.floor() as usize;
+        let frac_a = (att_cells - a as f64) as f32;
+        let a_hi = a + usize::from(frac_a > 0.0);
+
+        let gate_left = 2 * m_hi;
+        let pad_left = gate_left.max(a_hi) + a_hi;
+        let pad_right = 2 * m_hi;
+        // Bound `rms_near` cleanly while keeping high sample rates (>= 384 kHz) settled smoothly.
+        let rms_near = if col_s >= BRIDGE_S {
+            0
+        } else {
+            (ENVELOPE_RADIUS_S / col_s)
+                .ceil()
+                .min(MAX_ENVELOPE_RADIUS_CELLS) as usize
+        };
+        Self {
+            step_world,
+            grid,
+            m,
+            frac_m,
+            a,
+            frac_a,
+            gate_left,
+            pad_left,
+            pad_right,
+            rms_near,
         }
-        for (i, x) in level[from + 1..next].iter_mut().enumerate() {
-            *x = x.max(here + steepest * (i + 1) as f32);
-        }
-        from = next;
     }
 }
 
-/// The effective value over `near` columns to each side, so that it does not follow single cycles.
-fn settle(rms: &mut [f32], near: usize) {
-    let mut sums = Vec::with_capacity(rms.len() + 1);
-    sums.push(0.0_f64);
-    let mut sum = 0.0;
-    for x in &*rms {
-        sum += f64::from(x * x);
-        sums.push(sum);
+/// Extracts per-cell true peak magnitude, validity mask, and raw RMS in one pass over `sound`.
+fn extract_peaks_and_rms(
+    sound: Sound<'_>,
+    cells: usize,
+    edge: impl Fn(usize) -> f64,
+    peak: &mut Vec<f32>,
+    valid: &mut Vec<bool>,
+    rms: &mut Vec<f32>,
+) {
+    peak.clear();
+    peak.reserve(cells);
+    valid.clear();
+    valid.reserve(cells);
+    rms.clear();
+    rms.reserve(cells);
+
+    let len = sound.len();
+    let raw = sound.bin <= 1.0;
+    let place = |cell: usize| edge(cell) - sound.start as f64;
+    let mut to = place(0);
+    for cell in 0..cells {
+        let from = to;
+        to = place(cell + 1);
+        let per = to - from;
+        if len == 0 || to <= 0.0 || from > (len - 1) as f64 {
+            peak.push(0.0);
+            valid.push(false);
+            rms.push(0.0);
+            continue;
+        }
+        let rebuild = raw && per < REBUILD_BELOW;
+        let crowded = ((per * sound.bin - 4.0) / 28.0).clamp(0.0, 1.0) as f32;
+        let centre = (0.5 * (from + to)).clamp(0.0, (len - 1) as f64);
+        let [mut lo, mut hi] = sound.at(centre, rebuild);
+        let first = from.max(0.0).ceil() as usize;
+        let last = (to.max(0.0).ceil() as usize).min(len);
+        let mut power = 0.0_f32;
+        for i in first..last {
+            let (a, b) = (finite(sound.lo[i]), finite(sound.hi[i]));
+            lo = lo.min(a);
+            hi = hi.max(b);
+            let (middle, swing) = (0.5 * (a + b), 0.5 * (b - a));
+            power += middle * middle + 0.5 * swing * swing;
+        }
+        let many = last.saturating_sub(first).max(1) as f32;
+        peak.push(lo.abs().max(hi.abs()));
+        valid.push(true);
+        rms.push(crowded * (power / many).sqrt());
     }
-    let last = rms.len();
+}
+
+/// Computes the shift-invariant, peak-preserving gated `C^2` B-spline envelope from `scratch.peak`
+/// into `scratch.env_main`.
+fn compute_gated_envelope(plan: &EnvelopePlan, s: &mut EnvelopeScratch) {
+    let n = s.peak.len();
+    s.env_main.resize(n, 0.0);
+    if n == 0 || (plan.m == 0 && plan.frac_m == 0.0) {
+        s.env_main.copy_from_slice(&s.peak);
+        return;
+    }
+
+    // Main symmetric envelope: convex blend of integer-split B-spline envelopes E(M) and E(M + 1).
+    symmetric_bspline_envelope(
+        &s.peak,
+        plan.m,
+        &mut s.work_a,
+        &mut s.work_b,
+        &mut s.env_main,
+        &mut s.prefix,
+        &mut s.deque,
+    );
+    if plan.frac_m > 0.0 {
+        symmetric_bspline_envelope(
+            &s.peak,
+            plan.m + 1,
+            &mut s.work_a,
+            &mut s.work_b,
+            &mut s.work_c,
+            &mut s.prefix,
+            &mut s.deque,
+        );
+        let f = plan.frac_m;
+        for (dst, &hi) in s.env_main.iter_mut().zip(&s.work_c) {
+            *dst += f * (hi - *dst);
+        }
+    }
+
+    // Finite-support fast-attack gate: prevents pre-smearing before sharp transients/onsets
+    // while staying above steady low-frequency audio via `plan.gate_left`.
+    s.env_gate.resize(n, 0.0);
+    attack_gate_envelope(
+        &s.peak,
+        plan.gate_left,
+        plan.a,
+        &mut s.work_a,
+        &mut s.work_b,
+        &mut s.env_gate,
+        &mut s.prefix,
+        &mut s.deque,
+    );
+    if plan.frac_a > 0.0 {
+        attack_gate_envelope(
+            &s.peak,
+            plan.gate_left,
+            plan.a + 1,
+            &mut s.work_a,
+            &mut s.work_b,
+            &mut s.work_c,
+            &mut s.prefix,
+            &mut s.deque,
+        );
+        let f = plan.frac_a;
+        for (dst, &hi) in s.env_gate.iter_mut().zip(&s.work_c) {
+            *dst += f * (hi - *dst);
+        }
+    }
+
+    for (dst, &gate) in s.env_main.iter_mut().zip(&s.env_gate) {
+        *dst = dst.min(gate);
+    }
+}
+
+/// `E(m) = smooth3_int(sliding_max(peak, m, m), m)`, exact support `m` so `E(m)[i] >= peak[i]`.
+fn symmetric_bspline_envelope(
+    peak: &[f32],
+    m: usize,
+    dilated: &mut Vec<f32>,
+    tmp: &mut Vec<f32>,
+    out: &mut Vec<f32>,
+    prefix: &mut Vec<f64>,
+    deque: &mut std::collections::VecDeque<usize>,
+) {
+    if m == 0 {
+        out.resize(peak.len(), 0.0);
+        out.copy_from_slice(peak);
+        return;
+    }
+    sliding_max_asym(peak, m, m, dilated, deque);
+    smooth3_int(dilated, m, tmp, out, prefix);
+}
+
+/// `G(a) = smooth3_int(sliding_max_asym(peak, gate_left.max(a), a), a)`.
+/// Keeping `gate_left` active even when `a == 0` preserves steady low-frequency hold at wide zoom.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reuses preallocated scratch buffers"
+)]
+fn attack_gate_envelope(
+    peak: &[f32],
+    gate_left: usize,
+    a: usize,
+    dilated: &mut Vec<f32>,
+    tmp: &mut Vec<f32>,
+    out: &mut Vec<f32>,
+    prefix: &mut Vec<f64>,
+    deque: &mut std::collections::VecDeque<usize>,
+) {
+    sliding_max_asym(peak, gate_left.max(a), a, dilated, deque);
+    if a == 0 {
+        out.resize(dilated.len(), 0.0);
+        out.copy_from_slice(dilated);
+        return;
+    }
+    smooth3_int(dilated, a, tmp, out, prefix);
+}
+
+/// Exact `O(N)` asymmetric sliding maximum over `[i - left, i + right]` via monotonic deque.
+fn sliding_max_asym(
+    src: &[f32],
+    left: usize,
+    right: usize,
+    dst: &mut Vec<f32>,
+    deque: &mut std::collections::VecDeque<usize>,
+) {
+    let n = src.len();
+    dst.resize(n, 0.0);
+    if n == 0 || (left == 0 && right == 0) {
+        dst.copy_from_slice(src);
+        return;
+    }
+    deque.clear();
+    let mut next = 0;
+    for (i, slot) in dst.iter_mut().enumerate() {
+        let hi = (i + right).min(n - 1);
+        while next <= hi {
+            let v = src[next];
+            while deque.back().is_some_and(|&j| src[j] <= v) {
+                deque.pop_back();
+            }
+            deque.push_back(next);
+            next += 1;
+        }
+        let lo = i.saturating_sub(left);
+        while deque.front().is_some_and(|&j| j < lo) {
+            deque.pop_front();
+        }
+        *slot = deque.front().map_or(0.0, |&j| src[j]);
+    }
+}
+
+/// Three cascaded centered integer boxcar passes whose radii sum to exactly `m` (`r1 + r2 + r3 == m`).
+fn smooth3_int(
+    src: &[f32],
+    m: usize,
+    tmp: &mut Vec<f32>,
+    out: &mut Vec<f32>,
+    prefix: &mut Vec<f64>,
+) {
+    let r1 = m / 3;
+    let r2 = (m + 1) / 3;
+    let r3 = m.div_ceil(3);
+    boxcar_int(src, r1, out, prefix);
+    boxcar_int(out, r2, tmp, prefix);
+    boxcar_int(tmp, r3, out, prefix);
+}
+
+/// Exact `O(N)` centered moving average over `[i - r, i + r]` via `f64` prefix sums.
+fn boxcar_int(src: &[f32], r: usize, dst: &mut Vec<f32>, prefix: &mut Vec<f64>) {
+    let n = src.len();
+    dst.resize(n, 0.0);
+    if n == 0 || r == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    prefix.clear();
+    prefix.reserve(n + 1);
+    let mut sum = 0.0_f64;
+    prefix.push(sum);
+    for &x in src {
+        sum += f64::from(x);
+        prefix.push(sum);
+    }
+    for (i, slot) in dst.iter_mut().enumerate() {
+        let a = i.saturating_sub(r);
+        let b = (i + r + 1).min(n);
+        *slot = ((prefix[b] - prefix[a]) / (b - a) as f64) as f32;
+    }
+}
+
+/// The effective value over `near` valid columns to each side, so that it does not follow single
+/// cycles or droop next to blank columns.
+fn settle_valid(
+    rms: &mut [f32],
+    valid: &[bool],
+    near: usize,
+    sums: &mut Vec<f64>,
+    counts: &mut Vec<u32>,
+) {
+    let n = rms.len();
+    if n == 0 || near == 0 {
+        return;
+    }
+    sums.clear();
+    sums.reserve(n + 1);
+    counts.clear();
+    counts.reserve(n + 1);
+    let mut sum = 0.0_f64;
+    let mut count = 0_u32;
+    sums.push(sum);
+    counts.push(count);
+    for (&x, &v) in rms.iter().zip(valid) {
+        if v {
+            sum += f64::from(x) * f64::from(x);
+            count += 1;
+        }
+        sums.push(sum);
+        counts.push(count);
+    }
     for (i, x) in rms.iter_mut().enumerate() {
-        let (from, to) = (i.saturating_sub(near), (i + near + 1).min(last));
-        *x = ((sums[to] - sums[from]) / (to - from) as f64)
-            .max(0.0)
-            .sqrt() as f32;
+        if !valid[i] {
+            *x = 0.0;
+            continue;
+        }
+        let (from, to) = (i.saturating_sub(near), (i + near + 1).min(n));
+        let denom = counts[to].saturating_sub(counts[from]).max(1);
+        *x = ((sums[to] - sums[from]) / f64::from(denom)).max(0.0).sqrt() as f32;
     }
 }
 
@@ -715,5 +1202,188 @@ mod tests {
             head.advance(end, rate, time);
         }
         assert!(!head.moving(end));
+    }
+
+    #[test]
+    fn envelope_preserves_peaks_smoothness_blanks_and_zoom_continuity() {
+        let rate = 48_000.0;
+        // 2.0 s signal: 0.2 s silence, 0.8 s decaying broadband modulation, 1.0 s 63 Hz asym + 31 Hz sym.
+        let mut sound = vec![0.0_f32; (2.0 * rate) as usize];
+        for (i, slot) in sound.iter_mut().enumerate() {
+            let t = i as f64 / rate;
+            if t < 0.2 {
+                continue;
+            }
+            if t < 1.0 {
+                let dt = t - 0.2;
+                let env = (0.35
+                    + 0.2 * (std::f64::consts::TAU * 14.0 * dt).sin()
+                    + 0.4 * (-dt / 0.06).exp()) as f32;
+                let carrier = (0.6 * (std::f64::consts::TAU * 90.0 * t).sin()
+                    + 0.3 * (std::f64::consts::TAU * 310.0 * t).sin()
+                    + 0.1 * (std::f64::consts::TAU * 1_100.0 * t).sin())
+                    as f32;
+                *slot = env * carrier;
+            } else {
+                let turn = std::f64::consts::TAU * t;
+                *slot = (0.6 * (turn * 63.0).sin() + 0.1) as f32;
+            }
+        }
+        let global_peak = sound.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+
+        let eval = |end_s: f64, win_s: f64, cols: usize, shape: Shape| {
+            let view = View::new(end_s * rate, win_s * rate, cols);
+            let (from, to) = view.reads(shape, rate);
+            let slice = &sound[(from as usize).min(sound.len())..(to as usize).min(sound.len())];
+            let mut trace = Trace::default();
+            trace.shape(Sound::samples(slice, from), &view, shape, rate);
+            let mut wave = Trace::default();
+            wave.read(Sound::samples(slice, from), &view);
+            (view, trace, wave)
+        };
+
+        // Cover ultra-deep (coarser grid: 5 ms, 14 ms), medium (50 ms, 250 ms, 500 ms), and wide (1.6 s) zooms.
+        for win_s in [0.005, 0.014, 0.05, 0.25, 0.5, 1.6] {
+            for shape in [Shape::Level, Shape::Body] {
+                let (view, env, wave) = eval(0.95, win_s, 1000, shape);
+                assert_eq!(env.lo.len(), view.len());
+                assert_eq!(env.hi.len(), view.len());
+                assert_eq!(env.rms.len(), view.len());
+                assert!(env.peak() <= global_peak + 1e-4, "{win_s}s {shape:?}");
+                for i in 0..view.len() {
+                    let valid = wave.lo[i] <= wave.hi[i];
+                    if !valid {
+                        assert!(env.lo[i] > env.hi[i], "blank lost at {win_s}s col {i}");
+                        continue;
+                    }
+                    let w_peak = wave.lo[i].abs().max(wave.hi[i].abs());
+                    assert!(
+                        env.hi[i] >= w_peak - 1e-4,
+                        "{win_s}s {shape:?} col {i}: env {} < wave {w_peak}",
+                        env.hi[i]
+                    );
+                    if shape == Shape::Level {
+                        assert_eq!(env.lo[i], env.hi[i], "Level must keep lo == hi");
+                    } else {
+                        assert_eq!(env.lo[i], -env.hi[i], "Body must keep lo == -hi");
+                    }
+                }
+            }
+        }
+
+        // 63 Hz asymmetric holds without dipping across narrow AND wide zooms (BRIDGE_S = 16 ms).
+        // The 63 Hz section spans t in [1.0, 2.0], so keep `end - win - PAD * col_s >= 1.05`.
+        for (win_s, cols) in [(0.5, 800), (0.8, 100), (0.8, 80), (0.72, 60)] {
+            let (_, asym, _) = eval(1.9, win_s, cols, Shape::Level);
+            assert!(
+                asym.hi.iter().all(|&v| v > 0.68),
+                "63 Hz asymmetric dipped at win={win_s}s cols={cols} to {}",
+                asym.hi.iter().copied().fold(f32::INFINITY, f32::min)
+            );
+        }
+
+        // Single-sample impulse peak must never be lost at sub-sample zoom (`per < 1.0`).
+        let mut spike = vec![0.0_f32; 4_096];
+        spike[2_000] = 1.0;
+        for per in [0.48, 0.74, 0.912, 0.99] {
+            let v = View {
+                end: 2_200.0,
+                per_column: per,
+                columns: 400,
+            };
+            let (from, to) = v.reads(Shape::Level, rate);
+            let slice = &spike[(from as usize).min(spike.len())..(to as usize).min(spike.len())];
+            let mut t = Trace::default();
+            t.shape(Sound::samples(slice, from), &v, Shape::Level, rate);
+            assert!(
+                (t.peak() - 1.0).abs() < 1e-4,
+                "impulse peak lost at per={per}: got {}",
+                t.peak()
+            );
+        }
+
+        // `Sound::bins` (e.g. 0.25 ms macro bins) works seamlessly across normal and deep zooms.
+        let bin = 12usize;
+        let (lo_b, hi_b): (Vec<f32>, Vec<f32>) = sound
+            .chunks(bin)
+            .map(|c| {
+                (
+                    c.iter().copied().fold(f32::INFINITY, f32::min),
+                    c.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                )
+            })
+            .unzip();
+        let bin_rate = rate / bin as f64;
+        for (win_s, cols) in [(0.014, 1000), (0.5, 800), (0.8, 100), (0.72, 60)] {
+            let v = View::new(1.9 * bin_rate, win_s * bin_rate, cols);
+            let (from, to) = v.reads(Shape::Body, bin_rate);
+            let s0 = (from as usize).min(lo_b.len());
+            let s1 = (to as usize).min(lo_b.len());
+            let mut t = Trace::default();
+            t.shape(
+                Sound::bins(&lo_b[s0..s1], &hi_b[s0..s1], from, bin as f64),
+                &v,
+                Shape::Body,
+                bin_rate,
+            );
+            assert!(
+                t.hi.iter().all(|&x| x > 0.68),
+                "Sound::bins 63 Hz dipped at win={win_s}s cols={cols}"
+            );
+            assert!(t.lo.iter().zip(&t.hi).all(|(lo, hi)| *lo == -hi));
+        }
+
+        // Exact shift invariance under scrolling at normal (400 ms), coarser (10 ms), and finer (8 ms/col) zooms.
+        for (win_s, cols) in [(0.010, 800), (0.400, 800), (1.0, 125)] {
+            let per = (win_s * rate) / cols as f64;
+            let (v1, t1, _) = eval(1.80, win_s, cols, Shape::Body);
+            let (v2, t2, _) = eval(1.80 + 7.3 * per / rate, win_s, cols, Shape::Body);
+            let shift = (v2.first() - v1.first()) as usize;
+            assert!(shift == 7 || shift == 8);
+            for i in shift..v1.len() {
+                assert!(
+                    (t1.hi[i] - t2.hi[i - shift]).abs() < 1e-5,
+                    "scroll drift at win={win_s}s cols={cols} col={i}: {} vs {}",
+                    t1.hi[i],
+                    t2.hi[i - shift]
+                );
+            }
+        }
+
+        // Blank boundary safety: partial sound keeps BLANK sentinels and peak() never reads 9.0.
+        let view = View::new(2.5 * rate, 1.0 * rate, 400);
+        let (from, to) = view.reads(Shape::Level, rate);
+        let slice = &sound[(from as usize).min(sound.len())..(to as usize).min(sound.len())];
+        let mut partial = Trace::default();
+        partial.shape(Sound::samples(slice, from), &view, Shape::Level, rate);
+        assert!(partial.lo.last().unwrap() > partial.hi.last().unwrap());
+        assert!(partial.peak() <= global_peak + 1e-4);
+
+        // Smooth zoom continuity across integer radius boundaries (no flat-block blowup at wide zoom).
+        let mut impulse = vec![0.0_f32; (20.0 * rate) as usize];
+        impulse[(10.0 * rate) as usize] = 1.0;
+        let eval_imp = |win_s: f64| {
+            let v = View::new(15.0 * rate, win_s * rate, 1000);
+            let (from, to) = v.reads(Shape::Level, rate);
+            let slice =
+                &impulse[(from as usize).min(impulse.len())..(to as usize).min(impulse.len())];
+            let mut t = Trace::default();
+            t.shape(Sound::samples(slice, from), &v, Shape::Level, rate);
+            t.hi.iter().copied().filter(|&x| x > 0.05).count()
+        };
+        let wide_before = eval_imp(14.5);
+        let wide_after = eval_imp(16.5);
+        assert!(
+            wide_before <= 3 && wide_after <= 2,
+            "wide-zoom impulse must not blow up into a flat block: {wide_before} vs {wide_after}"
+        );
+
+        // Degenerate inputs must never panic or emit NaN.
+        let v = View::new(100.0, 100.0, 64);
+        let mut deg = Trace::default();
+        deg.shape(Sound::samples(&[], 0), &v, Shape::Body, 48_000.0);
+        assert_eq!(deg.peak(), 0.0);
+        deg.shape(Sound::samples(&[f32::NAN; 64], 0), &v, Shape::Level, 0.0);
+        assert!(deg.hi.iter().all(|x| x.is_finite()));
     }
 }

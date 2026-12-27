@@ -95,6 +95,13 @@ fn pictures(t: &Tokens, scale: f32) -> Vec<(String, El)> {
             out.push((format!("{name}-change-{ms}ms"), two.el()));
         }
     }
+    {
+        let (view, _, after) = shaped(0.9, columns, Shape::Body);
+        let phosphor = SignalScope::new("one", view, Look::PHOSPHOR)
+            .shape(Shape::Body)
+            .line(Line::new(&after, ink));
+        out.push(("body-phosphor-900ms".to_owned(), phosphor.el()));
+    }
     for (ms, name) in [(1.0, "stems"), (400.0, "bars")] {
         let look = Look::SAMPLES.fit(SIZE.0, ms * 48.0);
         let count = SignalScope::columns(&look, SIZE.0, scale);
