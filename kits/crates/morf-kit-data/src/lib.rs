@@ -1195,6 +1195,35 @@ pub fn band_fill(y0: f32, y1: f32, color: Color) -> El {
     .pass_through()
 }
 
+/// A closed filled polygon through `pts`, each in `0..=1` of width and height (y 0 at top),
+/// painted in `color`: vertical balance ribbons, filled envelopes, arbitrary data regions.
+#[must_use]
+pub fn poly_fill(pts: Arc<[(f32, f32)]>, color: Color) -> El {
+    let key = pts
+        .iter()
+        .fold(
+            CanvasKey::new(0x706f_6c79)
+                .color(color)
+                .u64(pts.len() as u64),
+            |k, &(x, y)| k.f32(x).f32(y),
+        )
+        .finish();
+    canvas_keyed(key, move |r| {
+        if pts.len() < 3 {
+            return vec![];
+        }
+        let mut path = Path::new();
+        path.move_to(Point::new(r.x + pts[0].0 * r.w, r.y + pts[0].1 * r.h));
+        for &(x, y) in &pts[1..] {
+            path.line_to(Point::new(r.x + x * r.w, r.y + y * r.h));
+        }
+        path.close();
+        vec![Draw::fill(path, solid(color))]
+    })
+    .full()
+    .pass_through()
+}
+
 /// Filled rectangles over the parent: `tiles[i] = [x0, x1, y0, y1]`, each in `0..=1` of the width
 /// and the height (y 0 at the top), in `tone`, at least a hairline wide and corners rounded by
 /// the smallest step: note tiles in a piano roll, detected regions, markers with length.
