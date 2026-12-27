@@ -4,6 +4,15 @@ All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documente
 
 ## Unreleased
 
+## 2.2.1 (2026-12-27)
+
+- fix: Fix live window resize tracking and jitter on Linux X11 and Windows, fix invisible standalone windows on KDE Wayland, and improve Metal/D3D11 GPU fallback reliability.
+- fix: Fix macOS performKeyEquivalent special-key routing with keyDown deduplication, explicit sRGB colorspace on CAMetalLayer, IME insertText replacementRange and Dictation/Text Replacement commits, live-resize CATransaction synchronization, window occlusion pacer pause/resume, and trackpad scroll momentum/natural-direction metadata.
+- fix: Linux X11 checked parent open/destroy, embedded DPI discovery, XInput2 smooth scroll, override-redirect popups, Wayland server/client window decorations, and runtime fontconfig fallback
+- fix: Reject off-platform Ctrl/Meta on Plain/Shift/AltShift chords and align kit shortcut tests with OS-appropriate Mods::command
+- fix: Replace low-resolution polygonal envelope chords in SignalScope Level and Body modes with a smooth, pixel-resolution peak-preserving envelope across all zoom levels.
+- fix: Win32 PMv1 cross-monitor DPI re-polling and non-client titlebar DPI scaling, PhysicalKey and repeat plumbing through KeyEvent, Win32 AltGr synthetic LCtrl stripping, OS-appropriate Mods::command, audio unit suffixes in numeric fields, and AltGr/NumLock modifier key classification
+
 ## 2.2.0 (2026-12-27)
 
 - feat: Add owned ShaderData constructor, live popup window resizing in PopupWindowHost, public pointer-pos consumer inspection on Ui, and hardened X11 focus acquisition in host interaction tests.
