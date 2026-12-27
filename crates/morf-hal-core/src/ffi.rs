@@ -101,6 +101,13 @@ pub enum FfiError {
         call: &'static str,
         code: isize,
     },
+    /// Permanent graphics pipeline creation failure (e.g. Metal PSO compilation failing even
+    /// without binary archives on older GPU drivers); carries backend, error domain, and code.
+    PipelineCreationFailed {
+        backend: &'static str,
+        domain: &'static str,
+        code: isize,
+    },
     NoHardwareAdapter(FallbackReason),
     /// Typed GPU/host allocation exhaustion that should trigger cache shrinking and bounded retry.
     OutOfMemory(&'static str),
@@ -119,6 +126,7 @@ impl FfiError {
             Self::Vulkan { result, .. } => classify_vulkan_result(result),
             Self::D3d11 { hresult, .. } => classify_d3d11_hresult(hresult),
             Self::Metal { code, .. } => classify_metal_cb_error(code),
+            Self::PipelineCreationFailed { .. } => GpuErrorClass::Permanent,
             Self::NoHardwareAdapter(_) => GpuErrorClass::DeviceLost,
             Self::OutOfMemory(_) | Self::AtlasStagingFull { .. } => GpuErrorClass::OutOfMemory,
             Self::Backend(msg) => {
@@ -142,6 +150,8 @@ impl FfiError {
                             || lower.contains("map(staging)")))
                 {
                     GpuErrorClass::OutOfMemory
+                } else if lower.contains("pipeline creation failed") {
+                    GpuErrorClass::Permanent
                 } else if lower.contains("surface lost") || lower.contains("surface_lost") {
                     GpuErrorClass::SurfaceLost
                 } else if lower.contains("out of date") || lower.contains("swapchain") {

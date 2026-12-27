@@ -1005,6 +1005,27 @@ struct XcbVoidCookie {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct XcbGetGeometryCookie {
+    sequence: u32,
+}
+
+#[repr(C)]
+struct XcbGetGeometryReply {
+    response_type: u8,
+    depth: u8,
+    sequence: u16,
+    length: u32,
+    root: u32,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    border_width: u16,
+    pad0: [u8; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct XcbGetPropertyCookie {
     sequence: u32,
 }
@@ -1054,6 +1075,11 @@ linux_symbols! {
         required get_property_value:
             unsafe extern "C" fn(*const XcbGetPropertyReply) -> *const c_void =
             "xcb_get_property_value";
+        optional get_geometry:
+            unsafe extern "C" fn(Ptr, u32) -> XcbGetGeometryCookie = "xcb_get_geometry";
+        optional get_geometry_reply:
+            unsafe extern "C" fn(Ptr, XcbGetGeometryCookie, *mut Ptr) -> *mut XcbGetGeometryReply =
+            "xcb_get_geometry_reply";
     }
 }
 
@@ -1239,6 +1265,29 @@ impl XcbChecked {
         };
         unsafe { free(reply.cast()) };
         present
+    }
+
+    fn get_geometry(&self, drawable: u32) -> Option<(u32, u32)> {
+        let (gg, ggr) = (
+            self.fns.core.get_geometry?,
+            self.fns.core.get_geometry_reply?,
+        );
+        // SAFETY: `self.conn` is a live XCB connection; `err` and `reply` are freed via `free`.
+        let cookie = unsafe { gg(self.conn, drawable) };
+        let mut err: Ptr = null_mut();
+        let reply = unsafe { ggr(self.conn, cookie, &raw mut err) };
+        if !err.is_null() {
+            unsafe { free(err) };
+        }
+        if reply.is_null() {
+            return None;
+        }
+        let (w, h) = unsafe {
+            let r = &*reply;
+            (u32::from(r.width), u32::from(r.height))
+        };
+        unsafe { free(reply.cast()) };
+        (w > 0 && h > 0).then_some((w, h))
     }
 
     fn get_property_u32_vec(
@@ -1765,6 +1814,17 @@ linux_symbols! {
         optional get_attrs:
             unsafe extern "C" fn(Ptr, c_ulong, *mut XWindowAttributes) -> c_int =
             "XGetWindowAttributes";
+        optional get_geometry: unsafe extern "C" fn(
+            Ptr,
+            c_ulong,
+            *mut c_ulong,
+            *mut c_int,
+            *mut c_int,
+            *mut c_uint,
+            *mut c_uint,
+            *mut c_uint,
+            *mut c_uint,
+        ) -> c_int = "XGetGeometry";
         optional change_attrs:
             unsafe extern "C" fn(Ptr, c_ulong, c_ulong, *mut XSetWindowAttributes) -> c_int =
             "XChangeWindowAttributes";
@@ -1871,8 +1931,26 @@ pub(super) struct X11Window {
     colormap: c_ulong,
     scale_state: ScaleState,
     refresh_hz: f64,
-    /// The host sizes this window itself; parent and echoed geometry events are stale by then.
-    host_sized: bool,
+    /// Last observed parent window dimensions (embedded windows only) so we follow genuine parent
+    /// resizes while ignoring stale queued `ConfigureNotify` payloads that reflect unchanged parent
+    /// geometry after a host `set_size` (preserving stale-event protection without permanently latching).
+    last_parent_size: Option<(u32, u32)>,
+    /// Last dimensions actually applied to `self.win` via `XResizeWindow` (or at window creation).
+    applied_win_size: (u32, u32),
+    /// Deferred child `XResizeWindow` target applied atomically on GPU/CPU present (R2).
+    pending_win_resize: Option<(u32, u32)>,
+    /// True while an explicit host `resize()` is staged in `pending_win_resize` and has not yet
+    /// presented or been matched by the parent window (prevents earlier WM `ConfigureNotify`
+    /// events from clobbering a newer pending host size).
+    pending_host_resize: bool,
+    /// Newest host-issued embedded `resize()` target and timestamp for lagging-echo filtering.
+    host_target_size: Option<((u32, u32), std::time::Instant)>,
+    /// Superseded recent host-issued sizes within the short echo window so lagging parent
+    /// `ConfigureNotify` events arriving after a newer size presented do not bounce the child back.
+    recent_host_sizes: Vec<((u32, u32), std::time::Instant)>,
+    /// Parent size observed while `pending_host_resize` was active, re-evaluated once flushed so
+    /// a genuine host drag during the pending window is never permanently lost.
+    deferred_parent_resize: Option<(u32, u32)>,
     cur_w: u32,
     cur_h: u32,
     wake: Arc<WakeFd>,
@@ -2770,7 +2848,13 @@ impl X11Window {
             colormap,
             scale_state: ScaleState::new(os_dpi),
             refresh_hz,
-            host_sized: false,
+            last_parent_size: None,
+            applied_win_size: (w, h),
+            pending_win_resize: None,
+            pending_host_resize: false,
+            host_target_size: None,
+            recent_host_sizes: Vec::new(),
+            deferred_parent_resize: None,
             cur_w: w,
             cur_h: h,
             wake: Arc::new(WakeFd::new()),
@@ -2846,6 +2930,7 @@ impl X11Window {
             fns,
         };
         if this.parent != 0 {
+            this.last_parent_size = this.query_window_geometry(this.parent);
             this.install_xdnd_proxy();
         }
         Ok(this)
@@ -4853,7 +4938,8 @@ impl X11Window {
             return;
         }
         let mut ev = XEventBuf([0; 48]);
-        let mut pending_resize: Option<(u32, u32, bool)> = None;
+        let mut saw_parent_configure: Option<(u32, u32)> = None;
+        let mut child_configure: Option<(u32, u32)> = None;
         while unsafe { (self.fns.pending)(self.dpy) } > 0 {
             unsafe { (self.fns.next_event)(self.dpy, (&mut ev as *mut XEventBuf).cast()) };
             let any = unsafe { &*(&ev as *const XEventBuf).cast::<XAnyEvent>() };
@@ -4952,7 +5038,7 @@ impl X11Window {
             self.flush_ime_state_into_queued();
             if ev_type == 22 && self.parent != 0 && ev_win == self.parent {
                 let cfg = unsafe { &*(&ev as *const XEventBuf).cast::<XConfigureEvent>() };
-                pending_resize = Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32, true));
+                saw_parent_configure = Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32));
                 continue;
             }
             if ev_type == 28 && ev_win == self.root_win && self.atom_rm != 0 {
@@ -5006,6 +5092,7 @@ impl X11Window {
                 {
                     self.parent = rev.parent;
                     self.select_input_checked(self.parent, 0x0002_0000);
+                    self.last_parent_size = self.query_window_geometry(self.parent);
                 }
                 if self.parent != 0 && (ev_win == self.win || ev_win == self.parent) {
                     self.install_xdnd_proxy();
@@ -5123,11 +5210,8 @@ impl X11Window {
                 }
                 12 => self.queued.push(NativeEvent::Expose),
                 22 => {
-                    if !pending_resize.is_some_and(|(_, _, fp)| fp) {
-                        let cfg = unsafe { &*(&ev as *const XEventBuf).cast::<XConfigureEvent>() };
-                        pending_resize =
-                            Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32, false));
-                    }
+                    let cfg = unsafe { &*(&ev as *const XEventBuf).cast::<XConfigureEvent>() };
+                    child_configure = Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32));
                 }
                 30 => self.serve_selection_request(unsafe {
                     &*(&ev as *const XEventBuf).cast::<XSelectionRequestEvent>()
@@ -5179,18 +5263,53 @@ impl X11Window {
         if let Some((w, h)) = self.pending_dock_resize.take() {
             self.queued.push(NativeEvent::Resize(w, h));
         }
-        if let Some((w, h, from_parent)) = pending_resize
-            && !self.host_sized
-            && (w, h) != (self.cur_w, self.cur_h)
-        {
-            (self.cur_w, self.cur_h) = (w, h);
-            if from_parent {
-                unsafe {
-                    (self.fns.resize_win)(self.dpy, self.win, w, h);
-                    (self.fns.flush)(self.dpy);
+        if self.parent != 0 {
+            if let Some(fallback_parent) = saw_parent_configure {
+                let recheck = self.deferred_parent_resize.take().is_some();
+                // Read the parent window's LIVE server geometry via GetGeometry rather than
+                // trusting potentially stale ConfigureNotify payloads in the event queue.
+                let parent_size = self
+                    .query_window_geometry(self.parent)
+                    .unwrap_or(fallback_parent);
+                self.apply_observed_parent_size(parent_size, recheck);
+            } else if !self.pending_host_resize
+                && let Some(deferred) = self.deferred_parent_resize
+            {
+                let now = std::time::Instant::now();
+                self.prune_host_resize_echo(now);
+                // If `deferred` was parked solely because it matched a still-active superseded
+                // host-issued size, wait until the echo window expires (or a new configure arrives)
+                // so idle polls do not issue repeated XCB round-trips while waiting out the window.
+                let still_superseded = self.host_target_size.is_some()
+                    && self.recent_host_sizes.iter().any(|(sz, _)| *sz == deferred);
+                if !still_superseded {
+                    self.deferred_parent_resize = None;
+                    let parent_size = self.query_window_geometry(self.parent).unwrap_or(deferred);
+                    self.apply_observed_parent_size(parent_size, true);
+                }
+            } else if let Some(fallback_child) = child_configure
+                && self.pending_win_resize.is_none()
+                && fallback_child != self.applied_win_size
+            {
+                // Host resized our child window directly (no pending host/parent resize).
+                let child_size = self
+                    .query_window_geometry(self.win)
+                    .unwrap_or(fallback_child);
+                if child_size != self.applied_win_size && child_size != (self.cur_w, self.cur_h) {
+                    (self.cur_w, self.cur_h) = child_size;
+                    self.applied_win_size = child_size;
+                    self.queued
+                        .push(NativeEvent::Resize(child_size.0, child_size.1));
                 }
             }
-            self.queued.push(NativeEvent::Resize(w, h));
+        } else if let Some(fallback_win) = child_configure {
+            let win_size = self.query_window_geometry(self.win).unwrap_or(fallback_win);
+            if win_size != (self.cur_w, self.cur_h) {
+                (self.cur_w, self.cur_h) = win_size;
+                self.applied_win_size = win_size;
+                self.queued
+                    .push(NativeEvent::Resize(win_size.0, win_size.1));
+            }
         }
         self.pump_outbound_drag();
     }
@@ -5326,6 +5445,9 @@ impl X11Window {
         if self.destroyed || self.disconnected {
             return Err(WindowError::PresentFailed);
         }
+        // R2: issue any deferred child XResizeWindow right before blitting into the same X11
+        // request batch so the window geometry updates atomically with the freshly rendered pixels.
+        self.flush_pending_win_resize(false);
         if self.ensure_shm_buffer(w, h)
             && let (Some(fns), Some(shm)) = (self.shm_fns.as_ref(), self.shm_buf.as_mut())
             && shm.size >= rgba.len()
@@ -5380,8 +5502,147 @@ impl X11Window {
         Ok(())
     }
 
-    pub(super) const fn set_host_sized(&mut self) {
-        self.host_sized = self.parent != 0;
+    fn query_window_geometry(&self, drawable: c_ulong) -> Option<(u32, u32)> {
+        if drawable == 0 || self.destroyed || self.disconnected {
+            return None;
+        }
+        if let Some(xcb) = self.xcb.as_ref() {
+            // Flush pending Xlib output before querying via the shared XCB connection so any prior
+            // XResizeWindow is visible on the server, and return directly without falling through
+            // to unguarded Xlib (a destroyed parent returns BadDrawable cleanly via XCB instead of
+            // tripping Xlib's fatal default error handler).
+            // SAFETY: `self.dpy` is open (`!destroyed && !disconnected`).
+            unsafe { (self.fns.flush)(self.dpy) };
+            return xcb.get_geometry(drawable as u32);
+        }
+        // Never invoke unguarded Xlib XGetGeometry on an external host parent window that can be
+        // destroyed asynchronously; restrict the fallback to our own live child/top-level window.
+        if drawable != self.win {
+            return None;
+        }
+        let gg = self.fns.get_geometry?;
+        let (mut root, mut x, mut y, mut w, mut h, mut bw, mut depth) = (
+            0 as c_ulong,
+            0 as c_int,
+            0 as c_int,
+            0 as c_uint,
+            0 as c_uint,
+            0 as c_uint,
+            0 as c_uint,
+        );
+        // SAFETY: `self.dpy` and `self.win` are live (`!destroyed && !disconnected`) and all
+        // out-pointers are stack locals.
+        let ok = unsafe {
+            gg(
+                self.dpy,
+                drawable,
+                &raw mut root,
+                &raw mut x,
+                &raw mut y,
+                &raw mut w,
+                &raw mut h,
+                &raw mut bw,
+                &raw mut depth,
+            )
+        };
+        (ok != 0 && w > 0 && h > 0).then_some((w, h))
+    }
+
+    fn flush_pending_win_resize(&mut self, sync: bool) {
+        if self.destroyed || self.disconnected {
+            self.pending_win_resize = None;
+            self.pending_host_resize = false;
+            return;
+        }
+        let Some((w, h)) = self.pending_win_resize.take() else {
+            self.pending_host_resize = false;
+            return;
+        };
+        self.pending_host_resize = false;
+        if (w, h) == self.applied_win_size {
+            return;
+        }
+        // SAFETY: `self.dpy` and `self.win` are live (`!destroyed && !disconnected`).
+        unsafe {
+            (self.fns.resize_win)(self.dpy, self.win, w, h);
+            if sync {
+                if let Some(xsync) = self.fns.sync {
+                    xsync(self.dpy, 0);
+                } else {
+                    (self.fns.flush)(self.dpy);
+                }
+            }
+        }
+        self.applied_win_size = (w, h);
+    }
+
+    pub(super) fn prepare_gpu_present(&mut self, _phys_w: u32, _phys_h: u32) {
+        // R2: apply any pending child XResizeWindow and sync right before GPU presentation so the
+        // swapchain queries and presents against the matching X11 window geometry atomically.
+        self.flush_pending_win_resize(true);
+    }
+
+    fn clear_host_resize_echo(&mut self) {
+        self.host_target_size = None;
+        self.recent_host_sizes.clear();
+    }
+
+    fn prune_host_resize_echo(&mut self, now: std::time::Instant) {
+        const HOST_RESIZE_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+        self.recent_host_sizes
+            .retain(|(_, ts)| now.saturating_duration_since(*ts) <= HOST_RESIZE_ECHO_WINDOW);
+        if self
+            .host_target_size
+            .is_some_and(|(_, ts)| now.saturating_duration_since(ts) > HOST_RESIZE_ECHO_WINDOW)
+        {
+            self.clear_host_resize_echo();
+        }
+    }
+
+    fn apply_observed_parent_size(&mut self, parent_size: (u32, u32), force_recheck: bool) {
+        let parent_changed = force_recheck || self.last_parent_size != Some(parent_size);
+        self.last_parent_size = Some(parent_size);
+        self.prune_host_resize_echo(std::time::Instant::now());
+        if self.pending_host_resize {
+            if parent_size == (self.cur_w, self.cur_h) {
+                self.pending_host_resize = false;
+                self.deferred_parent_resize = None;
+                self.clear_host_resize_echo();
+            } else if parent_changed {
+                self.deferred_parent_resize = Some(parent_size);
+            }
+            return;
+        }
+        if let Some((newest_target, _)) = self.host_target_size {
+            if parent_size == newest_target {
+                self.clear_host_resize_echo();
+                if parent_size == (self.cur_w, self.cur_h) {
+                    return;
+                }
+            } else if self
+                .recent_host_sizes
+                .iter()
+                .any(|(sz, _)| *sz == parent_size)
+            {
+                // Lagging parent ConfigureNotify matching a superseded recent host-issued size:
+                // ignore without bouncing the child backward, but park for recheck once the echo
+                // window expires so a coalesced drag-back to `w1` without seeing `w2` never sticks.
+                if parent_size != (self.cur_w, self.cur_h) {
+                    self.deferred_parent_resize = Some(parent_size);
+                }
+                return;
+            } else if parent_changed {
+                // Brand-new parent size unrelated to superseded host sizes: real host drag.
+                self.clear_host_resize_echo();
+            }
+        }
+        if parent_changed && parent_size != (self.cur_w, self.cur_h) {
+            (self.cur_w, self.cur_h) = parent_size;
+            // R2: stage the child XResizeWindow for atomic execution on present.
+            self.pending_win_resize = Some(parent_size);
+            self.queued
+                .push(NativeEvent::Resize(parent_size.0, parent_size.1));
+        }
     }
 
     pub(super) fn resize(&mut self, w: u32, h: u32) {
@@ -5390,10 +5651,57 @@ impl X11Window {
         if self.destroyed || self.disconnected {
             return;
         }
+        if self.parent != 0 {
+            // Snapshot the parent's current server geometry so stale queued ConfigureNotify events
+            // for an unchanged parent cannot pull the child back, while still allowing genuine
+            // subsequent parent resizes to be tracked.
+            if let Some(pg) = self.query_window_geometry(self.parent) {
+                self.last_parent_size = Some(pg);
+            }
+            // R1-a: if the child window is already at `(w, h)`, no present is needed; clear any
+            // pending state without arming `pending_host_resize` so an idle UI never swallows the
+            // next real parent drag.
+            if (w, h) == self.applied_win_size {
+                self.pending_win_resize = None;
+                self.pending_host_resize = false;
+                self.deferred_parent_resize = None;
+                return;
+            }
+            // R1-b: track superseded recent host-issued sizes within a short window (64 entries
+            // covers 300 ms at 125+ Hz) so lagging parent ConfigureNotify echoes arriving after a
+            // newer size presented do not bounce the child backward during grip drags.
+            const MAX_RECENT_HOST_SIZES: usize = 64;
+            let now = std::time::Instant::now();
+            self.prune_host_resize_echo(now);
+            if let Some((prev_sz, _)) = self.host_target_size
+                && prev_sz != (w, h)
+            {
+                if let Some(slot) = self
+                    .recent_host_sizes
+                    .iter_mut()
+                    .find(|(sz, _)| *sz == prev_sz)
+                {
+                    slot.1 = now;
+                } else {
+                    if self.recent_host_sizes.len() >= MAX_RECENT_HOST_SIZES {
+                        self.recent_host_sizes.remove(0);
+                    }
+                    self.recent_host_sizes.push((prev_sz, now));
+                }
+            }
+            self.host_target_size = Some(((w, h), now));
+            // R2: defer child XResizeWindow until GPU/CPU present so the window never flashes old
+            // pixels or exposed background strips ahead of the new frame.
+            self.pending_win_resize = Some((w, h));
+            self.pending_host_resize = true;
+            self.deferred_parent_resize = None;
+            return;
+        }
         unsafe {
             (self.fns.resize_win)(self.dpy, self.win, w, h);
             (self.fns.flush)(self.dpy);
         }
+        self.applied_win_size = (w, h);
     }
     fn refresh_dock_geometry(&mut self, output: Option<&str>) -> Vec<(i32, i32, u32, u32)> {
         if self.root_win != 0
@@ -7255,5 +7563,480 @@ mod tests {
             0x001A_1D24,
             "24-bit visual has no alpha channel and uses 0x00_RRGGBB"
         );
+    }
+
+    #[test]
+    fn x11_embedded_follows_parent_resizes_after_set_size_and_defers_xresize_to_present_on_xvfb() {
+        // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, WindowClass,
+        };
+
+        let (host, screen_num) =
+            x11rb::rust_connection::RustConnection::connect(None).expect("connect to X11 DISPLAY");
+        let screen = &host.setup().roots[screen_num];
+        let parent = host.generate_id().expect("xid parent");
+        let aux = CreateWindowAux::new()
+            .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_NOTIFY);
+        host.create_window(
+            screen.root_depth,
+            parent,
+            screen.root,
+            0,
+            0,
+            240,
+            180,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &aux,
+        )
+        .expect("create parent");
+        host.map_window(parent).expect("map parent");
+        host.flush().expect("flush parent");
+
+        let mut win = super::super::NativeWindow::open_with_options(
+            super::super::ParentWindow::X11(parent),
+            240,
+            180,
+            "r1-r2-test",
+            super::super::WindowOpenOptions::default(),
+        )
+        .expect("open embedded NativeWindow");
+        let child_xid = match win.raw_surface_handle() {
+            Some(crate::RawSurfaceHandle::Xlib { window, .. }) => window as u32,
+            other => panic!("expected Xlib surface handle, got {other:?}"),
+        };
+
+        // Initial host `set_size` once (simulates plugin host setting initial size / grip drag).
+        win.set_host_sized();
+        win.resize(260, 190);
+        let init_rgba = vec![0xFFu8; 260 * 190 * 4];
+        win.present_rgba8(260, 190, &init_rgba)
+            .expect("initial present");
+        host.configure_window(parent, &ConfigureWindowAux::new().width(260).height(190))
+            .expect("sync parent to initial host size");
+        host.flush().expect("flush parent sync");
+        let _ = host
+            .get_geometry(parent)
+            .expect("geom")
+            .reply()
+            .expect("reply");
+
+        let mut evs = Vec::new();
+        win.poll_events(&mut evs);
+
+        // Now resize ONLY the parent window 30 times without calling `set_size` again.
+        let mut presented = 0usize;
+        for step in 1..=30u32 {
+            let target_w = 260 + step * 4;
+            let target_h = 190 + step * 3;
+            let prev_child_geom = host
+                .get_geometry(child_xid)
+                .expect("prev child geom")
+                .reply()
+                .expect("prev child geom reply");
+
+            host.configure_window(
+                parent,
+                &ConfigureWindowAux::new().width(target_w).height(target_h),
+            )
+            .expect("resize parent");
+            host.flush().expect("flush parent resize");
+
+            // Poll until X11 delivers parent ConfigureNotify.
+            let mut saw_resize = None;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < deadline && saw_resize.is_none() {
+                evs.clear();
+                win.poll_events(&mut evs);
+                for ev in &evs {
+                    if let NativeEvent::Resize(w, h) = *ev {
+                        saw_resize = Some((w, h));
+                    }
+                }
+                if saw_resize.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            assert_eq!(
+                saw_resize,
+                Some((target_w, target_h)),
+                "R1: step {step} must follow parent resize after initial set_size"
+            );
+
+            // R2: before presenting, child X11 window geometry must NOT have jumped prematurely.
+            let mid_child_geom = host
+                .get_geometry(child_xid)
+                .expect("mid child geom")
+                .reply()
+                .expect("mid child geom reply");
+            assert_eq!(
+                (
+                    u32::from(mid_child_geom.width),
+                    u32::from(mid_child_geom.height)
+                ),
+                (
+                    u32::from(prev_child_geom.width),
+                    u32::from(prev_child_geom.height)
+                ),
+                "R2: step {step} must defer XResizeWindow until presentation"
+            );
+
+            // Alternate GPU prepare_gpu_present and CPU present_rgba8 across steps.
+            if step % 2 == 0 {
+                win.prepare_gpu_present(target_w, target_h);
+            } else {
+                let frame = vec![0x80u8; (target_w * target_h * 4) as usize];
+                win.present_rgba8(target_w, target_h, &frame)
+                    .expect("CPU present during drag");
+            }
+            presented += 1;
+
+            let after_child_geom = host
+                .get_geometry(child_xid)
+                .expect("after child geom")
+                .reply()
+                .expect("after child geom reply");
+            let after_parent_geom = host
+                .get_geometry(parent)
+                .expect("after parent geom")
+                .reply()
+                .expect("after parent geom reply");
+            assert_eq!(
+                (
+                    u32::from(after_child_geom.width),
+                    u32::from(after_child_geom.height)
+                ),
+                (
+                    u32::from(after_parent_geom.width),
+                    u32::from(after_parent_geom.height)
+                ),
+                "R1+R2: step {step} child window geometry must match parent after present"
+            );
+        }
+        assert_eq!(presented, 30, "all 30 drag steps must present");
+
+        // Verify stale parent ConfigureNotify protection: host `set_size` while parent stays at
+        // its old size (or receives an earlier WM resize before host size presents) must NOT snap
+        // back or clobber the newer pending host size.
+        let host_w = 420u32;
+        let host_h = 320u32;
+        win.resize(host_w, host_h);
+        // Trigger both a no-op parent move and an earlier WM parent resize before present.
+        host.configure_window(
+            parent,
+            &ConfigureWindowAux::new().x(1).y(1).width(390).height(290),
+        )
+        .expect("earlier parent configure while host resize is pending");
+        host.flush().expect("flush earlier parent configure");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        evs.clear();
+        win.poll_events(&mut evs);
+        assert!(
+            !evs.iter().any(|e| matches!(e, NativeEvent::Resize(..))),
+            "stale/earlier parent ConfigureNotify must not clobber pending host set_size; got {evs:?}"
+        );
+        win.prepare_gpu_present(host_w, host_h);
+        let final_child = host
+            .get_geometry(child_xid)
+            .expect("final child geom")
+            .reply()
+            .expect("final child geom reply");
+        assert_eq!(
+            (u32::from(final_child.width), u32::from(final_child.height)),
+            (host_w, host_h),
+            "host set_size must be applied atomically on present"
+        );
+
+        drop(win);
+        let _ = host.destroy_window(parent);
+        let _ = host.flush();
+    }
+
+    #[test]
+    fn x11_embedded_same_size_resize_does_not_swallow_subsequent_parent_drag_on_xvfb() {
+        // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, WindowClass,
+        };
+
+        let (host, screen_num) = x11rb::connect(None).expect("connect to X11 DISPLAY");
+        let screen = &host.setup().roots[screen_num];
+        let parent = host.generate_id().expect("xid");
+        host.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            parent,
+            screen.root,
+            0,
+            0,
+            300,
+            220,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create parent");
+        host.map_window(parent).expect("map parent");
+        host.flush().expect("flush");
+        let _ = host
+            .get_geometry(parent)
+            .expect("geom")
+            .reply()
+            .expect("reply");
+
+        let mut win = super::super::NativeWindow::open_with_options(
+            super::super::ParentWindow::X11(parent),
+            300,
+            220,
+            "r1a-same-size",
+            super::super::WindowOpenOptions::default(),
+        )
+        .expect("open embedded");
+        win.set_host_sized();
+        // Present at W0 = 300x220 so applied_win_size == (300, 220).
+        win.prepare_gpu_present(300, 220);
+        let mut evs = Vec::new();
+        win.poll_events(&mut evs);
+
+        // Host calls set_size(W0) redundantly on an idle UI with NO subsequent present.
+        win.resize(300, 220);
+
+        // Now parent resizes to W1 = 360x260.
+        host.configure_window(parent, &ConfigureWindowAux::new().width(360).height(260))
+            .expect("resize parent to W1");
+        host.flush().expect("flush W1");
+
+        let mut saw_resize = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline && saw_resize.is_none() {
+            evs.clear();
+            win.poll_events(&mut evs);
+            for ev in &evs {
+                if let NativeEvent::Resize(w, h) = *ev {
+                    saw_resize = Some((w, h));
+                }
+            }
+            if saw_resize.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert_eq!(
+            saw_resize,
+            Some((360, 260)),
+            "R1-a: same-size resize() without present must NOT swallow subsequent parent drag"
+        );
+
+        drop(win);
+        let _ = host.destroy_window(parent);
+        let _ = host.flush();
+    }
+
+    #[test]
+    fn x11_embedded_ignores_lagging_superseded_host_size_after_present_on_xvfb() {
+        // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, WindowClass,
+        };
+
+        let (host, screen_num) = x11rb::connect(None).expect("connect to X11 DISPLAY");
+        let screen = &host.setup().roots[screen_num];
+        let parent = host.generate_id().expect("xid");
+        host.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            parent,
+            screen.root,
+            0,
+            0,
+            300,
+            220,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create parent");
+        host.map_window(parent).expect("map parent");
+        host.flush().expect("flush");
+        let _ = host
+            .get_geometry(parent)
+            .expect("geom")
+            .reply()
+            .expect("reply");
+
+        let mut win = super::super::NativeWindow::open_with_options(
+            super::super::ParentWindow::X11(parent),
+            300,
+            220,
+            "r1b-lagging-echo",
+            super::super::WindowOpenOptions::default(),
+        )
+        .expect("open embedded");
+        win.set_host_sized();
+        let mut evs = Vec::new();
+        win.poll_events(&mut evs);
+
+        // Grip drag: host issues w1 (340x240) -> present -> w2 (380x280) -> present while parent
+        // still lags behind.
+        win.resize(340, 240);
+        win.prepare_gpu_present(340, 240);
+        win.resize(380, 280);
+        win.prepare_gpu_present(380, 280);
+
+        // Parent now delivers lagging ConfigureNotify for superseded w1 (340x240) AFTER w2 presented.
+        host.configure_window(parent, &ConfigureWindowAux::new().width(340).height(240))
+            .expect("lagging parent w1");
+        host.flush().expect("flush w1");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        evs.clear();
+        win.poll_events(&mut evs);
+        assert!(
+            !evs.iter().any(|e| matches!(e, NativeEvent::Resize(..))),
+            "R1-b: lagging superseded host size w1 after w2 present must NOT bounce child back; got {evs:?}"
+        );
+
+        // Parent catches up to w2 (380x280), then user drags parent to brand-new w3 (440x320).
+        host.configure_window(parent, &ConfigureWindowAux::new().width(380).height(280))
+            .expect("parent catch-up w2");
+        host.flush().expect("flush w2");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        evs.clear();
+        win.poll_events(&mut evs);
+
+        host.configure_window(parent, &ConfigureWindowAux::new().width(440).height(320))
+            .expect("brand-new parent drag w3");
+        host.flush().expect("flush w3");
+        let mut saw_w3 = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline && saw_w3.is_none() {
+            evs.clear();
+            win.poll_events(&mut evs);
+            for ev in &evs {
+                if let NativeEvent::Resize(w, h) = *ev {
+                    saw_w3 = Some((w, h));
+                }
+            }
+            if saw_w3.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert_eq!(
+            saw_w3,
+            Some((440, 320)),
+            "R1-b: new host drag w3 must be followed immediately"
+        );
+
+        drop(win);
+        let _ = host.destroy_window(parent);
+        let _ = host.flush();
+    }
+
+    #[test]
+    fn x11_embedded_parent_resize_during_pending_host_resize_is_not_lost_on_xvfb() {
+        // anti-slop:allow-silent-return X11 integration test requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, WindowClass,
+        };
+
+        let (host, screen_num) = x11rb::connect(None).expect("connect to X11 DISPLAY");
+        let screen = &host.setup().roots[screen_num];
+        let parent = host.generate_id().expect("xid");
+        host.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            parent,
+            screen.root,
+            0,
+            0,
+            300,
+            220,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create parent");
+        host.map_window(parent).expect("map parent");
+        host.flush().expect("flush");
+        let _ = host
+            .get_geometry(parent)
+            .expect("geom")
+            .reply()
+            .expect("reply");
+
+        let mut win = super::super::NativeWindow::open_with_options(
+            super::super::ParentWindow::X11(parent),
+            300,
+            220,
+            "r1c-pending-parent",
+            super::super::WindowOpenOptions::default(),
+        )
+        .expect("open embedded");
+        win.set_host_sized();
+        let mut evs = Vec::new();
+        win.poll_events(&mut evs);
+
+        // Stage host resize w1 (360x260) (pending, not yet flushed).
+        win.resize(360, 260);
+        // Simultaneously parent drags to unrelated w_host (450x330) — last resize event from host.
+        host.configure_window(parent, &ConfigureWindowAux::new().width(450).height(330))
+            .expect("parent drag to w_host");
+        host.flush().expect("flush w_host");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        // Poll while w1 is still pending: w1 must not be clobbered ahead of present.
+        evs.clear();
+        win.poll_events(&mut evs);
+        assert!(
+            !evs.iter().any(|e| matches!(e, NativeEvent::Resize(..))),
+            "pending host resize must not be clobbered before present"
+        );
+
+        // Send a move-only parent configure BEFORE flush (same live size 450x330): must NOT wipe
+        // the saved deferred parent resize.
+        host.configure_window(parent, &ConfigureWindowAux::new().x(4).y(4))
+            .expect("move-only parent configure before flush");
+        host.flush().expect("flush move before flush");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        evs.clear();
+        win.poll_events(&mut evs);
+        assert!(
+            !evs.iter().any(|e| matches!(e, NativeEvent::Resize(..))),
+            "move-only configure while still pending must not clobber host resize"
+        );
+
+        // Flush/present w1, then send another move-only parent configure AFTER flush: deferred
+        // mismatch must still emit Resize(450, 330) rather than being dropped as unchanged size.
+        win.prepare_gpu_present(360, 260);
+        host.configure_window(parent, &ConfigureWindowAux::new().x(8).y(8))
+            .expect("move-only parent configure after flush");
+        host.flush().expect("flush move after flush");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        evs.clear();
+        win.poll_events(&mut evs);
+        assert!(
+            evs.contains(&NativeEvent::Resize(450, 330)),
+            "R1-c: deferred parent resize must survive move-only configures before and after flush; got {evs:?}"
+        );
+
+        drop(win);
+        let _ = host.destroy_window(parent);
+        let _ = host.flush();
     }
 }

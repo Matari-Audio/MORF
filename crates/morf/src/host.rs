@@ -497,6 +497,19 @@ impl<V: View> Driver<V> {
             hover_shifted = self.ui.hover_changed_at_last_pointer();
             self.view.after_frame(&mut self.ui);
         } else {
+            // R3: when the viewport changed on a non-reused frame (`!can_reuse`), pre-layout the
+            // retained tree once at `layout_size` and refresh `self.ui.rects` before `View::build`
+            // runs so `ui.rect()` / `ui.surface_flags()` / `ui.surfaces()` see the new dimensions
+            // on the very first build frame (note: when `can_reuse` was true,
+            // `retained_layout_reads_unchanged` already updated `self.ui.rects` above).
+            if !can_reuse
+                && self.ui.viewport_would_change(layout_size)
+                && self.ui.has_layout_reads()
+                && let Some(prev_root) = self.last_root.as_ref()
+            {
+                self.ui
+                    .refresh_retained_rects_for_resize(prev_root, layout_size);
+            }
             if let Some(old) = self.last_root.take() {
                 crate::dsl::recycle_el(old);
             }
@@ -1327,6 +1340,100 @@ mod tests {
         assert!(
             !drv.view_claims_any_key(),
             "view_claims_any_key() must reflect only View::claims_key shortcuts, not text field focus"
+        );
+    }
+
+    #[test]
+    fn ui_rect_sees_new_viewport_adjusted_rect_on_first_build_frame_after_resize() {
+        use crate::dsl::{Len, block, row};
+
+        struct RectReadingView {
+            seen_canvas_widths: Vec<Option<f32>>,
+            always_wants_frame: bool,
+            responsive_sidebar: bool,
+        }
+
+        impl View for RectReadingView {
+            fn build(&mut self, ui: &mut Ui) -> El {
+                let seen = ui.rect("canvas").map(|r| r.w);
+                self.seen_canvas_widths.push(seen);
+                let canvas = block(Len::Fill, Len::Fill).id("canvas");
+                if self.responsive_sidebar && ui.viewport().host_logical.0 >= 800.0 {
+                    row([block(100.0, Len::Fill).id("sidebar"), canvas]).full()
+                } else {
+                    canvas
+                }
+            }
+
+            fn wants_frame(&self) -> bool {
+                self.always_wants_frame
+            }
+        }
+
+        // 1. Static view (exercises `retained_layout_reads_unchanged` path):
+        //    first build after resize must see the NEW 640px width immediately, not stale 400px.
+        let mut drv = Driver::new(
+            RectReadingView {
+                seen_canvas_widths: Vec::new(),
+                always_wants_frame: false,
+                responsive_sidebar: false,
+            },
+            Ui::new(Look::StudioDark),
+            Size::new(400.0, 300.0),
+            1.0,
+        );
+        assert!(drv.advance(1.0 / 60.0).is_some());
+        assert_eq!(drv.view().seen_canvas_widths, vec![None]);
+
+        drv.resize(640.0, 360.0, 1.0);
+        assert!(drv.advance(1.0 / 60.0).is_some());
+        assert_eq!(
+            drv.view().seen_canvas_widths.last().copied().flatten(),
+            Some(640.0),
+            "R3: first build after resize must read updated 640px rect, not stale 400px"
+        );
+        assert!(
+            !drv.ui().rect_read_stale_after_resize(),
+            "R3: unchanged topology after resize must not require a corrective follow-up frame"
+        );
+
+        // 2. Animated/active view (`can_reuse == false`, e.g. continuous drag with live meters):
+        //    first build after resize must STILL see the NEW 720px width immediately.
+        drv.view_mut().always_wants_frame = true;
+        drv.resize(720.0, 400.0, 1.0);
+        assert!(drv.advance(1.0 / 60.0).is_some());
+        assert_eq!(
+            drv.view().seen_canvas_widths.last().copied().flatten(),
+            Some(720.0),
+            "R3: active view during continuous drag must read updated 720px rect on first build"
+        );
+        assert!(
+            !drv.ui().rect_read_stale_after_resize(),
+            "R3: active view with unchanged topology must not flag stale rect read"
+        );
+
+        // 3. Structural breakpoint change on resize: View::build adds a 100px sidebar at >= 800px,
+        //    changing `canvas` from pre-laid 820px to final 720px -> corrective follow-up frame
+        //    MUST still be scheduled!
+        drv.view_mut().always_wants_frame = false;
+        drv.view_mut().responsive_sidebar = true;
+        drv.resize(820.0, 400.0, 1.0);
+        assert!(drv.advance(1.0 / 60.0).is_some());
+        assert_eq!(
+            drv.view().seen_canvas_widths.last().copied().flatten(),
+            Some(820.0),
+            "pre-layout before breakpoint build reflects retained single-canvas width 820px"
+        );
+        assert!(
+            drv.ui().rect_read_stale_after_resize(),
+            "R3: structural topology change during resize must retain corrective follow-up frame"
+        );
+        // Corrective follow-up frame delivers the post-breakpoint 720px rect.
+        assert!(drv.advance(1.0 / 60.0).is_some());
+        assert_eq!(
+            drv.view().seen_canvas_widths.last().copied().flatten(),
+            Some(720.0),
+            "corrective follow-up frame must deliver post-breakpoint 720px rect"
         );
     }
 }

@@ -1120,6 +1120,18 @@ pub(super) const fn win32_wake_delay_ms(delay: std::time::Duration) -> u32 {
     }
 }
 
+/// Computes the Win32 `WM_ENTERSIZEMOVE` modal repaint timer interval in milliseconds from the
+/// monitor's reported refresh rate (clamped to 4..=16 ms, defaulting to 16 ms when invalid).
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(super) fn win32_modal_sizemove_interval_ms(refresh_hz: f64) -> u32 {
+    if refresh_hz.is_finite() && refresh_hz > 0.0 {
+        (1000.0 / refresh_hz).round().clamp(4.0, 16.0) as u32
+    } else {
+        16
+    }
+}
+
 #[cfg(any(target_os = "windows", test))]
 pub(super) const fn win32_next_wake_timer_action(
     armed_ms: Option<u32>,
@@ -3398,6 +3410,21 @@ impl NativeWindow {
         }
     }
 
+    /// Ensures an outer standalone Wayland `xdg_toplevel` host surface (which embeds a child
+    /// `wl_subsurface` editor) has a valid `wl_shm` backing buffer attached and committed after
+    /// `xdg_surface::configure` and on resize so strict compositors (e.g. KWin) map the window.
+    /// No-op on non-Wayland backends or embedded surfaces.
+    pub fn ensure_standalone_host_surface_mapped(&mut self) -> bool {
+        match &mut self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => {
+                let (lw, lh) = w.content_logical_size();
+                w.commit_standalone_host_surface(lw, lh)
+            }
+            _ => false,
+        }
+    }
+
     /// Flushes any staged OS surface state right before a GPU frame submission so the compositor
     /// applies the state atomically with the GPU swapchain's buffer commit.
     #[allow(unused_variables)]
@@ -3409,7 +3436,7 @@ impl NativeWindow {
             #[cfg(target_os = "linux")]
             Backend::Wayland(w) => w.prepare_gpu_present(phys_w, phys_h),
             #[cfg(target_os = "linux")]
-            Backend::X11(_) => {}
+            Backend::X11(w) => w.prepare_gpu_present(phys_w, phys_h),
             #[cfg(target_os = "windows")]
             Backend::Win32(w) => w.prepare_gpu_present(phys_w, phys_h),
             #[cfg(target_os = "macos")]
@@ -3621,6 +3648,17 @@ impl NativeWindow {
     }
 
     #[allow(unused_variables)]
+    /// Dispatches pending thread-level OS messages for standalone top-level event loops without
+    /// holding a `&mut NativeWindow` borrow.
+    ///
+    /// On Windows, calling this before draining `poll_events` allows modal drag-resize callbacks
+    /// (`WM_ENTERSIZEMOVE` -> `WM_SIZE` / modal repaint timer) to drive live resize frames
+    /// re-entrantly without borrowing conflicts. On other platforms this is a no-op.
+    pub fn pump_standalone_os_messages() {
+        #[cfg(target_os = "windows")]
+        win32::pump_standalone_thread_messages();
+    }
+
     pub fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
         dispatch!(&mut self.backend, h => h.queue.drain_into(out), w => w.poll_events(out));
         out.append(&mut self.dnd_pending);
@@ -3792,14 +3830,10 @@ impl NativeWindow {
         self.host_sized
     }
 
-    /// Tells the window that a plugin host sizes it through [`Self::resize`]. It then stops
-    /// following its parent window, whose late notifications would pull it back to an old size.
+    /// Tells the window that a plugin host governs its minimum-size constraints through
+    /// [`Self::resize`].
     pub fn set_host_sized(&mut self) {
         self.host_sized = true;
-        #[cfg(target_os = "linux")]
-        if let Backend::X11(w) = &mut self.backend {
-            w.set_host_sized();
-        }
     }
 
     pub const fn size(&self) -> (u32, u32) {
@@ -5675,5 +5709,16 @@ mod tests {
             win32_resolve_wake_outcome(EmbeddedWakeOutcome::Reentrant, true, true, true),
             (EmbeddedWakeOutcome::Reentrant, false)
         );
+    }
+
+    #[test]
+    fn win32_modal_sizemove_interval_clamps_monitor_refresh_cleanly() {
+        assert_eq!(win32_modal_sizemove_interval_ms(60.0), 16);
+        assert_eq!(win32_modal_sizemove_interval_ms(120.0), 8);
+        assert_eq!(win32_modal_sizemove_interval_ms(144.0), 7);
+        assert_eq!(win32_modal_sizemove_interval_ms(360.0), 4);
+        assert_eq!(win32_modal_sizemove_interval_ms(30.0), 16);
+        assert_eq!(win32_modal_sizemove_interval_ms(0.0), 16);
+        assert_eq!(win32_modal_sizemove_interval_ms(f64::NAN), 16);
     }
 }

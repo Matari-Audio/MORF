@@ -47,6 +47,113 @@ use std::path::PathBuf;
 #[cfg(any(target_os = "macos", test))]
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Process-wide quarantine latched when a Metal `MTLBinaryArchive` causes pipeline creation to
+/// fail on an incompatible driver (e.g. macOS 13 Intel + AMD RX 580) while archive-free creation
+/// succeeds. Prevents subsequent surfaces in the same session from reusing the poisoned archive.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+static METAL_BINARY_ARCHIVE_QUARANTINED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+pub(crate) enum PsoArchiveOutcome {
+    BuiltWithArchive,
+    BuiltWithoutArchive { quarantined: bool },
+}
+
+/// Builds a Metal pipeline state, retrying once without a binary archive when archive-assisted
+/// creation fails, quarantining the archive for the rest of the session, and deleting any corrupt
+/// on-disk archive file so future plugin launches do not hit the same error again.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+pub(crate) fn build_pso_with_archive_fallback<P, A, E>(
+    archive: &mut Option<A>,
+    archive_path: Option<&std::path::Path>,
+    quarantined_flag: &AtomicBool,
+    mut create: impl FnMut(Option<&A>) -> Result<P, E>,
+    mut on_archive_failure: impl FnMut(&E),
+) -> Result<(P, PsoArchiveOutcome), E> {
+    if quarantined_flag.load(Ordering::Acquire) {
+        *archive = None;
+        if let Some(p) = archive_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    if let Some(arch) = archive.as_ref() {
+        match create(Some(arch)) {
+            Ok(pso) => return Ok((pso, PsoArchiveOutcome::BuiltWithArchive)),
+            Err(first_err) => {
+                on_archive_failure(&first_err);
+                match create(None) {
+                    Ok(pso) => {
+                        *archive = None;
+                        quarantined_flag.store(true, Ordering::Release);
+                        if let Some(p) = archive_path {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        return Ok((
+                            pso,
+                            PsoArchiveOutcome::BuiltWithoutArchive { quarantined: true },
+                        ));
+                    }
+                    Err(second_err) => {
+                        *archive = None;
+                        return Err(second_err);
+                    }
+                }
+            }
+        }
+    }
+    let pso = create(None)?;
+    Ok((
+        pso,
+        PsoArchiveOutcome::BuiltWithoutArchive { quarantined: false },
+    ))
+}
+
+/// Maps a dynamic `NSError.domain` string onto a stable `&'static str` carried in `Copy`
+/// [`FfiError::PipelineCreationFailed`].
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "exercised on macOS and in cross-platform unit tests"
+    )
+)]
+pub(crate) fn classify_ns_error_domain(domain: &str) -> &'static str {
+    match domain {
+        "MTLLibraryErrorDomain" => "MTLLibraryErrorDomain",
+        "MTLCommandBufferErrorDomain" => "MTLCommandBufferErrorDomain",
+        "MTLBinaryArchiveDomain" => "MTLBinaryArchiveDomain",
+        "MTLPipelineErrorDomain" => "MTLPipelineErrorDomain",
+        "AGXMetal" => "AGXMetal",
+        "NSCocoaErrorDomain" => "NSCocoaErrorDomain",
+        d if d.contains("BinaryArchive") => "MTLBinaryArchiveDomain",
+        d if d.contains("Library") => "MTLLibraryErrorDomain",
+        d if d.contains("Pipeline") => "MTLPipelineErrorDomain",
+        d if d.contains("Shader") || d.contains("Compiler") => "MTLCompilerErrorDomain",
+        d if d.contains("AMD") => "AMDMetalDriver",
+        _ => "NSError",
+    }
+}
 
 /// macOS `<dlfcn.h>` `RTLD_NOW` flag (`0x2`).
 pub const DARWIN_RTLD_NOW: core::ffi::c_int = 0x2;
@@ -1742,8 +1849,10 @@ pub(crate) mod device {
     }
 
     pub(crate) fn log_ns_error(context: &str, err: &NSError) {
+        let domain = err.domain();
+        let code = err.code();
         let desc = err.localizedDescription();
-        eprintln!("[morf-hal-metal] {context}: {desc}");
+        eprintln!("[morf-hal-metal] {context} (domain={domain} code={code}): {desc}");
     }
 
     pub(crate) fn compile_lib(
@@ -1892,9 +2001,11 @@ pub(crate) mod device {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_pso_att(
         device: &ProtocolObject<dyn MTLDevice>,
-        archive: Option<&ProtocolObject<dyn MTLBinaryArchive>>,
+        archive: &mut Option<MtlArchive>,
+        archive_path: Option<&std::path::Path>,
         cache_tracker: &mut CacheSaveTracker,
         vs: &ProtocolObject<dyn MTLFunction>,
         fs: &ProtocolObject<dyn MTLFunction>,
@@ -1917,29 +2028,63 @@ pub(crate) mod device {
             att0.setDestinationAlphaBlendFactor(att.dst_a);
             att0.setAlphaBlendOperation(att.op_a);
         }
-        if let Some(arch) = archive {
-            let arr = NSArray::from_slice(&[arch]);
-            desc.setBinaryArchives(Some(&arr));
-        }
-        let pso = device
-            .newRenderPipelineStateWithDescriptor_error(&desc)
-            .map_err(|err| {
-                log_ns_error("newRenderPipelineStateWithDescriptor:error: failed", &err);
-                FfiError::Backend("Metal pipeline creation failed")
-            })?;
-        if let Some(arch) = archive
-            && arch
-                .addRenderPipelineFunctionsWithDescriptor_error(&desc)
-                .is_ok()
-        {
-            cache_tracker.mark_dirty();
+        let (pso, outcome) = build_pso_with_archive_fallback(
+            archive,
+            archive_path,
+            &METAL_BINARY_ARCHIVE_QUARANTINED,
+            |arch_opt| {
+                if let Some(arch) = arch_opt {
+                    let arr = NSArray::from_slice(&[arch.as_ref()]);
+                    desc.setBinaryArchives(Some(&arr));
+                } else {
+                    desc.setBinaryArchives(None);
+                }
+                device.newRenderPipelineStateWithDescriptor_error(&desc)
+            },
+            |first_err| {
+                log_ns_error(
+                    "newRenderPipelineStateWithDescriptor:error: failed with binary archive; retrying without archive",
+                    first_err,
+                );
+            },
+        )
+        .map_err(|err| {
+            log_ns_error(
+                "newRenderPipelineStateWithDescriptor:error: failed without binary archive",
+                &err,
+            );
+            let domain_str = err.domain().to_string();
+            FfiError::PipelineCreationFailed {
+                backend: "Metal",
+                domain: classify_ns_error_domain(&domain_str),
+                code: err.code(),
+            }
+        })?;
+        match outcome {
+            PsoArchiveOutcome::BuiltWithArchive => {
+                if let Some(arch) = archive.as_deref()
+                    && arch
+                        .addRenderPipelineFunctionsWithDescriptor_error(&desc)
+                        .is_ok()
+                {
+                    cache_tracker.mark_dirty();
+                }
+            }
+            PsoArchiveOutcome::BuiltWithoutArchive { quarantined: true } => {
+                eprintln!(
+                    "[morf-hal-metal] Metal pipeline creation succeeded without binary archive; quarantining binary archive for this session"
+                );
+            }
+            PsoArchiveOutcome::BuiltWithoutArchive { quarantined: false } => {}
         }
         Ok(pso)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_pso(
         device: &ProtocolObject<dyn MTLDevice>,
-        archive: Option<&ProtocolObject<dyn MTLBinaryArchive>>,
+        archive: &mut Option<MtlArchive>,
+        archive_path: Option<&std::path::Path>,
         cache_tracker: &mut CacheSaveTracker,
         vs: &ProtocolObject<dyn MTLFunction>,
         fs: &ProtocolObject<dyn MTLFunction>,
@@ -1956,7 +2101,16 @@ pub(crate) mod device {
                 MTLColorWriteMask::All,
             ),
         };
-        make_pso_att(device, archive, cache_tracker, vs, fs, fmt, att)
+        make_pso_att(
+            device,
+            archive,
+            archive_path,
+            cache_tracker,
+            vs,
+            fs,
+            fmt,
+            att,
+        )
     }
 
     /// Queries the maximum 2D texture dimension supported by `device` from its Metal GPU family
@@ -2194,6 +2348,12 @@ pub(crate) mod device {
         Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>>,
         usize,
     ) {
+        if METAL_BINARY_ARCHIVE_QUARANTINED.load(Ordering::Acquire) {
+            if let Some(p) = path {
+                let _ = std::fs::remove_file(p);
+            }
+            return (None, 0);
+        }
         let Some(p) = path else { return (None, 0) };
         if AnyClass::get(c"MTLBinaryArchiveDescriptor").is_none() {
             return (None, 0);
@@ -4354,7 +4514,8 @@ pub(crate) mod device {
         ) -> Result<MtlPso, FfiError> {
             make_pso_att(
                 &self.shared.device,
-                self.binary_archive.as_deref(),
+                &mut self.binary_archive,
+                self.pipeline_cache_path.as_deref(),
                 &mut self.pipeline_cache_tracker,
                 vs,
                 fs,
@@ -4372,7 +4533,8 @@ pub(crate) mod device {
         ) -> Result<MtlPso, FfiError> {
             make_pso(
                 &self.shared.device,
-                self.binary_archive.as_deref(),
+                &mut self.binary_archive,
+                self.pipeline_cache_path.as_deref(),
                 &mut self.pipeline_cache_tracker,
                 vs,
                 fs,
@@ -4630,6 +4792,13 @@ pub(crate) mod device {
         }
 
         fn save_binary_archive_inner(&mut self, force: bool) {
+            if METAL_BINARY_ARCHIVE_QUARANTINED.load(Ordering::Acquire) {
+                self.binary_archive = None;
+                if let Some(path) = self.pipeline_cache_path.as_deref() {
+                    let _ = std::fs::remove_file(path);
+                }
+                return;
+            }
             let Some(arch) = self.binary_archive.as_deref() else {
                 return;
             };
@@ -6110,6 +6279,111 @@ mod tests {
                 "msg {msg}"
             );
         }
+    }
+
+    #[test]
+    fn metal_pso_retries_without_binary_archive_quarantines_and_classifies_permanent_failure() {
+        use morf_hal_core::resilience::{GpuErrorClass, GpuRecoveryAction, PresentationPolicy};
+
+        // 1. Archive-assisted creation fails, archive-free retry succeeds -> archive is cleared,
+        //    corrupt on-disk cache file is deleted, and session quarantine flag latches so
+        //    subsequent calls never pass an archive.
+        let cache_file = std::env::temp_dir().join(format!(
+            "morf-metal-quarantine-test-{}.metallib-cache",
+            std::process::id()
+        ));
+        std::fs::write(&cache_file, b"corrupt-archive").expect("write mock archive file");
+        assert!(cache_file.exists());
+        let quarantined = AtomicBool::new(false);
+        let mut archive = Some("poisoned-archive");
+        let mut seen_archives = Vec::new();
+        let mut failures = 0usize;
+        let (pso, outcome) = build_pso_with_archive_fallback(
+            &mut archive,
+            Some(cache_file.as_path()),
+            &quarantined,
+            |arch| {
+                seen_archives.push(arch.copied());
+                if arch.is_some() {
+                    Err("binary archive incompatible")
+                } else {
+                    Ok("compiled-pso")
+                }
+            },
+            |_| failures += 1,
+        )
+        .expect("archive-free retry must succeed");
+        assert_eq!(pso, "compiled-pso");
+        assert_eq!(
+            outcome,
+            PsoArchiveOutcome::BuiltWithoutArchive { quarantined: true }
+        );
+        assert_eq!(seen_archives, vec![Some("poisoned-archive"), None]);
+        assert_eq!(failures, 1);
+        assert!(archive.is_none(), "archive must be dropped after fallback");
+        assert!(
+            quarantined.load(Ordering::Acquire),
+            "session quarantine flag must latch after archive recovery"
+        );
+        assert!(
+            !cache_file.exists(),
+            "quarantining a bad Metal binary archive must delete the corrupt file on disk"
+        );
+
+        // Subsequent surface with a fresh archive option must skip it immediately when quarantined.
+        let mut next_archive = Some("fresh-archive");
+        seen_archives.clear();
+        let (_, outcome2) = build_pso_with_archive_fallback(
+            &mut next_archive,
+            None,
+            &quarantined,
+            |arch| {
+                seen_archives.push(arch.copied());
+                Ok::<_, &str>("pso-2")
+            },
+            |_| panic!("quarantined session must not attempt binary archive"),
+        )
+        .expect("quarantined build must succeed directly without archive");
+        assert_eq!(
+            outcome2,
+            PsoArchiveOutcome::BuiltWithoutArchive { quarantined: false }
+        );
+        assert_eq!(seen_archives, vec![None]);
+        assert!(next_archive.is_none());
+
+        // 2. When archive-free creation STILL fails, error carries domain+code and classifies as
+        //    GpuErrorClass::Permanent -> immediate RetireToCpuFallback (never RetryAfterBackoff).
+        let unquarantined = AtomicBool::new(false);
+        let mut arch3 = Some("arch-3");
+        let err = build_pso_with_archive_fallback::<(), _, FfiError>(
+            &mut arch3,
+            None,
+            &unquarantined,
+            |_| {
+                Err(FfiError::PipelineCreationFailed {
+                    backend: "Metal",
+                    domain: classify_ns_error_domain("MTLLibraryErrorDomain"),
+                    code: 3,
+                })
+            },
+            |_| {},
+        )
+        .expect_err("both archive and archive-free failure must error");
+        assert!(arch3.is_none());
+        let formatted = format!("{err}");
+        assert!(
+            formatted.contains("MTLLibraryErrorDomain") && formatted.contains("code: 3"),
+            "error string must include NSError domain and code; got {formatted}"
+        );
+        assert_eq!(err.classify(), GpuErrorClass::Permanent);
+        assert_eq!(
+            PresentationPolicy::recovery_action(err.classify(), 0, 3),
+            GpuRecoveryAction::RetireToCpuFallback
+        );
+        assert_eq!(
+            FfiError::Backend("Metal pipeline creation failed").classify(),
+            GpuErrorClass::Permanent
+        );
     }
 
     #[test]

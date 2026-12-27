@@ -1102,18 +1102,18 @@ impl Ui {
     pub(crate) fn rect_read_stale_after_resize(&self) -> bool {
         self.rect_read_stale_after_resize
     }
-    /// Runs layout for retained `root` at `viewport` and verifies every `ui.rect`/`ui.surface_flags` read during the
-    /// last `View::build` still resolves to the exact same `Option<Rect>`. Zero allocs once warm; never ticks `dt`.
-    pub(crate) fn retained_layout_reads_unchanged(&mut self, root: &El, viewport: Size) -> bool {
-        {
-            let lr = self.layout_reads.borrow();
-            if lr.any_global {
-                return false;
-            }
-            if lr.rects.is_empty() {
-                return true;
-            }
-        }
+    #[inline]
+    pub(crate) fn viewport_would_change(&self, viewport: Size) -> bool {
+        self.prev_frame_viewport
+            .is_some_and(|p| (p.w - viewport.w).abs() > 1e-3 || (p.h - viewport.h).abs() > 1e-3)
+    }
+    #[inline]
+    pub(crate) fn has_layout_reads(&self) -> bool {
+        let lr = self.layout_reads.borrow();
+        lr.any_global || !lr.rects.is_empty()
+    }
+    /// Reconciles and lays out retained `root` at `viewport` without ticking `dt`.
+    fn layout_retained_tree(&mut self, root: &El, viewport: Size) -> (SlotId, Size, Size) {
         struct SharedGuard<'a>(&'a mut Ui);
         impl Drop for SharedGuard<'_> {
             fn drop(&mut self) {
@@ -1162,22 +1162,53 @@ impl Ui {
         if geom_changed {
             ui.layout_gen += 1;
         }
-        let mut lr = ui.layout_reads.borrow_mut();
+        (root_slot, min_sz, pref_sz)
+    }
+    /// Refreshes `self.rects` from the retained tree laid out at the new `viewport` before
+    /// `View::build` runs on a resize frame (R3), eliminating 1-frame stale `ui.rect()` reads
+    /// during continuous drag while still allowing `rect_read_stale_after_resize` to catch
+    /// structural layout changes caused by `View::build`.
+    pub(crate) fn refresh_retained_rects_for_resize(&mut self, root: &El, viewport: Size) {
+        let (root_slot, _, _) = self.layout_retained_tree(root, viewport);
+        self.rects.clear();
+        collect_all_slot_rects(root, root_slot, &self.memos, &self.slots, &mut self.rects);
+        self.retained_layout_ready = None;
+    }
+    /// Runs layout for retained `root` at `viewport` and verifies every `ui.rect`/`ui.surface_flags` read during the
+    /// last `View::build` still resolves to the exact same `Option<Rect>`. Zero allocs once warm; never ticks `dt`.
+    /// When watched rects changed, updates `self.rects` from the freshly computed layout so the
+    /// ensuing `View::build` sees the new viewport-adjusted rects on the very first frame (R3).
+    pub(crate) fn retained_layout_reads_unchanged(&mut self, root: &El, viewport: Size) -> bool {
+        {
+            let lr = self.layout_reads.borrow();
+            if lr.any_global {
+                return false;
+            }
+            if lr.rects.is_empty() {
+                return true;
+            }
+        }
+        let (root_slot, min_sz, pref_sz) = self.layout_retained_tree(root, viewport);
+        let mut lr = self.layout_reads.borrow_mut();
         let LayoutReads { rects, scratch, .. } = &mut *lr;
         scratch.clear();
         scratch.resize(rects.len(), None);
-        collect_watched_slot_rects(root, root_slot, &ui.memos, &ui.slots, rects, scratch);
+        collect_watched_slot_rects(root, root_slot, &self.memos, &self.slots, rects, scratch);
         let same = rects
             .iter()
             .zip(scratch.iter())
             .all(|(&(_, prev), &cur)| rect_bits(prev) == rect_bits(cur));
         drop(lr);
-        ui.retained_layout_ready = same.then_some(RetainedLayoutReady {
+        if !same {
+            self.rects.clear();
+            collect_all_slot_rects(root, root_slot, &self.memos, &self.slots, &mut self.rects);
+        }
+        self.retained_layout_ready = same.then_some(RetainedLayoutReady {
             root_ptr: std::ptr::from_ref(root) as usize,
             root_slot,
-            memo_frame: ui.memos.frame,
-            theme_gen: ui.theme_gen,
-            scroll_gen: ui.scroll_gen,
+            memo_frame: self.memos.frame,
+            theme_gen: self.theme_gen,
+            scroll_gen: self.scroll_gen,
             viewport_bits: [f32_bits(viewport.w), f32_bits(viewport.h)],
             min_sz,
             pref_sz,
@@ -5489,6 +5520,35 @@ fn grow_core_rect(r: Rect, p: f32) -> Rect {
     }
 }
 
+fn collect_all_slot_rects(
+    el: &El,
+    slot_id: SlotId,
+    memos: &MemoStore,
+    slots: &SlotTree,
+    out: &mut std::collections::HashMap<Id, Rect, crate::dsl::FastBuildHasher>,
+) {
+    let el = memos.resolve(el);
+    let Some(s) = slots.get(slot_id) else {
+        return;
+    };
+    if let Some(id) = el.id {
+        out.insert(id, s.layout.rect);
+    }
+    if matches!(el.kind, ElKind::Fits) {
+        if let Some(idx) = s.layout.fits_chosen
+            && let Some(&cid) = s.children.get(idx)
+        {
+            collect_all_slot_rects(&el.children[idx], cid, memos, slots, out);
+        }
+    } else {
+        for (i, c) in el.children.iter().enumerate() {
+            if let Some(&cid) = s.children.get(i) {
+                collect_all_slot_rects(c, cid, memos, slots, out);
+            }
+        }
+    }
+}
+
 fn collect_watched_slot_rects(
     el: &El,
     slot_id: SlotId,
@@ -6877,6 +6937,7 @@ mod nested_overlay_tests {
 
     #[test]
     fn rect_read_change_during_viewport_resize_requests_single_bounded_corrective_frame() {
+        use crate::dsl::row;
         use crate::host::{Driver, View};
         struct RectReaderView {
             builds: usize,
@@ -6887,7 +6948,17 @@ mod nested_overlay_tests {
                 self.builds += 1;
                 let w = ui.rect("flex_panel").map(|r| r.w);
                 self.seen_widths.push(w);
-                block(0.0, 60.0).full().id("flex_panel")
+                if ui.viewport().host_logical.0 >= 400.0 {
+                    // Structural breakpoint: adds a 120px sidebar beside flex_panel, so post-build
+                    // layout narrows flex_panel from the pre-laid 500.0 to 380.0.
+                    row([
+                        block(120.0, 60.0),
+                        block(0.0, 60.0).flex(1.0).id("flex_panel"),
+                    ])
+                    .full()
+                } else {
+                    block(0.0, 60.0).full().id("flex_panel")
+                }
             }
         }
 
@@ -6909,8 +6980,9 @@ mod nested_overlay_tests {
         assert_eq!(driver.view().seen_widths, vec![None]);
         assert!(!driver.wants_frame());
 
-        // Resize to 500x200: full build runs ONCE, reads stale 300.0, layout computes 500.0,
-        // and requests ONE bounded corrective frame (even under MotionPolicy::Off).
+        // Resize to 500x200: pre-build retained layout immediately updates flex_panel to 500.0
+        // (no stale 300.0 lag), full build runs ONCE and introduces a 120px sidebar (structural
+        // change -> 380.0), requesting ONE bounded corrective frame (even under MotionPolicy::Off).
         driver.resize(500.0, 200.0, 1.0);
         assert!(driver.advance(1.0 / 60.0).is_some());
         assert_eq!(
@@ -6918,19 +6990,19 @@ mod nested_overlay_tests {
             2,
             "resize tick must run View::build once, not twice in one tick"
         );
-        assert_eq!(driver.view().seen_widths, vec![None, Some(300.0)]);
+        assert_eq!(driver.view().seen_widths, vec![None, Some(500.0)]);
         assert!(
             driver.wants_frame(),
-            "changed ui.rect() read during viewport resize must request a corrective frame"
+            "structural ui.rect() change during viewport resize must request a corrective frame"
         );
 
-        // Next advance runs the single bounded corrective frame with the fresh 500.0 rect,
+        // Next advance runs the single bounded corrective frame with the fresh 380.0 rect,
         // then settles cleanly with wants_frame() == false.
         assert!(driver.advance(1.0 / 60.0).is_some());
         assert_eq!(driver.view().builds, 3);
         assert_eq!(
             driver.view().seen_widths,
-            vec![None, Some(300.0), Some(500.0)]
+            vec![None, Some(500.0), Some(380.0)]
         );
         assert!(
             !driver.wants_frame(),

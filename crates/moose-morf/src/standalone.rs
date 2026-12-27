@@ -4,8 +4,11 @@
 //! so `moose-standalone` drives native X11, Win32, and AppKit application windows without
 //! `moose` depending on MORF.
 
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::with_exposed_provenance_mut;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use moose_core::editor::{
     HostKeyModifiers, RawWindowHandle, StandaloneKeyCode, StandaloneKeyEvent,
@@ -13,12 +16,37 @@ use moose_core::editor::{
     StandaloneWindowHandler, StandaloneWindowHost, StandaloneWindowOptions,
 };
 use morf_os::{
-    NativeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow, PhysicalKey, RawSurfaceHandle,
-    TopLevelKind, WindowOpenOptions, WindowResizeLimits,
+    EmbeddedWakeOutcome, NativeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow,
+    PhysicalKey, RawSurfaceHandle, TopLevelKind, WindowOpenOptions, WindowResizeLimits,
 };
 
 /// Frame tick interval for the standalone outer loop (ms). OS events wake the loop immediately.
 const STANDALONE_TICK_MS: u32 = 16;
+
+thread_local! {
+    /// Active standalone loop session on the UI thread, used by Windows' modal drag-resize wake
+    /// callback (`WM_ENTERSIZEMOVE` -> `WM_SIZE` / modal timer) to pump live frames safely with
+    /// zero `&mut` aliasing.
+    static ACTIVE_STANDALONE_SESSION: RefCell<Option<Weak<StandaloneSession>>> =
+        const { RefCell::new(None) };
+}
+
+struct ActiveSessionGuard;
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        ACTIVE_STANDALONE_SESSION.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+struct StandaloneSession {
+    ctx: RefCell<MorfWindowContext>,
+    handler: RefCell<Option<Box<dyn StandaloneWindowHandler>>>,
+    running: Cell<bool>,
+    events: RefCell<Vec<NativeEvent>>,
+}
 
 /// [`StandaloneWindowHost`] backed by `morf-os`'s [`NativeWindow`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -38,6 +66,7 @@ impl StandaloneWindowHost for MorfStandaloneWindowHost {
             dyn FnOnce(&mut dyn StandaloneWindowContext) -> Box<dyn StandaloneWindowHandler>,
         >,
     ) -> Result<(), String> {
+        let initial_logical = (options.size.0.max(1), options.size.1.max(1));
         let win_opts = WindowOpenOptions {
             kind: TopLevelKind::Standalone,
             resizable: options.resizable,
@@ -45,50 +74,186 @@ impl StandaloneWindowHost for MorfStandaloneWindowHost {
             limits: to_morf_limits(options.limits),
             ..WindowOpenOptions::default()
         };
-        let win = open_standalone_window(
-            options.size.0.max(1),
-            options.size.1.max(1),
+        let mut win = open_standalone_window(
+            initial_logical.0,
+            initial_logical.1,
             &options.title,
             win_opts,
         )
         .map_err(|e| format!("failed to open standalone window: {e}"))?;
 
-        let mut ctx = MorfWindowContext { win };
-        let mut handler = build(&mut ctx);
-        let mut events = Vec::with_capacity(32);
-        let mut running = true;
+        // Preserve requested logical dimensions when the native backend immediately reports a
+        // HiDPI backing scale (e.g. KDE Wayland 150%/200% `preferred_scale` during open).
+        sync_standalone_logical_size(&mut win, initial_logical);
+        let _ = win.ensure_standalone_host_surface_mapped();
 
-        while running {
-            let _ = ctx.win.wait_events_timeout(Some(STANDALONE_TICK_MS));
-            events.clear();
-            ctx.win.poll_events(&mut events);
+        let initial_scale = win.scale_factor();
+        let mut ctx = MorfWindowContext {
+            win,
+            logical_size: Cell::new(initial_logical),
+            last_scale: Cell::new(initial_scale),
+        };
+        let handler = build(&mut ctx);
+        let session = Rc::new(StandaloneSession {
+            ctx: RefCell::new(ctx),
+            handler: RefCell::new(Some(handler)),
+            running: Cell::new(true),
+            events: RefCell::new(Vec::with_capacity(32)),
+        });
 
-            for ev in events.drain(..) {
-                let Some(mapped) = map_event(&ctx.win, ev) else {
-                    continue;
-                };
-                let is_close = matches!(mapped, StandaloneWindowEvent::CloseRequested);
-                let _ = firewall("on_event", || handler.on_event(&mut ctx, mapped));
-                if is_close {
-                    running = false;
-                    break;
-                }
-            }
+        let _session_guard = install_standalone_modal_wake(&session);
 
-            if running {
-                let _ = firewall("on_frame", || handler.on_frame(&mut ctx));
+        while session.running.get() {
+            let _ = session
+                .ctx
+                .borrow_mut()
+                .win
+                .wait_events_timeout(Some(STANDALONE_TICK_MS));
+            // Pump thread-level OS messages with zero RefCell borrows held so Windows' modal
+            // drag-resize loop (`DefWindowProcW`) can invoke our wake callback safely.
+            NativeWindow::pump_standalone_os_messages();
+            if session.running.get() {
+                let _ = drive_standalone_tick(&session);
             }
         }
 
-        // Drop the handler (and its embedded plugin Editor) before the outer NativeWindow.
-        drop(handler);
-        drop(ctx);
+        // Detach the modal wake callback and drop the handler (and embedded plugin Editor)
+        // before dropping the outer NativeWindow.
+        session
+            .ctx
+            .borrow_mut()
+            .win
+            .set_embedded_wake_callback(None);
+        drop(_session_guard);
+        drop(session.handler.borrow_mut().take());
+        drop(session);
         Ok(())
     }
 }
 
+fn install_standalone_modal_wake(session: &Rc<StandaloneSession>) -> ActiveSessionGuard {
+    ACTIVE_STANDALONE_SESSION.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::downgrade(session));
+    });
+    let wake_cb: Arc<dyn Fn() -> EmbeddedWakeOutcome + Send + Sync> = Arc::new(|| {
+        let active =
+            ACTIVE_STANDALONE_SESSION.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
+        match active {
+            Some(s) if s.running.get() => drive_standalone_tick(&s),
+            _ => EmbeddedWakeOutcome::Idle,
+        }
+    });
+    session
+        .ctx
+        .borrow_mut()
+        .win
+        .set_embedded_wake_callback(Some(wake_cb));
+    ActiveSessionGuard
+}
+
+/// Keeps a standalone window's backing buffer aligned with its tracked logical size when the
+/// display scale factor changes (preventing `1/scale` shrinking on HiDPI Wayland compositors).
+fn sync_standalone_logical_size(win: &mut NativeWindow, logical: (u32, u32)) {
+    let target = (logical.0.max(1), logical.1.max(1));
+    if win.content_logical_size() != target {
+        win.resize_logical(target.0, target.1);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn physical_to_logical(pw: u32, ph: u32, scale: f64) -> (u32, u32) {
+    if scale.is_finite() && scale > 0.0 {
+        (
+            (f64::from(pw.max(1)) / scale).round().max(1.0) as u32,
+            (f64::from(ph.max(1)) / scale).round().max(1.0) as u32,
+        )
+    } else {
+        (pw.max(1), ph.max(1))
+    }
+}
+
+fn drive_standalone_tick(session: &StandaloneSession) -> EmbeddedWakeOutcome {
+    let Ok(mut handler_slot) = session.handler.try_borrow_mut() else {
+        return EmbeddedWakeOutcome::Reentrant;
+    };
+    let Some(handler) = handler_slot.as_deref_mut() else {
+        return EmbeddedWakeOutcome::Idle;
+    };
+    let Ok(mut ctx) = session.ctx.try_borrow_mut() else {
+        return EmbeddedWakeOutcome::Reentrant;
+    };
+    let Ok(mut events) = session.events.try_borrow_mut() else {
+        return EmbeddedWakeOutcome::Reentrant;
+    };
+
+    events.clear();
+    ctx.win.poll_events(&mut events);
+
+    // Process Resize and ScaleChanged in arrival order with a running scale so `[Resize, ScaleChanged]`
+    // computes the Resize's logical dimensions at the pre-change scale and still resyncs the backing
+    // buffer to the new scale afterward.
+    let has_scale_change = events
+        .iter()
+        .any(|ev| matches!(ev, NativeEvent::ScaleChanged(_)));
+    let initial_batch_scale = if has_scale_change {
+        ctx.last_scale.get()
+    } else {
+        ctx.win.scale_factor()
+    };
+    let mut running_scale = initial_batch_scale;
+    let mut needs_scale_resync = false;
+    for ev in events.iter() {
+        match *ev {
+            NativeEvent::Resize(pw, ph) if pw > 0 && ph > 0 => {
+                ctx.logical_size
+                    .set(physical_to_logical(pw, ph, running_scale));
+                needs_scale_resync = false;
+            }
+            NativeEvent::ScaleChanged(s) => {
+                if s.is_finite() && s > 0.0 {
+                    running_scale = s;
+                }
+                needs_scale_resync = true;
+            }
+            _ => {}
+        }
+    }
+    ctx.last_scale.set(ctx.win.scale_factor());
+    if needs_scale_resync {
+        let logical = ctx.logical_size.get();
+        sync_standalone_logical_size(&mut ctx.win, logical);
+    }
+    let _ = ctx.win.ensure_standalone_host_surface_mapped();
+
+    let mut dispatch_scale = initial_batch_scale;
+    for ev in events.drain(..) {
+        if let NativeEvent::ScaleChanged(s) = ev
+            && s.is_finite()
+            && s > 0.0
+        {
+            dispatch_scale = s;
+        }
+        let Some(mapped) = map_event(dispatch_scale, ev) else {
+            continue;
+        };
+        let is_close = matches!(mapped, StandaloneWindowEvent::CloseRequested);
+        let _ = firewall("on_event", || handler.on_event(&mut *ctx, mapped));
+        if is_close {
+            session.running.set(false);
+            break;
+        }
+    }
+
+    if session.running.get() {
+        let _ = firewall("on_frame", || handler.on_frame(&mut *ctx));
+    }
+    EmbeddedWakeOutcome::Idle
+}
+
 struct MorfWindowContext {
     win: NativeWindow,
+    logical_size: Cell<(u32, u32)>,
+    last_scale: Cell<f64>,
 }
 
 impl StandaloneWindowContext for MorfWindowContext {
@@ -120,7 +285,11 @@ impl StandaloneWindowContext for MorfWindowContext {
     }
 
     fn resize_logical(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.logical_size.set((width, height));
+        }
         self.win.resize_logical(width, height);
+        let _ = self.win.ensure_standalone_host_surface_mapped();
     }
 
     fn set_resize_limits(&mut self, limits: StandaloneResizeLimits) {
@@ -189,12 +358,12 @@ const fn to_morf_limits(limits: StandaloneResizeLimits) -> WindowResizeLimits {
     }
 }
 
-fn map_event(win: &NativeWindow, ev: NativeEvent) -> Option<StandaloneWindowEvent> {
+fn map_event(scale_factor: f64, ev: NativeEvent) -> Option<StandaloneWindowEvent> {
     match ev {
         NativeEvent::Resize(w, h) => Some(StandaloneWindowEvent::Resized {
             physical_width: w,
             physical_height: h,
-            scale_factor: win.scale_factor(),
+            scale_factor,
         }),
         NativeEvent::ScaleChanged(scale) => Some(StandaloneWindowEvent::ScaleChanged(scale)),
         NativeEvent::KeyDown {
@@ -329,5 +498,189 @@ mod tests {
             &[ParentWindow::X11(0)]
         );
         assert_eq!(linux_top_level_parents(None), &[ParentWindow::X11(0)]);
+    }
+
+    #[test]
+    fn standalone_modal_wake_drives_resize_and_frame_with_reentrancy_guard() {
+        struct RecordingHandler {
+            resizes: Rc<RefCell<Vec<(u32, u32)>>>,
+            frames: Rc<Cell<usize>>,
+        }
+        impl StandaloneWindowHandler for RecordingHandler {
+            fn on_event(
+                &mut self,
+                _ctx: &mut dyn StandaloneWindowContext,
+                event: StandaloneWindowEvent,
+            ) -> bool {
+                if let StandaloneWindowEvent::Resized {
+                    physical_width,
+                    physical_height,
+                    ..
+                } = event
+                {
+                    self.resizes
+                        .borrow_mut()
+                        .push((physical_width, physical_height));
+                }
+                false
+            }
+            fn on_frame(&mut self, _ctx: &mut dyn StandaloneWindowContext) {
+                self.frames.set(self.frames.get() + 1);
+            }
+        }
+
+        let win = NativeWindow::open_with_options(
+            ParentWindow::Headless,
+            800,
+            600,
+            "standalone-modal-wake",
+            WindowOpenOptions {
+                kind: TopLevelKind::Standalone,
+                ..WindowOpenOptions::default()
+            },
+        )
+        .expect("open headless window");
+        let resizes = Rc::new(RefCell::new(Vec::new()));
+        let frames = Rc::new(Cell::new(0usize));
+        let handler: Box<dyn StandaloneWindowHandler> = Box::new(RecordingHandler {
+            resizes: Rc::clone(&resizes),
+            frames: Rc::clone(&frames),
+        });
+        let initial_scale = win.scale_factor();
+        let session = Rc::new(StandaloneSession {
+            ctx: RefCell::new(MorfWindowContext {
+                win,
+                logical_size: Cell::new((800, 600)),
+                last_scale: Cell::new(initial_scale),
+            }),
+            handler: RefCell::new(Some(handler)),
+            running: Cell::new(true),
+            events: RefCell::new(Vec::new()),
+        });
+        let _guard = install_standalone_modal_wake(&session);
+
+        // Push a resize event as Win32 WM_SIZE does during modal drag-resize.
+        session
+            .ctx
+            .borrow_mut()
+            .win
+            .push_event(NativeEvent::Resize(960, 720));
+
+        // While ctx is mutably borrowed, re-entrant wake must report Reentrant without panicking.
+        let reentrant = session
+            .ctx
+            .borrow_mut()
+            .win
+            .trigger_headless_embedded_wake();
+        assert_eq!(reentrant, Some(EmbeddedWakeOutcome::Reentrant));
+        assert_eq!(frames.get(), 0);
+
+        // When no RefCell borrow is held (as during `pump_standalone_os_messages`), the modal wake
+        // callback drives the resize event and renders a live frame immediately.
+        let outcome = ACTIVE_STANDALONE_SESSION.with(|slot| {
+            let s = slot
+                .borrow()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .expect("active session");
+            drive_standalone_tick(&s)
+        });
+        assert_eq!(outcome, EmbeddedWakeOutcome::Idle);
+        assert_eq!(*resizes.borrow(), vec![(960, 720)]);
+        assert_eq!(frames.get(), 1);
+        assert_eq!(session.ctx.borrow().logical_size.get(), (960, 720));
+
+        session
+            .ctx
+            .borrow_mut()
+            .win
+            .set_embedded_wake_callback(None);
+    }
+
+    #[test]
+    fn standalone_hidpi_scale_change_preserves_logical_size_without_shrinking() {
+        struct NoopHandler;
+        impl StandaloneWindowHandler for NoopHandler {
+            fn on_event(
+                &mut self,
+                _ctx: &mut dyn StandaloneWindowContext,
+                _event: StandaloneWindowEvent,
+            ) -> bool {
+                false
+            }
+            fn on_frame(&mut self, _ctx: &mut dyn StandaloneWindowContext) {}
+        }
+
+        let mut win = NativeWindow::open_with_options(
+            ParentWindow::Headless,
+            800,
+            600,
+            "standalone-hidpi",
+            WindowOpenOptions {
+                kind: TopLevelKind::Standalone,
+                ..WindowOpenOptions::default()
+            },
+        )
+        .expect("open headless window");
+
+        // Simulate KDE Wayland reporting 200% preferred_scale during open without scaling buffer.
+        win.set_scale(2.0);
+        assert_eq!(
+            win.content_logical_size(),
+            (400, 300),
+            "precondition: unscaled buffer reports halved logical size at 2x"
+        );
+        sync_standalone_logical_size(&mut win, (800, 600));
+        assert_eq!(
+            win.content_logical_size(),
+            (800, 600),
+            "initial HiDPI sync must preserve 800x600 logical size at 2x"
+        );
+
+        // Simulate runtime preferred_scale change to 150% without a paired compositor Resize event.
+        let initial_scale = win.scale_factor();
+        let session = Rc::new(StandaloneSession {
+            ctx: RefCell::new(MorfWindowContext {
+                win,
+                logical_size: Cell::new((800, 600)),
+                last_scale: Cell::new(initial_scale),
+            }),
+            handler: RefCell::new(Some(Box::new(NoopHandler))),
+            running: Cell::new(true),
+            events: RefCell::new(Vec::new()),
+        });
+        {
+            let mut ctx = session.ctx.borrow_mut();
+            ctx.win.set_scale(1.5);
+            ctx.win.push_event(NativeEvent::ScaleChanged(1.5));
+        }
+        let _ = drive_standalone_tick(&session);
+        assert_eq!(
+            session.ctx.borrow().win.content_logical_size(),
+            (800, 600),
+            "runtime ScaleChanged(1.5) must rescale backing buffer to keep 800x600 logical size"
+        );
+
+        // Simulate `[Resize, ScaleChanged]` arriving in the same batch: Resize is measured at the
+        // pre-change 1.5x scale (1350x1050 -> 900x700 logical), then ScaleChanged(2.0) rescales
+        // the backing buffer to keep 900x700 logical (1800x1400 physical) instead of shrinking.
+        {
+            let mut ctx = session.ctx.borrow_mut();
+            ctx.win.resize(1350, 1050);
+            ctx.win.set_scale(2.0);
+            ctx.win.push_event(NativeEvent::Resize(1350, 1050));
+            ctx.win.push_event(NativeEvent::ScaleChanged(2.0));
+        }
+        let _ = drive_standalone_tick(&session);
+        assert_eq!(
+            session.ctx.borrow().logical_size.get(),
+            (900, 700),
+            "[Resize, ScaleChanged] must compute Resize logical size using pre-change scale"
+        );
+        assert_eq!(
+            session.ctx.borrow().win.content_logical_size(),
+            (900, 700),
+            "[Resize, ScaleChanged] must resync backing buffer to preserve 900x700 logical at 2x"
+        );
     }
 }

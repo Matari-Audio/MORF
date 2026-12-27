@@ -992,6 +992,7 @@ pub struct MorfEditor<V: View> {
     /// When to draw again after a frame that no one could see (a hidden window has no image to
     /// draw into). Until then the editor draws nothing.
     unseen_retry: Option<Instant>,
+    busy_backoff: Option<Instant>,
     busy_retry: bool,
     busy_streak: u8,
     /// Number of consecutive surface re-attach attempts since the last hardware-dispatched GPU frame.
@@ -1358,21 +1359,57 @@ const MAX_GPU_REATTACH_ATTEMPTS: u8 = 3;
 /// - Vulkan: `VK_ERROR_INITIALIZATION_FAILED` (`-3`), `VK_ERROR_SURFACE_LOST_KHR` (`-1_000_000_000`),
 ///   `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR` (`-1_000_000_001`), `VK_ERROR_OUT_OF_DATE_KHR` (`-1_000_001_004`)
 /// - D3D11/DXGI: `DXGI_ERROR_INVALID_CALL` (`0x887A0001`), `DXGI_ERROR_DEVICE_REMOVED` (`0x887A0005`),
-///   `DXGI_ERROR_DEVICE_RESET` (`0x887A0007`).
+///   `DXGI_ERROR_DEVICE_RESET` (`0x887A0007`), `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE` (`0x887A0022`).
 fn is_transient_initial_surface_attach_error(err: &FfiError) -> bool {
     const DXGI_ERROR_INVALID_CALL: i32 = 0x887A_0001u32 as i32;
     const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005u32 as i32;
     const DXGI_ERROR_DEVICE_RESET: i32 = 0x887A_0007u32 as i32;
+    const DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: i32 = 0x887A_0022u32 as i32;
     matches!(
         err,
         FfiError::Vulkan {
             result: -3 | -1_000_000_000 | -1_000_000_001 | -1_000_001_004,
             ..
         } | FfiError::D3d11 {
-            hresult: DXGI_ERROR_INVALID_CALL | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET,
+            hresult: DXGI_ERROR_INVALID_CALL
+                | DXGI_ERROR_DEVICE_REMOVED
+                | DXGI_ERROR_DEVICE_RESET
+                | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
             ..
         }
     )
+}
+
+/// Whether a surface-attach error is a transient swapchain availability condition (such as
+/// `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE` `0x887A0022` during DWM/driver transition) that should
+/// defer and retry cleanly within the bounded re-attach budget before recording a GPU failure.
+fn is_deferrable_surface_attach_error(err: &FfiError) -> bool {
+    err.classify() == GpuErrorClass::SwapchainOutOfDate
+}
+
+/// Whether a GPU probe error represents an expected no-hardware-GPU environment (such as a Linux VM
+/// or headless container with no Vulkan ICD returning `VK_ERROR_INCOMPATIBLE_DRIVER` `-9` or
+/// `VK_ERROR_EXTENSION_NOT_PRESENT` `-7` from `vkCreateInstance`) rather than a hardware fault.
+fn is_benign_probe_error(err: Option<&FfiError>) -> bool {
+    matches!(
+        err,
+        None | Some(FfiError::NoHardwareAdapter(_))
+            | Some(FfiError::Vulkan {
+                call: "vkCreateInstance",
+                result: -9 | -7,
+            })
+    )
+}
+
+/// Whether `set_visible(true)` on a Wayland editor should schedule a GPU surface re-attach.
+/// Mirrors the `ParallelCpu` exclusion in `tick_with_poll` so software-only sessions never trigger
+/// spurious `try_rebuild_gpu_backend()` faults on remap.
+const fn should_reattach_wayland_on_show(
+    gpu_force_cpu: bool,
+    gpu_surface_attached: bool,
+    backend: GpuActiveBackend,
+) -> bool {
+    !gpu_force_cpu && !gpu_surface_attached && !matches!(backend, GpuActiveBackend::ParallelCpu)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2137,6 +2174,9 @@ impl<V: View> MorfEditor<V> {
         } else {
             match window.raw_surface_handle() {
                 Some(raw) => {
+                    // Flush any deferred native window resize (e.g. HiDPI scale adoption on X11)
+                    // before Vulkan/D3D11 queries surface capabilities during swapchain attach.
+                    window.prepare_gpu_present(phys_width, phys_height);
                     moose_core::diagnostics::record_milestone(
                         moose_core::diagnostics::Milestone::SwapchainAttachEnter,
                         &format!("{phys_width}x{phys_height}"),
@@ -2164,7 +2204,6 @@ impl<V: View> MorfEditor<V> {
                             (true, false)
                         }
                         Err(e) => {
-                            fallbacks.surface_attach_failed += 1;
                             let detail = format_surface_attach_failed_detail(
                                 gpu.capabilities().backend,
                                 &e,
@@ -2172,16 +2211,42 @@ impl<V: View> MorfEditor<V> {
                                 phys_height,
                                 None,
                             );
-                            diagnostics::log_event("error", "gpu.surface_attach_failed", &detail);
-                            moose_core::diagnostics::record_gpu_failure(
-                                "gpu.surface_attach_failed",
-                                &detail,
-                            );
-                            eprintln!("morf GPU surface attach failed ({detail})");
                             if morf_hal_native::gpu_required() {
+                                diagnostics::log_event(
+                                    "error",
+                                    "gpu.surface_attach_failed",
+                                    &detail,
+                                );
+                                moose_core::diagnostics::record_gpu_failure(
+                                    "gpu.surface_attach_failed",
+                                    &detail,
+                                );
                                 return Err(WindowError::PresentFailed);
                             }
-                            (false, is_transient_initial_surface_attach_error(&e))
+                            if is_deferrable_surface_attach_error(&e) {
+                                // Transient swapchain availability condition (e.g. DXGI
+                                // `0x887A0022` `NOT_CURRENTLY_AVAILABLE`): defer cleanly to
+                                // bounded `try_reattach_gpu_surface` retries before faulting.
+                                diagnostics::log_event(
+                                    "warn",
+                                    "gpu.surface_attach_deferred",
+                                    &detail,
+                                );
+                                (false, true)
+                            } else {
+                                fallbacks.surface_attach_failed += 1;
+                                diagnostics::log_event(
+                                    "error",
+                                    "gpu.surface_attach_failed",
+                                    &detail,
+                                );
+                                moose_core::diagnostics::record_gpu_failure(
+                                    "gpu.surface_attach_failed",
+                                    &detail,
+                                );
+                                eprintln!("morf GPU surface attach failed ({detail})");
+                                (false, is_transient_initial_surface_attach_error(&e))
+                            }
                         }
                     }
                 }
@@ -2214,13 +2279,10 @@ impl<V: View> MorfEditor<V> {
                 );
                 // Without a usable GPU this is how the editor should draw. Anything else that
                 // stopped a real GPU from starting is a fault worth a report.
-                match gpu.probe_error() {
-                    Some(FfiError::NoHardwareAdapter(_)) | None => {
-                        moose_core::diagnostics::record_software_render("init", &detail);
-                    }
-                    Some(_) => {
-                        moose_core::diagnostics::record_gpu_failure("gpu.probe_failed", &detail);
-                    }
+                if is_benign_probe_error(gpu.probe_error()) {
+                    moose_core::diagnostics::record_software_render("init", &detail);
+                } else {
+                    moose_core::diagnostics::record_gpu_failure("gpu.probe_failed", &detail);
                 }
             }
         }
@@ -2289,6 +2351,7 @@ impl<V: View> MorfEditor<V> {
             gpu_atlas_grew_this_frame: false,
             deferred_present_until_ready: !surface_ready,
             unseen_retry: None,
+            busy_backoff: None,
             busy_retry: false,
             busy_streak: 0,
             gpu_reattach_attempts: 0,
@@ -2969,11 +3032,10 @@ impl<V: View> MorfEditor<V> {
             self.driver.mark_dirty();
         }
         let dt = dt + std::mem::take(&mut self.pace.deferred_dt);
-        let retry_unseen = self
-            .unseen_retry
-            .take_if(|at| Instant::now() >= *at)
-            .is_some();
-        let retry_busy = std::mem::take(&mut self.busy_retry);
+        let now = Instant::now();
+        let retry_unseen = self.unseen_retry.take_if(|at| now >= *at).is_some();
+        let retry_busy_backoff = self.busy_backoff.take_if(|at| now >= *at).is_some();
+        let retry_busy = std::mem::take(&mut self.busy_retry) || retry_busy_backoff;
         let needs_expose = needs_expose
             || newly_ready
             || retry_unseen
@@ -3074,7 +3136,7 @@ impl<V: View> MorfEditor<V> {
                 self.gpu_force_full = true;
                 return Ok(false);
             }
-            if self.unseen_retry.is_some() {
+            if self.unseen_retry.is_some() || self.busy_backoff.is_some() {
                 self.gpu_force_full = true;
                 return Ok(false);
             }
@@ -3265,6 +3327,7 @@ impl<V: View> MorfEditor<V> {
         if self.gpu_surface_attached {
             self.gpu.detach_surface();
             self.gpu_surface_attached = false;
+            self.busy_backoff = None;
             self.busy_retry = false;
             self.busy_streak = 0;
             diagnostics::log_event("warn", "gpu.surface_detached", reason);
@@ -3459,6 +3522,8 @@ impl<V: View> MorfEditor<V> {
             self.gpu_surface_needs_reattach = false;
             return;
         }
+        self.window
+            .prepare_gpu_present(self.phys_width, self.phys_height);
         match self.gpu.attach_surface_with_alpha(
             to_native_surface(raw),
             self.phys_width,
@@ -3471,34 +3536,55 @@ impl<V: View> MorfEditor<V> {
                 self.gpu_surface_needs_reattach = false;
                 self.gpu_state = GpuState::NeedsFull;
                 self.gpu_force_full = true;
+                self.busy_backoff = None;
                 self.busy_retry = false;
                 self.busy_streak = 0;
                 self.record_display_info(self.gpu.swapchain_mode_name());
                 self.sync_compute_handle();
             }
             Err(e) => {
-                self.gpu_reattach_attempts = self.gpu_reattach_attempts.saturating_add(1);
-                if self.gpu_reattach_attempts >= MAX_GPU_REATTACH_ATTEMPTS {
-                    self.gpu_surface_needs_reattach = false;
-                }
-                self.fallbacks.surface_attach_failed += 1;
-                let detail = format_surface_attach_failed_detail(
-                    self.gpu.capabilities().backend,
-                    &e,
-                    self.phys_width,
-                    self.phys_height,
-                    Some(self.gpu_reattach_attempts),
-                );
-                diagnostics::log_event("error", "gpu.surface_attach_failed", &detail);
-                self.record_gpu_failure("gpu.surface_attach_failed", &detail);
-                eprintln!("morf GPU surface re-attach failed ({detail})");
-                self.enter_cpu_fallback(
-                    FallbackCause::SubmitFailed,
-                    0,
-                    &format!("surface re-attach failed: {e}"),
-                );
+                self.handle_reattach_surface_error(&e);
             }
         }
+    }
+
+    /// Handles a failed `try_reattach_gpu_surface` attempt. Transient `SwapchainOutOfDate`
+    /// conditions (such as `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE` `0x887A0022`) defer quietly within
+    /// the bounded `MAX_GPU_REATTACH_ATTEMPTS` retry budget before recording `gpu.surface_attach_failed`.
+    fn handle_reattach_surface_error(&mut self, e: &FfiError) {
+        self.gpu_reattach_attempts = self.gpu_reattach_attempts.saturating_add(1);
+        let exhausted = self.gpu_reattach_attempts >= MAX_GPU_REATTACH_ATTEMPTS;
+        if exhausted {
+            self.gpu_surface_needs_reattach = false;
+        }
+        let detail = format_surface_attach_failed_detail(
+            self.gpu.capabilities().backend,
+            e,
+            self.phys_width,
+            self.phys_height,
+            Some(self.gpu_reattach_attempts),
+        );
+        if is_deferrable_surface_attach_error(e) && !exhausted {
+            diagnostics::log_event("warn", "gpu.surface_attach_deferred", &detail);
+            // Temporary CPU fallback while bounded surface-attach retries remain: do not file a
+            // `gpu_failure:*` report until retries are actually exhausted.
+            self.enter_cpu_fallback_inner(
+                FallbackCause::SubmitFailed,
+                0,
+                &format!("surface re-attach deferred: {e}"),
+                false,
+            );
+            return;
+        }
+        self.fallbacks.surface_attach_failed += 1;
+        diagnostics::log_event("error", "gpu.surface_attach_failed", &detail);
+        self.record_gpu_failure("gpu.surface_attach_failed", &detail);
+        eprintln!("morf GPU surface re-attach failed ({detail})");
+        self.enter_cpu_fallback(
+            FallbackCause::SubmitFailed,
+            0,
+            &format!("surface re-attach failed: {e}"),
+        );
     }
 
     /// Shows or hides the native window while keeping Wayland GPU swapchain lifecycle valid:
@@ -3522,7 +3608,11 @@ impl<V: View> MorfEditor<V> {
         } else {
             self.window.set_visible(true);
             if is_wayland {
-                if !self.gpu_force_cpu && !self.gpu_surface_attached {
+                if should_reattach_wayland_on_show(
+                    self.gpu_force_cpu,
+                    self.gpu_surface_attached,
+                    self.gpu.capabilities().backend,
+                ) {
                     self.gpu_surface_needs_reattach = true;
                 }
                 self.gpu_force_full = true;
@@ -3659,6 +3749,11 @@ impl<V: View> MorfEditor<V> {
         self.driver
             .resize(logical_w as f32, logical_h as f32, scale);
         if phys_changed {
+            // R5: a new physical size immediately supersedes any prior busy-present Retry backoff
+            // (preserving `unseen_retry` for genuinely hidden/occluded windows).
+            self.busy_backoff = None;
+            self.busy_retry = false;
+            self.busy_streak = 0;
             if self.window.dock_edge().is_some() {
                 self.gpu_force_full = true;
             }
@@ -3860,19 +3955,23 @@ impl<V: View> MorfEditor<V> {
     /// Whether the last frame could not be seen and will be drawn again.
     #[must_use]
     pub const fn redraw_owed(&self) -> bool {
-        self.unseen_retry.is_some() || self.busy_retry
+        self.unseen_retry.is_some() || self.busy_backoff.is_some() || self.busy_retry
     }
 
     /// Computes the next autonomous wake delay for embedded/timerless hosts.
     ///
     /// Returns `None` when idle (0 Hz sleep), the remaining backoff interval when occluded/hidden
-    /// (`unseen_retry`) so embedded timers do not spin at full refresh rate while hidden, or
-    /// `Some(refresh_delay)` when immediate animation, resize pacing, dirty work, or next-refresh
-    /// retry is owed.
+    /// (`unseen_retry`) or busy-throttled (`busy_backoff`) so embedded timers do not spin at full
+    /// refresh rate while hidden/busy, or `Some(refresh_delay)` when immediate animation, resize
+    /// pacing, dirty work, or next-refresh retry is owed.
     #[must_use]
     pub fn autonomous_wake_delay(&self, now: Instant, refresh_delay: Duration) -> Option<Duration> {
+        let active_backoff = match (self.unseen_retry, self.busy_backoff) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         if !self.busy_retry
-            && let Some(deadline) = self.unseen_retry
+            && let Some(deadline) = active_backoff
             && now < deadline
         {
             return Some(deadline.saturating_duration_since(now));
@@ -3880,6 +3979,7 @@ impl<V: View> MorfEditor<V> {
         if self.resize_owed()
             || self.busy_retry
             || self.unseen_retry.is_some()
+            || self.busy_backoff.is_some()
             || (self.deferred_present_until_ready && self.window.surface_ready())
             || self.driver.ui().is_animating()
             || self.driver.wants_frame()
@@ -4122,6 +4222,16 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn enter_cpu_fallback(&mut self, cause: FallbackCause, fingerprint: u64, msg: &str) {
+        self.enter_cpu_fallback_inner(cause, fingerprint, msg, true);
+    }
+
+    fn enter_cpu_fallback_inner(
+        &mut self,
+        cause: FallbackCause,
+        fingerprint: u64,
+        msg: &str,
+        record_failure: bool,
+    ) {
         let prev = self.gpu_state;
         let same_cause = matches!(prev, GpuState::CpuFallback { cause: c, .. } if c == cause);
         let backoff = match cause {
@@ -4136,10 +4246,12 @@ impl<V: View> MorfEditor<V> {
         };
         if !same_cause {
             self.log_fallback(msg);
-            if matches!(
-                cause,
-                FallbackCause::SubmitFailed | FallbackCause::NotDispatched
-            ) && self.raw_surface_handle().is_some()
+            if record_failure
+                && matches!(
+                    cause,
+                    FallbackCause::SubmitFailed | FallbackCause::NotDispatched
+                )
+                && self.raw_surface_handle().is_some()
             {
                 let reason = match cause {
                     FallbackCause::SubmitFailed => "runtime.submit_failed",
@@ -4221,6 +4333,7 @@ impl<V: View> MorfEditor<V> {
         match classify_present_retry(drawn, outcome) {
             PresentRetryKind::None => {
                 self.unseen_retry = None;
+                self.busy_backoff = None;
                 self.busy_retry = false;
                 self.busy_streak = 0;
             }
@@ -4228,13 +4341,14 @@ impl<V: View> MorfEditor<V> {
                 let delay = busy_retry_delay(self.busy_streak, self.refresh_interval());
                 self.busy_streak = self.busy_streak.saturating_add(1).min(MAX_BUSY_STREAK);
                 self.gpu_force_full = true;
+                self.unseen_retry = None;
                 match delay {
                     None => {
-                        self.unseen_retry = None;
+                        self.busy_backoff = None;
                         self.busy_retry = true;
                     }
                     Some(backoff) => {
-                        self.unseen_retry = Some(Instant::now() + backoff);
+                        self.busy_backoff = Some(Instant::now() + backoff);
                         self.busy_retry = false;
                     }
                 }
@@ -4242,6 +4356,7 @@ impl<V: View> MorfEditor<V> {
             PresentRetryKind::UnseenBackoff => {
                 self.gpu_force_full = true;
                 self.unseen_retry = Some(Instant::now() + UNSEEN_RETRY);
+                self.busy_backoff = None;
                 self.busy_retry = false;
                 self.busy_streak = 0;
             }
@@ -6317,17 +6432,20 @@ mod tests {
         assert_eq!(d9, UNSEEN_RETRY);
 
         ed.unseen_retry = None;
+        ed.busy_backoff = None;
         ed.busy_retry = false;
         ed.busy_streak = 0;
         // First busy frame: immediate next refresh, streak advances to 1.
         ed.apply_gpu_present_retry(true, PresentOutcome::Busy);
         assert!(ed.busy_retry);
+        assert!(ed.busy_backoff.is_none());
         assert!(ed.unseen_retry.is_none());
         assert_eq!(ed.busy_streak, 1);
-        // Second consecutive busy frame: switches to exponential `unseen_retry`, streak -> 2.
+        // Second consecutive busy frame: switches to exponential `busy_backoff` (distinct from hidden `unseen_retry`), streak -> 2.
         ed.apply_gpu_present_retry(true, PresentOutcome::Busy);
         assert!(!ed.busy_retry);
-        assert!(ed.unseen_retry.is_some());
+        assert!(ed.busy_backoff.is_some());
+        assert!(ed.unseen_retry.is_none());
         assert_eq!(ed.busy_streak, 2);
         // Transient swapchain retry uses BusyNextRefresh (immediate next refresh on fresh streak,
         // exponential backoff on consecutive retries) so a live resize never freezes for 100 ms.
@@ -6335,26 +6453,262 @@ mod tests {
         ed.gpu_force_full = false;
         ed.apply_gpu_present_retry(true, PresentOutcome::Retry);
         assert!(ed.busy_retry);
+        assert!(ed.busy_backoff.is_none());
         assert!(ed.unseen_retry.is_none());
         assert!(ed.gpu_force_full);
         assert_eq!(ed.busy_streak, 1);
         ed.apply_gpu_present_retry(true, PresentOutcome::Retry);
         assert!(!ed.busy_retry);
-        assert!(ed.unseen_retry.is_some());
+        assert!(ed.busy_backoff.is_some());
+        assert!(ed.unseen_retry.is_none());
         assert_eq!(ed.busy_streak, 2);
         // Hidden/occluded frame switches to 100 ms UnseenBackoff, forces a full redraw on recovery,
-        // and clears the busy streak.
+        // and clears busy state.
         ed.gpu_force_full = false;
         ed.apply_gpu_present_retry(true, PresentOutcome::Hidden);
         assert!(!ed.busy_retry);
+        assert!(ed.busy_backoff.is_none());
         assert!(ed.unseen_retry.is_some());
         assert!(ed.gpu_force_full);
         assert_eq!(ed.busy_streak, 0);
         // Shown frame resets streak and clears all retry state.
         ed.apply_gpu_present_retry(true, PresentOutcome::Shown);
         assert!(!ed.busy_retry);
+        assert!(ed.busy_backoff.is_none());
         assert!(ed.unseen_retry.is_none());
         assert_eq!(ed.busy_streak, 0);
+        ed.close();
+    }
+
+    #[test]
+    fn apply_resize_clears_busy_backoff_while_preserving_hidden_window_backoff() {
+        use morf::dsl::Len;
+        use morf_hal_native::PresentOutcome;
+
+        struct SimpleView;
+        impl View for SimpleView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(Len::Fill, Len::Fill)
+            }
+        }
+
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            160,
+            100,
+            1.0,
+            "R5BusyBackoff",
+            SimpleView,
+        )
+        .expect("open");
+        ed.allow_cpu_fallback = true;
+        ed.set_present_config(Some(PresentConfig::default()));
+        assert!(ed.tick(1.0 / 60.0).expect("initial tick"));
+
+        // Two consecutive `Retry` outcomes arm exponential busy backoff (2x refresh -> up to 100ms).
+        ed.apply_gpu_present_retry(true, PresentOutcome::Retry);
+        ed.apply_gpu_present_retry(true, PresentOutcome::Retry);
+        assert_eq!(ed.busy_streak, 2);
+        assert!(ed.redraw_owed(), "busy backoff must owe a redraw");
+
+        // A new physical size in `apply_resize` must immediately clear busy backoff and busy_streak
+        // so the new resize frame presents immediately instead of stalling behind up to 100ms timer.
+        ed.apply_resize(240, 140, 240, 140, 1.0);
+        assert_eq!(
+            ed.busy_streak, 0,
+            "R5: physical resize must reset busy_streak"
+        );
+        assert!(
+            ed.tick(1.0 / 60.0).expect("resize tick after busy backoff"),
+            "R5: resize must present immediately instead of stalling behind busy Retry backoff"
+        );
+
+        // Conversely, genuine hidden/occluded backoff (`PresentOutcome::Hidden`) must be preserved
+        // across `apply_resize` so minimized/hidden windows do not wake prematurely.
+        ed.apply_gpu_present_retry(true, PresentOutcome::Hidden);
+        assert!(ed.unseen_retry.is_some());
+        ed.apply_resize(260, 150, 260, 150, 1.0);
+        assert!(
+            ed.unseen_retry.is_some(),
+            "R5: apply_resize must preserve hidden-window unseen_retry backoff"
+        );
+        assert!(
+            !ed.tick(1.0 / 60.0).expect("hidden resize tick"),
+            "R5: hidden window must remain backed off during unseen_retry window"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn platform_gpu_fallback_and_reattach_contracts() {
+        use moose_core::diagnostics::{SessionGuard, SessionInfo};
+        use morf_hal_native::resilience::{GpuErrorClass, GpuRecoveryAction};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct SimpleView;
+        impl View for SimpleView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(100.0, 100.0)
+            }
+        }
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-gpu-fallback-contracts-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let diag_guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: "com.matari.test.gpu_fallback_contracts".to_owned(),
+                plugin_name: "GpuFallbackContracts".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Standalone,
+                host_name: "TestHost".to_owned(),
+            },
+        );
+        let diag_handle = diag_guard.handle();
+
+        // DXGI_ERROR_NOT_CURRENTLY_AVAILABLE (0x887A0022) must be recognized as a
+        // transient/deferrable attach error that retries cleanly within MAX_GPU_REATTACH_ATTEMPTS
+        // without recording ANY `gpu_failure:*` breadcrumb until retries exhaust.
+        let dxgi_not_avail = FfiError::D3d11 {
+            call: "IDXGIFactory::CreateSwapChain(BitBlt)",
+            hresult: 0x887A_0022u32 as i32,
+        };
+        assert_eq!(dxgi_not_avail.classify(), GpuErrorClass::SwapchainOutOfDate);
+        assert!(is_transient_initial_surface_attach_error(&dxgi_not_avail));
+        assert!(is_deferrable_surface_attach_error(&dxgi_not_avail));
+
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            120,
+            80,
+            1.0,
+            "GpuFallbackContracts",
+            SimpleView,
+        )
+        .expect("open");
+        ed.bind_diagnostics_session(diag_handle.clone());
+        ed.test_surface_handle = Some(RawSurfaceHandle::Win32 {
+            hinstance: 1,
+            hwnd: 2,
+        });
+        ed.allow_cpu_fallback = true;
+        ed.gpu_surface_needs_reattach = true;
+        ed.gpu_reattach_attempts = 0;
+
+        for attempt in 1..MAX_GPU_REATTACH_ATTEMPTS {
+            ed.handle_reattach_surface_error(&dxgi_not_avail);
+            assert_eq!(ed.gpu_reattach_attempts, attempt);
+            assert!(
+                ed.gpu_surface_needs_reattach,
+                "transient 0x887A0022 attempt {attempt} must stay queued for retry"
+            );
+            assert_eq!(
+                ed.fallbacks.surface_attach_failed, 0,
+                "transient 0x887A0022 attempt {attempt} must defer without recording attach failure"
+            );
+            let snap = diag_handle.snapshot();
+            assert!(
+                snap.breadcrumbs
+                    .iter()
+                    .all(|b| !b.milestone.starts_with("gpu_failure:")),
+                "deferred 0x887A0022 attempt {attempt} must NOT record any gpu_failure breadcrumb; got {:?}",
+                snap.breadcrumbs
+            );
+        }
+        // Final attempt exhausts the bounded budget and records gpu_failure:gpu.surface_attach_failed.
+        ed.handle_reattach_surface_error(&dxgi_not_avail);
+        assert_eq!(ed.gpu_reattach_attempts, MAX_GPU_REATTACH_ATTEMPTS);
+        assert!(!ed.gpu_surface_needs_reattach);
+        assert_eq!(ed.fallbacks.surface_attach_failed, 1);
+        let snap_after = diag_handle.snapshot();
+        assert!(
+            snap_after
+                .breadcrumbs
+                .iter()
+                .any(|b| b.milestone == "gpu_failure:gpu.surface_attach_failed"),
+            "exhausted 0x887A0022 retries must record gpu_failure:gpu.surface_attach_failed; got {:?}",
+            snap_after.breadcrumbs
+        );
+
+        // Wayland set_visible(true) must NOT arm gpu_surface_needs_reattach on ParallelCpu,
+        // while real hardware backends (Vulkan) still re-attach on remap.
+        assert!(!should_reattach_wayland_on_show(
+            false,
+            false,
+            GpuActiveBackend::ParallelCpu
+        ));
+        assert!(should_reattach_wayland_on_show(
+            false,
+            false,
+            GpuActiveBackend::Vulkan
+        ));
+        assert!(!should_reattach_wayland_on_show(
+            true,
+            false,
+            GpuActiveBackend::Vulkan
+        ));
+        assert!(!should_reattach_wayland_on_show(
+            false,
+            true,
+            GpuActiveBackend::Vulkan
+        ));
+
+        // Permanent Metal pipeline creation failure must retire immediately to CPU
+        // fallback instead of looping RetryAfterBackoff.
+        let metal_pso_err = GpuSubmitError::Ffi(FfiError::PipelineCreationFailed {
+            backend: "Metal",
+            domain: "MTLLibraryErrorDomain",
+            code: 3,
+        });
+        assert_eq!(metal_pso_err.classify(), GpuErrorClass::Permanent);
+        let action = ed.handle_gpu_submit_error(&metal_pso_err, Instant::now());
+        assert_eq!(
+            action,
+            GpuRecoveryAction::RetireToCpuFallback,
+            "permanent Metal PSO creation failure must immediately retire to CPU"
+        );
+        assert!(
+            !ed.gpu_surface_needs_reattach,
+            "retired GPU must not keep requesting re-attach"
+        );
+
+        // Linux VM/headless vkCreateInstance -9 (INCOMPATIBLE_DRIVER) and -7
+        // (EXTENSION_NOT_PRESENT) must classify as benign software_render, while real device
+        // errors still report gpu.probe_failed.
+        assert!(is_benign_probe_error(None));
+        assert!(is_benign_probe_error(Some(&FfiError::NoHardwareAdapter(
+            morf_hal_native::FallbackReason::NoAdaptersFound
+        ))));
+        assert!(is_benign_probe_error(Some(&FfiError::Vulkan {
+            call: "vkCreateInstance",
+            result: -9,
+        })));
+        assert!(is_benign_probe_error(Some(&FfiError::Vulkan {
+            call: "vkCreateInstance",
+            result: -7,
+        })));
+        assert!(!is_benign_probe_error(Some(&FfiError::Vulkan {
+            call: "vkCreateDevice",
+            result: -4,
+        })));
+        assert!(!is_benign_probe_error(Some(&FfiError::Vulkan {
+            call: "vkCreateInstance",
+            result: -1,
+        })));
         ed.close();
     }
 

@@ -603,15 +603,18 @@ pub enum GpuErrorClass {
     DeviceLost,
     /// Transient backend/command-encoding error recoverable within bounded retries.
     TransientBackend,
+    /// Permanent driver or shader/pipeline incompatibility (e.g. Metal PSO creation failing even
+    /// without binary archive caches); retires directly to CPU fallback without retry loops.
+    Permanent,
 }
 
 impl GpuErrorClass {
     /// Returns `true` when this error class is recoverable on the existing logical device without
     /// rebuilding the GPU backend. (`DeviceLost` requires rebuilding the backend within the
-    /// bounded recovery budget.)
+    /// bounded recovery budget; `Permanent` retires immediately to CPU fallback.)
     #[must_use]
     pub const fn is_recoverable(self) -> bool {
-        !matches!(self, Self::DeviceLost)
+        !matches!(self, Self::DeviceLost | Self::Permanent)
     }
 }
 
@@ -930,6 +933,7 @@ impl PresentationPolicy {
             GpuErrorClass::OutOfMemory => GpuRecoveryAction::ShrinkCachesAndRetry,
             GpuErrorClass::TransientBackend => GpuRecoveryAction::RetryAfterBackoff,
             GpuErrorClass::DeviceLost => GpuRecoveryAction::RebuildDevice,
+            GpuErrorClass::Permanent => GpuRecoveryAction::RetireToCpuFallback,
         }
     }
 
