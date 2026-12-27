@@ -77,6 +77,22 @@ pub trait Behavior {
     fn wants_text(_state: &Self::State) -> bool {
         false
     }
+
+    /// Takes any text copied or cut to the OS clipboard by `state` this frame.
+    fn take_clipboard(_state: &mut Self::State) -> Option<String> {
+        None
+    }
+
+    /// Returns `true` if `state` needs an on-demand OS clipboard read from the host
+    /// (`Ui::request_clipboard`) and clears the pending request flag.
+    fn take_clipboard_request(_state: &mut Self::State) -> bool {
+        false
+    }
+
+    /// Whether `state` is awaiting an on-demand OS clipboard response (`Ui::take_clipboard_response`).
+    fn wants_clipboard_response(_state: &Self::State) -> bool {
+        false
+    }
 }
 
 /// A behaviour's lasting state, for driving it by hand: tests, or a surface with its own events.

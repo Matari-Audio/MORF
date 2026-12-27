@@ -399,7 +399,17 @@ impl Behavior for DragValue<'_> {
         let held = open || s.armed.is_some();
         let mut out = Vec::new();
         match *event {
-            _ if held && (event.cancels() || !self.enabled) => {
+            _ if held
+                && (event.cancels()
+                    || !self.enabled
+                    || matches!(
+                        event,
+                        Event::Press {
+                            button: Button::Secondary,
+                            ..
+                        }
+                    )) =>
+            {
                 s.armed = None;
                 if open {
                     s.tx.cancel(value, &mut out);
@@ -543,5 +553,185 @@ impl Behavior for DragValue<'_> {
 
     fn is_open(s: &DragValueState) -> bool {
         s.tx.is_open() || s.armed.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use morf::prelude::{A11y, Button, Buttons, Input, Mods, PointerInput, Rect, Vec2, block};
+
+    use super::*;
+    use crate::behavior::Cx;
+    use crate::testing::{Bench, Recorder, centre};
+
+    #[test]
+    fn right_click_during_active_left_drag_cancels_and_restores_without_commit() {
+        let drag = DragValue::vertical().throw(100.0);
+        let g = Geometry::new(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let (mut state, mut value) = (DragValueState::default(), 0.5_f64);
+        let mods = Mods::default();
+
+        // Start left-drag and move upward to preview a new value.
+        let begin = drag.event(
+            &mut state,
+            &mut value,
+            &Event::press(Vec2::new(20.0, 20.0), Button::Primary, 1, mods),
+            &g,
+        );
+        assert_eq!(begin.out, [Edit::Begin { before: 0.5 }]);
+        let moved = drag.event(
+            &mut state,
+            &mut value,
+            &Event::Move {
+                pos: Vec2::new(20.0, -10.0),
+                mods,
+            },
+            &g,
+        );
+        assert!(moved.consumed);
+        assert!((value - 0.8).abs() < 1e-6);
+
+        // Right-click while dragging cancels immediately and restores anchor value.
+        let cancelled = drag.event(
+            &mut state,
+            &mut value,
+            &Event::press(Vec2::new(20.0, -10.0), Button::Secondary, 1, mods),
+            &g,
+        );
+        assert!(cancelled.consumed);
+        assert_eq!(cancelled.out, [Edit::Cancel { restore: 0.5 }]);
+        assert!((value - 0.5).abs() < 1e-6);
+        assert!(!DragValue::is_open(&state));
+
+        // Subsequent move and primary release do not re-edit or commit.
+        let after_move = drag.event(
+            &mut state,
+            &mut value,
+            &Event::Move {
+                pos: Vec2::new(20.0, -40.0),
+                mods,
+            },
+            &g,
+        );
+        assert!(!after_move.consumed);
+        assert!(after_move.out.is_empty());
+        let after_release = drag.event(
+            &mut state,
+            &mut value,
+            &Event::Release {
+                pos: Vec2::new(20.0, -40.0),
+                button: Button::Primary,
+                over: false,
+                mods,
+            },
+            &g,
+        );
+        assert!(!after_release.consumed);
+        assert!(after_release.out.is_empty());
+        assert!((value - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn idle_right_click_is_ignored_so_param_menu_remains_unobstructed() {
+        let drag = DragValue::vertical().throw(100.0);
+        let g = Geometry::new(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let (mut state, mut value) = (DragValueState::default(), 0.4_f64);
+        let mods = Mods::default();
+
+        let press = drag.event(
+            &mut state,
+            &mut value,
+            &Event::press(Vec2::new(20.0, 20.0), Button::Secondary, 1, mods),
+            &g,
+        );
+        assert!(!press.consumed, "idle right-click must not be consumed");
+        assert!(press.out.is_empty());
+        assert!(!DragValue::is_open(&state));
+        assert!((value - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cx_value_cancels_active_drag_on_off_target_right_click() {
+        let mut bench = Bench::new((160.0, 160.0));
+        let mut rec = Recorder::new("knob", 0.5);
+        let drag = DragValue::vertical().throw(100.0);
+        let step = |bench: &mut Bench, input: Input, rec: &mut Recorder| {
+            bench.frame(input, &mut |ui| {
+                let _ = Cx::new(ui).value(rec, &drag);
+                block(40.0, 40.0)
+                    .control(A11y::new("Knob", "slider"))
+                    .id("knob")
+            });
+        };
+
+        step(&mut bench, Input::default(), &mut rec);
+        let c = centre(bench.rect("knob"));
+        let off_knob = Vec2::new(c.x, c.y + 60.0);
+
+        // Press primary on knob, drag off knob, then press secondary while primary is still down.
+        step(
+            &mut bench,
+            PointerInput {
+                pos: Some(c),
+                down: Buttons::PRIMARY,
+                pressed: Some(Button::Primary),
+                ..PointerInput::default()
+            }
+            .into(),
+            &mut rec,
+        );
+        step(
+            &mut bench,
+            PointerInput {
+                pos: Some(off_knob),
+                down: Buttons::PRIMARY,
+                ..PointerInput::default()
+            }
+            .into(),
+            &mut rec,
+        );
+        assert!(rec.norm < 0.2, "dragged downward should lower value");
+
+        step(
+            &mut bench,
+            PointerInput {
+                pos: Some(off_knob),
+                down: Buttons::PRIMARY | Buttons::SECONDARY,
+                pressed: Some(Button::Secondary),
+                ..PointerInput::default()
+            }
+            .into(),
+            &mut rec,
+        );
+        assert!(
+            (rec.norm - 0.5).abs() < 1e-6,
+            "right-click must restore anchor"
+        );
+
+        // Releasing both buttons must leave the restored value intact with balanced brackets.
+        step(
+            &mut bench,
+            PointerInput {
+                pos: Some(off_knob),
+                down: Buttons::PRIMARY,
+                released: Some(Button::Secondary),
+                ..PointerInput::default()
+            }
+            .into(),
+            &mut rec,
+        );
+        step(
+            &mut bench,
+            PointerInput {
+                pos: Some(off_knob),
+                down: Buttons::NONE,
+                released: Some(Button::Primary),
+                ..PointerInput::default()
+            }
+            .into(),
+            &mut rec,
+        );
+        assert!((rec.norm - 0.5).abs() < 1e-6);
+        assert!(rec.bracketed());
     }
 }

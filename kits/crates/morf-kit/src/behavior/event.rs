@@ -35,6 +35,8 @@ pub enum Event<'a> {
         ring: bool,
     },
     Text(&'a str),
+    /// Clipboard text pasted into an active text-editing behaviour.
+    Paste(&'a str),
     /// The UI clock, once per frame, in seconds.
     Tick {
         now: f64,

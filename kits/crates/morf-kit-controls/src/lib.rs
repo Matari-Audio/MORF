@@ -39,6 +39,7 @@ pub use morf_kit_data::{
     LevelMeter, Meter, MeterChannels, MeterOrientation, MeterPalette, S2_ICONS_TTF, S2Icon,
     s2_icon_font,
 };
+pub use morf_kit_overlay::{MenuItem, context_menu, item, separator};
 pub use param_menu::{
     MidiLearnMenuState, ParamClipboard, ParamMenu, ParamMenuAction, ParamMenuCaps, ParamModRoute,
     clear_param_clipboard, copied_param, copy_param, param_menu, param_menu_custom,

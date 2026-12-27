@@ -196,13 +196,39 @@ impl<'u> Cx<'u> {
         }
 
         let mut slot = std::mem::take(ui.local::<Slot<B::State>>(id));
-        let text = if B::wants_text(&slot.state) {
+        let (text, paste_text, empty_clip_response) = if B::wants_text(&slot.state) {
             let typed = ui.take_text(id).unwrap_or_default();
-            let pasted = ui.focused(id).then(|| ui.take_paste()).flatten();
-            typed + pasted.as_deref().unwrap_or_default()
+            let mut pasted = ui.focused(id).then(|| ui.take_paste()).flatten();
+            let mut empty_resp = false;
+            if pasted.is_none() && ui.focused(id) {
+                if B::wants_clipboard_response(&slot.state)
+                    && let Some(clip_opt) = ui.take_clipboard_response()
+                {
+                    if let Some(clip) = clip_opt {
+                        pasted = Some(clip);
+                    } else {
+                        empty_resp = true;
+                    }
+                } else if let Some(clip) = ui.clipboard_in()
+                    && ui.keys().iter().any(|k| {
+                        (k.mods.command() && matches!(k.key, Key::Char('v' | 'V')))
+                            || (k.key == Key::Insert
+                                && k.mods.shift
+                                && !k.mods.ctrl
+                                && !k.mods.alt
+                                && !k.mods.meta)
+                    })
+                {
+                    pasted = Some(clip);
+                }
+            }
+            (typed, pasted, empty_resp)
         } else {
-            String::new()
+            (String::new(), None, false)
         };
+        let paste_arg = paste_text
+            .as_deref()
+            .or_else(|| empty_clip_response.then_some(""));
         let g = Geometry::new(ui.rect(target.area).unwrap_or_default());
         for event in events(
             ui,
@@ -211,6 +237,7 @@ impl<'u> Cx<'u> {
             turn,
             turn.escape == Some(key),
             &text,
+            paste_arg,
         ) {
             let Flow {
                 out,
@@ -222,6 +249,12 @@ impl<'u> Cx<'u> {
             if wake {
                 ui.request_frame();
             }
+        }
+        if let Some(clip) = B::take_clipboard(&mut slot.state) {
+            ui.set_clipboard(clip);
+        }
+        if B::take_clipboard_request(&mut slot.state) {
+            ui.request_clipboard();
         }
         action.open = B::is_open(&slot.state);
         router::mark_gesture(ui, key, action.open);
@@ -387,6 +420,7 @@ fn events<'t, S>(
     turn: Turn,
     owns_escape: bool,
     text: &'t str,
+    paste: Option<&'t str>,
 ) -> Vec<Event<'t>> {
     let mut out = Vec::new();
     let mods: Mods = ui.mods();
@@ -435,6 +469,9 @@ fn events<'t, S>(
                 .map(|&press| Event::Key { press, ring }),
         );
     }
+    if let Some(pasted) = paste {
+        out.push(Event::Paste(pasted));
+    }
 
     // Read `ui.last_pointer()` lazily only when an interactive event actually needs the cursor
     // position; eager reads mark `pointer_pos_read = true` on every idle frame and defeat
@@ -462,9 +499,14 @@ fn events<'t, S>(
     }
     for button in [Button::Secondary, Button::Middle] {
         // A middle press pans the surface under whatever it landed on; a menu is for one element.
-        let here = hovered.filter(|h| {
-            target.owns(*h) || button == Button::Middle && ui.hovered_within(target.id)
-        });
+        // While a primary drag is held, a secondary press anywhere cancels the drag (DAW UX).
+        let here = hovered
+            .filter(|h| target.owns(*h) || button == Button::Middle && ui.hovered_within(target.id))
+            .or_else(|| {
+                (button == Button::Secondary)
+                    .then_some(slot.primary)
+                    .flatten()
+            });
         if turn.now.contains(button)
             && !turn.was.contains(button)
             && let Some(k) = here
