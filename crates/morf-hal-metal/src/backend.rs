@@ -451,6 +451,89 @@ pub fn should_sync_layer_scale(layer_scale: f64, target_scale: f64) -> bool {
         && (!layer_scale.is_finite() || (layer_scale - target_scale).abs() > 1e-4)
 }
 
+/// Returns `true` when `CAMetalLayer.drawableSize` diverges from the target `viewport` extent.
+#[inline]
+#[must_use]
+pub fn should_sync_drawable_size(current_w: f64, current_h: f64, viewport: [u32; 2]) -> bool {
+    let tw = f64::from(viewport[0].max(1));
+    let th = f64::from(viewport[1].max(1));
+    !current_w.is_finite()
+        || !current_h.is_finite()
+        || (current_w - tw).abs() > 0.5
+        || (current_h - th).abs() > 0.5
+}
+
+/// Opaque CoreGraphics color space tag matching Apple's
+/// `typedef struct CGColorSpace *CGColorSpaceRef;` so Objective-C message sends to
+/// `-[CAMetalLayer setColorspace:]` carry the exact `^{CGColorSpace=}` type encoding.
+#[cfg(any(all(target_os = "macos", feature = "metal-ffi"), test))]
+#[repr(C)]
+pub(crate) struct CGColorSpace {
+    _priv: [u8; 0],
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-ffi"))]
+// SAFETY: CoreGraphics defines `typedef struct CGColorSpace *CGColorSpaceRef;`, whose Objective-C
+// runtime type encoding is `^{CGColorSpace=}`.
+unsafe impl objc2::encode::RefEncode for CGColorSpace {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColorSpace", &[]));
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-ffi"))]
+const _: () = {
+    const fn str_eq(a: &str, b: &str) -> bool {
+        let (ab, bb) = (a.as_bytes(), b.as_bytes());
+        if ab.len() != bb.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < ab.len() {
+            if ab[i] != bb[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    let enc = <*const CGColorSpace as objc2::encode::Encode>::ENCODING;
+    assert!(matches!(
+        enc,
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct(name, &[]))
+            if str_eq(name, "CGColorSpace")
+    ));
+};
+
+/// RAII ownership guard for an opaque CoreGraphics `CGColorSpaceRef` (or mock pointer in tests)
+/// guaranteeing balanced `CGColorSpaceRelease` on every exit path with zero leaks.
+#[cfg(any(all(target_os = "macos", feature = "metal-ffi"), test))]
+pub(crate) struct ScopedColorSpace<R: FnMut(*mut CGColorSpace)> {
+    ptr: core::ptr::NonNull<CGColorSpace>,
+    release: R,
+}
+
+#[cfg(any(all(target_os = "macos", feature = "metal-ffi"), test))]
+impl<R: FnMut(*mut CGColorSpace)> ScopedColorSpace<R> {
+    pub(crate) fn from_raw(raw: *mut CGColorSpace, release: R) -> Option<Self> {
+        Some(Self {
+            ptr: core::ptr::NonNull::new(raw)?,
+            release,
+        })
+    }
+
+    #[inline]
+    pub(crate) const fn as_ptr(&self) -> *const CGColorSpace {
+        self.ptr.as_ptr().cast_const()
+    }
+}
+
+#[cfg(any(all(target_os = "macos", feature = "metal-ffi"), test))]
+impl<R: FnMut(*mut CGColorSpace)> Drop for ScopedColorSpace<R> {
+    fn drop(&mut self) {
+        (self.release)(self.ptr.as_ptr());
+    }
+}
+
 /// Maximum per-slot atlas staging slice allowed for a Metal device's `maxBufferLength`,
 /// keeping 3 in-flight slots plus the ring buffer within `maxBufferLength` (e.g. 64 MiB on
 /// 256 MiB Intel Macs), aligned down to [`ATLAS_STAGING_GROW_STEP`] when above the floor so
@@ -1771,7 +1854,47 @@ pub(crate) mod device {
         MTLSize as MetalSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
         MTLTextureUsage, MTLViewport as MetalViewport,
     };
-    use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer};
+    use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer, CATransaction};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        static kCGColorSpaceSRGB: *const core::ffi::c_void;
+        fn CGColorSpaceCreateWithName(name: *const core::ffi::c_void) -> *mut CGColorSpace;
+        fn CGColorSpaceRelease(space: *mut CGColorSpace);
+    }
+
+    /// Creates an owned `kCGColorSpaceSRGB` `CGColorSpaceRef` wrapped in [`ScopedColorSpace`]
+    /// so `CGColorSpaceRelease` runs unconditionally on drop.
+    fn create_srgb_colorspace() -> Option<ScopedColorSpace<fn(*mut CGColorSpace)>> {
+        fn release_cg_colorspace(ptr: *mut CGColorSpace) {
+            // SAFETY: `ptr` is a non-null owned `CGColorSpaceRef` returned by `CGColorSpaceCreateWithName`.
+            unsafe { CGColorSpaceRelease(ptr) };
+        }
+        // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics CFStringRef constant;
+        // `CGColorSpaceCreateWithName` returns an owned `CGColorSpaceRef` or null.
+        let raw = unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) };
+        ScopedColorSpace::from_raw(raw, release_cg_colorspace as fn(*mut CGColorSpace))
+    }
+
+    /// RAII `CATransaction` scope disabling implicit CoreAnimation animations while updating
+    /// `CAMetalLayer` geometry (`drawableSize`, `contentsScale`, attachment).
+    struct DisableActionsTransaction;
+
+    impl DisableActionsTransaction {
+        #[inline]
+        fn begin() -> Self {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            Self
+        }
+    }
+
+    impl Drop for DisableActionsTransaction {
+        #[inline]
+        fn drop(&mut self) {
+            CATransaction::commit();
+        }
+    }
 
     const HDR_HOLD: u64 = 30;
 
@@ -4221,6 +4344,15 @@ pub(crate) mod device {
                 let layer = CAMetalLayer::layer();
                 layer.setDevice(Some(&self.shared.device));
                 layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
+                if layer.respondsToSelector(sel!(setColorspace:))
+                    && let Some(srgb) = create_srgb_colorspace()
+                {
+                    // SAFETY: `CAMetalLayer.setColorspace:` retains the `CGColorSpaceRef`;
+                    // `srgb` releases our owning reference on drop (zero leaks).
+                    unsafe {
+                        let _: () = msg_send![&*layer, setColorspace: srgb.as_ptr()];
+                    }
+                }
                 layer.setFramebufferOnly(false);
                 layer.setOpaque(!transparent);
                 layer.setMaximumDrawableCount(FRAMES_IN_FLIGHT);
@@ -4231,19 +4363,22 @@ pub(crate) mod device {
                 if layer.respondsToSelector(sel!(setPresentsWithTransaction:)) {
                     layer.setPresentsWithTransaction(false);
                 }
-                layer.setDrawableSize(CoreCGSize::new(f64::from(width), f64::from(height)));
                 // SAFETY: caller passed a live `NSView` in `NativeSurface::Metal`.
                 let view = unsafe { view_ptr.as_ref() };
-                sync_layer_scale(view, &layer);
-                // Until the next frame lands, keep the last one at 1:1 in the corner. The default
-                // gravity stretches it to the new bounds.
-                // SAFETY: a `CALayer` property set to a framework constant.
-                unsafe { layer.setContentsGravity(objc2_quartz_core::kCAGravityTopLeft) };
-                // Apple AppKit layer-hosting contract: call `[view setLayer:metalLayer]` BEFORE `[view setWantsLayer:YES]`.
-                // SAFETY: `view` is a live `NSView` and `layer` is a live `CAMetalLayer` subclass of `CALayer`.
-                unsafe {
-                    let _: () = msg_send![view, setLayer: &*layer];
-                    let _: () = msg_send![view, setWantsLayer: true];
+                {
+                    let _tx = DisableActionsTransaction::begin();
+                    layer.setDrawableSize(CoreCGSize::new(f64::from(width), f64::from(height)));
+                    sync_layer_scale(view, &layer);
+                    // Until the next frame lands, keep the last one at 1:1 in the corner. The default
+                    // gravity stretches it to the new bounds.
+                    // SAFETY: a `CALayer` property set to a framework constant.
+                    unsafe { layer.setContentsGravity(objc2_quartz_core::kCAGravityTopLeft) };
+                    // Apple AppKit layer-hosting contract: call `[view setLayer:metalLayer]` BEFORE `[view setWantsLayer:YES]`.
+                    // SAFETY: `view` is a live `NSView` and `layer` is a live `CAMetalLayer` subclass of `CALayer`.
+                    unsafe {
+                        let _: () = msg_send![view, setLayer: &*layer];
+                        let _: () = msg_send![view, setWantsLayer: true];
+                    }
                 }
                 self.surface = Some(MetalSurface {
                     ns_view: view_ptr,
@@ -4283,13 +4418,16 @@ pub(crate) mod device {
                     // SAFETY: `s.ns_view` was attached as a live `NSView` by the caller and remains valid until detach.
                     let view = unsafe { s.ns_view.as_ref() };
                     let backing = CALayer::layer();
-                    backing.setContentsScale(s.layer.contentsScale());
-                    sync_layer_scale(view, &backing);
-                    backing.setOpaque(!s.transparent);
-                    // SAFETY: `view` is a live `NSView`; setting `backing` before `setWantsLayer:YES` follows AppKit contract.
-                    unsafe {
-                        let _: () = msg_send![view, setLayer: &*backing];
-                        let _: () = msg_send![view, setWantsLayer: true];
+                    {
+                        let _tx = DisableActionsTransaction::begin();
+                        backing.setContentsScale(s.layer.contentsScale());
+                        sync_layer_scale(view, &backing);
+                        backing.setOpaque(!s.transparent);
+                        // SAFETY: `view` is a live `NSView`; setting `backing` before `setWantsLayer:YES` follows AppKit contract.
+                        unsafe {
+                            let _: () = msg_send![view, setLayer: &*backing];
+                            let _: () = msg_send![view, setWantsLayer: true];
+                        }
                     }
                 }
             });
@@ -5027,17 +5165,35 @@ pub(crate) mod device {
                     let extent_changed = surf.extent != viewport;
                     // SAFETY: `surf.ns_view` was attached as a live `NSView` and stays valid until `detach_surface`.
                     let view = unsafe { surf.ns_view.as_ref() };
+                    let cur_drawable = surf.layer.drawableSize();
+                    let need_drawable_sync = extent_changed
+                        || should_sync_drawable_size(
+                            cur_drawable.width,
+                            cur_drawable.height,
+                            viewport,
+                        );
+                    let target_scale = query_view_backing_scale(view);
+                    let need_scale_sync = target_scale
+                        .is_some_and(|s| should_sync_layer_scale(surf.layer.contentsScale(), s));
+                    if need_drawable_sync || need_scale_sync {
+                        let _tx = DisableActionsTransaction::begin();
+                        if need_drawable_sync {
+                            surf.layer.setDrawableSize(CoreCGSize::new(
+                                f64::from(viewport[0]),
+                                f64::from(viewport[1]),
+                            ));
+                        }
+                        if let Some(scale) = target_scale
+                            && need_scale_sync
+                        {
+                            surf.layer.setContentsScale(scale);
+                        }
+                    }
                     if extent_changed {
-                        surf.layer.setDrawableSize(CoreCGSize::new(
-                            f64::from(viewport[0]),
-                            f64::from(viewport[1]),
-                        ));
                         surf.extent = viewport;
                         surf.tracker.reset();
                         self.ages.reset(4, viewport);
                     }
-                    // Always sync `contentsScale` whenever it diverges from `[win backingScaleFactor]`.
-                    sync_layer_scale(view, &surf.layer);
                     let covered = window_is_covered(view);
                     let next = if should_request_drawable(covered) {
                         let mode = resolve_present_mode(extent_changed, view_in_live_resize(view));
@@ -6715,6 +6871,37 @@ mod tests {
         assert!(!should_sync_layer_scale(2.0, 2.0));
         assert!(!should_sync_layer_scale(2.0, 0.0));
         assert!(!should_sync_layer_scale(2.0, f64::NAN));
+
+        assert!(!should_sync_drawable_size(800.0, 600.0, [800, 600]));
+        assert!(should_sync_drawable_size(800.0, 600.0, [802, 600]));
+        assert!(should_sync_drawable_size(f64::NAN, 600.0, [800, 600]));
+
+        // ScopedColorSpace releases non-null handles exactly once on drop and returns None for null.
+        let released = std::cell::RefCell::new(Vec::new());
+        assert!(
+            ScopedColorSpace::from_raw(core::ptr::null_mut(), |p| released.borrow_mut().push(p))
+                .is_none()
+        );
+        assert!(released.borrow().is_empty());
+        let mut dummy = 42u8;
+        let ptr = (&mut dummy as *mut u8).cast::<CGColorSpace>();
+        {
+            let guard = ScopedColorSpace::from_raw(ptr, |p| released.borrow_mut().push(p))
+                .expect("non-null colorspace handle");
+            assert_eq!(guard.as_ptr(), ptr.cast_const());
+            assert!(released.borrow().is_empty());
+        }
+        assert_eq!(*released.borrow(), vec![ptr]);
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal-ffi"))]
+    #[test]
+    fn cg_colorspace_ref_encoding_matches_coregraphics() {
+        use objc2::encode::{Encode, Encoding};
+        assert_eq!(
+            <*const CGColorSpace as Encode>::ENCODING,
+            Encoding::Pointer(&Encoding::Struct("CGColorSpace", &[]))
+        );
     }
 
     #[test]

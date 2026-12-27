@@ -274,7 +274,10 @@ pub struct Ui {
     last_keys_up: Vec<Key>,
     held_keys: Vec<Key>,
     last_wheel: Vec2,
+    last_wheel_raw: Vec2,
     wheel_consumed_by_scroll: bool,
+    last_wheel_momentum: bool,
+    last_wheel_inverted: bool,
     last_ime: Vec<Ime>,
     pending_clipboard: Option<String>,
     frame_clipboard_out: Option<String>,
@@ -823,7 +826,10 @@ impl Ui {
             last_keys_up: Vec::new(),
             held_keys: Vec::new(),
             last_wheel: Vec2::ZERO,
+            last_wheel_raw: Vec2::ZERO,
             wheel_consumed_by_scroll: false,
+            last_wheel_momentum: false,
+            last_wheel_inverted: false,
             last_ime: Vec::new(),
             pending_clipboard: None,
             frame_clipboard_out: None,
@@ -2091,8 +2097,9 @@ impl Ui {
     ///
     /// Matching [`Ui::wheel_over`], returns [`Vec2::ZERO`] when a built-in `.scroll()` container
     /// already consumed this frame's wheel delta so scrolling a panel over inner controls never
-    /// mutates both the scroll offset and a control simultaneously. Use [`Ui::wheel`] when a
-    /// caller explicitly wants the raw unarbitrated frame wheel delta.
+    /// mutates both the scroll offset and a control simultaneously. Use [`Ui::wheel`] for the
+    /// unarbitrated non-momentum wheel delta, or [`Ui::wheel_raw`] for the raw delta including OS
+    /// inertial trackpad coasting.
     #[inline]
     #[must_use]
     pub fn wheel_in(&self, id: impl Into<Id>) -> Vec2 {
@@ -2364,9 +2371,29 @@ impl Ui {
             &self.last_keys
         }
     }
+    /// Non-momentum frame scroll wheel delta (`Vec2::ZERO` during OS inertial trackpad coasting so
+    /// knobs/sliders do not spin after fingers lift). Use [`Ui::wheel_raw`] in custom scroll views
+    /// that want inertial momentum deltas.
     #[inline]
     pub fn wheel(&self) -> Vec2 {
         self.last_wheel
+    }
+    /// Raw frame scroll wheel delta including OS inertial trackpad momentum coasting, for custom
+    /// scrollable views implemented outside built-in `.scroll()` containers.
+    #[inline]
+    pub fn wheel_raw(&self) -> Vec2 {
+        self.last_wheel_raw
+    }
+    /// True when the current frame's scroll input came from OS inertial momentum coasting
+    /// (e.g. macOS trackpad `NSEvent.momentumPhase != None`).
+    #[inline]
+    pub fn wheel_momentum(&self) -> bool {
+        self.last_wheel_momentum
+    }
+    /// True when the OS reports inverted/natural scroll direction (`isDirectionInvertedFromDevice`).
+    #[inline]
+    pub fn wheel_direction_inverted(&self) -> bool {
+        self.last_wheel_inverted
     }
     #[inline]
     pub fn set_clipboard(&mut self, text: impl Into<String>) {
@@ -2575,6 +2602,15 @@ impl Ui {
         self.active_tooltip = tip_txt.zip(pos);
 
         self.wheel_consumed_by_scroll = false;
+        self.last_wheel_raw = input.wheel;
+        self.last_wheel_momentum = input.wheel_momentum;
+        self.last_wheel_inverted = input.wheel_inverted;
+        if input.wheel_momentum {
+            // Inertial trackpad coasting scrolls containers smoothly below via `input.wheel`
+            // (and remains readable via `Ui::wheel_raw()` for custom scrollers),
+            // but must not spin knobs/sliders reading `Ui::wheel()`.
+            self.last_wheel = Vec2::ZERO;
+        }
         let plain_vertical_wheel = !input.pointer.mods.shift && input.wheel.x.abs() <= 1e-4;
         let (mut rem_x, mut rem_y) = if input.pointer.mods.shift && input.wheel.x.abs() <= 1e-4 {
             (input.wheel.y, 0.0)
