@@ -617,6 +617,32 @@ const CPU_CAPS: GpuCapabilities = GpuCapabilities {
 /// [`TripleRingBuffer`] without one), encodes with
 /// [`CommandEncoder`], and dispatches through [`dispatch_stream`] to the native device
 /// (real Vulkan on Linux) or to the [`DryRunFfiVerifier`] CPU-fallback path.
+#[derive(Clone, Default)]
+struct DebugAsyncWake(Option<crate::HalAsyncErrorWake>);
+
+impl core::fmt::Debug for DebugAsyncWake {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(<wake>)"
+        } else {
+            "None"
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct DebugStageHook(Option<std::sync::Arc<dyn crate::HalStageHook>>);
+
+impl core::fmt::Debug for DebugStageHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(<stage_hook>)"
+        } else {
+            "None"
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct GpuPresenter {
     caps: GpuCapabilities,
@@ -645,6 +671,10 @@ pub struct GpuPresenter {
     present_config: Option<PresentConfig>,
     /// Presentation outcome reported by the most recent submitted frame.
     last_present_outcome: crate::PresentOutcome,
+    /// Optional lock-free async GPU error wake callback preserved across backend rebuilds.
+    async_error_wake: DebugAsyncWake,
+    /// Optional fine-grained HAL watchdog stage hook preserved across backend rebuilds.
+    stage_hook: DebugStageHook,
     #[cfg(any(
         all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
         all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
@@ -672,6 +702,8 @@ fn rebuild_presenter_backend(presenter: &mut GpuPresenter) -> Result<bool, FfiEr
                 if let Some(cfg) = presenter.present_config {
                     dev.set_present_config(Some(cfg));
                 }
+                GpuDevice::set_async_error_wake(&mut dev, presenter.async_error_wake.0.clone());
+                GpuDevice::set_stage_hook(&mut dev, presenter.stage_hook.0.clone());
                 presenter.caps = GpuCapabilities {
                     backend: ACTIVE_BACKEND,
                     driver_loaded: true,
@@ -756,6 +788,8 @@ impl GpuPresenter {
             adapter_filter: *filter,
             present_config: None,
             last_present_outcome: crate::PresentOutcome::Shown,
+            async_error_wake: DebugAsyncWake::default(),
+            stage_hook: DebugStageHook::default(),
             #[cfg(any(
                 all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
                 all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
@@ -1006,8 +1040,12 @@ impl GpuPresenter {
 
     /// Evicts transient GPU caches/pools under OOM pressure for bounded recovery.
     pub fn reclaim_memory_for_oom(&mut self) {
-        if let Some(dev) = self.gpu_device_mut() {
+        let invalidated = self.gpu_device_mut().is_some_and(|dev| {
             dev.shrink_caches_for_oom();
+            dev.take_glyph_atlas_invalidated()
+        });
+        if invalidated {
+            self.glyph_cache.invalidate();
         }
     }
 
@@ -1184,6 +1222,43 @@ impl GpuPresenter {
     pub const fn last_present_outcome(&self) -> crate::PresentOutcome {
         self.last_present_outcome
     }
+
+    /// Returns a point-in-time visibility/geometry snapshot from the active native surface, if any.
+    #[must_use]
+    pub fn surface_visibility_snapshot(&self) -> Option<crate::SurfaceVisibilitySnapshot> {
+        self.gpu_device()
+            .and_then(GpuDevice::surface_visibility_snapshot)
+    }
+
+    /// Installs a lock-free wake callback triggered when an asynchronous GPU command buffer
+    /// completes with an error while the editor is idle.
+    pub fn set_async_error_wake(&mut self, wake: Option<crate::HalAsyncErrorWake>) {
+        self.async_error_wake = DebugAsyncWake(wake.clone());
+        if let Some(dev) = self.gpu_device_mut() {
+            dev.set_async_error_wake(wake);
+        }
+    }
+
+    /// Installs an optional fine-grained HAL watchdog stage hook on the active GPU device.
+    pub fn set_stage_hook(&mut self, hook: Option<std::sync::Arc<dyn crate::HalStageHook>>) {
+        self.stage_hook = DebugStageHook(hook.clone());
+        if let Some(dev) = self.gpu_device_mut() {
+            dev.set_stage_hook(hook);
+        }
+    }
+
+    /// Takes and clears optional `(domain, frame_no)` metadata for the most recent backend error.
+    #[must_use]
+    pub fn take_last_error_domain_and_frame(&mut self) -> Option<(&'static str, Option<u64>)> {
+        self.gpu_device_mut()
+            .and_then(GpuDevice::take_last_error_domain_and_frame)
+    }
+
+    /// Current CPU-side staging ring capacity in bytes (for structured GPU error diagnostics).
+    #[must_use]
+    pub fn staging_capacity_bytes(&self) -> u64 {
+        self.ring.slot_capacity() as u64
+    }
     /// Maximum supported 2D texture dimension reported by the active device.
     #[must_use]
     pub fn max_texture_dim_2d(&self) -> u32 {
@@ -1220,10 +1295,20 @@ impl GpuPresenter {
         if width == 0 || height == 0 {
             return Err(FfiError::InvalidDimensions { width, height });
         }
-        let res = self
-            .gpu_device_mut()
-            .ok_or(FfiError::Backend("no native presentation backend"))?
-            .attach_surface_with_alpha(surface, width, height, transparent);
+        let (res, invalidated) = match self.gpu_device_mut() {
+            Some(dev) => {
+                let res = dev.attach_surface_with_alpha(surface, width, height, transparent);
+                let inv = dev.take_glyph_atlas_invalidated();
+                (res, inv)
+            }
+            None => (
+                Err(FfiError::Backend("no native presentation backend")),
+                false,
+            ),
+        };
+        if invalidated {
+            self.glyph_cache.invalidate();
+        }
         if res.is_ok() {
             self.last_present_outcome = crate::PresentOutcome::Shown;
         }
@@ -1237,8 +1322,12 @@ impl GpuPresenter {
     }
     /// Destroys the swapchain and surface (no-op when none is attached); rendering continues offscreen.
     pub fn detach_surface(&mut self) {
-        if let Some(dev) = self.gpu_device_mut() {
+        let invalidated = self.gpu_device_mut().is_some_and(|dev| {
             dev.detach_surface();
+            dev.take_glyph_atlas_invalidated()
+        });
+        if invalidated {
+            self.glyph_cache.invalidate();
         }
         self.last_present_outcome = crate::PresentOutcome::Shown;
     }
@@ -1352,6 +1441,11 @@ impl GpuPresenter {
         records: &[crate::RecordUpload<'_>],
         fx: &crate::GpuFrameEffects<'_>,
     ) -> (Result<GpuSubmitReceipt, GpuSubmitError>, bool) {
+        if let Some(dev) = active_dev.as_deref_mut()
+            && dev.take_glyph_atlas_invalidated()
+        {
+            self.glyph_cache.invalidate();
+        }
         let [w, h] = frame.viewport;
         if w == 0 || h == 0 {
             self.glyph_cache.discard_staged();
@@ -1770,7 +1864,13 @@ impl GpuPresenter {
             }
         };
         if let Some((e, fatal)) = ring_err {
-            self.glyph_cache.discard_staged();
+            // A `ring_slot_mut` error can surface delayed async GPU failures (e.g. Metal
+            // `wait_slot` / `check_async_cb_error`) that dropped the backend's glyph atlas
+            // before `execute_frame` ran; invalidate so the next frame re-bakes cleanly.
+            self.glyph_cache.invalidate();
+            if let Some(dev) = active_dev.as_deref_mut() {
+                let _ = dev.take_glyph_atlas_invalidated();
+            }
             self.ring.signal_gpu_completed(epoch);
             return (Err(e.into()), fatal);
         }
@@ -1864,12 +1964,12 @@ impl GpuPresenter {
                 fx: &eff_fx,
             };
             let res = GpuDevice::execute_frame(dev, &exec);
-            if res.is_err() {
-                if bake_spec.is_some() || had_curve_upload || clear_glyph_atlas {
-                    self.glyph_cache.invalidate();
-                } else {
-                    self.glyph_cache.discard_staged();
-                }
+            let atlas_invalidated = dev.take_glyph_atlas_invalidated();
+            if res.is_err() || atlas_invalidated {
+                // Any `execute_frame` error (including delayed async Metal `wait_slot` or
+                // completion-handler failures from frames N-1..N-3) invalidates the glyph atlas
+                // cache so the next frame re-bakes every glyph cleanly.
+                self.glyph_cache.invalidate();
             }
             result = Some(res);
             (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
@@ -1949,11 +2049,15 @@ impl GpuPresenter {
             return Ok(None);
         };
         let res = dev.finish();
+        let invalidated = dev.take_glyph_atlas_invalidated();
         let gpu_ns = dev.last_gpu_ns();
         let retire = match &res {
             Ok(()) => dev.is_device_lost(),
             Err(e) => dev.is_fatal_error(e),
         };
+        if invalidated {
+            self.glyph_cache.invalidate();
+        }
         if retire {
             self.retire_native_device();
         }
@@ -2681,5 +2785,400 @@ mod backdrop_merge_tests {
             PresentOutcome::Shown
         );
         assert_eq!(dev.exec_count, 4);
+    }
+
+    struct StubFailingDevice {
+        ring_buf: Vec<u8>,
+        fail_next: Option<FfiError>,
+        fail_ring_slot_next: Option<FfiError>,
+        atlas_invalidated: bool,
+        seen_bakes: Vec<Option<(u32, u32, bool)>>,
+        staged_bake: Option<(u32, u32, bool)>,
+    }
+
+    impl StubFailingDevice {
+        fn new() -> Self {
+            Self {
+                ring_buf: vec![0u8; 64 * 1024],
+                fail_next: None,
+                fail_ring_slot_next: None,
+                atlas_invalidated: false,
+                seen_bakes: Vec::new(),
+                staged_bake: None,
+            }
+        }
+    }
+
+    impl GpuDevice for StubFailingDevice {
+        fn tier_label(&self) -> &'static str {
+            "Stub"
+        }
+        fn adapter_name(&self) -> &str {
+            "Stub"
+        }
+        fn adapter_driver_version(&self) -> &str {
+            "0"
+        }
+        fn adapter_memory_mb(&self) -> (u64, u64) {
+            (0, 0)
+        }
+        fn local_budget_remaining(&self) -> Option<u64> {
+            None
+        }
+        fn adapter_pci_ids(&self) -> (u32, u32) {
+            (0, 0)
+        }
+        fn swapchain_mode_name(&self) -> &'static str {
+            "Offscreen"
+        }
+        fn last_gpu_ns(&self) -> Option<u64> {
+            None
+        }
+        fn direct(&self) -> bool {
+            true
+        }
+        fn is_device_lost(&self) -> bool {
+            false
+        }
+        fn invalidate_swapchain(&mut self) {}
+        fn shrink_caches_for_oom(&mut self) {}
+        fn set_present_config(&mut self, _config: Option<PresentConfig>) {}
+        fn attach_surface_with_alpha(
+            &mut self,
+            _surface: NativeSurface,
+            _width: u32,
+            _height: u32,
+            _transparent: bool,
+        ) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn set_surface_transparent(&mut self, _transparent: bool) {}
+        fn detach_surface(&mut self) {}
+        fn warm_shaders(&mut self, _shaders: &[crate::GpuShader<'_>]) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn register_atlas(
+            &mut self,
+            _desc: morf_hal_core::AtlasTextureDesc,
+        ) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn keeps_target(&self, _viewport: [u32; 2]) -> bool {
+            true
+        }
+        fn switches_target(
+            &self,
+            _hdr_peak: f32,
+            _effects: bool,
+            _damage: Option<[u32; 4]>,
+        ) -> bool {
+            false
+        }
+        fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
+            self.staged_bake = bake;
+        }
+        fn set_frame_spec(&mut self, _has_clip: bool, _has_stroke_grad: bool) {}
+        fn set_damage_tiles(&mut self, _tiles: &[[u32; 4]]) {}
+        fn take_glyph_atlas_invalidated(&mut self) -> bool {
+            core::mem::take(&mut self.atlas_invalidated)
+        }
+        fn ring_slot_mut(
+            &mut self,
+            len: usize,
+            _slot: usize,
+            _atlas_bytes: usize,
+        ) -> Result<&mut [u8], FfiError> {
+            if let Some(err) = self.fail_ring_slot_next.take() {
+                return Err(err);
+            }
+            if self.ring_buf.len() < len {
+                self.ring_buf.resize(len, 0);
+            }
+            Ok(&mut self.ring_buf[..len])
+        }
+        fn execute_frame(
+            &mut self,
+            _frame: &FrameExecDesc<'_, '_>,
+        ) -> Result<DispatchStats, FfiError> {
+            self.seen_bakes.push(self.staged_bake.take());
+            if let Some(err) = self.fail_next.take() {
+                return Err(err);
+            }
+            Ok(DispatchStats {
+                present_outcome: morf_hal_core::PresentOutcome::Shown,
+                ..DispatchStats::default()
+            })
+        }
+        fn finish(&mut self) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn read_target_linear(&mut self, _viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
+            Ok(Vec::new())
+        }
+        fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
+            Ok(Vec::new())
+        }
+        fn compute_capability(&self) -> morf_hal_core::compute::ComputeCapability {
+            morf_hal_core::compute::ComputeCapability::default()
+        }
+        fn register_compute_pipeline(
+            &mut self,
+            _desc: morf_hal_core::compute::ComputePipelineDesc,
+        ) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn destroy_compute_pipeline(
+            &mut self,
+            _id: morf_hal_core::compute::ComputePipelineId,
+        ) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn create_compute_buffer(
+            &mut self,
+            _desc: morf_hal_core::compute::ComputeBufferDesc,
+        ) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn destroy_compute_buffer(
+            &mut self,
+            _id: morf_hal_core::compute::ComputeBufferId,
+        ) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn queue_compute_op(
+            &mut self,
+            _op: morf_hal_core::compute::ComputeOp,
+        ) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn clear_queued_compute(&mut self) {}
+        fn execute_compute_ops(
+            &mut self,
+            _ops: Vec<morf_hal_core::compute::ComputeOp>,
+        ) -> Result<Option<u64>, FfiError> {
+            Ok(None)
+        }
+        fn compute_buffer_bytes(&self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn read_compute_buffer(
+            &mut self,
+            _id: morf_hal_core::compute::ComputeBufferId,
+            _offset: u64,
+            _size: usize,
+        ) -> Result<Vec<u8>, FfiError> {
+            Ok(Vec::new())
+        }
+        fn read_atlas_rgba8(
+            &mut self,
+            _id: morf_hal_core::AtlasTextureId,
+        ) -> Result<Vec<u8>, FfiError> {
+            Ok(Vec::new())
+        }
+        #[cfg(feature = "scene3d")]
+        fn as_scene3d(&self) -> &dyn morf_hal_core::scene3d::Scene3dExecutor {
+            unreachable!("scene3d unused in glyph-invalidation test")
+        }
+        #[cfg(feature = "scene3d")]
+        fn as_scene3d_mut(&mut self) -> &mut dyn morf_hal_core::scene3d::Scene3dExecutor {
+            unreachable!("scene3d unused in glyph-invalidation test")
+        }
+    }
+
+    fn sample_glyph_prim_and_style() -> ([GpuPrimitive; 1], [morf_gpu::GpuStyle; 1]) {
+        let glyph_prim = GpuPrimitive {
+            rect_px: [10.0, 10.0, 24.0, 24.0],
+            kind_flags_radius: morf_gpu::PrimitiveKind::Glyph as u32,
+            style_id: 0,
+            clip_id: u32::MAX,
+            payload: 4.0,
+        };
+        let glyph_style = morf_gpu::GpuStyle {
+            fill_linear: [1.0, 1.0, 1.0, 1.0],
+            border_linear: [0.02, 0.0, 0.0, 0.0],
+            specular_linear: [0.0; 4],
+        };
+        ([glyph_prim], [glyph_style])
+    }
+
+    #[test]
+    fn execute_frame_error_invalidates_glyph_cache_even_without_current_frame_bake() {
+        let mut presenter = GpuPresenter::probe();
+        let mut dev = StubFailingDevice::new();
+        let (prims, styles) = sample_glyph_prim_and_style();
+        let frame = GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport: [128, 128],
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            shaders: &[],
+        };
+
+        // Frame 1: caches glyph into `glyph_cache` (requires bake).
+        let (r1, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(r1.is_ok());
+        assert!(
+            dev.seen_bakes[0].is_some(),
+            "frame 1 must stage a glyph bake"
+        );
+
+        // Frame 2: same glyph is already cached (`bake_spec == None`), but `execute_frame` fails
+        // with a delayed Metal async CB error from frame N-1..N-3.
+        dev.fail_next = Some(FfiError::Metal {
+            call: "command buffer execution failed",
+            code: 2,
+        });
+        let (r2, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(r2.is_err());
+        assert!(
+            dev.seen_bakes[1].is_none(),
+            "frame 2 hit warm cache and had no bake_spec"
+        );
+
+        // Frame 3: because frame 2 errored, `glyph_cache.invalidate()` MUST have run even with
+        // `bake_spec == None`, forcing frame 3 to re-bake the glyph atlas cleanly.
+        let (r3, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(r3.is_ok());
+        assert!(
+            dev.seen_bakes[2].is_some(),
+            "frame 3 must re-bake glyphs after delayed execute_frame error on frame 2"
+        );
+    }
+
+    #[test]
+    fn ring_slot_mut_error_invalidates_glyph_cache() {
+        let mut presenter = GpuPresenter::probe();
+        let mut dev = StubFailingDevice::new();
+        let (prims, styles) = sample_glyph_prim_and_style();
+        let frame = GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport: [128, 128],
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            shaders: &[],
+        };
+
+        // Frame 1: warms `glyph_cache` (requires bake).
+        let (r1, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(r1.is_ok());
+        assert!(
+            dev.seen_bakes[0].is_some(),
+            "frame 1 must stage a glyph bake"
+        );
+
+        // Frame 2: delayed async CB error surfaces during `ring_slot_mut` before `execute_frame`.
+        dev.fail_ring_slot_next = Some(FfiError::Metal {
+            call: "command buffer async completion failed",
+            code: 2,
+        });
+        let (r2, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(r2.is_err());
+        assert_eq!(
+            dev.seen_bakes.len(),
+            1,
+            "execute_frame must not run when ring_slot_mut errors"
+        );
+
+        // Frame 3: `ring_slot_mut` error must have invalidated `glyph_cache` so frame 3 re-bakes.
+        let (r3, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(r3.is_ok());
+        assert!(
+            dev.seen_bakes[1].is_some(),
+            "frame 3 must re-bake glyphs after ring_slot_mut async error"
+        );
+    }
+
+    #[test]
+    fn backend_atlas_invalidation_invalidates_glyph_cache_on_next_frame() {
+        let mut presenter = GpuPresenter::probe();
+        let mut dev = StubFailingDevice::new();
+        let (prims, styles) = sample_glyph_prim_and_style();
+        let frame = GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport: [128, 128],
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            shaders: &[],
+        };
+
+        // Frame 1: warms `glyph_cache` (requires bake).
+        let (r1, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(r1.is_ok());
+        assert!(
+            dev.seen_bakes[0].is_some(),
+            "frame 1 must stage a glyph bake"
+        );
+
+        // Simulate a benign `detach_surface()` / `shrink_caches_for_oom()` swallowing an async CB
+        // error that dropped the backend's `glyph_atlas` without returning an error to the caller.
+        dev.atlas_invalidated = true;
+
+        // Frame 2: succeeds, and MUST detect the backend invalidation before `prepare_staged` so
+        // the glyph is re-baked immediately rather than sampling a missing/blank atlas.
+        let (r2, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(r2.is_ok());
+        assert!(
+            dev.seen_bakes[1].is_some(),
+            "frame 2 must re-bake glyphs when backend reported atlas invalidation"
+        );
+
+        // Frame 3: invalidation flag was consumed, so warm cache hits without redundant re-bake.
+        let (r3, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(r3.is_ok());
+        assert!(
+            dev.seen_bakes[2].is_none(),
+            "frame 3 should reuse warm glyph cache once invalidation was consumed"
+        );
     }
 }
