@@ -184,6 +184,25 @@ const fn x11_is_real_focus_event(detail: c_int) -> bool {
     const NOTIFY_POINTER_ROOT: c_int = 6;
     detail != NOTIFY_POINTER && detail != NOTIFY_POINTER_ROOT
 }
+
+/// Computes the X11 `XSetWindowBackground` pixel value for sRGB `rgba` given visual `depth` and
+/// `granted_backdrop`.
+///
+/// Translucent / frosted ARGB32 windows keep `0x0000_0000` (fully transparent) so X11 never
+/// paints an opaque rectangle behind translucent chrome during resize or expose. Opaque windows
+/// use `0xFF_RRGGBB` on 32-bit visuals and `0x00_RRGGBB` on 24-bit TrueColor visuals.
+#[inline]
+pub(super) const fn x11_background_pixel(
+    depth: u32,
+    granted_backdrop: crate::Backdrop,
+    rgba: [u8; 4],
+) -> u32 {
+    if depth == 32 && !matches!(granted_backdrop, crate::Backdrop::Opaque) {
+        return 0x0000_0000;
+    }
+    let rgb = ((rgba[0] as u32) << 16) | ((rgba[1] as u32) << 8) | (rgba[2] as u32);
+    if depth == 32 { 0xFF00_0000 | rgb } else { rgb }
+}
 #[repr(C)]
 struct XClientMessageEvent {
     ev_type: c_int,
@@ -1878,6 +1897,8 @@ pub(super) struct X11Window {
     dock_options: Option<crate::shell::DockOptions>,
     dock_reserved: bool,
     granted_backdrop: crate::Backdrop,
+    bg_color: [u8; 4],
+    last_bg_pixel: Option<c_ulong>,
     standalone: bool,
     resizable: bool,
     maximizable: bool,
@@ -1963,8 +1984,8 @@ impl X11Window {
         if parent_xid == 0 && options.backdrop != crate::Backdrop::Opaque {
             let _ = win.set_backdrop(options.backdrop);
         }
+        win.apply_background_color();
         if is_standalone {
-            win.set_background_black();
             if options.resizable && !options.maximizable {
                 win.disable_maximize();
             }
@@ -1998,6 +2019,7 @@ impl X11Window {
             unsafe { (self.fns.flush)(self.dpy) };
         }
         self.granted_backdrop = granted;
+        self.apply_background_color();
         granted
     }
 
@@ -2773,6 +2795,8 @@ impl X11Window {
             dock_options,
             dock_reserved,
             granted_backdrop: crate::Backdrop::Opaque,
+            bg_color: [0, 0, 0, 255],
+            last_bg_pixel: None,
             standalone: false,
             resizable: true,
             maximizable: true,
@@ -3106,14 +3130,27 @@ impl X11Window {
         )
     }
 
-    fn set_background_black(&self) {
+    fn apply_background_color(&mut self) {
+        if self.destroyed || self.disconnected {
+            return;
+        }
+        let pixel =
+            x11_background_pixel(self.depth, self.granted_backdrop, self.bg_color) as c_ulong;
+        if self.last_bg_pixel == Some(pixel) {
+            return;
+        }
         if let Some(f) = self.fns.set_background {
-            // Opaque black on 32-bit ARGB (0xFF00_0000); on 24-bit TrueColor the high byte is ignored.
             unsafe {
-                f(self.dpy, self.win, 0xFF00_0000 as c_ulong);
+                f(self.dpy, self.win, pixel);
                 (self.fns.flush)(self.dpy);
             }
+            self.last_bg_pixel = Some(pixel);
         }
+    }
+
+    pub(super) fn set_background_color(&mut self, rgba: [u8; 4]) {
+        self.bg_color = rgba;
+        self.apply_background_color();
     }
 
     fn disable_maximize(&self) {
@@ -7188,5 +7225,35 @@ mod tests {
         win.destroy();
         let _ = conn.destroy_window(parent_id);
         let _ = conn.flush();
+    }
+
+    #[test]
+    fn x11_background_pixel_preserves_transparent_argb32_and_opaque_depths() {
+        let slate = [0x1A, 0x1D, 0x24, 0xFF];
+        assert_eq!(
+            x11_background_pixel(32, crate::Backdrop::Translucent, slate),
+            0x0000_0000,
+            "translucent ARGB32 window must keep transparent background pixel"
+        );
+        assert_eq!(
+            x11_background_pixel(32, crate::Backdrop::Frosted, slate),
+            0x0000_0000,
+            "frosted ARGB32 window must keep transparent background pixel"
+        );
+        assert_eq!(
+            x11_background_pixel(32, crate::Backdrop::Opaque, slate),
+            0xFF1A_1D24,
+            "opaque 32-bit window must set full alpha byte 0xFF_RRGGBB"
+        );
+        assert_eq!(
+            x11_background_pixel(24, crate::Backdrop::Opaque, slate),
+            0x001A_1D24,
+            "opaque 24-bit TrueColor window must encode 0x00_RRGGBB"
+        );
+        assert_eq!(
+            x11_background_pixel(24, crate::Backdrop::Translucent, slate),
+            0x001A_1D24,
+            "24-bit visual has no alpha channel and uses 0x00_RRGGBB"
+        );
     }
 }

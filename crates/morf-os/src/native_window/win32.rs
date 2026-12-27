@@ -23,10 +23,11 @@ use windows_sys::Win32::{
         WAIT_OBJECT_0,
     },
     Graphics::Gdi::{
-        BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DEVMODEW, ENUM_CURRENT_SETTINGS, EndPaint,
-        EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDeviceCaps, GetMonitorInfoW, HDC,
-        HMONITOR, LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW,
-        MonitorFromWindow, PAINTSTRUCT, ReleaseDC, ScreenToClient, StretchDIBits,
+        BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateSolidBrush, DEVMODEW, DeleteObject,
+        ENUM_CURRENT_SETTINGS, EndPaint, EnumDisplayMonitors, EnumDisplaySettingsW, FillRect,
+        GetDC, GetDeviceCaps, GetMonitorInfoW, HDC, HMONITOR, LOGPIXELSX, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MONITORINFOEXW, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, ScreenToClient,
+        StretchDIBits,
     },
     System::{
         DataExchange::{
@@ -981,7 +982,6 @@ const APPBAR_CALLBACK_MSG: u32 = 0x042A;
 const WM_MORF_WAKE: u32 = 0x042B;
 const WM_TIMER_MSG: u32 = 0x0113;
 const EMBEDDED_PUMP_TIMER_ID: usize = 0x4D4F_5246;
-const EMBEDDED_PUMP_TIMER_MS: u32 = 16;
 
 struct Win32AppBarState {
     options: crate::shell::DockOptions,
@@ -1024,7 +1024,10 @@ struct Win32State {
     wake_signal: Arc<Win32Wake>,
     embedded_wake: Option<super::EmbeddedWakeCallback>,
     wake_posted: bool,
-    wake_timer_armed: bool,
+    wake_timer_ms: Option<u32>,
+    granted_backdrop: crate::Backdrop,
+    bg_color: Option<[u8; 4]>,
+    gpu_owned: bool,
     access: super::win32_access::WindowAccess,
 }
 
@@ -1075,15 +1078,14 @@ fn sync_win32_wake_timer(hwnd: Ptr, outcome: super::EmbeddedWakeOutcome) {
     } else {
         outcome
     };
-    match super::win32_next_wake_timer_action(st.wake_timer_armed, effective) {
-        super::Win32TimerAction::Arm => {
-            if unsafe { SetTimer(hwnd, EMBEDDED_PUMP_TIMER_ID, EMBEDDED_PUMP_TIMER_MS, None) } != 0
-            {
-                st.wake_timer_armed = true;
+    match super::win32_next_wake_timer_action(st.wake_timer_ms, effective) {
+        super::Win32TimerAction::Arm(ms) => {
+            if unsafe { SetTimer(hwnd, EMBEDDED_PUMP_TIMER_ID, ms, None) } != 0 {
+                st.wake_timer_ms = Some(ms);
             }
         }
         super::Win32TimerAction::Disarm => {
-            st.wake_timer_armed = false;
+            st.wake_timer_ms = None;
             unsafe { KillTimer(hwnd, EMBEDDED_PUMP_TIMER_ID) };
         }
         super::Win32TimerAction::NoChange => {}
@@ -1956,7 +1958,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             sync_win32_wake_timer(hwnd, outcome);
         } else {
             unsafe {
-                (*ptr).wake_timer_armed = false;
+                (*ptr).wake_timer_ms = None;
                 KillTimer(hwnd, EMBEDDED_PUMP_TIMER_ID);
             }
         }
@@ -1988,8 +1990,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             let _ = st.reset_input(ResetReason::Destroyed);
             st.wake_signal.set_wake_hwnd(null_mut());
             st.embedded_wake = None;
-            if st.wake_timer_armed {
-                st.wake_timer_armed = false;
+            if st.wake_timer_ms.take().is_some() {
                 KillTimer(hwnd, EMBEDDED_PUMP_TIMER_ID);
             }
             if !st.drop_target.is_null() {
@@ -2012,6 +2013,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 let st = unsafe { &mut *ptr };
                 st.configured_size = (w, h);
                 st.events.push(NativeEvent::Resize(w, h));
+                if !st.parent.is_null() {
+                    post_win32_embedded_wake(hwnd, st);
+                }
             }
             0
         }
@@ -2651,7 +2655,30 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             unsafe { &mut *ptr }.events.push(NativeEvent::Expose);
             0
         }
-        0x0014 => 1,
+        0x0014 => {
+            let st = unsafe { &*ptr };
+            if !st.gpu_owned
+                && st.granted_backdrop == crate::Backdrop::Opaque
+                && let Some([r, g, b, _]) = st.bg_color
+            {
+                let hdc = wp as HDC;
+                if !hdc.is_null() {
+                    let mut rect = RECT::default();
+                    unsafe {
+                        if GetClientRect(hwnd, &mut rect) != 0 {
+                            let colorref =
+                                u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16);
+                            let brush = CreateSolidBrush(colorref);
+                            if !brush.is_null() {
+                                FillRect(hdc, &rect, brush);
+                                DeleteObject(brush.cast());
+                            }
+                        }
+                    }
+                }
+            }
+            1
+        }
         0x0233 => {
             let (hdrop, mut pt) = (wp as Ptr, POINT::default());
             unsafe { DragQueryPoint(hdrop, &mut pt) };
@@ -2712,6 +2739,7 @@ pub(super) struct Win32Window {
     wake: Arc<Win32Wake>,
     bgra: Vec<u8>,
     granted_backdrop: crate::Backdrop,
+    bg_color: Option<[u8; 4]>,
     drop_target_pin: DropTargetPin,
     class_registered: bool,
     destroyed: bool,
@@ -2858,7 +2886,24 @@ impl Win32Window {
         } else {
             crate::Backdrop::Opaque
         };
+        unsafe {
+            (*self.state).granted_backdrop = self.granted_backdrop;
+        }
         self.granted_backdrop
+    }
+    pub(super) fn set_background_color(&mut self, rgba: [u8; 4]) {
+        if self.bg_color == Some(rgba) {
+            return;
+        }
+        self.bg_color = Some(rgba);
+        unsafe {
+            (*self.state).bg_color = Some(rgba);
+        }
+    }
+    pub(super) fn prepare_gpu_present(&mut self, _phys_w: u32, _phys_h: u32) {
+        unsafe {
+            (*self.state).gpu_owned = true;
+        }
     }
     pub(super) fn is_dock_reserved(&self) -> bool {
         unsafe {
@@ -2929,7 +2974,10 @@ impl Win32Window {
             wake_signal: Arc::clone(&wake),
             embedded_wake: None,
             wake_posted: false,
-            wake_timer_armed: false,
+            wake_timer_ms: None,
+            granted_backdrop: crate::Backdrop::Opaque,
+            bg_color: None,
+            gpu_owned: false,
             access: super::win32_access::WindowAccess::default(),
         }));
         unsafe {
@@ -2952,6 +3000,7 @@ impl Win32Window {
             wake,
             bgra: Vec::new(),
             granted_backdrop: crate::Backdrop::Opaque,
+            bg_color: None,
             drop_target_pin,
             class_registered: true,
             destroyed: false,
@@ -3295,21 +3344,17 @@ impl Win32Window {
         } else {
             st.wake_signal.set_wake_hwnd(null_mut());
             st.wake_posted = false;
-            if st.wake_timer_armed {
-                st.wake_timer_armed = false;
-                if st.alive {
-                    unsafe { KillTimer(self.hwnd, EMBEDDED_PUMP_TIMER_ID) };
-                }
+            if st.wake_timer_ms.take().is_some() && st.alive {
+                unsafe { KillTimer(self.hwnd, EMBEDDED_PUMP_TIMER_ID) };
             }
         }
     }
-    pub(super) fn set_embedded_wake_active(&mut self, active: bool) {
+    pub(super) fn set_embedded_wake_delay(&mut self, delay: Option<std::time::Duration>) {
         sync_win32_wake_timer(
             self.hwnd,
-            if active {
-                super::EmbeddedWakeOutcome::Active
-            } else {
-                super::EmbeddedWakeOutcome::Idle
+            match delay {
+                Some(d) => super::EmbeddedWakeOutcome::ActiveAfter(d),
+                None => super::EmbeddedWakeOutcome::Idle,
             },
         );
     }
@@ -3410,6 +3455,9 @@ impl Win32Window {
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
         if !unsafe { (*self.state).alive } {
             return Err(WindowError::PresentFailed);
+        }
+        unsafe {
+            (*self.state).gpu_owned = false;
         }
         rgba_to_bgra(rgba, &mut self.bgra);
         let dc = unsafe { GetDC(self.hwnd) };
@@ -3540,8 +3588,7 @@ impl Win32Window {
                 (*self.state).wake_signal.set_wake_hwnd(null_mut());
                 (*self.state).embedded_wake = None;
                 if (*self.state).alive {
-                    if (*self.state).wake_timer_armed {
-                        (*self.state).wake_timer_armed = false;
+                    if (*self.state).wake_timer_ms.take().is_some() {
                         KillTimer(self.hwnd, EMBEDDED_PUMP_TIMER_ID);
                     }
                     remove_appbar(self.hwnd, self.state);

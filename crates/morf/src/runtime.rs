@@ -341,6 +341,9 @@ pub struct Ui {
     pending_file_drag: Option<(Vec<std::path::PathBuf>, Option<morf_os::dnd::DragPreview>)>,
     frame_file_drag_out: Option<(Vec<std::path::PathBuf>, Option<morf_os::dnd::DragPreview>)>,
     layout_springs: FastMap<Id, LayoutSpringState>,
+    prev_frame_viewport: Option<Size>,
+    viewport_changed_this_frame: bool,
+    rect_read_stale_after_resize: bool,
     viewport_managed: bool,
     grip_drag: Option<crate::grip::GripDragState>,
     pending_host_resize: Option<(u32, u32)>,
@@ -879,6 +882,9 @@ impl Ui {
             pending_file_drag: None,
             frame_file_drag_out: None,
             layout_springs: FastMap::default(),
+            prev_frame_viewport: None,
+            viewport_changed_this_frame: false,
+            rect_read_stale_after_resize: false,
             viewport_managed: false,
             grip_drag: None,
             pending_host_resize: None,
@@ -1086,9 +1092,13 @@ impl Ui {
     }
     fn record_rect_read(&self, id: Id, rect: Option<Rect>) {
         let mut lr = self.layout_reads.borrow_mut();
-        if !lr.any_global && !lr.rects.iter().any(|&(k, _)| k == id) {
+        if !lr.rects.iter().any(|&(k, _)| k == id) {
             lr.rects.push((id, rect));
         }
+    }
+    #[inline]
+    pub(crate) fn rect_read_stale_after_resize(&self) -> bool {
+        self.rect_read_stale_after_resize
     }
     /// Runs layout for retained `root` at `viewport` and verifies every `ui.rect`/`ui.surface_flags` read during the
     /// last `View::build` still resolves to the exact same `Option<Rect>`. Zero allocs once warm; never ticks `dt`.
@@ -2414,6 +2424,10 @@ impl Ui {
     pub fn begin_frame(&mut self, input: Input, viewport: Size, dt: f64) {
         self.last_dt = dt.max(0.0) as f32;
         self.clock_s += dt.max(0.0);
+        let prev_vp = self.prev_frame_viewport.replace(viewport);
+        self.viewport_changed_this_frame = prev_vp
+            .is_some_and(|p| (p.w - viewport.w).abs() > 1e-3 || (p.h - viewport.h).abs() > 1e-3);
+        self.rect_read_stale_after_resize = false;
         self.viewport = viewport;
         self.pending_host_resize = None;
         self.grip_built_this_frame = false;
@@ -3114,6 +3128,16 @@ impl Ui {
         // Populate interaction & layout lookup tables from the compact flat `curr` emit buffers.
         self.rects.clear();
         self.rects.extend(curr.rects.iter().copied());
+        // If a full build during a viewport-changed frame read any `ui.rect()`/`ui.surface_flags()`
+        // whose laid-out rect changed after layout, request ONE bounded corrective frame without
+        // replaying input or rebuilding twice inside a single tick.
+        if !cache_sized && self.viewport_changed_this_frame {
+            let lr = self.layout_reads.borrow();
+            self.rect_read_stale_after_resize = lr
+                .rects
+                .iter()
+                .any(|&(id, prev)| rect_bits(prev) != rect_bits(self.rects.get(&id).copied()));
+        }
         self.disabled_ids.clear();
         self.disabled_ids.extend_from_slice(&curr.disabled);
         self.ancestry.clear();
@@ -5611,7 +5635,9 @@ impl Ui {
             return false;
         }
         let dt = self.last_dt.clamp(0.0, 0.05);
-        let motion_on = self.motion != MotionPolicy::Off;
+        // Snap layout springs cleanly during viewport resizes so widgets track the new window
+        // geometry without horizontal rubber-banding, while preserving normal spring animations.
+        let motion_on = self.motion != MotionPolicy::Off && !self.viewport_changed_this_frame;
         let mut any_moving = false;
         let memos = &self.memos;
         let slots = &mut self.slots;
@@ -6757,5 +6783,145 @@ mod nested_overlay_tests {
             clicked_through,
             "later decorative sibling overlay with pass_through must allow clicks to reach earlier sibling overlay"
         );
+    }
+
+    #[test]
+    fn layout_spring_snaps_on_viewport_resize_while_preserving_normal_springs() {
+        use crate::dsl::{row, spacer};
+        let mut ui = Ui::new(Look::default());
+        let build = |shifted: bool| {
+            let mut items = Vec::new();
+            if shifted {
+                items.push(block(80.0, 20.0));
+            }
+            items.push(
+                block(40.0, 20.0)
+                    .id("spring_box")
+                    .animate_layout_spring(0.25, 0.9),
+            );
+            row(items).full()
+        };
+
+        // Frame 0: establish initial spring target at x = 0 inside 300x100 viewport.
+        let _ = ui
+            .frame(
+                build(false),
+                Some(Size::new(300.0, 100.0)),
+                Input::default(),
+                0.016,
+            )
+            .unwrap();
+        assert!((ui.rect("spring_box").expect("r0").x - 0.0).abs() < 1e-3);
+
+        // Frame 1: normal layout shift at SAME viewport -> spring animates smoothly (does not snap).
+        let _ = ui
+            .frame(
+                build(true),
+                Some(Size::new(300.0, 100.0)),
+                Input::default(),
+                0.016,
+            )
+            .unwrap();
+        let mid_x = ui.rect("spring_box").expect("r1").x;
+        assert!(
+            ui.is_animating(),
+            "normal non-resize layout change must animate spring"
+        );
+        assert!(
+            mid_x > 0.0 && mid_x < 79.0,
+            "normal spring step should be mid-flight between 0 and 80, got {mid_x}"
+        );
+
+        // Frame 2: viewport resize -> spring snaps immediately to its new target with zero rubber-band.
+        let build_right_aligned = || {
+            row([
+                spacer(),
+                block(40.0, 20.0)
+                    .id("spring_box")
+                    .animate_layout_spring(0.25, 0.9),
+            ])
+            .full()
+        };
+        let _ = ui
+            .frame(
+                build_right_aligned(),
+                Some(Size::new(500.0, 100.0)),
+                Input::default(),
+                0.016,
+            )
+            .unwrap();
+        let snapped_x = ui.rect("spring_box").expect("r2").x;
+        assert!(
+            (snapped_x - 460.0).abs() < 1e-3,
+            "viewport resize must snap layout_spring immediately to target x=460, got {snapped_x}"
+        );
+        assert!(
+            !ui.is_animating(),
+            "viewport resize snap must settle spring velocity/offset without lingering animation"
+        );
+    }
+
+    #[test]
+    fn rect_read_change_during_viewport_resize_requests_single_bounded_corrective_frame() {
+        use crate::host::{Driver, View};
+        struct RectReaderView {
+            builds: usize,
+            seen_widths: Vec<Option<f32>>,
+        }
+        impl View for RectReaderView {
+            fn build(&mut self, ui: &mut Ui) -> El {
+                self.builds += 1;
+                let w = ui.rect("flex_panel").map(|r| r.w);
+                self.seen_widths.push(w);
+                block(0.0, 60.0).full().id("flex_panel")
+            }
+        }
+
+        let mut ui = Ui::new(Look::default());
+        ui.set_motion_policy(MotionPolicy::Off);
+        let mut driver = Driver::new(
+            RectReaderView {
+                builds: 0,
+                seen_widths: Vec::new(),
+            },
+            ui,
+            Size::new(300.0, 200.0),
+            1.0,
+        );
+
+        // Frame 0: initial build sees None -> populates 300.0.
+        assert!(driver.advance(1.0 / 60.0).is_some());
+        assert_eq!(driver.view().builds, 1);
+        assert_eq!(driver.view().seen_widths, vec![None]);
+        assert!(!driver.wants_frame());
+
+        // Resize to 500x200: full build runs ONCE, reads stale 300.0, layout computes 500.0,
+        // and requests ONE bounded corrective frame (even under MotionPolicy::Off).
+        driver.resize(500.0, 200.0, 1.0);
+        assert!(driver.advance(1.0 / 60.0).is_some());
+        assert_eq!(
+            driver.view().builds,
+            2,
+            "resize tick must run View::build once, not twice in one tick"
+        );
+        assert_eq!(driver.view().seen_widths, vec![None, Some(300.0)]);
+        assert!(
+            driver.wants_frame(),
+            "changed ui.rect() read during viewport resize must request a corrective frame"
+        );
+
+        // Next advance runs the single bounded corrective frame with the fresh 500.0 rect,
+        // then settles cleanly with wants_frame() == false.
+        assert!(driver.advance(1.0 / 60.0).is_some());
+        assert_eq!(driver.view().builds, 3);
+        assert_eq!(
+            driver.view().seen_widths,
+            vec![None, Some(300.0), Some(500.0)]
+        );
+        assert!(
+            !driver.wants_frame(),
+            "corrective frame must be strictly bounded to 1 frame"
+        );
+        assert!(driver.advance(1.0 / 60.0).is_none());
     }
 }

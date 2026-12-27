@@ -26,6 +26,10 @@ pub(super) struct HeadlessState {
     pub(super) surface_ready: bool,
     pub(super) embedded_wake: Option<EmbeddedWakeCallback>,
     pub(super) embedded_wake_active: bool,
+    pub(super) embedded_wake_delay: Option<std::time::Duration>,
+    pub(super) bg_color: Option<[u8; 4]>,
+    pub(super) last_gpu_prepare_size: Option<(u32, u32)>,
+    pub(super) cpu_present_deferred: bool,
     #[cfg(target_os = "linux")]
     pub(super) event_fd_override: Option<i32>,
 }
@@ -66,6 +70,10 @@ impl HeadlessState {
             surface_ready: true,
             embedded_wake: None,
             embedded_wake_active: false,
+            embedded_wake_delay: None,
+            bg_color: None,
+            last_gpu_prepare_size: None,
+            cpu_present_deferred: false,
             #[cfg(target_os = "linux")]
             event_fd_override: None,
         }

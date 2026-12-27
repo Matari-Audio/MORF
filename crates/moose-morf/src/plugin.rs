@@ -1032,7 +1032,7 @@ impl PluginWindowManager {
     pub(crate) fn sync_embedded_wake(
         &mut self,
         mut make_cb: impl FnMut() -> Arc<dyn Fn() -> morf_os::EmbeddedWakeOutcome + Send + Sync>,
-        active: bool,
+        wake_delay: Option<Duration>,
     ) {
         for w in &mut self.windows {
             if !w.embedded_wake_attached {
@@ -1041,7 +1041,7 @@ impl PluginWindowManager {
                     .set_embedded_wake_callback(Some(make_cb()));
                 w.embedded_wake_attached = true;
             }
-            w.editor.window_mut().set_embedded_wake_active(active);
+            w.editor.window_mut().set_embedded_wake_delay(wake_delay);
         }
     }
 
@@ -1444,17 +1444,7 @@ impl EditorMailbox {
             // From here on the host's size calls are the only source of truth for this window.
             ed.window_mut().set_host_sized();
         }
-        match (unpack_size(raw_size), new_scale) {
-            (Some((w, h)), Some(s)) => {
-                ed.set_host_scale_override(Some(s));
-                ed.resize(w, h, s);
-            }
-            (Some((w, h)), None) => ed.resize(w, h, ed.scale()),
-            (None, Some(s)) => {
-                ed.set_host_scale_override(Some(s));
-            }
-            (None, None) => {}
-        }
+        ed.apply_host_geometry(unpack_size(raw_size), new_scale);
         if self.visibility_dirty.swap(false, Ordering::AcqRel) {
             let visible = self.host_visible.load(Ordering::Acquire);
             ed.set_visible(visible);
@@ -1685,6 +1675,7 @@ struct EmbeddedEditor {
     win_handle: EditorWindows,
     last: Instant,
     on_native_close: Option<Arc<dyn Fn() + Send + Sync>>,
+    main_embedded_wake_attached: bool,
     #[cfg(target_os = "linux")]
     fd_mux: Option<morf_os::EventFdMux>,
     #[cfg(target_os = "macos")]
@@ -1706,7 +1697,7 @@ fn pump_embedded_slot_by_key(
             morf_os::EmbeddedWakeOutcome::Idle
         };
     };
-    let active = host.pump(mailbox);
+    let wake_delay = host.pump(mailbox);
     if !alive.load(Ordering::Acquire) {
         host.close_all(mailbox);
         return morf_os::EmbeddedWakeOutcome::Idle;
@@ -1714,15 +1705,25 @@ fn pump_embedded_slot_by_key(
     let _ = edit_table(|t| {
         t.windows.insert(key, host);
     });
-    if active {
-        morf_os::EmbeddedWakeOutcome::Active
-    } else {
-        morf_os::EmbeddedWakeOutcome::Idle
+    match wake_delay {
+        Some(delay) => morf_os::EmbeddedWakeOutcome::ActiveAfter(delay),
+        None => morf_os::EmbeddedWakeOutcome::Idle,
     }
 }
 
 impl EmbeddedEditor {
-    fn pump(&mut self, mailbox: &Arc<EditorMailbox>) -> bool {
+    fn wake_delay(&self) -> Duration {
+        let ms = (self.ed.refresh_interval() * 1000.0)
+            .ceil()
+            .clamp(4.0, 50.0) as u64;
+        Duration::from_millis(ms)
+    }
+
+    fn pump(&mut self, mailbox: &Arc<EditorMailbox>) -> Option<Duration> {
+        #[cfg(target_os = "linux")]
+        if let Some(mux) = &mut self.fd_mux {
+            mux.drain_timer();
+        }
         mailbox.apply_to(&mut self.ed, &mut self.mgr);
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f64();
@@ -1739,31 +1740,33 @@ impl EmbeddedEditor {
         if ticked {
             let _ = self.ed.take_user_intent();
         }
-        let active = child_active
-            || self.ed.resize_owed()
-            || self.ed.redraw_owed()
-            || self.ed.driver().ui().is_animating()
-            || self.ed.driver().wants_frame();
-        self.sync_child_wake(mailbox, active);
+        let refresh_delay = self.wake_delay();
+        let wake_delay = if child_active {
+            Some(refresh_delay)
+        } else {
+            self.ed.autonomous_wake_delay(Instant::now(), refresh_delay)
+        };
+        self.sync_child_wake(mailbox, wake_delay);
         if self.ed.close_requested()
             && let Some(cb) = self.on_native_close.take()
         {
             cb();
         }
-        active
+        wake_delay
     }
 
-    fn sync_child_wake(&mut self, mailbox: &Arc<EditorMailbox>, active: bool) {
+    fn sync_child_wake(&mut self, mailbox: &Arc<EditorMailbox>, wake_delay: Option<Duration>) {
         #[cfg(target_os = "linux")]
         if let Some(mux) = &mut self.fd_mux {
             let mut entries = Vec::with_capacity(self.mgr.count());
             self.mgr.collect_fd_entries(&mut entries);
             mux.sync_children(&entries);
+            mux.set_wake_after(wake_delay);
         }
 
         #[cfg(target_os = "macos")]
         {
-            if self.mgr.count() > 0 {
+            if self.mgr.count() > 0 || wake_delay.is_some() {
                 if !self
                     .mac_child_pump
                     .as_ref()
@@ -1773,6 +1776,7 @@ impl EmbeddedEditor {
                     let key = self.slot_key;
                     let alive = Arc::clone(&self.alive);
                     let mb = Arc::clone(mailbox);
+                    let step_delay = self.wake_delay();
                     self.mac_child_pump = morf_os::MainThreadPump::spawn(
                         |_waker| (),
                         move |()| {
@@ -1781,7 +1785,10 @@ impl EmbeddedEditor {
                             }
                             match pump_embedded_slot_by_key(key, &alive, &mb) {
                                 morf_os::EmbeddedWakeOutcome::Active => {
-                                    morf_os::MainThreadStep::After(Duration::from_millis(16))
+                                    morf_os::MainThreadStep::After(step_delay)
+                                }
+                                morf_os::EmbeddedWakeOutcome::ActiveAfter(delay) => {
+                                    morf_os::MainThreadStep::After(delay)
                                 }
                                 morf_os::EmbeddedWakeOutcome::Idle => {
                                     if mb.plugin_window_count.load(Ordering::Acquire) == 0 {
@@ -1799,16 +1806,29 @@ impl EmbeddedEditor {
                     .ok();
                 }
                 if let Some(pump) = &self.mac_child_pump {
-                    let waker = pump.waker();
-                    self.mgr.attach_main_thread_waker(&waker);
-                    if active {
-                        pump.set_next_fire(Some(Duration::from_millis(16)));
+                    if self.mgr.count() > 0 {
+                        let waker = pump.waker();
+                        self.mgr.attach_main_thread_waker(&waker);
                     }
+                    pump.set_next_fire(wake_delay);
                 }
             } else {
                 self.mac_child_pump = None;
             }
         }
+
+        if !self.main_embedded_wake_attached {
+            let key = self.slot_key;
+            let alive = Arc::clone(&self.alive);
+            let mb = Arc::clone(mailbox);
+            self.ed
+                .window_mut()
+                .set_embedded_wake_callback(Some(Arc::new(move || {
+                    pump_embedded_slot_by_key(key, &alive, &mb)
+                })));
+            self.main_embedded_wake_attached = true;
+        }
+        self.ed.window_mut().set_embedded_wake_delay(wake_delay);
 
         if self.mgr.count() > 0 {
             let key = self.slot_key;
@@ -1820,7 +1840,7 @@ impl EmbeddedEditor {
                     let mb = Arc::clone(&mb);
                     Arc::new(move || pump_embedded_slot_by_key(key, &alive, &mb))
                 },
-                active,
+                wake_delay,
             );
         }
     }
@@ -1832,12 +1852,15 @@ impl EmbeddedEditor {
         self.alive.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
         if let Some(mux) = &mut self.fd_mux {
+            mux.set_wake_after(None);
             mux.sync_children(&[]);
         }
         #[cfg(target_os = "macos")]
         {
             self.mac_child_pump = None;
         }
+        self.ed.window_mut().set_embedded_wake_callback(None);
+        self.main_embedded_wake_attached = false;
         self.mgr.detach_embedded_wake();
         self.mgr.close_all();
         mailbox.plugin_window_count.store(0, Ordering::Release);
@@ -1910,6 +1933,10 @@ impl EmbeddedSlot {
         };
         #[cfg(not(target_os = "linux"))]
         let fd = host.ed.window().event_fd();
+        let initial_wake = host
+            .ed
+            .autonomous_wake_delay(Instant::now(), host.wake_delay());
+        host.sync_child_wake(&mailbox, initial_wake);
         let retired = edit_table(|t| {
             t.windows.insert(key, host);
             Arc::clone(&t.retired)
@@ -3000,10 +3027,16 @@ impl PluginEditor {
                                 mb.apply_to(&mut ed, &mut mgr);
                                 mb.publish_live(&ed, mgr.count());
                                 let _ = tx.send(ed.wake_handle());
-                                let res = ed.run_with(&mb.stop, |ed, dt, fds| {
-                                    mb.apply_to(ed, &mut mgr);
-                                    step_windows(ed, &mut mgr, &win_handle, &mb, dt, Some(fds))
-                                });
+                                let res = ed.run_with_hooks(
+                                    &mb.stop,
+                                    &mut mgr,
+                                    |ed, mgr| {
+                                        mb.apply_to(ed, mgr);
+                                    },
+                                    |ed, mgr, dt, fds| {
+                                        step_windows(ed, mgr, &win_handle, &mb, dt, Some(fds))
+                                    },
+                                );
                                 let final_sz = ed.clamp_logical_size(ed.logical_size());
                                 let observed_gen = mb.editor_host_size_gen.load(Ordering::Acquire);
                                 let _ = mb.publish_size_if_current(final_sz, observed_gen);
@@ -3146,6 +3179,7 @@ impl PluginEditor {
                 win_handle,
                 last: Instant::now(),
                 on_native_close,
+                main_embedded_wake_attached: false,
                 #[cfg(target_os = "linux")]
                 fd_mux: None,
                 #[cfg(target_os = "macos")]
@@ -5621,5 +5655,138 @@ mod child_window_tests {
         assert_eq!(d1, &[0.5]);
         assert_eq!(d2, &[0.5]);
         assert_eq!(calls.get(), 1, "cached_detents must compute once per param");
+    }
+
+    #[test]
+    fn mailbox_coalesces_simultaneous_size_and_scale_into_single_resize() {
+        type LastRescaleEvent = Arc<Mutex<Option<(f64, (u32, u32))>>>;
+        let rescale_calls = Arc::new(AtomicUsize::new(0));
+        let last_event: LastRescaleEvent = Arc::new(Mutex::new(None));
+        struct RescaleSpy {
+            calls: Arc<AtomicUsize>,
+            last: LastRescaleEvent,
+        }
+        impl View for RescaleSpy {
+            fn build(&mut self, ui: &mut Ui) -> El {
+                let (w, h) = ui.viewport().host_logical;
+                block(w, h)
+            }
+            fn rescaled(&mut self, scale: f64, logical: (u32, u32)) {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                *self.last.lock().unwrap() = Some((scale, logical));
+            }
+        }
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            320,
+            200,
+            1.0,
+            "CoalesceHostGeom",
+            RescaleSpy {
+                calls: Arc::clone(&rescale_calls),
+                last: Arc::clone(&last_event),
+            },
+        )
+        .expect("open");
+        let mut mgr = PluginWindowManager::new(WindowCaps::default());
+        let mb = EditorMailbox::new((320, 200));
+
+        // Queue BOTH a new logical size and a new host scale before apply_to runs.
+        mb.set_host_size(640, 420);
+        mb.pending_scale.store(1.5f64.to_bits(), Ordering::Release);
+        rescale_calls.store(0, Ordering::Release);
+
+        mb.apply_to(&mut ed, &mut mgr);
+        assert_eq!(
+            rescale_calls.load(Ordering::Acquire),
+            1,
+            "simultaneous pending size + scale must coalesce into ONE ed.resize call"
+        );
+        assert_eq!(*last_event.lock().unwrap(), Some((1.5, (640, 420))));
+        assert_eq!(ed.logical_size(), (640, 420));
+        assert!((ed.scale() - 1.5).abs() < 1e-9);
+        ed.close();
+    }
+
+    #[test]
+    fn embedded_deferred_resize_arms_wake_without_children_or_host_timer() {
+        struct FillView;
+        impl View for FillView {
+            fn build(&mut self, ui: &mut Ui) -> El {
+                let (w, h) = ui.viewport().host_logical;
+                block(w, h).fill(Color::from_rgb8(30, 34, 42))
+            }
+        }
+        let mut win = NativeWindow::open(ParentWindow::Headless, 400, 300, "embedded-resize-wake")
+            .expect("open");
+        #[cfg(target_os = "linux")]
+        let (_primary_rx, _primary_tx) = {
+            use std::os::fd::AsRawFd as _;
+            let (rx, tx) = std::io::pipe().expect("primary pipe");
+            win.set_headless_event_fd(Some(rx.as_raw_fd()));
+            (rx, tx)
+        };
+        let mut editor = PluginEditor::new("EmbeddedResizeWake", (400, 300), (200, 150), |_ctx| {
+            FillView
+        });
+        editor.open_embedded_window(Ok(win), empty_test_ctx());
+
+        // First host resize draws immediately; a second host resize inside the same refresh
+        // hits ResizePace::too_soon and leaves resize_owed() == true with ZERO child windows.
+        assert!(editor.set_size(420, 310));
+        assert!(editor.set_size(520, 360));
+
+        let (slot_key, slot_alive, slot_mb) =
+            match &editor.active {
+                Some(ActiveEditor::Embedded(slot)) => {
+                    slot.with(|h| {
+                    assert_eq!(h.mgr.count(), 0, "test requires zero child windows");
+                    assert!(h.ed.resize_owed(), "second rapid resize must be paced");
+                    assert_eq!(
+                        h.ed.window().headless_embedded_wake_active(),
+                        Some(true),
+                        "main embedded wake must stay armed when resize_owed() even with 0 children"
+                    );
+                    #[cfg(target_os = "linux")]
+                    assert!(
+                        h.fd_mux.as_ref().is_some_and(morf_os::EventFdMux::is_timer_armed),
+                        "Linux EventFdMux wake timer must be armed while resize_owed()"
+                    );
+                    // Simulate one refresh elapsing without any host on_timer() call.
+                    h.last -= Duration::from_millis(25);
+                })
+                .expect("slot live");
+                    (slot.key, Arc::clone(&slot.alive), Arc::clone(&slot.mailbox))
+                }
+                _ => panic!("expected embedded active editor"),
+            };
+
+        // Fire ONLY the embedded wake callback (no host on_timer!).
+        let outcome = pump_embedded_slot_by_key(slot_key, &slot_alive, &slot_mb);
+        assert_eq!(
+            outcome,
+            morf_os::EmbeddedWakeOutcome::Idle,
+            "deferred resize must complete and settle back to 0 Hz Idle"
+        );
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            slot.with(|h| {
+                assert!(!h.ed.resize_owed());
+                assert_eq!(h.ed.logical_size(), (520, 360));
+                assert_eq!((h.ed.pixmap().width(), h.ed.pixmap().height()), (520, 360));
+                assert_eq!(
+                    h.ed.window().headless_embedded_wake_active(),
+                    Some(false),
+                    "settled editor must disarm embedded wake to 0 Hz idle"
+                );
+                #[cfg(target_os = "linux")]
+                assert!(
+                    !h.fd_mux
+                        .as_ref()
+                        .is_some_and(morf_os::EventFdMux::is_timer_armed),
+                    "Linux EventFdMux wake timer must disarm once idle"
+                );
+            });
+        }
+        editor.close();
     }
 }
