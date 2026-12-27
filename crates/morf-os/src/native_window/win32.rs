@@ -879,6 +879,7 @@ impl Drop for Win32NamedMutex {
 pub(super) struct Win32Wake {
     event: Ptr,
     wake_hwnd: AtomicUsize,
+    targets: Mutex<super::Win32WakeTargets>,
     wake_posted: AtomicBool,
     wake_missed: AtomicBool,
 }
@@ -889,6 +890,7 @@ impl Win32Wake {
         Self {
             event: unsafe { CreateEventW(null_mut(), 0, 0, null()) },
             wake_hwnd: AtomicUsize::new(0),
+            targets: Mutex::new(super::Win32WakeTargets::default()),
             wake_posted: AtomicBool::new(false),
             wake_missed: AtomicBool::new(false),
         }
@@ -896,12 +898,28 @@ impl Win32Wake {
     fn raw(&self) -> Ptr {
         self.event
     }
-    fn set_wake_hwnd(&self, hwnd: Ptr) {
-        self.wake_hwnd.store(hwnd as usize, Ordering::Release);
-        if hwnd.is_null() {
+    fn sync_active_hwnd(&self, prev: usize, next: usize) {
+        self.wake_hwnd.store(next, Ordering::Release);
+        if next == 0 {
             self.wake_posted.store(false, Ordering::SeqCst);
             self.wake_missed.store(false, Ordering::SeqCst);
+        } else if prev != next {
+            // Switching active HWND (e.g. parent detached while popup stays live): clear any
+            // latched posted flag from the previous HWND so wakes can fire immediately on `next`.
+            self.wake_posted.store(false, Ordering::SeqCst);
         }
+    }
+    fn register_wake_hwnd(&self, hwnd: Ptr, is_primary: bool) {
+        let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev = targets.active();
+        let next = targets.register(hwnd as usize, is_primary);
+        self.sync_active_hwnd(prev, next);
+    }
+    fn unregister_wake_hwnd(&self, hwnd: Ptr) {
+        let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev = targets.active();
+        let next = targets.unregister(hwnd as usize);
+        self.sync_active_hwnd(prev, next);
     }
     fn mark_posted(&self) {
         self.wake_posted.store(true, Ordering::SeqCst);
@@ -2303,7 +2321,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             remove_appbar(hwnd, ptr);
             let st = &mut *ptr;
             let _ = st.reset_input(ResetReason::Destroyed);
-            st.wake_signal.set_wake_hwnd(null_mut());
+            st.wake_signal.unregister_wake_hwnd(hwnd);
             st.embedded_wake = None;
             st.in_size_move = false;
             if st.wake_timer_ms.take().is_some() {
@@ -3121,6 +3139,7 @@ pub(super) struct Win32Window {
     parent: Ptr,
     state: *mut Win32State,
     wake: Arc<Win32Wake>,
+    is_wake_primary: bool,
     bgra: Vec<u8>,
     granted_backdrop: crate::Backdrop,
     bg_color: Option<[u8; 4]>,
@@ -3213,6 +3232,7 @@ impl Win32Window {
             (w.max(1), h.max(1)),
             None,
             Arc::new(Win32Wake::new()),
+            true,
         );
         if is_dock && let Some(opts) = &options.dock {
             let mut clamped =
@@ -3316,6 +3336,7 @@ impl Win32Window {
         fallback_size: (u32, u32),
         min_logical: Option<(u32, u32)>,
         wake: Arc<Win32Wake>,
+        is_wake_primary: bool,
     ) -> Self {
         let scale = scale_for_dpi(dpi_for_window(hwnd));
         let last_monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -3386,6 +3407,7 @@ impl Win32Window {
             parent,
             state,
             wake,
+            is_wake_primary,
             bgra: Vec::new(),
             granted_backdrop: crate::Backdrop::Opaque,
             bg_color: None,
@@ -3494,7 +3516,7 @@ impl Win32Window {
     pub(super) fn focus(&mut self) -> bool {
         unsafe { (*self.state).alive && SetForegroundWindow(self.hwnd) != 0 }
     }
-    pub(super) fn work_area_for_scale(&self, scale: f64) -> Option<(i32, i32, u32, u32)> {
+    fn work_area_phys(&self) -> Option<(i32, i32, u32, u32)> {
         let mon = unsafe { MonitorFromWindow(self.hwnd, 2) };
         if mon.is_null() {
             return None;
@@ -3506,22 +3528,26 @@ impl Win32Window {
         if unsafe { GetMonitorInfoW(mon, &mut mi) } == 0 {
             return None;
         }
-        let s = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            self.scale_factor().max(1.0)
-        };
         let RECT {
             left: l,
             top: t,
             right: r,
             bottom: b,
         } = mi.rcWork;
+        Some((l, t, (r - l).max(1) as u32, (b - t).max(1) as u32))
+    }
+    pub(super) fn work_area_for_scale(&self, scale: f64) -> Option<(i32, i32, u32, u32)> {
+        let (l, t, pw, ph) = self.work_area_phys()?;
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            self.scale_factor().max(1.0)
+        };
         Some((
             (f64::from(l) / s).round() as i32,
             (f64::from(t) / s).round() as i32,
-            (f64::from((r - l).max(1)) / s).floor().max(1.0) as u32,
-            (f64::from((b - t).max(1)) / s).floor().max(1.0) as u32,
+            (f64::from(pw) / s).floor().max(1.0) as u32,
+            (f64::from(ph) / s).floor().max(1.0) as u32,
         ))
     }
     pub(super) fn window_caps(&self) -> crate::WindowCaps {
@@ -3541,28 +3567,23 @@ impl Win32Window {
         let caps = self.window_caps();
         let granted = crate::Backdrop::grant(req.backdrop, caps);
         let s = self.scale_factor().max(1.0);
-        let wa = self.work_area_for_scale(s).unwrap_or((
+        let work_phys = self.work_area_phys().unwrap_or((
             0,
             0,
-            crate::FALLBACK_WORK_AREA.0,
-            crate::FALLBACK_WORK_AREA.1,
+            (f64::from(crate::FALLBACK_WORK_AREA.0) * s)
+                .round()
+                .max(1.0) as u32,
+            (f64::from(crate::FALLBACK_WORK_AREA.1) * s)
+                .round()
+                .max(1.0) as u32,
         ));
-        let (lw, lh) =
-            crate::clamp_size_to_bounds(req.size, req.min_size, None, Some((wa.2, wa.3)));
         let mut rc = RECT::default();
         let _ = unsafe { GetWindowRect(self.hwnd, &mut rc) };
-        let ed = (
-            (f64::from(rc.left) / s).round() as i32,
-            (f64::from(rc.top) / s).round() as i32,
-            (f64::from((rc.right - rc.left).max(1)) / s).round() as u32,
-            (f64::from((rc.bottom - rc.top).max(1)) / s).round() as u32,
-        );
-        let (lx, ly) = crate::resolve_placement(req.placement, (lw, lh), ed, wa);
-        let (px, py, pw, ph) = (
-            (f64::from(lx) * s).round() as i32,
-            (f64::from(ly) * s).round() as i32,
-            (f64::from(lw) * s).round().max(1.0) as u32,
-            (f64::from(lh) * s).round().max(1.0) as u32,
+        let editor_phys = (
+            rc.left,
+            rc.top,
+            (rc.right - rc.left).max(1) as u32,
+            (rc.bottom - rc.top).max(1) as u32,
         );
         let owner = unsafe {
             let a = GetAncestor(
@@ -3579,7 +3600,21 @@ impl Win32Window {
         register_window_class(self.hinstance, &cls)?;
         let ttl: Vec<u16> = req.title.encode_utf16().chain(Some(0)).collect();
         let (style, ex_style) = win32_popup_window_styles(req.resizable, !owner.is_null());
-        let bounds = outer_bounds(style, ex_style, dpi_for_window(self.hwnd), pw, ph);
+        let dpi = dpi_for_window(self.hwnd);
+        let chrome = outer_bounds(style, ex_style, dpi, 0, 0);
+        let chrome_phys = (
+            (chrome.right - chrome.left).max(0) as u32,
+            (chrome.bottom - chrome.top).max(0) as u32,
+        );
+        let placed = super::resolve_win32_popup_bounds(
+            req.size,
+            req.min_size,
+            req.placement,
+            s,
+            editor_phys,
+            work_phys,
+            chrome_phys,
+        );
         let _dpi_scope = ParentDpiScope::enter(owner);
         let hwnd = unsafe {
             CreateWindowExW(
@@ -3587,10 +3622,10 @@ impl Win32Window {
                 cls.as_ptr(),
                 ttl.as_ptr(),
                 style,
-                px,
-                py,
-                bounds.right - bounds.left,
-                bounds.bottom - bounds.top,
+                placed.x,
+                placed.y,
+                placed.outer_w as i32,
+                placed.outer_h as i32,
                 owner,
                 null_mut(),
                 self.hinstance,
@@ -3607,9 +3642,10 @@ impl Win32Window {
             self.hinstance,
             owner,
             (style, ex_style),
-            (pw, ph),
+            (placed.client_w, placed.client_h),
             Some((req.min_size.0.max(1), req.min_size.1.max(1))),
             Arc::clone(&self.wake),
+            false,
         );
         let dwm = Dwm::load();
         dwm.apply_dark_titlebar(hwnd);
@@ -3726,12 +3762,13 @@ impl Win32Window {
         let has_cb = callback.is_some();
         st.embedded_wake = callback;
         if has_cb && st.alive {
-            st.wake_signal.set_wake_hwnd(self.hwnd);
+            st.wake_signal
+                .register_wake_hwnd(self.hwnd, self.is_wake_primary);
             if !st.events.is_empty() {
                 post_win32_embedded_wake(self.hwnd, st);
             }
         } else {
-            st.wake_signal.set_wake_hwnd(null_mut());
+            st.wake_signal.unregister_wake_hwnd(self.hwnd);
             st.wake_posted = false;
             st.wake_fairness = super::Win32WakeFairness::default();
             if st.wake_timer_ms.take().is_some() && st.alive {
@@ -3983,7 +4020,7 @@ impl Win32Window {
                 if (*self.state).style & WS_CHILD != 0 {
                     EMBEDDED_WINDOWS.set(EMBEDDED_WINDOWS.get().saturating_sub(1));
                 }
-                (*self.state).wake_signal.set_wake_hwnd(null_mut());
+                (*self.state).wake_signal.unregister_wake_hwnd(self.hwnd);
                 (*self.state).embedded_wake = None;
                 (*self.state).in_size_move = false;
                 if (*self.state).alive {

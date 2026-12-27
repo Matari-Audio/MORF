@@ -240,8 +240,9 @@ pub(super) struct MacWake {
     rl: Ptr,
     source: Ptr,
     detached: AtomicBool,
-    /// Set at most once for each window; an inactive pump ignores wakes.
-    pump_waker: OnceLock<super::MainThreadWaker>,
+    /// Replaceable generation-guarded pump waker so closing and reopening a `MainThreadPump`
+    /// retargets external wakes without blocking audio threads.
+    pump_waker: super::PumpWakerSlot<super::MainThreadWaker>,
 }
 
 // SAFETY: `CFRunLoopRef` and `CFRunLoopSourceRef` are documented thread-safe for signal, wake-up and
@@ -281,12 +282,18 @@ impl MacWake {
             rl,
             source,
             detached: AtomicBool::new(false),
-            pump_waker: OnceLock::new(),
+            pump_waker: super::PumpWakerSlot::new(),
         }
     }
 
-    pub(super) fn set_pump_waker(&self, waker: super::MainThreadWaker) {
-        let _ = self.pump_waker.set(waker);
+    pub(super) fn set_pump_waker(&self, waker: super::MainThreadWaker) -> u64 {
+        self.pump_waker.set(waker, super::MainThreadWaker::wake)
+    }
+
+    pub(super) fn clear_pump_waker(&self, token: u64) {
+        let _ = self
+            .pump_waker
+            .clear_if_token(token, super::MainThreadWaker::wake);
     }
 
     pub(super) fn wake(&self) {
@@ -303,13 +310,12 @@ impl MacWake {
                 CFRunLoopWakeUp(self.rl);
             }
         }
-        if let Some(waker) = self.pump_waker.get() {
-            waker.wake();
-        }
+        self.pump_waker.wake_with(super::MainThreadWaker::wake);
     }
 
     /// Stops wakes when the window closes. The refs live on for handles that are still out there.
     fn detach(&self) {
+        self.pump_waker.clear_all();
         if !self.detached.swap(true, Ordering::AcqRel) && !self.source.is_null() {
             // SAFETY: `source` is live; invalidating also removes it from its run loop.
             unsafe { CFRunLoopSourceInvalidate(self.source) };
@@ -3244,6 +3250,7 @@ pub(super) struct AppKitWindow {
     panel: Option<Retained<NSWindow>>,
     family: usize,
     wake: Arc<MacWake>,
+    pump_waker_token: Option<u64>,
     dock_options: Option<crate::shell::DockOptions>,
     dock_reserved: bool,
     granted_backdrop: crate::Backdrop,
@@ -3279,6 +3286,7 @@ impl AppKitWindow {
             panel,
             family,
             wake: Arc::new(MacWake::current()),
+            pump_waker_token: None,
             dock_options,
             dock_reserved: false,
             granted_backdrop: crate::Backdrop::Opaque,
@@ -3689,7 +3697,9 @@ impl AppKitWindow {
 
     pub(super) fn set_event_waker(&mut self, waker: Option<super::MainThreadWaker>) {
         if let Some(waker) = &waker {
-            self.wake.set_pump_waker(waker.clone());
+            self.pump_waker_token = Some(self.wake.set_pump_waker(waker.clone()));
+        } else if let Some(tok) = self.pump_waker_token.take() {
+            self.wake.clear_pump_waker(tok);
         }
         if let Some(view) = self.view.as_deref() {
             let new_id = waker
