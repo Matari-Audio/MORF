@@ -3645,6 +3645,7 @@ impl Ui {
                 && s.emit.clip_bits == clip_bits
                 && s.emit.theme_gen == self.theme_gen
                 && s.emit.plane_ctx == self.plane_ctx
+                && s.emit.inside_memo == inside_memo
         };
         if can_splice {
             let (old_ranges, drawing, node_count, ink, is_memo) = {
@@ -3730,15 +3731,17 @@ impl Ui {
                             drawing,
                         });
                     }
-                } else {
-                    for ms in &ctx.prev.memo_spans
-                        [old_ranges.memo_spans.start as usize..old_ranges.memo_spans.end as usize]
-                    {
-                        ctx.curr.memo_spans.push(MemoKeyedSpan {
-                            start: (i64::from(ms.start) + delta.cmds).max(0) as u32,
-                            len: ms.len,
-                            drawing: ms.drawing,
-                        });
+                } else if old_ranges.memo_spans.start < old_ranges.memo_spans.end {
+                    let ms_s = old_ranges.memo_spans.start as usize;
+                    let ms_e = (old_ranges.memo_spans.end as usize).min(ctx.prev.memo_spans.len());
+                    if ms_s < ms_e {
+                        for ms in &ctx.prev.memo_spans[ms_s..ms_e] {
+                            ctx.curr.memo_spans.push(MemoKeyedSpan {
+                                start: (i64::from(ms.start) + delta.cmds).max(0) as u32,
+                                len: ms.len,
+                                drawing: ms.drawing,
+                            });
+                        }
                     }
                 }
             }
@@ -5097,6 +5100,7 @@ impl Ui {
             s.emit.valid = overlay_order == 0 && !has_overlay && !has_live_shader;
             s.emit.has_overlay = has_overlay;
             s.emit.has_live_shader = has_live_shader;
+            s.emit.inside_memo = inside_memo;
             s.child_shift = EmitShift::default();
             s.propagated_frame = None;
             s.dirty = DirtyFlags::NONE;

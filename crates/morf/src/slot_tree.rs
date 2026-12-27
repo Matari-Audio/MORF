@@ -367,6 +367,7 @@ pub(crate) struct SlotEmitSpan {
     pub valid: bool,
     pub has_overlay: bool,
     pub has_live_shader: bool,
+    pub inside_memo: bool,
 }
 
 /// Flat double-buffered emission tables shared across all slots in a frame (zero per-slot `Vec` allocs).
@@ -750,15 +751,20 @@ impl SlotTree {
     /// children when descending into a previously spliced subtree.
     pub(crate) fn push_down_shift(&mut self, parent_id: SlotId) {
         let base = self.shift_scratch.len();
-        let (shift, prop_frame, is_fits, fits_chosen) = {
+        let (mut shift, prop_frame, is_fits, fits_chosen, is_memo) = {
             let s = self.slot_mut(parent_id);
             if s.child_shift.is_zero() && s.propagated_frame.is_none() {
                 return;
             }
             let sh = std::mem::take(&mut s.child_shift);
             let pf = s.propagated_frame.take();
-            (sh, pf, s.is_fits, s.layout.fits_chosen)
+            (sh, pf, s.is_fits, s.layout.fits_chosen, s.is_memo)
         };
+        if is_memo {
+            // A memo boundary owns its own collapsed `MemoKeyedSpan`; its outer
+            // memo_spans offset delta does not apply to inner child ranges.
+            shift.memo_spans = 0;
+        }
         let n = self.slot(parent_id).children.len();
         self.shift_scratch.reserve(n);
         for i in 0..n {
