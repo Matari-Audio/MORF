@@ -4,6 +4,12 @@ All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documente
 
 ## Unreleased
 
+## 2.3.1 (2026-12-27)
+
+- fix: Fix inline link button underlines stretching across parent width (`Len::Fit`) and refine About modal spacing and footer layout.
+- fix: Fix macOS 15 Metal `addCompletedHandler:` glyph-atlas recovery, AppKit `CAMetalLayer` hosting, occlusion wake, and wire Diagnostics v2 visibility and GPU error reporting.
+- fix: Restored `S2Icon::Settings` to the plain Spectrum 2 cog glyph (`U+E000`) framework-wide and strengthened `BandFocusOverlay` outside-range curtain dimming.
+
 ## 2.3.0 (2026-12-27)
 
 - feat: Added `morf_kit_data::poly_fill` keyed closed-polygon primitive for vertical spectrometers and filled data regions.
