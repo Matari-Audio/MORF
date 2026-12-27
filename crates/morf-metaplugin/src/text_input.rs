@@ -18,6 +18,7 @@ pub(crate) enum Key {
     Down,
     Home,
     End,
+    Insert,
     Backspace,
     Delete,
     Enter,
@@ -308,6 +309,12 @@ impl TextInput {
             };
         }
         match key {
+            Key::Insert if mods.shift && !mods.ctrl_or_cmd && !mods.alt => {
+                cb.get_text().is_some_and(|t| {
+                    self.insert_str(&t, EditKind::Other);
+                    true
+                })
+            }
             Key::Left => self.move_caret(
                 self.text[..self.caret]
                     .char_indices()

@@ -14,6 +14,7 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 type Ptr = *mut c_void;
 
@@ -56,17 +57,17 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-            GetAncestor, GetClientRect, GetMenu, GetMessageTime, GetSystemMetrics,
+            GetAncestor, GetClientRect, GetMenu, GetMessageTime, GetQueueStatus, GetSystemMetrics,
             GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
             IMAGE_ICON, IsWindow, KillTimer, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW,
             MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PeekMessageW,
-            PostMessageW, QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
-            SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SendMessageW,
-            SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-            SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, WINDOWPOS, WM_SETICON,
-            WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-            WS_VISIBLE,
+            PostMessageW, QS_ALLINPUT, QS_KEY, QS_MOUSEBUTTON, RegisterClassW,
+            RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOOWNERZORDER, SWP_NOSIZE, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+            SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+            UnregisterClassW, WINDOWPOS, WM_SETICON, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
+            WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
         },
     },
 };
@@ -879,6 +880,7 @@ pub(super) struct Win32Wake {
     event: Ptr,
     wake_hwnd: AtomicUsize,
     wake_posted: AtomicBool,
+    wake_missed: AtomicBool,
 }
 unsafe impl Send for Win32Wake {}
 unsafe impl Sync for Win32Wake {}
@@ -888,6 +890,7 @@ impl Win32Wake {
             event: unsafe { CreateEventW(null_mut(), 0, 0, null()) },
             wake_hwnd: AtomicUsize::new(0),
             wake_posted: AtomicBool::new(false),
+            wake_missed: AtomicBool::new(false),
         }
     }
     fn raw(&self) -> Ptr {
@@ -896,22 +899,40 @@ impl Win32Wake {
     fn set_wake_hwnd(&self, hwnd: Ptr) {
         self.wake_hwnd.store(hwnd as usize, Ordering::Release);
         if hwnd.is_null() {
-            self.wake_posted.store(false, Ordering::Release);
+            self.wake_posted.store(false, Ordering::SeqCst);
+            self.wake_missed.store(false, Ordering::SeqCst);
         }
     }
+    fn mark_posted(&self) {
+        self.wake_posted.store(true, Ordering::SeqCst);
+    }
     fn clear_posted(&self) {
-        self.wake_posted.store(false, Ordering::Release);
+        self.wake_posted.store(false, Ordering::SeqCst);
+    }
+    fn clear_missed(&self) {
+        self.wake_missed.store(false, Ordering::SeqCst);
+    }
+    fn take_missed(&self) -> bool {
+        self.wake_missed.swap(false, Ordering::SeqCst)
     }
     pub(super) fn wake(&self) {
         if !self.event.is_null() {
             unsafe { SetEvent(self.event) };
         }
         let hwnd = self.wake_hwnd.load(Ordering::Acquire) as Ptr;
-        if !hwnd.is_null()
-            && !self.wake_posted.swap(true, Ordering::AcqRel)
-            && unsafe { PostMessageW(hwnd, WM_MORF_WAKE, 0, 0) } == 0
-        {
-            self.wake_posted.store(false, Ordering::Release);
+        if !hwnd.is_null() {
+            if self.wake_posted.swap(true, Ordering::SeqCst) {
+                self.wake_missed.store(true, Ordering::SeqCst);
+                // Dekker re-check: if the UI thread just unlatched `wake_posted` and already read
+                // `wake_missed == false`, post `WM_MORF_WAKE` now so this wake can never be lost.
+                if !self.wake_posted.swap(true, Ordering::SeqCst)
+                    && unsafe { PostMessageW(hwnd, WM_MORF_WAKE, 0, 0) } == 0
+                {
+                    self.wake_posted.store(false, Ordering::SeqCst);
+                }
+            } else if unsafe { PostMessageW(hwnd, WM_MORF_WAKE, 0, 0) } == 0 {
+                self.wake_posted.store(false, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -1025,6 +1046,7 @@ struct Win32State {
     embedded_wake: Option<super::EmbeddedWakeCallback>,
     wake_posted: bool,
     wake_timer_ms: Option<u32>,
+    wake_fairness: super::Win32WakeFairness,
     granted_backdrop: crate::Backdrop,
     bg_color: Option<[u8; 4]>,
     gpu_owned: bool,
@@ -1049,8 +1071,51 @@ impl Win32State {
     }
 }
 
+/// Panic-safe RAII guard that keeps `wake_posted` and `Win32Wake::wake_posted` latched across
+/// `cb.invoke()` so re-entrant `wake()` calls during rendering cannot self-requeue 0 ms
+/// `WM_MORF_WAKE` messages and starve the host UI thread.
+struct WakePostedGuard {
+    hwnd: Ptr,
+    signal: Arc<Win32Wake>,
+}
+
+impl Drop for WakePostedGuard {
+    fn drop(&mut self) {
+        self.signal.clear_posted();
+        // SAFETY: Re-verify the HWND is still alive and holds a live `Win32State` because
+        // `cb.invoke()` may destroy this child window.
+        if unsafe { IsWindow(self.hwnd) } != 0 {
+            let live_ptr = unsafe { GetWindowLongPtrW(self.hwnd, -21) } as *mut Win32State;
+            if !live_ptr.is_null() {
+                unsafe { (*live_ptr).wake_posted = false };
+            }
+        }
+    }
+}
+
+fn arm_win32_wake_timer_ms(hwnd: Ptr, st: &mut Win32State, ms: u32) {
+    if st.wake_timer_ms != Some(ms)
+        // SAFETY: `hwnd` is a live window handle on this UI thread.
+        && unsafe { SetTimer(hwnd, EMBEDDED_PUMP_TIMER_ID, ms, None) } != 0
+    {
+        st.wake_timer_ms = Some(ms);
+    }
+}
+
 fn post_win32_embedded_wake(hwnd: Ptr, st: &mut Win32State) {
-    if st.alive && st.embedded_wake.is_some() && !st.wake_posted {
+    if !st.alive || st.embedded_wake.is_none() {
+        return;
+    }
+    // During an overload cooldown, defer passive wakes (e.g. `WM_PAINT` / `Expose`) onto the
+    // lower-priority `WM_TIMER` instead of posting a 0 ms `WM_MORF_WAKE` that preempts host
+    // `WM_TIMER` / `WM_PAINT` inside `PeekMessageW`.
+    if !st.events.has_user_input()
+        && let Some(delay_ms) = st.wake_fairness.cooldown_remaining_ms(Instant::now())
+    {
+        arm_win32_wake_timer_ms(hwnd, st, delay_ms);
+        return;
+    }
+    if !st.wake_posted {
         st.wake_posted = true;
         // SAFETY: `hwnd` is a live window handle on this thread; posting `WM_MORF_WAKE` is async.
         if unsafe { PostMessageW(hwnd, WM_MORF_WAKE, 0, 0) } == 0 {
@@ -1060,11 +1125,21 @@ fn post_win32_embedded_wake(hwnd: Ptr, st: &mut Win32State) {
 }
 
 fn sync_win32_wake_timer(hwnd: Ptr, outcome: super::EmbeddedWakeOutcome) {
+    sync_win32_wake_timer_with_elapsed(hwnd, outcome, None, false);
+}
+
+fn sync_win32_wake_timer_with_elapsed(
+    hwnd: Ptr,
+    outcome: super::EmbeddedWakeOutcome,
+    elapsed: Option<std::time::Duration>,
+    wake_missed: bool,
+) {
     if matches!(outcome, super::EmbeddedWakeOutcome::Reentrant) {
         return;
     }
     // Re-query `GWLP_USERDATA` after invoking `embedded_wake` because the pump callback may have
     // closed and destroyed this child window, freeing its `Win32State`.
+    // SAFETY: `IsWindow` and `GetWindowLongPtrW` are valid on the owning UI thread.
     if unsafe { IsWindow(hwnd) } == 0 {
         return;
     }
@@ -1073,22 +1148,98 @@ fn sync_win32_wake_timer(hwnd: Ptr, outcome: super::EmbeddedWakeOutcome) {
         return;
     }
     let st = unsafe { &mut *live_ptr };
+    let now = Instant::now();
+    if let Some(dur) = elapsed {
+        st.wake_fairness.record_invoke_duration(now, dur);
+    }
     let effective = if !st.alive || st.embedded_wake.is_none() {
         super::EmbeddedWakeOutcome::Idle
     } else {
-        outcome
+        let (resolved, post_now) = super::win32_resolve_wake_outcome(
+            outcome,
+            wake_missed,
+            !st.events.is_empty(),
+            st.events.has_user_input(),
+        );
+        if post_now {
+            post_win32_embedded_wake(hwnd, st);
+        }
+        resolved
     };
-    match super::win32_next_wake_timer_action(st.wake_timer_ms, effective) {
+    match st
+        .wake_fairness
+        .next_timer_action(st.wake_timer_ms, effective, now)
+    {
         super::Win32TimerAction::Arm(ms) => {
-            if unsafe { SetTimer(hwnd, EMBEDDED_PUMP_TIMER_ID, ms, None) } != 0 {
-                st.wake_timer_ms = Some(ms);
-            }
+            arm_win32_wake_timer_ms(hwnd, st, ms);
         }
         super::Win32TimerAction::Disarm => {
             st.wake_timer_ms = None;
             unsafe { KillTimer(hwnd, EMBEDDED_PUMP_TIMER_ID) };
         }
         super::Win32TimerAction::NoChange => {}
+    }
+}
+
+fn run_win32_embedded_wake(hwnd: Ptr, ptr: *mut Win32State, from_wake_msg: bool) {
+    let (cb, wake_signal, decision) = {
+        // SAFETY: `ptr` is valid on entry to `wnd_proc` before any foreign callback runs.
+        let st = unsafe { &mut *ptr };
+        let cb = st.embedded_wake.clone();
+        let wake_signal = Arc::clone(&st.wake_signal);
+        if cb.is_none() {
+            if from_wake_msg {
+                st.wake_posted = false;
+                wake_signal.clear_posted();
+            } else if st.wake_timer_ms.take().is_some() {
+                // SAFETY: `hwnd` is live and owns `EMBEDDED_PUMP_TIMER_ID`.
+                unsafe { KillTimer(hwnd, EMBEDDED_PUMP_TIMER_ID) };
+            }
+            return;
+        }
+        let has_local_user_input = st.events.has_user_input();
+        // SAFETY: `GetQueueStatus` inspects the calling UI thread's input queue without mutating it.
+        let host_input_queued =
+            !has_local_user_input && unsafe { GetQueueStatus(QS_KEY | QS_MOUSEBUTTON) } != 0;
+        let decision = st.wake_fairness.decide_before_invoke(
+            Instant::now(),
+            has_local_user_input,
+            host_input_queued,
+        );
+        match decision {
+            super::Win32WakeDecision::Defer(delay_ms) => {
+                if from_wake_msg {
+                    st.wake_posted = false;
+                    wake_signal.clear_posted();
+                }
+                arm_win32_wake_timer_ms(hwnd, st, delay_ms);
+            }
+            super::Win32WakeDecision::Invoke => {
+                // Keep both wake flags latched through `cb.invoke()` so self-wakes during
+                // rendering cannot enqueue a 0 ms `WM_MORF_WAKE` storm, while recording any
+                // missed wakes for post-invoke upgrade.
+                st.wake_posted = true;
+                wake_signal.mark_posted();
+                wake_signal.clear_missed();
+            }
+        }
+        (cb, wake_signal, decision)
+    };
+    if matches!(decision, super::Win32WakeDecision::Defer(_)) {
+        return;
+    }
+    if let Some(cb) = cb {
+        let wake_signal_after = Arc::clone(&wake_signal);
+        let wake_guard = WakePostedGuard {
+            hwnd,
+            signal: wake_signal,
+        };
+        let t0 = Instant::now();
+        let outcome = cb.invoke();
+        let elapsed = t0.elapsed();
+        drop(wake_guard);
+        let wake_missed = wake_signal_after.take_missed();
+        sync_win32_wake_timer_with_elapsed(hwnd, outcome, Some(elapsed), wake_missed);
     }
 }
 
@@ -1939,29 +2090,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
     if msg == WM_MORF_WAKE {
-        let cb = {
-            let st = unsafe { &mut *ptr };
-            st.wake_posted = false;
-            st.wake_signal.clear_posted();
-            st.embedded_wake.clone()
-        };
-        if let Some(cb) = cb {
-            let outcome = cb.invoke();
-            sync_win32_wake_timer(hwnd, outcome);
-        }
+        run_win32_embedded_wake(hwnd, ptr, true);
         return 0;
     }
     if msg == WM_TIMER_MSG && wp == EMBEDDED_PUMP_TIMER_ID {
-        let cb = unsafe { (*ptr).embedded_wake.clone() };
-        if let Some(cb) = cb {
-            let outcome = cb.invoke();
-            sync_win32_wake_timer(hwnd, outcome);
-        } else {
-            unsafe {
-                (*ptr).wake_timer_ms = None;
-                KillTimer(hwnd, EMBEDDED_PUMP_TIMER_ID);
-            }
-        }
+        run_win32_embedded_wake(hwnd, ptr, false);
         return 0;
     }
     let (x, y) = ((lp as i16) as f32, ((lp >> 16) as i16) as f32);
@@ -2988,6 +3121,7 @@ impl Win32Window {
             embedded_wake: None,
             wake_posted: false,
             wake_timer_ms: None,
+            wake_fairness: super::Win32WakeFairness::default(),
             granted_backdrop: crate::Backdrop::Opaque,
             bg_color: None,
             gpu_owned: false,
@@ -3357,6 +3491,7 @@ impl Win32Window {
         } else {
             st.wake_signal.set_wake_hwnd(null_mut());
             st.wake_posted = false;
+            st.wake_fairness = super::Win32WakeFairness::default();
             if st.wake_timer_ms.take().is_some() && st.alive {
                 unsafe { KillTimer(self.hwnd, EMBEDDED_PUMP_TIMER_ID) };
             }

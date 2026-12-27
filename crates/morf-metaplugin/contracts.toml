@@ -1,0 +1,52 @@
+# Machine-checked compiled-bundle native host-contract manifest for `morf-metaplugin`.
+#
+# Every `[[contract]]` entry whose `os` array includes the current host OS MUST execute
+# and pass when `tests/host_contract.rs` runs against a compiled `.vst3` bundle
+# (`MORF_HOST_CONTRACT_VST3_BUNDLE` / `MORF_REQUIRE_HOST_CONTRACT=1`). Missing or skipped
+# required cases fail the gate unconditionally.
+#
+# Note: Phase 1 enforces compiled-bundle execution on Windows (Win32 HWND) and Linux
+# (X11/Xvfb). macOS (AppKit NSView) compiled-bundle execution is planned for Phase 2
+# and will be added to each contract's `os` array once wired.
+
+[[contract]]
+id = "KEY-001"
+os = ["windows", "linux"]
+format = "vst3"
+description = "Compiled VST3 IPlugView::onKeyDown(0x16, 0, kCommandKey) pastes real OS clipboard into focused text field (Ableton Live 10/11 Windows regression)."
+
+[[contract]]
+id = "KEY-002"
+os = ["windows", "linux"]
+format = "vst3"
+description = "Compiled VST3 IPlugView::onKeyDown('v', 0, kCommandKey) pastes real OS clipboard into focused text field."
+
+[[contract]]
+id = "KEY-003"
+os = ["windows", "linux"]
+format = "vst3"
+description = "Compiled VST3 IPlugView::onKeyDown(0, KEY_INSERT, kShiftKey) (Shift+Insert) pastes real OS clipboard into focused text field."
+
+[[contract]]
+id = "KEY-004"
+os = ["windows"]
+format = "vst3"
+description = "Win32 WM_PASTE (0x0302) sent to embedded child HWND pastes real OS clipboard into focused text field."
+
+[[contract]]
+id = "KEY-005"
+os = ["windows", "linux"]
+format = "vst3"
+description = "Unfocused Space via IPlugView::onKeyDown(' ', KEY_SPACE, 0) returns kResultFalse and does not steal DAW transport."
+
+[[contract]]
+id = "LIVE-001"
+os = ["windows", "linux"]
+format = "vst3"
+description = "Host UI-thread starvation and watchdog gate: while compiled VST3 IPlugView animates for 1.5-2.0 s, host WM_TIMER/WM_PAINT (Win32) or X11 event heartbeat delivers >= 10 ticks with max gap < 400 ms and independent watchdog aborts if blocked > 2000 ms."
+
+[[contract]]
+id = "RESIZE-001"
+os = ["windows", "linux"]
+format = "vst3"
+description = "Multi-step grow and shrink resize through compiled IPlugView::checkSizeConstraint + IPlugView::onSize + host window resize updates viewport_w/viewport_h, renders frames cleanly, and passes visible pixel readback telemetry."

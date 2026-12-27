@@ -118,6 +118,17 @@ jobs:
             --locked \
             --out-dir "${RUNNER_TEMP}/bundles"
 
+      - name: Run compiled-bundle VST3 host-contract gate (Linux X11 + Xvfb)
+        shell: bash
+        env:
+          MORF_ALLOW_SOFTWARE_GPU: "1"
+          MORF_REQUIRE_HOST_CONTRACT: "1"
+          MORF_HOST_CONTRACT_VST3_BUNDLE: "${{ runner.temp }}/bundles/MORF Metaplugin.vst3"
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s "-screen 0 1280x1024x24" \
+            cargo test --locked -p morf-metaplugin --test host_contract -- --nocapture
+
       - name: Validate bundles under single shared Xvfb (lavapipe GPU + CPU fallback)
         shell: bash
         run: |
@@ -187,6 +198,16 @@ jobs:
             --profile release `
             --locked `
             --out-dir "$env:RUNNER_TEMP\bundles"
+
+      - name: Run compiled-bundle VST3 host-contract gate (Windows Win32 + WARP/D3D11)
+        shell: pwsh
+        env:
+          MORF_ALLOW_SOFTWARE_GPU: "1"
+          MORF_REQUIRE_HOST_CONTRACT: "1"
+          MORF_HOST_CONTRACT_VST3_BUNDLE: "${{ runner.temp }}\\bundles\\MORF Metaplugin.vst3"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked -p morf-metaplugin --test host_contract -- --nocapture
 
       - name: Validate bundles (Win32 + WARP/D3D11 Real-GUI pluginval)
         shell: pwsh

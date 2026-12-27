@@ -855,6 +855,34 @@ impl NativeInputQueue {
     pub fn as_slice(&self) -> &[NativeEvent] {
         &self.events
     }
+
+    /// Returns `true` if any queued event is direct user or window-lifecycle input that should
+    /// preempt animation/expose overload cooldowns or host-input yielding.
+    #[must_use]
+    pub fn has_user_input(&self) -> bool {
+        self.events.iter().any(|ev| match ev {
+            NativeEvent::PointerDown(..)
+            | NativeEvent::PointerUp(..)
+            | NativeEvent::PointerCancel
+            | NativeEvent::Wheel(..)
+            | NativeEvent::KeyDown { .. }
+            | NativeEvent::KeyUp { .. }
+            | NativeEvent::ModifiersChanged(_)
+            | NativeEvent::Ime(_)
+            | NativeEvent::FileDrop(_)
+            | NativeEvent::FocusChanged(_)
+            | NativeEvent::FocusControl(_)
+            | NativeEvent::CloseRequested
+            | NativeEvent::Resize(..)
+            | NativeEvent::ScaleChanged(_) => true,
+            NativeEvent::PointerMove(..)
+            | NativeEvent::PointerEnter
+            | NativeEvent::PointerLeave
+            | NativeEvent::KeyPassed { .. }
+            | NativeEvent::Expose
+            | NativeEvent::OutboundDrag(_) => false,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -944,12 +972,140 @@ impl fmt::Debug for EmbeddedWakeCallback {
 #[cfg(any(target_os = "windows", test))]
 pub(super) const WIN32_EMBEDDED_PUMP_DEFAULT_MS: u32 = 16;
 
+/// Fair per-tick UI-thread slice budget (`8 ms`) for Win32 embedded wakes.
+#[cfg(any(target_os = "windows", test))]
+pub(super) const WIN32_WAKE_BUDGET_MS: u64 = 8;
+
+/// Upper bound (`50 ms`) on Win32 embedded wake overload cooldown so heavy/software-GPU frames
+/// always leave breathing room for host `WM_TIMER`, `WM_PAINT`, and transport input.
+#[cfg(any(target_os = "windows", test))]
+pub(super) const WIN32_MAX_COOLDOWN_MS: u64 = 50;
+
+/// Maximum consecutive host-input yields (`QS_KEY | QS_MOUSEBUTTON`) before running one wake
+/// tick so flooded host input can never permanently starve the plugin UI.
+#[cfg(any(target_os = "windows", test))]
+pub(super) const WIN32_MAX_INPUT_YIELDS: u8 = 2;
+
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Win32TimerAction {
     Arm(u32),
     Disarm,
     NoChange,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Win32WakeDecision {
+    Invoke,
+    Defer(u32),
+}
+
+/// Host UI-thread fairness & overload-cooldown gate shared by Win32 `WM_MORF_WAKE` and
+/// `WM_TIMER(EMBEDDED_PUMP_TIMER_ID)` callbacks.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Win32WakeFairness {
+    overload_until: Option<std::time::Instant>,
+    consecutive_input_yields: u8,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Win32WakeFairness {
+    #[must_use]
+    pub(super) fn cooldown_remaining_ms(&self, now: std::time::Instant) -> Option<u32> {
+        let until = self.overload_until?;
+        let rem = until.checked_duration_since(now)?;
+        if rem.is_zero() {
+            return None;
+        }
+        Some(win32_wake_delay_ms(rem).max(WIN32_EMBEDDED_PUMP_DEFAULT_MS))
+    }
+
+    pub(super) fn decide_before_invoke(
+        &mut self,
+        now: std::time::Instant,
+        has_local_user_input: bool,
+        host_input_queued: bool,
+    ) -> Win32WakeDecision {
+        if !has_local_user_input {
+            if let Some(delay_ms) = self.cooldown_remaining_ms(now) {
+                return Win32WakeDecision::Defer(delay_ms);
+            }
+            self.overload_until = None;
+            if host_input_queued && self.consecutive_input_yields < WIN32_MAX_INPUT_YIELDS {
+                self.consecutive_input_yields = self.consecutive_input_yields.saturating_add(1);
+                return Win32WakeDecision::Defer(WIN32_EMBEDDED_PUMP_DEFAULT_MS);
+            }
+        }
+        self.consecutive_input_yields = 0;
+        Win32WakeDecision::Invoke
+    }
+
+    pub(super) fn record_invoke_duration(
+        &mut self,
+        now: std::time::Instant,
+        elapsed: std::time::Duration,
+    ) {
+        if elapsed > std::time::Duration::from_millis(WIN32_WAKE_BUDGET_MS) {
+            let cooldown = elapsed
+                .saturating_mul(2)
+                .min(std::time::Duration::from_millis(WIN32_MAX_COOLDOWN_MS));
+            self.overload_until = Some(now + cooldown);
+        } else if self.overload_until.is_some_and(|until| until <= now) {
+            self.overload_until = None;
+        }
+    }
+
+    #[must_use]
+    pub(super) fn next_timer_action(
+        &self,
+        armed_ms: Option<u32>,
+        outcome: EmbeddedWakeOutcome,
+        now: std::time::Instant,
+    ) -> Win32TimerAction {
+        if let Some(cooldown_ms) = self.cooldown_remaining_ms(now) {
+            let target = match outcome {
+                EmbeddedWakeOutcome::Active => WIN32_EMBEDDED_PUMP_DEFAULT_MS.max(cooldown_ms),
+                EmbeddedWakeOutcome::ActiveAfter(delay) => {
+                    win32_wake_delay_ms(delay).max(cooldown_ms)
+                }
+                EmbeddedWakeOutcome::Idle | EmbeddedWakeOutcome::Reentrant => {
+                    return win32_next_wake_timer_action(armed_ms, outcome);
+                }
+            };
+            return if matches!(armed_ms, Some(ms) if ms == target) {
+                Win32TimerAction::NoChange
+            } else {
+                Win32TimerAction::Arm(target)
+            };
+        }
+        win32_next_wake_timer_action(armed_ms, outcome)
+    }
+}
+
+/// Resolves the post-invoke [`EmbeddedWakeOutcome`] after unlatching `wake_posted`, ensuring a
+/// wake or window event that arrived while `cb.invoke()` was running is never lost when the
+/// callback returned `Idle`.
+///
+/// Returns `(resolved_outcome, should_post_immediate_wake)`.
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(super) const fn win32_resolve_wake_outcome(
+    outcome: EmbeddedWakeOutcome,
+    wake_missed: bool,
+    events_pending: bool,
+    has_user_input: bool,
+) -> (EmbeddedWakeOutcome, bool) {
+    if matches!(outcome, EmbeddedWakeOutcome::Idle) && (wake_missed || events_pending) {
+        if has_user_input {
+            (EmbeddedWakeOutcome::Idle, true)
+        } else {
+            (EmbeddedWakeOutcome::Active, false)
+        }
+    } else {
+        (outcome, false)
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -5359,5 +5515,165 @@ mod tests {
             );
         }
         assert!(win32_clipboard_message_events(0x0100, true, release).is_none());
+    }
+
+    #[test]
+    fn win32_wake_fairness_enforces_overload_cooldown_and_extends_timer_arm() {
+        use std::time::{Duration, Instant};
+
+        let mut fairness = Win32WakeFairness::default();
+        let t0 = Instant::now();
+
+        // Within the 8 ms slice budget: no cooldown, invokes immediately.
+        fairness.record_invoke_duration(t0, Duration::from_millis(8));
+        assert_eq!(fairness.cooldown_remaining_ms(t0), None);
+        assert_eq!(
+            fairness.decide_before_invoke(t0, false, false),
+            Win32WakeDecision::Invoke
+        );
+
+        // Over-budget 15 ms frame -> 30 ms cooldown (2x elapsed, capped at 50 ms).
+        fairness.record_invoke_duration(t0, Duration::from_millis(15));
+        assert_eq!(fairness.cooldown_remaining_ms(t0), Some(30));
+        assert_eq!(
+            fairness.decide_before_invoke(t0 + Duration::from_millis(5), false, false),
+            Win32WakeDecision::Defer(25),
+            "passive wake during cooldown must defer for remaining cooldown"
+        );
+        assert_eq!(
+            fairness.next_timer_action(None, EmbeddedWakeOutcome::Active, t0),
+            Win32TimerAction::Arm(30),
+            "Active timer arm during cooldown must be extended past 16 ms to cooldown duration"
+        );
+        assert_eq!(
+            fairness.decide_before_invoke(t0 + Duration::from_millis(25), false, false),
+            Win32WakeDecision::Defer(WIN32_EMBEDDED_PUMP_DEFAULT_MS),
+            "remaining cooldown below 16 ms must clamp timer delay to >= 16 ms"
+        );
+
+        // Pending local user input bypasses cooldown so typing/clicks stay responsive.
+        assert_eq!(
+            fairness.decide_before_invoke(t0 + Duration::from_millis(5), true, false),
+            Win32WakeDecision::Invoke
+        );
+
+        // Once cooldown expires, passive wakes resume normally.
+        assert_eq!(
+            fairness.decide_before_invoke(t0 + Duration::from_millis(31), false, false),
+            Win32WakeDecision::Invoke
+        );
+
+        // Severe overload (60 ms) caps cooldown at 50 ms.
+        let t1 = t0 + Duration::from_millis(40);
+        fairness.record_invoke_duration(t1, Duration::from_millis(60));
+        assert_eq!(
+            fairness.cooldown_remaining_ms(t1),
+            Some(WIN32_MAX_COOLDOWN_MS as u32)
+        );
+        assert_eq!(
+            fairness.next_timer_action(
+                Some(WIN32_EMBEDDED_PUMP_DEFAULT_MS),
+                EmbeddedWakeOutcome::Active,
+                t1
+            ),
+            Win32TimerAction::Arm(WIN32_MAX_COOLDOWN_MS as u32)
+        );
+        // Idle still disarms even if cooldown is active.
+        assert_eq!(
+            fairness.next_timer_action(Some(50), EmbeddedWakeOutcome::Idle, t1),
+            Win32TimerAction::Disarm
+        );
+    }
+
+    #[test]
+    fn win32_wake_fairness_yields_to_host_input_with_starvation_cap_and_queue_classification() {
+        use std::time::Instant;
+
+        let mut fairness = Win32WakeFairness::default();
+        let now = Instant::now();
+
+        // Host key/click queued without local plugin input -> yield up to 2 consecutive times.
+        assert_eq!(
+            fairness.decide_before_invoke(now, false, true),
+            Win32WakeDecision::Defer(WIN32_EMBEDDED_PUMP_DEFAULT_MS)
+        );
+        assert_eq!(
+            fairness.decide_before_invoke(now, false, true),
+            Win32WakeDecision::Defer(WIN32_EMBEDDED_PUMP_DEFAULT_MS)
+        );
+        // 3rd attempt invokes to prevent permanent starvation, resetting the yield counter.
+        assert_eq!(
+            fairness.decide_before_invoke(now, false, true),
+            Win32WakeDecision::Invoke
+        );
+        assert_eq!(
+            fairness.decide_before_invoke(now, false, true),
+            Win32WakeDecision::Defer(WIN32_EMBEDDED_PUMP_DEFAULT_MS)
+        );
+
+        // Local user input bypasses host-input yield and resets counter.
+        assert_eq!(
+            fairness.decide_before_invoke(now, true, true),
+            Win32WakeDecision::Invoke
+        );
+
+        // Queue classification: Expose/PointerMove are passive; KeyDown/PointerDown are urgent.
+        let mut q = NativeInputQueue::new();
+        assert!(!q.has_user_input());
+        q.push(NativeEvent::Expose);
+        q.push(NativeEvent::PointerMove(10.0, 20.0, NativeMods::default()));
+        assert!(!q.has_user_input());
+        q.push(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            10.0,
+            20.0,
+            NativeMods::default(),
+        ));
+        assert!(q.has_user_input());
+    }
+
+    #[test]
+    fn win32_resolve_wake_outcome_upgrades_idle_when_wake_missed_or_events_pending() {
+        use std::time::Duration;
+
+        // Truly idle with no missed wakes and no queued events stays Idle (0 Hz).
+        assert_eq!(
+            win32_resolve_wake_outcome(EmbeddedWakeOutcome::Idle, false, false, false),
+            (EmbeddedWakeOutcome::Idle, false)
+        );
+        // Missed background wake during cb.invoke() -> Idle upgrades to Active timer arm
+        // (respecting active cooldown, zero 0 ms WM_MORF_WAKE storm, zero lost wake).
+        assert_eq!(
+            win32_resolve_wake_outcome(EmbeddedWakeOutcome::Idle, true, false, false),
+            (EmbeddedWakeOutcome::Active, false)
+        );
+        // Passive window event (e.g. Expose) queued during cb.invoke() -> Active timer arm.
+        assert_eq!(
+            win32_resolve_wake_outcome(EmbeddedWakeOutcome::Idle, false, true, false),
+            (EmbeddedWakeOutcome::Active, false)
+        );
+        // Urgent user input queued during cb.invoke() -> immediate wake post.
+        assert_eq!(
+            win32_resolve_wake_outcome(EmbeddedWakeOutcome::Idle, false, true, true),
+            (EmbeddedWakeOutcome::Idle, true)
+        );
+        assert_eq!(
+            win32_resolve_wake_outcome(EmbeddedWakeOutcome::Idle, true, true, true),
+            (EmbeddedWakeOutcome::Idle, true)
+        );
+        // Non-Idle outcomes are preserved unchanged.
+        assert_eq!(
+            win32_resolve_wake_outcome(EmbeddedWakeOutcome::Active, true, true, true),
+            (EmbeddedWakeOutcome::Active, false)
+        );
+        let d = Duration::from_millis(24);
+        assert_eq!(
+            win32_resolve_wake_outcome(EmbeddedWakeOutcome::ActiveAfter(d), true, false, false),
+            (EmbeddedWakeOutcome::ActiveAfter(d), false)
+        );
+        assert_eq!(
+            win32_resolve_wake_outcome(EmbeddedWakeOutcome::Reentrant, true, true, true),
+            (EmbeddedWakeOutcome::Reentrant, false)
+        );
     }
 }

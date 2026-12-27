@@ -20,7 +20,7 @@ pub use params::{
 pub use presets::{FACTORY_PRESETS, FactoryPreset, apply_preset_direct, apply_preset_from_ui};
 pub use ui::{
     ContractProbe, ContractSnapshot, DEFAULT_EDITOR_SIZE, MAX_EDITOR_SIZE, MIN_EDITOR_SIZE,
-    MetapluginView,
+    MetapluginView, latest_contract_snapshot,
 };
 
 /// Moose plugin descriptor for `MORF Metaplugin`.
@@ -74,6 +74,45 @@ mod plugin_exports {
     moose::plugin! {
         plugin: Metaplugin,
         params: MetapluginParams,
+    }
+
+    /// Read-only C-ABI inspection hook returning the latest live editor's contract snapshot as
+    /// compact UTF-8 JSON.
+    ///
+    /// - If `out_buf` is null or `cap == 0`, returns the required byte length without writing.
+    /// - Otherwise copies `min(json.len(), cap)` bytes into `out_buf` (NUL-terminating when
+    ///   `written < cap`) and returns the number of JSON bytes written.
+    /// - Returns `0` if no editor frame has published a snapshot yet.
+    ///
+    /// # Safety
+    /// If `out_buf` is non-null and `cap > 0`, `out_buf` must point to at least `cap` writable
+    /// bytes valid for the duration of this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn morf_metaplugin_contract_snapshot(
+        out_buf: *mut u8,
+        cap: usize,
+    ) -> usize {
+        std::panic::catch_unwind(|| {
+            let Some(snap) = super::latest_contract_snapshot() else {
+                return 0;
+            };
+            let json = snap.to_contract_json();
+            let bytes = json.as_bytes();
+            if out_buf.is_null() || cap == 0 {
+                return bytes.len();
+            }
+            let n = bytes.len().min(cap);
+            // SAFETY: Caller upholds that non-null `out_buf` has at least `cap >= n` writable
+            // bytes; `bytes` lives inside a local `String` and cannot overlap `out_buf`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, n);
+                if n < cap {
+                    *out_buf.add(n) = 0;
+                }
+            }
+            n
+        })
+        .unwrap_or(0)
     }
 }
 

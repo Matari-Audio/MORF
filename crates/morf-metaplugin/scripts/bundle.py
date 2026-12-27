@@ -50,6 +50,7 @@ MACOS_VST3_EXPORTS = (
     "_bundleEntry",
     "_BundleExit",
     "_bundleExit",
+    "_morf_metaplugin_contract_snapshot",
 )
 MACOS_FRAMEWORKS = (
     "AppKit",

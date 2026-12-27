@@ -14,8 +14,9 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::f32::consts::PI;
+use std::fmt::Write as _;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::text_input::{
     Clipboard as WidgetClipboard, EditKind, Key as WidgetKey, Modifiers as WidgetModifiers,
@@ -85,6 +86,8 @@ pub struct ContractSnapshot {
     pub knob_gain_active: bool,
     /// Last observed normalized value of `knob_gain`.
     pub knob_gain_norm: f64,
+    /// Last observed plain gain value in dB (`MetapluginParams::gain_db`).
+    pub gain_db: f32,
     /// Current text inside `note_input`.
     pub note_text: String,
     /// Current byte caret offset in `note_input`.
@@ -146,6 +149,95 @@ impl ContractSnapshot {
         let r = self.rects.get(id)?;
         Some((r.x + r.w * 0.5, r.y + r.h * 0.5))
     }
+
+    /// Encode this snapshot as compact, self-contained UTF-8 JSON for C-ABI host inspection.
+    #[must_use]
+    pub fn to_contract_json(&self) -> String {
+        fn push_json_str(out: &mut String, s: &str) {
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => {
+                        let _ = write!(out, "\\u{:04x}", c as u32);
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+        }
+
+        let (note_cx, note_cy) = self.center_of("note_input").unwrap_or((-1.0, -1.0));
+        let (knob_cx, knob_cy) = self.center_of("knob_gain").unwrap_or((-1.0, -1.0));
+        let focused = self.focused_id.as_deref().unwrap_or("");
+        let mut out = String::with_capacity(256);
+        out.push_str("{\"focused\":");
+        push_json_str(&mut out, focused);
+        let _ = write!(
+            out,
+            ",\"focus_is_text\":{},\"note_text\":",
+            self.focus_is_text
+        );
+        push_json_str(&mut out, &self.note_text);
+        let _ = write!(
+            out,
+            ",\"viewport_w\":{:.2},\"viewport_h\":{:.2},\"frames_rendered\":{},\"scroll_y\":{:.2},\"gain_db\":{:.3},\"note_cx\":{:.2},\"note_cy\":{:.2},\"knob_cx\":{:.2},\"knob_cy\":{:.2}}}",
+            self.viewport_logical.0,
+            self.viewport_logical.1,
+            self.frames_built,
+            self.scroll_v_y,
+            self.gain_db,
+            note_cx,
+            note_cy,
+            knob_cx,
+            knob_cy,
+        );
+        out
+    }
+}
+
+/// Process-wide latest editor probe updated strictly on the UI thread (zero audio-thread access).
+static LATEST_CONTRACT_PROBE: Mutex<Option<ContractProbe>> = Mutex::new(None);
+
+fn register_latest_contract_probe(probe: &ContractProbe) {
+    let mut guard = LATEST_CONTRACT_PROBE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(probe.clone());
+}
+
+/// Return the latest [`ContractSnapshot`] published by an active [`MetapluginView`], if any.
+#[must_use]
+pub fn latest_contract_snapshot() -> Option<ContractSnapshot> {
+    let probe = LATEST_CONTRACT_PROBE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    Some(probe.snapshot())
+}
+
+fn metaplugin_color_tokens() -> &'static morf::theme::ColorTokens {
+    static TOKENS: OnceLock<morf::theme::ColorTokens> = OnceLock::new();
+    TOKENS.get_or_init(|| {
+        // Distinct non-black dark slate ground (`OKLCH L=0.24`, ~RGB(26, 32, 45)) so any
+        // unrendered `#000000` live-resize strip is unambiguously distinguishable from painted UI.
+        morf::theme::derive(&morf::theme::ThemeSpec::new(
+            Color::oklch(0.24, 0.025, 245.0),
+            Color::oklch(0.72, 0.15, 230.0),
+        ))
+    })
+}
+
+fn continuous_animation_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("MORF_METAPLUGIN_CONTINUOUS_ANIM")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
 }
 
 /// Thread-safe, poison-tolerant test-probe handle shared between integration tests and [`MetapluginView`].
@@ -353,16 +445,12 @@ impl MetapluginView {
         }
     }
 
-    /// Build the Moose [`PluginEditor`].
+    /// Build the Moose [`PluginEditor`] instrumented with the process-wide read-only contract probe.
     #[must_use]
     pub fn plugin_editor(shared: Arc<MetapluginParams>) -> PluginEditor {
-        PluginEditor::new_with_windows(
-            "MORF Metaplugin",
-            DEFAULT_EDITOR_SIZE,
-            MIN_EDITOR_SIZE,
-            move |ctx, wins| Self::from_context_with_windows(ctx, shared.clone(), Some(wins), None),
-        )
-        .with_bounds(Self::bounds())
+        let probe = ContractProbe::new();
+        register_latest_contract_probe(&probe);
+        Self::plugin_editor_with_probe(shared, probe)
     }
 
     /// Build the Moose [`PluginEditor`] instrumented with a [`ContractProbe`] for OS integration tests.
@@ -371,6 +459,7 @@ impl MetapluginView {
         shared: Arc<MetapluginParams>,
         probe: ContractProbe,
     ) -> PluginEditor {
+        register_latest_contract_probe(&probe);
         PluginEditor::new_with_windows(
             "MORF Metaplugin",
             DEFAULT_EDITOR_SIZE,
@@ -431,6 +520,7 @@ impl MetapluginView {
             Key::Down => Some(WidgetKey::Down),
             Key::Home => Some(WidgetKey::Home),
             Key::End => Some(WidgetKey::End),
+            Key::Insert => Some(WidgetKey::Insert),
             Key::Backspace => Some(WidgetKey::Backspace),
             Key::Delete => Some(WidgetKey::Delete),
             Key::Enter => Some(WidgetKey::Enter),
@@ -1438,6 +1528,7 @@ impl MetapluginView {
         let ctx_bg_clicks = self.ctx_bg_clicks;
         let knob_gain_active = ui.active("knob_gain");
         let knob_gain_norm = self.params.norm(P::GainDb);
+        let gain_db = self.shared.gain_db.value();
         let focus_is_text = ui.focus_is_text();
         let scroll_v_y = ui.scroll_y("scroll_contract_v");
         let scroll_h_x = ui.scroll_x("scroll_contract_h");
@@ -1454,6 +1545,7 @@ impl MetapluginView {
             s.focus_is_text = focus_is_text;
             s.knob_gain_active = knob_gain_active;
             s.knob_gain_norm = knob_gain_norm;
+            s.gain_db = gain_db;
             s.note_text = note_text;
             s.note_caret = note_caret;
             s.note_selection = (sel.start, sel.end);
@@ -1759,6 +1851,7 @@ impl MetapluginView {
 
 impl View for MetapluginView {
     fn build(&mut self, ui: &mut Ui) -> El {
+        ui.set_color_tokens(metaplugin_color_tokens());
         self.params.flush();
         let (peak_l, peak_r) = self.shared.waveform.peaks();
         self.meter_l = peak_l.max(self.meter_l * 0.85);
@@ -1857,7 +1950,10 @@ impl View for MetapluginView {
     }
 
     fn wants_frame(&self) -> bool {
-        self.meter_l > 0.005 || self.meter_r > 0.005 || self.shared.midi.active_notes() > 0
+        continuous_animation_enabled()
+            || self.meter_l > 0.005
+            || self.meter_r > 0.005
+            || self.shared.midi.active_notes() > 0
     }
 
     fn cancel(&mut self, _ui: &mut Ui) {
