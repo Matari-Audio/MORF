@@ -588,7 +588,7 @@ impl BandFocusOverlay {
             range: (lo, hi),
             orientation: BandOrientation::Horizontal,
             flip_axis: false,
-            curtain_color: t.tone(Tone::Well).with_alpha(0.54),
+            curtain_color: t.tone(Tone::Well).with_alpha(0.82),
             line_color: t.tone(Tone::Dim).with_alpha(0.78),
             hot_color: t.tone(Tone::Accent),
             edge_tint_color: t.tone(Tone::Accent).with_alpha(0.16),
