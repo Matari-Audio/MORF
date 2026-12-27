@@ -362,6 +362,76 @@ fn band_focus_overlay_rail_is_strictly_outside_plot_preventing_edge_knot_occlusi
 }
 
 #[test]
+fn band_focus_overlay_renders_resting_gullfoss_bars_wedges_and_midline_beads() {
+    let t = Tokens::studio();
+    let band = BandFocusOverlay::from_tokens(&t, (0.0, 1.0));
+
+    // Render resting full-band plot with `overlay_visuals` on top of a flat well backdrop.
+    let mut b_rest = Bench::new((240.0, 120.0));
+    b_rest.frame(Input::default(), &mut |_| {
+        stack([
+            block(Len::Fill, Len::Fill).fill(t.tone(Tone::Well)),
+            band.overlay_visuals(),
+        ])
+        .w(Len::Fill)
+        .h(Len::Fill)
+    });
+    let rest_px = b_rest.render(1.0);
+    let bg = pixel(&rest_px, 120.0, 60.0);
+
+    // 1. Resting left & right full-length boundary bars are visible at the midpoint (with bead).
+    assert_ne!(
+        pixel(&rest_px, 1.0, 60.0),
+        bg,
+        "left resting boundary bar + mid-line grip bead must paint visibly over the well"
+    );
+    assert_ne!(
+        pixel(&rest_px, 238.0, 60.0),
+        bg,
+        "right resting boundary bar + mid-line grip bead must paint visibly over the well"
+    );
+    // 2. Top inward-pointing wedges paint visibly near top-left and top-right corners.
+    assert_ne!(
+        pixel(&rest_px, 5.0, 2.0),
+        bg,
+        "left top acoustic wedge must paint visibly flush on rail_edge"
+    );
+    assert_ne!(
+        pixel(&rest_px, 234.0, 2.0),
+        bg,
+        "right top acoustic wedge must paint visibly flush on rail_edge"
+    );
+    // 3. Below the sleek 9px wedge (y=14, x=8) stays completely unobstructed (no bulky 20x16 box!).
+    assert_eq!(
+        pixel(&rest_px, 8.0, 14.0),
+        bg,
+        "area beneath the sleek 9px wedge must remain clear of legacy bracket box clutter"
+    );
+
+    // 4. Hot state brightens the boundary bar, wedge, and mid-line bead into `hot_color`.
+    let mut b_hot = Bench::new((240.0, 120.0));
+    b_hot.frame(Input::default(), &mut |_| {
+        stack([
+            block(Len::Fill, Len::Fill).fill(t.tone(Tone::Well)),
+            band.clone().hot(true, false).overlay_visuals(),
+        ])
+        .w(Len::Fill)
+        .h(Len::Fill)
+    });
+    let hot_px = b_hot.render(1.0);
+    assert_ne!(
+        pixel(&hot_px, 5.0, 2.0),
+        pixel(&rest_px, 5.0, 2.0),
+        "hot acoustic wedge must brighten relative to resting wedge"
+    );
+    assert_ne!(
+        pixel(&hot_px, 1.0, 60.0),
+        pixel(&rest_px, 1.0, 60.0),
+        "hot mid-line grip bead must brighten relative to resting bead"
+    );
+}
+
+#[test]
 fn bipolar_meter_labels_and_readout_fill_slot() {
     let t = Tokens::studio();
     let mut b = Bench::new((260.0, 24.0));
