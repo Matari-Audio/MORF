@@ -4496,8 +4496,9 @@ impl WaylandWindow {
             || self.slots[idx].ptr.is_null()
             || self.slots[idx].buffer.is_null()
         {
-            self.alloc_slot(idx, w, h)
-                .map_err(|_| WindowError::PresentFailed)?;
+            // Preserve WindowCreateFailed for callers that can retry allocation.
+            // A fatal display flush still returns PresentFailed below.
+            self.alloc_slot(idx, w, h)?;
         }
         rgba_to_bgra(rgba, &mut self.bgra);
         if self.bgra.len() > self.slots[idx].size {
@@ -6461,9 +6462,13 @@ mod tests {
             _: ...
         ) -> Ptr {
             CALLS.with(|v| v.borrow_mut().push((proxy as usize, opcode)));
+            if proxy == FAILING_SHM && opcode == 0 {
+                return null_mut();
+            }
             0x9999usize as Ptr
         }
 
+        const FAILING_SHM: Ptr = 0x7777usize as Ptr;
         let dummy_surf = 0x1111usize as Ptr;
         let dummy_vp = 0x2222usize as Ptr;
         let dummy_comp = 0x3333usize as Ptr;
@@ -6610,14 +6615,21 @@ mod tests {
         );
         assert_eq!(FLUSH_COUNT.with(std::cell::Cell::get), 1);
 
-        // 3. SHM present_rgba8 with EAGAIN flush keeps slot busy and marks wants_write=true.
+        // A failed wl_shm.create_pool must be distinguishable from EPIPE.
+        win.shm = FAILING_SHM;
+        let rgba = vec![255u8; 4 * 4 * 4];
+        assert_eq!(
+            win.present_rgba8(4, 4, &rgba),
+            Err(WindowError::WindowCreateFailed)
+        );
+        assert!(!win.disconnected);
+        assert!(!win.slots[0].is_allocated());
+        assert_eq!(win.last_presented_slot, None);
+
+        // 3. Retry with an available slot. EAGAIN keeps it busy.
         let mut backing = vec![0u8; 4 * 4 * 4];
-        let rel = Box::into_raw(Box::new(ShmSlotRelease {
-            busy: AtomicBool::new(false),
-            backpressure_waiting: Arc::clone(&win.shm_backpressure_waiting),
-            redraw_ready: Arc::clone(&win.shm_redraw_ready),
-            wake: Arc::clone(&win.wake),
-        }));
+        let rel = win.slots[0].release;
+        assert!(!rel.is_null());
         win.slots[0] = ShmSlot {
             pool: null_mut(),
             buffer: dummy_buf,
@@ -6630,7 +6642,6 @@ mod tests {
         };
         CALLS.with(|v| v.borrow_mut().clear());
         FLUSH_MODE.with(|m| m.set(1)); // EAGAIN
-        let rgba = vec![255u8; 4 * 4 * 4];
         assert!(
             win.present_rgba8(4, 4, &rgba).is_ok(),
             "EAGAIN flush must not falsely fail SHM presentation"

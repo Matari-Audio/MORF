@@ -6,6 +6,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::with_exposed_provenance_mut;
+use std::time::{Duration, Instant};
 
 use moose_core::editor::{
     HostKeyModifiers, RawWindowHandle, StandaloneKeyCode, StandaloneKeyEvent,
@@ -14,7 +15,7 @@ use moose_core::editor::{
 };
 use morf_os::{
     NativeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow, PhysicalKey, RawSurfaceHandle,
-    TopLevelKind, WindowOpenOptions, WindowResizeLimits,
+    TopLevelKind, WindowError, WindowOpenOptions, WindowResizeLimits,
 };
 
 /// Frame tick interval for the standalone outer loop (ms). OS events wake the loop immediately.
@@ -100,10 +101,11 @@ impl StandaloneWindowHost for MorfStandaloneWindowHost {
 
 /// A subsurface can only be mapped once its parent has a buffer. The editor
 /// draws the child independently, so the outer window only needs a transparent
-/// backing buffer on first configure and when its physical extent changes.
+/// backing buffer on first configure and when its physical extent or scale changes.
 #[derive(Default)]
 struct WaylandBackdrop {
-    presented: Option<(u32, u32)>,
+    presented: Option<(u32, u32, f64)>,
+    retry_at: Option<Instant>,
     pixels: Vec<u8>,
 }
 
@@ -112,7 +114,21 @@ impl WaylandBackdrop {
         &mut self,
         win: &mut NativeWindow,
         events: &[NativeEvent],
-    ) -> Result<(), morf_os::WindowError> {
+    ) -> Result<(), WindowError> {
+        self.update_with(win, events, NativeWindow::present_rgba8)
+    }
+
+    fn update_with(
+        &mut self,
+        win: &mut NativeWindow,
+        events: &[NativeEvent],
+        present: impl FnOnce(&mut NativeWindow, u32, u32, &[u8]) -> Result<(), WindowError>,
+    ) -> Result<(), WindowError> {
+        // A disconnect can queue a close alongside a resize. Leave the batch
+        // intact for the handler and never write to the closing display.
+        if events.contains(&NativeEvent::CloseRequested) {
+            return Ok(());
+        }
         // poll_events updates the Wayland backend, but NativeWindow::size also
         // needs to track compositor resizes as well as resize_logical calls.
         if let Some((w, h)) = events.iter().rev().find_map(|ev| match *ev {
@@ -122,21 +138,37 @@ impl WaylandBackdrop {
             win.sync_configured_size(w, h);
         }
         let (w, h) = win.size();
-        if !win.surface_ready() || self.presented == Some((w, h)) {
+        let geometry = (w, h, win.scale_factor());
+        if !win.surface_ready()
+            || self.presented == Some(geometry)
+            || self.retry_at.is_some_and(|at| Instant::now() < at)
+        {
             return Ok(());
         }
 
         let len = (w as usize)
             .checked_mul(h as usize)
             .and_then(|n| n.checked_mul(4))
-            .ok_or(morf_os::WindowError::InvalidDimensions)?;
+            .ok_or(WindowError::InvalidDimensions)?;
         self.pixels
             .try_reserve(len.saturating_sub(self.pixels.len()))
-            .map_err(|_| morf_os::WindowError::InvalidDimensions)?;
+            .map_err(|_| WindowError::InvalidDimensions)?;
         self.pixels.resize(len, 0);
-        win.present_rgba8(w, h, &self.pixels)?;
-        if !win.cpu_present_deferred() {
-            self.presented = Some((w, h));
+        match present(win, w, h, &self.pixels) {
+            Err(WindowError::WindowCreateFailed) => {
+                // SHM resources may be temporarily exhausted. Keep pumping
+                // events and log once per outage. Fatal flush errors propagate.
+                if self.retry_at.is_none() {
+                    eprintln!("Wayland parent buffer allocation failed, retrying");
+                }
+                self.retry_at = Some(Instant::now() + Duration::from_millis(250));
+            }
+            Err(err) => return Err(err),
+            Ok(()) if !win.cpu_present_deferred() => {
+                self.presented = Some(geometry);
+                self.retry_at = None;
+            }
+            Ok(()) => {}
         }
         Ok(())
     }
@@ -382,7 +414,7 @@ mod tests {
         assert_eq!(backdrop.presented, None);
         win.set_headless_surface_ready(true);
         backdrop.update(&mut win, &[]).unwrap();
-        assert_eq!(backdrop.presented, Some((12, 8)));
+        assert_eq!(backdrop.presented, Some((12, 8, 1.0)));
         assert_eq!(win.headless_pixels().unwrap(), &[0; 12 * 8 * 4]);
 
         // A steady-state tick must leave the existing buffer alone.
@@ -394,15 +426,75 @@ mod tests {
         backdrop
             .update(&mut win, &[NativeEvent::Resize(16, 10)])
             .unwrap();
-        assert_eq!(backdrop.presented, Some((12, 8)));
+        assert_eq!(backdrop.presented, Some((12, 8, 1.0)));
         win.set_headless_cpu_present_deferred(false);
         backdrop.update(&mut win, &[]).unwrap();
-        assert_eq!(backdrop.presented, Some((16, 10)));
+        assert_eq!(backdrop.presented, Some((16, 10, 1.0)));
         assert_eq!(win.headless_pixels().unwrap(), &[0; 16 * 10 * 4]);
 
         win.resize_logical(20, 15);
         backdrop.update(&mut win, &[]).unwrap();
-        assert_eq!(backdrop.presented, Some((20, 15)));
+        assert_eq!(backdrop.presented, Some((20, 15, 1.0)));
+    }
+
+    #[test]
+    fn pending_close_skips_presentation_and_reaches_the_handler_mapping() {
+        let mut win = NativeWindow::open(ParentWindow::Headless, 12, 8, "parent").unwrap();
+        let mut backdrop = WaylandBackdrop::default();
+        let events = [NativeEvent::Resize(16, 10), NativeEvent::CloseRequested];
+        backdrop
+            .update_with(&mut win, &events, |_, _, _, _| {
+                Err(WindowError::PresentFailed)
+            })
+            .unwrap();
+        assert_eq!(backdrop.presented, None);
+        assert!(
+            events
+                .into_iter()
+                .filter_map(|ev| map_event(&win, ev))
+                .any(|ev| matches!(ev, StandaloneWindowEvent::CloseRequested))
+        );
+    }
+
+    #[test]
+    fn backdrop_retries_shm_allocation_but_propagates_fatal_flush() {
+        let mut win = NativeWindow::open(ParentWindow::Headless, 12, 8, "parent").unwrap();
+        let mut backdrop = WaylandBackdrop::default();
+        backdrop.update(&mut win, &[]).unwrap();
+        backdrop
+            .update_with(&mut win, &[NativeEvent::Resize(16, 10)], |_, _, _, _| {
+                Err(WindowError::WindowCreateFailed)
+            })
+            .unwrap();
+        assert_eq!(backdrop.presented, Some((12, 8, 1.0)));
+        assert!(backdrop.retry_at.is_some());
+        backdrop.retry_at = Some(Instant::now());
+        backdrop.update(&mut win, &[]).unwrap();
+        assert_eq!(backdrop.presented, Some((16, 10, 1.0)));
+        assert!(backdrop.retry_at.is_none());
+        assert_eq!(
+            backdrop.update_with(&mut win, &[NativeEvent::Resize(20, 15)], |_, _, _, _| Err(
+                WindowError::PresentFailed
+            )),
+            Err(WindowError::PresentFailed)
+        );
+    }
+
+    #[test]
+    fn backdrop_commits_new_scale_even_at_unchanged_physical_size() {
+        let mut win = NativeWindow::open(ParentWindow::Headless, 12, 8, "parent").unwrap();
+        let mut backdrop = WaylandBackdrop::default();
+        backdrop.update(&mut win, &[]).unwrap();
+        win.set_scale(2.0);
+        win.resize_logical(6, 4);
+        win.set_headless_cpu_present_deferred(true);
+        backdrop
+            .update(&mut win, &[NativeEvent::ScaleChanged(2.0)])
+            .unwrap();
+        assert_eq!(backdrop.presented, Some((12, 8, 1.0)));
+        win.set_headless_cpu_present_deferred(false);
+        backdrop.update(&mut win, &[]).unwrap();
+        assert_eq!(backdrop.presented, Some((12, 8, 2.0)));
     }
 
     #[test]
