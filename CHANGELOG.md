@@ -4,6 +4,11 @@ All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documente
 
 ## Unreleased
 
+## 2.2.0 (2026-12-27)
+
+- feat: Add owned ShaderData constructor, live popup window resizing in PopupWindowHost, public pointer-pos consumer inspection on Ui, and hardened X11 focus acquisition in host interaction tests.
+- fix: Size procedural audio glyphs from t.size.icon, span MeterBox dock buttons cleanly across rail widths, scale and live-resize floating ShellWindows popups with UI scale, cache signal_plot waveform payloads, replace SignalScope sliding extrema with an O(N) monotonic deque and tighter shader search bounds, and avoid breaking hover-skip in keyframe_filmstrip_warped.
+
 ## 2.1.0 (2026-12-27)
 
 - perf: **Path clips on the CPU renderer** — a path clip is drawn once into a coverage mask. Before, every pixel went through every edge, so a clip with thousands of points took seconds. `ClipMask::path` now takes the edges, the framebuffer size and the clip rectangle.
