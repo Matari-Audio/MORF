@@ -2234,3 +2234,55 @@ fn segmented_and_toggle_neutral_use_high_contrast_neutral_fill_not_accent() {
         );
     }
 }
+
+#[test]
+fn button_variant_well_matches_well_tokens_contrast_and_hover() {
+    use morf_kit::plane::{AA_TEXT, contrast_ratio};
+
+    for (name, t) in [
+        ("studio-dark", Tokens::studio()),
+        ("obsidian-dark", Tokens::obsidian()),
+        (
+            "paper-light",
+            Tokens::from_look(morf::theme::Look::PaperLight),
+        ),
+    ] {
+        let mut bench = Bench::new((t.size.knob * 4.0, t.size.knob * 2.0));
+        let mut ink_at_rest = Color::TRANSPARENT;
+        let mut build = |ui: &mut morf::Ui| {
+            let b = button(ui, &t, "well_btn", "Reset")
+                .label("Reset")
+                .variant(Variant::Well);
+            ink_at_rest = b.ink();
+            row([b.el()]).pad(t.space.m).fill(t.tone(Tone::Surface))
+        };
+        bench.frame(Default::default(), &mut build);
+        let rest_px = bench.render(2.0);
+        let r = bench.rect("well_btn");
+        let bg_rest = pixel(&rest_px, (r.x + 2.0) * 2.0, centre(r).y * 2.0);
+        let well = t.tone(Tone::Well);
+        let well_rgba = well.to_srgb_rgba8();
+        assert!(
+            near(bg_rest, well_rgba, 4),
+            "{name}: Variant::Well resting fill {bg_rest:?} must match Tone::Well {well_rgba:?}"
+        );
+
+        // Hover shifts fill visibly toward Ink (step several frames so hover animation settles).
+        let pt = centre(r);
+        for _ in 0..8 {
+            bench.hover(pt, &mut build);
+        }
+        let hover_px = bench.render(2.0);
+        let bg_hover = pixel(&hover_px, (r.x + 2.0) * 2.0, centre(r).y * 2.0);
+        drop(build);
+        assert!(
+            contrast_ratio(ink_at_rest, well) >= AA_TEXT,
+            "{name}: Variant::Well ink contrast {:.2} < AA_TEXT ({AA_TEXT})",
+            contrast_ratio(ink_at_rest, well)
+        );
+        assert!(
+            bg_hover != bg_rest,
+            "{name}: Variant::Well hover fill {bg_hover:?} must shift from rest {bg_rest:?}"
+        );
+    }
+}
