@@ -6,7 +6,7 @@ resolver = "3"
 members = ["crates/morf-shade", "crates/morf-shade-compiler"]
 
 [workspace.package]
-version = "2.3.1"
+version = "2.3.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"

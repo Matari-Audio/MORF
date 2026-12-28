@@ -4,6 +4,10 @@ All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documente
 
 ## Unreleased
 
+## 2.3.2 (2026-12-28)
+
+- fix: macOS Logic Pro: render plugin dialogs (License, Settings, About, Diagnostics) reliably inside the plugin window under out-of-process Audio Unit hosting; persist resized window dimensions once resizing settles so newly added plugin instances inherit the current size.
+
 ## 2.3.1 (2026-12-28)
 
 - improvement: Bind the owning plugin instance's active diagnostics session across main editor and native popup window view builds, event dispatch, and late session rebinding.
