@@ -661,6 +661,51 @@ pub fn should_probe_first_frame_drawable(
     elapsed_since_probe.is_none_or(|elapsed| elapsed >= FIRST_FRAME_OCCLUDED_PROBE_INTERVAL)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn required_blit_encoder<T>(
+    [width, height]: [u32; 2],
+    rects: &[[u32; 4]],
+    acquire: impl FnOnce() -> Option<T>,
+) -> Result<Option<T>, FfiError> {
+    if !rects
+        .iter()
+        .any(|&[x, y, w, h]| x < width && y < height && w != 0 && h != 0)
+    {
+        return Ok(None);
+    }
+    acquire()
+        .map(Some)
+        .ok_or(FfiError::Backend("Metal blitCommandEncoder failed"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default, Debug)]
+struct DrawableSubmissions {
+    visible: u64,
+    probes: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl DrawableSubmissions {
+    fn record(&mut self, occluded_probe: bool) {
+        if occluded_probe {
+            self.probes += 1;
+        } else {
+            self.visible += 1;
+        }
+    }
+    fn has_presented_once(&self) -> bool {
+        self.visible != 0
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn complete_present(count: &AtomicU64, eligible: bool, wake: impl FnOnce()) {
+    if eligible && count.fetch_add(1, Ordering::Release) == 0 {
+        wake();
+    }
+}
+
 /// Classifies the present outcome when `nextDrawable()` may have been probed on an occluded
 /// pre-first-frame window.
 #[inline]
@@ -671,7 +716,9 @@ pub const fn classify_metal_present_outcome_with_probe(
     probed_occluded: bool,
     got_drawable: bool,
 ) -> PresentOutcome {
-    if !has_surface || got_drawable {
+    if probed_occluded && got_drawable {
+        PresentOutcome::Hidden
+    } else if !has_surface || got_drawable {
         PresentOutcome::Shown
     } else if probed_occluded {
         PresentOutcome::Busy
@@ -2395,11 +2442,15 @@ pub(crate) mod device {
             }
             let status: usize = msg_send![cb_obj, status];
             if status == MTLCommandBufferStatus::Completed.0 {
-                if has_drawable && (*block).counts_as_visible_present != 0 {
-                    shared
-                        .completed_present_frames
-                        .fetch_add(1, Ordering::Release);
-                }
+                complete_present(
+                    &shared.completed_present_frames,
+                    has_drawable && (*block).counts_as_visible_present != 0,
+                    || {
+                        if let Some(wake) = &shared.wake {
+                            wake();
+                        }
+                    },
+                );
                 return;
             }
             if status != MTLCommandBufferStatus::Error.0 {
@@ -2948,9 +2999,12 @@ pub(crate) mod device {
         dst: &ProtocolObject<dyn MTLTexture>,
         bound: [u32; 2],
         rects: &[[u32; 4]],
-    ) {
-        let Some(blit) = cb.blitCommandEncoder().map(ActiveBlitEnc::new) else {
-            return;
+    ) -> Result<(), FfiError> {
+        let Some(blit) = required_blit_encoder(bound, rects, || {
+            cb.blitCommandEncoder().map(ActiveBlitEnc::new)
+        })?
+        else {
+            return Ok(());
         };
         for &[ax, ay, aw, ah] in rects {
             let (w, h) = (
@@ -2978,6 +3032,7 @@ pub(crate) mod device {
             }
         }
         blit.end();
+        Ok(())
     }
 
     fn clear_tex_in_cb(
@@ -3913,7 +3968,7 @@ pub(crate) mod device {
         transparent: bool,
         last_present_mode: MetalPresentMode,
         tracker: DrawableTracker,
-        has_presented_once: bool,
+        submissions: DrawableSubmissions,
         last_occluded_probe_at: Option<std::time::Instant>,
     }
 
@@ -5183,7 +5238,7 @@ pub(crate) mod device {
                     transparent,
                     last_present_mode: MetalPresentMode::Async,
                     tracker: DrawableTracker::default(),
-                    has_presented_once: false,
+                    submissions: DrawableSubmissions::default(),
                     last_occluded_probe_at: None,
                 });
                 self.in_flight_drawables = Arc::new(AtomicUsize::new(0));
@@ -5963,7 +6018,7 @@ pub(crate) mod device {
                         .last_occluded_probe_at
                         .map(|t| now.saturating_duration_since(t));
                     let request_drawable = should_probe_first_frame_drawable(
-                        surf.has_presented_once,
+                        surf.submissions.has_presented_once(),
                         view_hidden,
                         has_window,
                         occluded,
@@ -6093,7 +6148,8 @@ pub(crate) mod device {
                         &tgt_tex,
                         copy_ext,
                         &[[0, 0, copy_ext[0], copy_ext[1]]],
-                    );
+                    )
+                    .inspect_err(|_| self.skipped_covered_draw.mark_skipped())?;
                 } else if !plan.pass_clears_target {
                     clear_tex_in_cb(&cb, &tgt_tex)?;
                 }
@@ -6270,20 +6326,25 @@ pub(crate) mod device {
                 );
                 let area = region.area;
                 let copy_tiles = region.tiles();
-                if ldr && present_ext == viewport {
-                    blit_copy_tex_rects(&cb, &tgt_tex, ptex, viewport, region.rects());
-                } else if let Err(e) = self.record_post(
-                    &cb,
-                    cfg,
-                    bloom,
-                    &tgt_tex,
-                    viewport,
-                    ptex,
-                    present_fmt,
-                    present_ext,
-                    area,
-                    copy_tiles,
-                ) {
+                let encoded = if ldr && present_ext == viewport {
+                    blit_copy_tex_rects(&cb, &tgt_tex, ptex, viewport, region.rects())
+                } else {
+                    self.record_post(
+                        &cb,
+                        cfg,
+                        bloom,
+                        &tgt_tex,
+                        viewport,
+                        ptex,
+                        present_fmt,
+                        present_ext,
+                        area,
+                        copy_tiles,
+                    )
+                };
+                if let Err(e) = encoded {
+                    // No command buffer will be committed. execute_frame also invalidates ages.
+                    self.skipped_covered_draw.mark_skipped();
                     if !pending_grows.is_empty() {
                         pending_grows.append(&mut self.pending_record_grows);
                         self.pending_record_grows = pending_grows;
@@ -6327,8 +6388,10 @@ pub(crate) mod device {
                 }
                 if let Some(surface) = &mut self.surface {
                     surface.last_present_mode = mode;
-                    surface.has_presented_once = true;
-                    surface.last_occluded_probe_at = None;
+                    surface.submissions.record(probed_occluded);
+                    if !probed_occluded {
+                        surface.last_occluded_probe_at = None;
+                    }
                 }
             } else {
                 if config.is_some() && changed && self.surface.is_none() {
@@ -6803,6 +6866,15 @@ pub(crate) mod device {
             Self::has_pending_async_error(self)
         }
 
+        fn drawable_submissions(&self) -> Option<(u64, u64)> {
+            self.surface.as_ref().map(|s| {
+                (
+                    s.submissions.visible + s.submissions.probes,
+                    s.submissions.probes,
+                )
+            })
+        }
+
         fn confirmed_present_frames(&self) -> Option<u64> {
             Self::confirmed_present_frames(self)
         }
@@ -7053,6 +7125,45 @@ mod tests {
     }
 
     #[test]
+    fn missing_blit_encoder_aborts_only_nonempty_copies() {
+        let mut committed = false;
+        let result =
+            required_blit_encoder([20, 10], &[[20, 0, 1, 1], [19, 9, 3, 3]], || None::<()>)
+                .map(|_| committed = true);
+        assert!(matches!(
+            result,
+            Err(FfiError::Backend("Metal blitCommandEncoder failed"))
+        ));
+        assert!(!committed);
+        assert!(matches!(
+            required_blit_encoder::<()>([20, 10], &[[20, 0, 3, 1], [0, 0, 0, 4]], || panic!(
+                "empty copy"
+            )),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn probe_then_visible_wakes_only_on_first_completion() {
+        let mut submissions = DrawableSubmissions::default();
+        let count = AtomicU64::new(0);
+        let mut wakes = 0;
+        submissions.record(true);
+        complete_present(&count, false, || wakes += 1);
+        assert!(!submissions.has_presented_once());
+        assert_eq!(
+            (submissions.probes, wakes, count.load(Ordering::Acquire)),
+            (1, 0, 0)
+        );
+        for _ in 0..3 {
+            submissions.record(false);
+            complete_present(&count, true, || wakes += 1);
+        }
+        assert!(submissions.has_presented_once());
+        assert_eq!((wakes, count.load(Ordering::Acquire)), (1, 3));
+    }
+
+    #[test]
     fn async_cb_error_state_and_first_frame_occlusion_probe() {
         let state = AsyncCbErrorState::new();
         assert!(!state.has_error());
@@ -7113,7 +7224,7 @@ mod tests {
 
         assert_eq!(
             classify_metal_present_outcome_with_probe(true, true, true, true),
-            PresentOutcome::Shown
+            PresentOutcome::Hidden
         );
         assert_eq!(
             classify_metal_present_outcome_with_probe(true, true, true, false),

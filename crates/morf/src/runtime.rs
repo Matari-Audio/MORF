@@ -314,6 +314,8 @@ pub struct Ui {
     last_wheel_momentum: bool,
     last_wheel_inverted: bool,
     last_ime: Vec<Ime>,
+    pending_clipboard_write_result: Option<bool>,
+    clipboard_write_result: Option<bool>,
     pending_clipboard: Option<String>,
     frame_clipboard_out: Option<String>,
     pending_clipboard_request: bool,
@@ -868,6 +870,8 @@ impl Ui {
             last_wheel_momentum: false,
             last_wheel_inverted: false,
             last_ime: Vec::new(),
+            pending_clipboard_write_result: None,
+            clipboard_write_result: None,
             pending_clipboard: None,
             frame_clipboard_out: None,
             pending_clipboard_request: false,
@@ -2507,7 +2511,18 @@ impl Ui {
     }
     #[inline]
     pub fn set_clipboard(&mut self, text: impl Into<String>) {
+        self.clipboard_write_result = None;
         self.pending_clipboard = Some(text.into());
+    }
+
+    /// Host acknowledgement for the most recent clipboard write. Never retains clipboard data.
+    pub fn acknowledge_clipboard_write(&mut self, success: bool) {
+        self.pending_clipboard_write_result = Some(success);
+    }
+
+    /// Consumes the native write result during the first build after acknowledgement.
+    pub fn take_clipboard_write_result(&mut self) -> Option<bool> {
+        self.clipboard_write_result.take()
     }
     /// Request an on-demand OS clipboard read from the host (delivered on the next frame via
     /// [`Self::clipboard_in`], [`Self::take_clipboard`], or [`Self::take_clipboard_response`]).
@@ -2602,6 +2617,7 @@ impl Ui {
     }
 
     pub fn begin_frame(&mut self, input: Input, viewport: Size, dt: f64) {
+        self.clipboard_write_result = self.pending_clipboard_write_result.take();
         self.last_dt = dt.max(0.0) as f32;
         self.clock_s += dt.max(0.0);
         let prev_vp = self.prev_frame_viewport.replace(viewport);
@@ -3524,6 +3540,7 @@ impl Ui {
         self.lanes.clear_dirty_after_emit();
         self.slots.evict_budgeted();
         self.memos.end_frame();
+        self.clipboard_write_result = None;
         self.stages = FrameStages {
             scroll_keys: t1 - t0,
             layout: t2 - t1,
