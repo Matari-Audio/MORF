@@ -7,7 +7,9 @@ use morf::prelude::{
 use morf::raw::{CanvasKey, MemoToken};
 use morf_kit::paint::box_fade;
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
-use morf_kit::{Face, Tokens, Tone, Type, Value, activated, cycle, flip, glyph, ink_text, part_id};
+use morf_kit::{
+    Face, RadiusRole, Tokens, Tone, Type, Value, activated, cycle, flip, glyph, ink_text, part_id,
+};
 
 fn len_key(k: CanvasKey, len: Len) -> CanvasKey {
     match len {
@@ -28,6 +30,9 @@ pub enum Variant {
     Solid,
     /// The tone at a low alpha with the tone as ink.
     Soft,
+    /// Recessed `Tone::Well` surface matching `bar_slider` tracks and `select` fields
+    /// (`.tone(...)` is ignored).
+    Well,
     /// The tone as a hairline and as ink.
     Outline,
     /// Dim ink only, easing to the tone under the pointer.
@@ -228,13 +233,30 @@ impl Button<'_> {
 
 fn resolve_button_surface(b: &Button<'_>) -> plane::Surface {
     let t = b.t;
+    let state = State::interactive(b.hover > 0.0, b.press > 0.0, b.focus, false);
     let emphasis = match b.variant {
+        Variant::Well => {
+            let mut surf = plane::surface(
+                t,
+                Role::Inset,
+                Role::Group,
+                Emphasis::Tonal,
+                state,
+                b.hover,
+                b.press,
+            );
+            let well = t.tone(Tone::Well);
+            let fill = well.mix(t.tone(Tone::Ink), b.hover * 0.04 + b.press * 0.06);
+            surf.fill = Some(fill);
+            surf.radius = t.radius_for(RadiusRole::Control);
+            surf.ink = plane::readable(t.tone(Tone::Ink), &[well, fill], plane::AA_TEXT);
+            return surf;
+        }
         Variant::Solid => Emphasis::Ink,
         Variant::Soft => Emphasis::Tonal,
         Variant::Outline => Emphasis::Outline,
         Variant::Ghost | Variant::DualGradient(_, _) => Emphasis::Quiet,
     };
-    let state = State::interactive(b.hover > 0.0, b.press > 0.0, b.focus, false);
     let tone_override = match b.variant {
         Variant::DualGradient(_, _) => None,
         _ => Some(b.tone),
