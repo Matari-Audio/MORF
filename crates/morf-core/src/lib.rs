@@ -18,4 +18,4 @@ pub use a11y::A11yRole;
 pub use geom::{Rect, Size};
 pub use id::{WidgetId, fnv1a_64};
 pub use ports::{FrameDamage, SurfaceId};
-pub use telemetry::{AtomicParam, EditBracket, TripleBuffer, WakeFlag};
+pub use telemetry::{AtomicParam, Consumer, EditBracket, Producer, TripleBuffer, WakeFlag};

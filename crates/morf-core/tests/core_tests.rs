@@ -48,3 +48,23 @@ fn triple_buffer_transfers_latest_frame_and_idles_when_clean() {
     // Second read with no new publish returns false -> 0 Hz idle.
     assert!(!tb.read_latest(&mut out));
 }
+
+#[test]
+fn split_telemetry_never_mixes_concurrent_frames() {
+    let (mut tx, mut rx) = TripleBuffer::<128>::new().split();
+    let worker = std::thread::spawn(move || {
+        for n in 1..=10000 {
+            tx.publish(&[n as f32; 128]);
+        }
+    });
+    let mut frame = [0.; 128];
+    while !worker.is_finished() {
+        if rx.read_latest(&mut frame) {
+            assert!(frame.iter().all(|x| *x == frame[0]));
+        }
+    }
+    worker.join().expect("telemetry writer");
+    rx.read_latest(&mut frame);
+    assert_eq!(frame, [10000.; 128]);
+    assert!(!rx.read_latest(&mut frame));
+}

@@ -3630,6 +3630,11 @@ impl WaylandWindow {
         self.flush_track();
     }
 
+    pub(super) fn observed_focus(&self) -> Option<bool> {
+        // SAFETY: the window owns input until disconnect. Only keyboard callbacks update kb_on_self.
+        (!self.disconnected && !self.input.is_null()).then(|| unsafe { (*self.input).kb_on_self })
+    }
+
     pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
         if self.input.is_null() || self.disconnected {
             return;
@@ -4317,7 +4322,12 @@ impl WaylandWindow {
 
     /// Reads the OS clipboard via `wl_data_device` selection offer (`wl_data_offer::receive`),
     /// or directly from our live `wl_data_source` when this window owns the selection.
-    pub(super) fn clipboard_get(&self) -> Option<String> {
+    pub(super) fn clipboard_read(&self) -> super::ClipboardRead {
+        self.begin_clipboard()
+            .unwrap_or(super::ClipboardRead::Ready(None))
+    }
+
+    fn begin_clipboard(&self) -> Option<super::ClipboardRead> {
         if self.input.is_null() || self.disconnected {
             return None;
         }
@@ -4328,7 +4338,7 @@ impl WaylandWindow {
                 .then(|| unsafe { &*p })
                 .and_then(WlClipboardSource::text)
         }) {
-            return Some(own);
+            return Some(super::ClipboardRead::Ready(Some(own)));
         }
         let (offer, mime) = st.drops.clipboard_offer_and_mime()?;
         let (rx, tx) = UnixStream::pair().ok()?;
@@ -4346,7 +4356,9 @@ impl WaylandWindow {
             let _ = (self.fns.flush)(self.dpy);
         }
         drop(tx);
-        read_clipboard_pipe(rx, Duration::from_millis(120))
+        Some(super::ClipboardRead::Remote(Box::new(move || {
+            read_clipboard_pipe(rx, Duration::from_millis(120))
+        })))
     }
 
     /// Publishes `text` to the Wayland OS clipboard via `wl_data_device_manager::create_data_source`

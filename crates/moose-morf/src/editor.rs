@@ -1228,6 +1228,10 @@ pub struct MorfEditor<V: View> {
     events: Vec<NativeEvent>,
     frame_edits: VecDeque<(morf::Id, Edit)>,
     input: morf::InputState,
+    clipboard_job: Option<morf_os::native_window::ClipboardJob>,
+    pending_paste: bool,
+    pending_clipboard: bool,
+    focus_requested: bool,
     keyboard_focused: bool,
     self_releasing_focus: bool,
     ime_composing: bool,
@@ -2627,6 +2631,10 @@ impl<V: View> MorfEditor<V> {
                 events: Vec::new(),
                 frame_edits: VecDeque::new(),
                 input: morf::InputState::default(),
+                clipboard_job: None,
+                pending_paste: false,
+                pending_clipboard: false,
+                focus_requested: false,
                 keyboard_focused: false,
                 self_releasing_focus: false,
                 ime_composing: false,
@@ -2906,6 +2914,7 @@ impl<V: View> MorfEditor<V> {
         if self.keyboard_focused {
             self.self_releasing_focus = true;
         }
+        self.focus_requested = false;
         self.window.set_keyboard_focus(false);
         self.keyboard_focused = false;
     }
@@ -2945,17 +2954,41 @@ impl<V: View> MorfEditor<V> {
         self.release_focus_to_parent();
     }
 
+    fn request_keyboard_focus(&mut self) {
+        self.self_releasing_focus = false;
+        if !self.focus_requested {
+            self.keyboard_focused = self.window.request_focus(true).unwrap_or(false);
+            self.focus_requested = !self.keyboard_focused;
+        }
+    }
+
     fn sync_keyboard_focus(&mut self, cached_view_claims: Option<bool>) {
         let must_kb = self.driver.ui().focus_is_text() || self.driver.ui().has_visible_focus();
         let keep_kb = must_kb
             || (self.keyboard_focused
                 && cached_view_claims.unwrap_or_else(|| self.driver.view_claims_any_key()));
         if must_kb && !self.keyboard_focused {
-            self.self_releasing_focus = false;
-            self.keyboard_focused = self.window.set_keyboard_focus(true);
-        } else if !keep_kb && self.keyboard_focused && self.input.buttons.is_empty() {
-            self.release_focus_to_parent();
+            self.request_keyboard_focus();
+        } else if !keep_kb {
+            self.focus_requested = false;
+            if self.keyboard_focused && self.input.buttons.is_empty() {
+                self.release_focus_to_parent();
+            }
         }
+    }
+
+    fn request_clipboard(&mut self, paste: bool) -> Option<Option<String>> {
+        if self.clipboard_job.is_none() {
+            match self.window.request_clipboard() {
+                morf_os::native_window::ClipboardResponse::Ready(text) => return Some(text),
+                morf_os::native_window::ClipboardResponse::Pending(job) => {
+                    self.clipboard_job = Some(job)
+                }
+            }
+        }
+        self.pending_paste |= paste;
+        self.pending_clipboard |= !paste;
+        None
     }
 
     fn record_intent(&mut self) {
@@ -2985,6 +3018,15 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn handle_event_inner(&mut self, ev: NativeEvent) -> Result<bool, WindowError> {
+        if matches!(ev, NativeEvent::FocusChanged(_)) {
+            self.focus_requested = false;
+        }
+        if matches!(
+            ev,
+            NativeEvent::FocusChanged(false) | NativeEvent::PointerDown(..)
+        ) {
+            self.pending_paste = false;
+        }
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
         if matches!(
@@ -3034,9 +3076,12 @@ impl<V: View> MorfEditor<V> {
                     return Ok(false);
                 };
                 let down = matches!(ev, NativeEvent::PointerDown(..));
-                if down && !self.keyboard_focused && self.driver.view_claims_any_key() {
-                    self.self_releasing_focus = false;
-                    self.keyboard_focused = self.window.set_keyboard_focus(true);
+                if down && !self.keyboard_focused {
+                    // A host can ignore a request without sending a focus event.
+                    self.focus_requested = false;
+                    if self.driver.view_claims_any_key() {
+                        self.request_keyboard_focus();
+                    }
                 }
                 self.record_intent();
                 let pos = self.to_logical_pos(x, y);
@@ -3093,7 +3138,7 @@ impl<V: View> MorfEditor<V> {
                     self.key_passed();
                 } else {
                     let paste_clip = if is_paste_shortcut(mapped_key, m) {
-                        self.window.clipboard_get()
+                        self.request_clipboard(true).flatten()
                     } else {
                         None
                     };
@@ -3260,7 +3305,7 @@ impl<V: View> MorfEditor<V> {
         if event.pressed {
             self.record_intent();
             let paste_clip = is_paste_shortcut(mapped_key, mods)
-                .then(|| self.window.clipboard_get())
+                .then(|| self.request_clipboard(true).flatten())
                 .flatten();
             self.driver
                 .push_input(self.input.key(mapped_key, text, mods, paste_clip));
@@ -3295,6 +3340,17 @@ impl<V: View> MorfEditor<V> {
                 needs_expose = true;
             } else {
                 let _ = self.handle_event(ev)?;
+            }
+        }
+        if let Some(text) = self.clipboard_job.as_ref().and_then(|job| job.try_result()) {
+            self.clipboard_job = None;
+            if std::mem::take(&mut self.pending_paste)
+                && let Some(value) = &text
+            {
+                self.driver.push_input(self.input.paste(value.clone()));
+            }
+            if std::mem::take(&mut self.pending_clipboard) {
+                self.driver.push_input(self.input.clipboard(text));
             }
         }
         Ok(needs_expose)
@@ -3461,8 +3517,7 @@ impl<V: View> MorfEditor<V> {
             if let Some(clip) = &clipboard {
                 let _ = self.window.clipboard_set(clip);
             }
-            if request_clipboard {
-                let clip = self.window.clipboard_get();
+            if request_clipboard && let Some(clip) = self.request_clipboard(false) {
                 self.driver.push_input(self.input.clipboard(clip));
             }
             self.sync_key_claims();
@@ -7826,17 +7881,59 @@ mod tests {
         ed.close();
     }
 
+    struct SpaceShortcutView;
+    impl View for SpaceShortcutView {
+        fn build(&mut self, _ui: &mut Ui) -> morf::El {
+            block(200.0, 120.0)
+        }
+        fn claims_key(&self, key: &Key, _mods: Mods) -> bool {
+            matches!(key, Key::Space | Key::Char('a' | 'z'))
+        }
+    }
+
+    #[test]
+    fn ignored_focus_request_allows_blur_and_click_retry() {
+        let mut ed = open_ed(200, 120, 1.0, SpaceShortcutView);
+        ed.focus_requested = true;
+        ed.sync_keyboard_focus(None);
+        assert!(!ed.focus_requested);
+        for pending in [false, true] {
+            ed.focus_requested = pending;
+            click(&mut ed, 50.0, 50.0);
+            assert!(ed.keyboard_focused && !ed.focus_requested);
+            ed.release_focus_to_parent();
+        }
+        ed.close();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn standalone_x11_reacquires_retained_focus_without_focus_event() {
+        // anti-slop:allow-silent-return requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let mut ed = MorfEditor::open(
+            ParentWindow::X11(0),
+            200,
+            120,
+            1.0,
+            "Focus",
+            SpaceShortcutView,
+        )
+        .expect("open");
+        ed.set_visible(true);
+        ed.request_keyboard_focus();
+        assert!(ed.keyboard_focused);
+        ed.release_focus_to_parent();
+        assert!(!ed.keyboard_focused);
+        ed.request_keyboard_focus();
+        assert!(ed.keyboard_focused && !ed.focus_requested);
+        ed.close();
+    }
+
     #[test]
     fn modifier_key_passed_never_evicts_keyboard_focus() {
-        struct SpaceShortcutView;
-        impl View for SpaceShortcutView {
-            fn build(&mut self, _ui: &mut Ui) -> morf::El {
-                block(200.0, 120.0)
-            }
-            fn claims_key(&self, key: &Key, _mods: Mods) -> bool {
-                matches!(key, Key::Space | Key::Char('a' | 'z'))
-            }
-        }
         let mut ed = open_ed(200, 120, 1.0, SpaceShortcutView);
         let _ = ed.tick(0.016);
         // Click to acquire focus on a view that claims shortcuts.

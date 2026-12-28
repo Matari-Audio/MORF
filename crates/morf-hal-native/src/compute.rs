@@ -16,6 +16,9 @@ const COMPUTE_BACKEND_ERR: FfiError =
     FfiError::Backend("GPU compute operations require a compute-capable native GPU backend");
 
 impl GpuPresenter {
+    fn compute_device(&mut self) -> Result<&mut dyn GpuDevice, FfiError> {
+        self.gpu_device_mut().ok_or(COMPUTE_BACKEND_ERR)
+    }
     /// Hardware compute capability of the active native GPU backend.
     #[must_use]
     pub fn compute_capability(&mut self) -> ComputeCapability {
@@ -33,38 +36,28 @@ impl GpuPresenter {
 
     /// Registers (or replaces) an application-supplied cross-OS compute pipeline.
     pub fn register_compute_pipeline(&mut self, desc: ComputePipelineDesc) -> Result<(), FfiError> {
-        self.gpu_device_mut()
-            .ok_or(COMPUTE_BACKEND_ERR)?
-            .register_compute_pipeline(desc)
+        self.compute_device()?.register_compute_pipeline(desc)
     }
 
     /// Destroys a registered compute pipeline if present.
     pub fn destroy_compute_pipeline(&mut self, id: ComputePipelineId) -> Result<(), FfiError> {
-        self.gpu_device_mut()
-            .ok_or(COMPUTE_BACKEND_ERR)?
-            .destroy_compute_pipeline(id)
+        self.compute_device()?.destroy_compute_pipeline(id)
     }
 
     /// Allocates (or replaces) a persistent `DEVICE_LOCAL` compute storage buffer.
     pub fn create_compute_buffer(&mut self, desc: ComputeBufferDesc) -> Result<(), FfiError> {
-        self.gpu_device_mut()
-            .ok_or(COMPUTE_BACKEND_ERR)?
-            .create_compute_buffer(desc)
+        self.compute_device()?.create_compute_buffer(desc)
     }
 
     /// Destroys a registered compute storage buffer if present.
     pub fn destroy_compute_buffer(&mut self, id: ComputeBufferId) -> Result<(), FfiError> {
-        self.gpu_device_mut()
-            .ok_or(COMPUTE_BACKEND_ERR)?
-            .destroy_compute_buffer(id)
+        self.compute_device()?.destroy_compute_buffer(id)
     }
 
     /// Queues one generic [`ComputeOp`] to execute inline inside the next graphics command buffer
     /// with zero extra submits or fence stalls.
     pub fn queue_compute_op(&mut self, op: ComputeOp) -> Result<(), FfiError> {
-        self.gpu_device_mut()
-            .ok_or(COMPUTE_BACKEND_ERR)?
-            .queue_compute_op(op)
+        self.compute_device()?.queue_compute_op(op)
     }
 
     /// Discards any queued compute operations (used on editor compute error fallback).
@@ -77,9 +70,7 @@ impl GpuPresenter {
     /// Executes a batch of generic [`ComputeOp`]s synchronously with hardware GPU timestamping
     /// (for oracle verification and benchmarks; returns total GPU time in nanoseconds).
     pub fn execute_compute_ops(&mut self, ops: Vec<ComputeOp>) -> Result<Option<u64>, FfiError> {
-        self.gpu_device_mut()
-            .ok_or(COMPUTE_BACKEND_ERR)?
-            .execute_compute_ops(ops)
+        self.compute_device()?.execute_compute_ops(ops)
     }
 
     /// Returns `(device_local_bytes, host_staging_bytes)` allocated by registered compute buffers and staging.

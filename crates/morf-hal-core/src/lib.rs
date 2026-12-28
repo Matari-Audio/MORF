@@ -420,7 +420,11 @@ impl RingLayout {
         len: usize,
         elem_bytes: usize,
     ) -> Result<RingSlice, HalError> {
-        if handle.epoch != self.current_epoch || handle.slot_index != self.active_slot {
+        if self.current_epoch == 0
+            || handle.epoch != self.current_epoch
+            || handle.slot_index != self.active_slot
+            || handle.base_offset_bytes != self.active_slot * self.slot_capacity * elem_bytes
+        {
             return Err(HalError::StaleRingHandle {
                 expected_epoch: self.current_epoch,
                 handle_epoch: handle.epoch,
@@ -459,10 +463,10 @@ pub struct TripleRingBuffer<T: Copy + Default> {
 
 impl<T: Copy + Default> TripleRingBuffer<T> {
     pub fn new(slot_capacity: usize) -> Result<Self, HalError> {
-        if slot_capacity == 0 {
+        if slot_capacity == 0 || size_of::<T>() == 0 {
             return Err(HalError::ZeroCapacity);
         }
-        let elem_bytes = size_of::<T>().max(1);
+        let elem_bytes = size_of::<T>();
         let max_slot_cap = usize::MAX / FRAMES_IN_FLIGHT / elem_bytes;
         if slot_capacity > max_slot_cap {
             return Err(HalError::RingCapacityExceeded {
@@ -1043,7 +1047,18 @@ mod adapter_filter_tests {
         assert_eq!(ring.total_capacity(), 192 * 1024);
         assert_eq!(ring.total_bytes(), 192 * 1024);
 
+        assert!(TripleRingBuffer::<()>::new(1).is_err());
         let h1 = ring.begin_frame(1).expect("frame 1");
+        assert!(
+            ring.reserve(
+                &RingFrameHandle {
+                    base_offset_bytes: 1,
+                    ..h1
+                },
+                1
+            )
+            .is_err()
+        );
         let r1 = ring.reserve(&h1, 256).expect("reserve");
         assert_eq!((r1.slot_index, r1.offset_bytes, r1.len_bytes), (0, 0, 256));
         assert!(

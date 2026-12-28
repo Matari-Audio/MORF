@@ -102,8 +102,7 @@ pub struct ShaderData {
 impl ShaderData {
     #[must_use]
     pub fn new_1d(values: &[f32]) -> Self {
-        let h = hash_f32_grid(values, [values.len() as u32, 1]);
-        Self::build(h, values, [values.len() as u32, 1], h)
+        Self::new_2d(values, [values.len() as u32, 1])
     }
     #[must_use]
     pub fn new_2d(values: &[f32], size: [u32; 2]) -> Self {
@@ -115,28 +114,10 @@ impl ShaderData {
         let h = hash_f32_grid(values, size);
         Self::build(id, values, size, h)
     }
-    /// Builds a keyed [`ShaderData`] from an owned `Vec<f32>`, converting it directly via
-    /// `Arc::from(Vec<f32>)` and avoiding an extra caller-side slice clone.
+    /// Consumes the caller's grid. Both paths copy once into shared slice storage.
     #[must_use]
-    pub fn with_id_owned(id: u64, mut values: Vec<f32>, size: [u32; 2]) -> Self {
-        let h = hash_f32_grid(&values, size);
-        let need = (size[0] as usize).saturating_mul(size[1] as usize);
-        if values.len() >= need && need > 0 {
-            values.truncate(need);
-            Self {
-                id,
-                values: std::sync::Arc::from(values),
-                size,
-                hash: h,
-            }
-        } else {
-            Self {
-                id,
-                values: std::sync::Arc::from([]),
-                size: [0, 0],
-                hash: h,
-            }
-        }
+    pub fn with_id_owned(id: u64, values: Vec<f32>, size: [u32; 2]) -> Self {
+        Self::with_id(id, &values, size)
     }
     fn build(id: u64, values: &[f32], size: [u32; 2], hash: u64) -> Self {
         let need = (size[0] as usize).saturating_mul(size[1] as usize);
@@ -425,15 +406,9 @@ impl GpuPrimitive {
     /// and `[baseline_px, 0, 0, 0]`.
     #[must_use]
     pub fn graph_fill(rect_px: [f32; 4], first: u32, n: u32, style_id: u32, clip_id: u32) -> Self {
-        Self {
-            rect_px,
-            kind_flags_radius: (PrimitiveKind::Columns as u32)
-                | COLUMNS_FLAG_GRAPH_FILL
-                | (n.min(WIDE_COUNT) << 16),
-            style_id,
-            clip_id,
-            payload: f32::from_bits(first),
-        }
+        let mut p = Self::columns(rect_px, first, n, style_id, clip_id);
+        p.kind_flags_radius |= COLUMNS_FLAG_GRAPH_FILL;
+        p
     }
 
     /// An SDF shape over `rect_px` (its AA margin included): the header style `header` holds `[border width, smooth-min k,
@@ -551,24 +526,9 @@ impl GpuPrimitive {
         style_id: u32,
         clip_id: u32,
     ) -> Self {
-        let (start_rad, sweep_rad) = (
-            if start_rad.is_finite() {
-                start_rad
-            } else {
-                0.0
-            },
-            if sweep_rad.is_finite() {
-                sweep_rad
-            } else {
-                0.0
-            },
-        );
-        let thick_q8 = ((if thickness_px.is_finite() {
-            thickness_px.clamp(0.0, 255.996)
-        } else {
-            0.0
-        }) * 256.0)
-            .round() as u32;
+        let [start_rad, sweep_rad, thickness_px] =
+            [start_rad, sweep_rad, thickness_px].map(|v| if v.is_finite() { v } else { 0. });
+        let thick_q8 = (thickness_px.clamp(0.0, 255.996) * 256.0).round() as u32;
         let flags = ARC_FLAG_PACKED_ANGLES
             | if round_caps { ARC_FLAG_ROUND_CAPS } else { 0 }
             | if gradient { ARC_FLAG_GRADIENT } else { 0 }

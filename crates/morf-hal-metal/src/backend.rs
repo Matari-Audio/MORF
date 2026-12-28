@@ -3941,6 +3941,7 @@ pub(crate) mod device {
 
     #[derive(Debug, Default)]
     struct MetalSlot {
+        reads: morf_hal_core::device::StagingReads,
         cb: Option<MtlCmdBuf>,
         frame: u64,
         error_claimed: Option<Arc<FrameErrorClaim>>,
@@ -4867,12 +4868,29 @@ pub(crate) mod device {
             atlas_bytes: usize,
         ) -> Result<&mut [u8], FfiError> {
             self.last_error_meta = None;
+            self.active_slot = slot % FRAMES_IN_FLIGHT;
+            self.ring_mut_with_atlas(len, atlas_bytes)
+        }
+
+        fn lease_slot(
+            &mut self,
+            len: usize,
+            slot: usize,
+            atlas_bytes: usize,
+        ) -> Result<&mut [u8], FfiError> {
+            let range = morf_hal_core::device::slot_range(len, slot)?;
+            self.last_error_meta = None;
             self.ensure_staging(len, atlas_bytes, 0)?;
-            let k = slot % FRAMES_IN_FLIGHT;
-            self.active_slot = k;
-            self.wait_slot(k)?;
-            // SAFETY: `staging.ptr()` maps `ring_capacity >= len` writable bytes in shared storage; slot `k` is idle.
-            Ok(unsafe { core::slice::from_raw_parts_mut(self.staging.ptr(), len) })
+            self.active_slot = slot;
+            for k in 0..FRAMES_IN_FLIGHT {
+                if k == slot || self.slots[k].reads.overlaps(&range) {
+                    self.wait_slot(k)?;
+                }
+            }
+            // SAFETY: `staging.ptr()` maps `ring_capacity >= len` writable bytes in shared storage; all overlapping readers are idle.
+            Ok(unsafe {
+                core::slice::from_raw_parts_mut(self.staging.ptr().add(range.start), range.len())
+            })
         }
 
         /// Conservative staging access when the caller does not supply a `TripleRingBuffer` slot index:
@@ -5809,12 +5827,8 @@ pub(crate) mod device {
                     ..DispatchStats::default()
                 });
             }
-            let max_ring = ssbo
-                .iter()
-                .map(|&(o, l)| o + l)
-                .chain(record_copies.iter().map(|&(s, _, l)| s + l))
-                .max()
-                .unwrap_or(0);
+            let (reads, max_records) = frame.upload_bounds()?;
+            let max_ring = reads.end();
             let max_buffer_len = self.shared.device.maxBufferLength();
             let max_atlas_chunk_bytes =
                 max_atlas_slot_bytes_for_device(max_buffer_len).max(ATLAS_STAGING_BYTES);
@@ -5823,11 +5837,7 @@ pub(crate) mod device {
             // caller did not pre-size atlas staging before invoking `execute`.
             let preserve_ring = max_ring.min(self.staging.ring_capacity());
             self.ensure_staging(max_ring, atlas_bytes, preserve_ring)?;
-            let max_records = record_copies
-                .iter()
-                .map(|&(_, d, l)| d + l)
-                .max()
-                .unwrap_or(0);
+
             self.ensure_records(max_records)?;
             let config = self.target_state().config;
 
@@ -6340,6 +6350,7 @@ pub(crate) mod device {
                 self.retired_buffers.push((self.frames, chunk_buf));
             }
             self.slots[k] = MetalSlot {
+                reads,
                 cb: Some(cb),
                 frame: self.frames,
                 error_claimed: Some(error_claimed),
@@ -6768,21 +6779,12 @@ pub(crate) mod device {
     }
 
     impl morf_hal_core::GpuDevice for MetalDevice {
-        morf_hal_core::forward_device_methods!();
+        morf_hal_core::forward_device_methods!(mapped, msl);
 
         fn limits(&self) -> GpuLimits {
             GpuLimits {
                 max_texture_dim_2d: self.shared.max_texture_dim_2d,
             }
-        }
-
-        fn warm_shaders(&mut self, shaders: &[GpuShader<'_>]) -> Result<(), FfiError> {
-            let pairs: Vec<(u64, &str)> = shaders
-                .iter()
-                .filter(|s| !s.msl.is_empty())
-                .map(|s| (s.id, s.msl))
-                .collect();
-            Self::warm_shaders(self, &pairs)
         }
 
         fn ring_slot_is_busy(&self, slot: usize) -> bool {
@@ -6815,15 +6817,6 @@ pub(crate) mod device {
 
         fn take_glyph_atlas_invalidated(&mut self) -> bool {
             Self::take_glyph_atlas_invalidated(self)
-        }
-
-        fn ring_slot_mut(
-            &mut self,
-            len: usize,
-            slot: usize,
-            atlas_bytes: usize,
-        ) -> Result<&mut [u8], FfiError> {
-            Self::ring_slot_mut_with_atlas(self, len, slot, atlas_bytes)
         }
 
         fn execute_frame(

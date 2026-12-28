@@ -498,6 +498,17 @@ impl Xlib {
         x.dpy = unsafe { open(core::ptr::null()) };
         (!x.dpy.is_null()).then_some(x)
     }
+    fn close(&self, win: u64) {
+        let x = self;
+        let destroy: unsafe extern "C" fn(*mut core::ffi::c_void, u64) -> i32 =
+            x.sym(c"XDestroyWindow");
+        let close: unsafe extern "C" fn(*mut core::ffi::c_void) -> i32 = x.sym(c"XCloseDisplay");
+        // SAFETY: the surface was destroyed by detach; window and display are destroyed once.
+        unsafe {
+            destroy(x.dpy, win);
+            close(x.dpy);
+        }
+    }
     fn sync(&self) {
         let sync: unsafe extern "C" fn(*mut core::ffi::c_void, i32) -> i32 = self.sym(c"XSync");
         // SAFETY: live display.
@@ -556,21 +567,57 @@ fn xlib_swapchain_presents_resizes_and_detaches() {
     // SAFETY: live display and window.
     unsafe { map(x.dpy, win) };
     x.sync();
-    p.attach_surface(
+    let attached = p.attach_surface(
         NativeSurface::Xlib {
             display: x.dpy as usize,
             window: win,
         },
         180,
         120,
-    )
-    .expect("attach X11 surface");
+    );
     let prims = [GpuPrimitive {
         rect_px: [10.0, 10.0, 80.0, 60.0],
         kind_flags_radius: 8 << 24,
         ..GpuPrimitive::default()
     }];
     let styles = [solid([3.0, 0.5, 0.2, 1.0])];
+    if matches!(
+        attached,
+        Err(FfiError::Backend(
+            "queue family cannot present to this surface"
+        ))
+    ) {
+        let query: unsafe extern "C" fn(
+            *mut core::ffi::c_void,
+            *const core::ffi::c_char,
+            *mut i32,
+            *mut i32,
+            *mut i32,
+        ) -> i32 = x.sym(c"XQueryExtension");
+        let (mut opcode, mut event, mut error) = (0, 0, 0);
+        // SAFETY: the display is live and all three outputs are writable.
+        let dri3 = unsafe { query(x.dpy, c"DRI3".as_ptr(), &mut opcode, &mut event, &mut error) };
+        assert_eq!(dri3, 0, "presentation rejected on a DRI3 display");
+        assert!(
+            !gpu_required(),
+            "required presentation unavailable on this display"
+        );
+        assert!(
+            p.vulkan_device_mut()
+                .expect("device")
+                .swapchain_status()
+                .is_none()
+        );
+        assert!(
+            p.submit_quads(&prims, &styles, 180, 120)
+                .hardware_dispatched,
+            "rejected surface must leave offscreen Vulkan usable"
+        );
+        eprintln!("X11 without DRI3 verified rejection and offscreen recovery");
+        x.close(win);
+        return;
+    }
+    attached.expect("attach X11 surface");
     p.set_present_config(Some(PresentConfig {
         bloom_intensity: 0.6,
         ..PresentConfig::default()
@@ -714,12 +761,5 @@ fn xlib_swapchain_presents_resizes_and_detaches() {
             .hardware_dispatched,
         "offscreen after detach"
     );
-    let destroy: unsafe extern "C" fn(*mut core::ffi::c_void, u64) -> i32 =
-        x.sym(c"XDestroyWindow");
-    let close: unsafe extern "C" fn(*mut core::ffi::c_void) -> i32 = x.sym(c"XCloseDisplay");
-    // SAFETY: the surface was destroyed by detach; window and display are destroyed once.
-    unsafe {
-        destroy(x.dpy, win);
-        close(x.dpy);
-    }
+    x.close(win);
 }

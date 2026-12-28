@@ -60,12 +60,8 @@ pub enum EditBracket {
     End { param_id: u32 },
 }
 
-/// Lock-free single-producer single-consumer triple buffer for FFT / waveform frames.
-///
-/// Safe wrapper using atomic slot handoff without `unsafe` (uses `std::sync::Mutex`-free
-/// atomic indices over three owned slots via interior `UnsafeCell`? No—`workspace.lints.rust`
-/// denies `unsafe_code`, so we use three atomic-indexed `std::sync::RwLock`-free wait-free
-/// ping-pong arrays of `AtomicU32` for scalar telemetry spectra!).
+/// Single-producer single-consumer telemetry. Prefer [`Self::split`] across threads.
+/// Direct calls must serialize each role independently.
 #[derive(Debug)]
 pub struct TripleBuffer<const N: usize> {
     slots: Box<[AtomicU32]>,
@@ -76,6 +72,12 @@ pub struct TripleBuffer<const N: usize> {
 }
 
 impl<const N: usize> TripleBuffer<N> {
+    /// Transfer each end to its own thread. No shared facade survives the split.
+    pub fn split(self) -> (Producer<N>, Consumer<N>) {
+        let shared = std::sync::Arc::new(self);
+        (Producer(shared.clone()), Consumer(shared))
+    }
+
     pub fn new() -> Self {
         Self {
             slots: (0..N * 3)
@@ -114,6 +116,24 @@ impl<const N: usize> TripleBuffer<N> {
             *dst = f32::from_bits(src.load(Ordering::Relaxed));
         }
         true
+    }
+}
+
+/// Exclusive publishing end of a [`TripleBuffer`].
+#[derive(Debug)]
+pub struct Producer<const N: usize>(std::sync::Arc<TripleBuffer<N>>);
+impl<const N: usize> Producer<N> {
+    pub fn publish(&mut self, samples: &[f32; N]) {
+        self.0.publish(samples);
+    }
+}
+
+/// Exclusive reading end of a [`TripleBuffer`].
+#[derive(Debug)]
+pub struct Consumer<const N: usize>(std::sync::Arc<TripleBuffer<N>>);
+impl<const N: usize> Consumer<N> {
+    pub fn read_latest(&mut self, out: &mut [f32; N]) -> bool {
+        self.0.read_latest(out)
     }
 }
 

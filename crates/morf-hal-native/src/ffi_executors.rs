@@ -55,101 +55,11 @@ pub const SPIRV_SHADERS: [(&str, &str); 6] = [
     ("stroke.frag", STROKE_FRAG_SPVASM),
 ];
 
-const SPV_OPS: &str = "Undef=1 ExtInstImport=11 ExtInst=12 Capability=17 MemoryModel=14 EntryPoint=15 ExecutionMode=16 Decorate=71 MemberDecorate=72 TypeVoid=19 TypeBool=20 TypeInt=21 \
-    TypeFloat=22 TypeVector=23 TypeImage=25 TypeSampledImage=27 TypeArray=28 TypeRuntimeArray=29 TypeStruct=30 TypePointer=32 TypeFunction=33 ConstantTrue=41 ConstantFalse=42 Constant=43 \
-    ConstantComposite=44 SpecConstantTrue=48 SpecConstantFalse=49 Function=54 FunctionEnd=56 Variable=59 Load=61 Store=62 AccessChain=65 VectorShuffle=79 CompositeConstruct=80 CompositeExtract=81 \
-    ImageFetch=95 ImageWrite=99 Image=100 ImageSampleExplicitLod=88 ConvertFToU=109 ConvertFToS=110 ConvertSToF=111 ConvertUToF=112 Bitcast=124 SNegate=126 FNegate=127 IAdd=128 FAdd=129 ISub=130 FSub=131 IMul=132 FMul=133 UDiv=134 FDiv=136 UMod=137 SMod=139 FMod=141 \
-    VectorTimesScalar=142 Dot=148 Any=154 All=155 LogicalOr=166 LogicalAnd=167 LogicalNot=168 Select=169 IEqual=170 INotEqual=171 UGreaterThan=172 SGreaterThan=173 UGreaterThanEqual=174 SGreaterThanEqual=175 ULessThan=176 SLessThan=177 ULessThanEqual=178 SLessThanEqual=179 FOrdEqual=180 FUnordEqual=181 FOrdNotEqual=182 FUnordNotEqual=183 FOrdLessThan=184 FUnordLessThan=185 FOrdGreaterThan=186 FUnordGreaterThan=187 \
-    FOrdLessThanEqual=188 FUnordLessThanEqual=189 FOrdGreaterThanEqual=190 FUnordGreaterThanEqual=191 ShiftRightLogical=194 ShiftRightArithmetic=195 ShiftLeftLogical=196 BitwiseOr=197 BitwiseXor=198 BitwiseAnd=199 BitReverse=204 ControlBarrier=224 AtomicCompareExchange=230 Phi=245 LoopMerge=246 SelectionMerge=247 \
-    Label=248 Branch=249 BranchConditional=250 Switch=251 Kill=252 Return=253";
-const SPV_ENUMS: &str = "SpecId=1 Shader=1 Logical=0 GLSL450=1 Vertex=0 Fragment=4 GLCompute=5 OriginUpperLeft=7 LocalSize=17 ArrayStride=6 Block=2 BuiltIn=11 Flat=14 NonWritable=24 NonReadable=25 \
-    Location=30 Binding=33 DescriptorSet=34 Offset=35 Position=0 PointSize=1 ClipDistance=3 CullDistance=4 VertexIndex=42 InstanceIndex=43 FragCoord=15 WorkgroupSize=25 GlobalInvocationId=28 WorkgroupId=26 LocalInvocationId=27 \
-    UniformConstant=0 Input=1 Output=3 Workgroup=4 Function=7 PushConstant=9 StorageBuffer=12 None=0 2D=1 Unknown=0 R32f=3 Rgba8=4 Lod=2 \
-    Round=1 FAbs=4 FSign=6 Floor=8 Ceil=9 Fract=10 Sin=13 Cos=14 Atan2=25 Pow=26 Exp=27 Log=28 Exp2=29 Log2=30 Sqrt=31 FMin=37 UMin=38 SMin=39 FMax=40 UMax=41 SMax=42 FClamp=43 UClamp=44 SClamp=45 FMix=46 Step=48 SmoothStep=49 Length=66 Normalize=69";
-
-fn spv_lookup(table: &str, name: &str) -> Option<u32> {
-    table.split_ascii_whitespace().find_map(|kv| {
-        kv.split_once('=')
-            .filter(|&(k, _)| k == name)
-            .and_then(|(_, v)| v.parse().ok())
-    })
-}
-
-fn spv_id<'a>(names: &mut std::collections::HashMap<&'a str, u32>, name: &'a str) -> u32 {
-    let next = names.len() as u32 + 1;
-    *names.entry(name).or_insert(next)
-}
-
-/// Assembles `spirv-dis` text (one instruction per line) into a SPIR-V 1.3 module. Like `spirv-as`, every
-/// `%name` gets the next id at its first appearance; `OpConstant` literals of `OpTypeFloat` types are `f32`.
+#[path = "assembly.rs"]
+mod assembly;
+/// Assemble custom shader text. Built-in Vulkan modules are baked by the build script.
 pub fn assemble_spirv(text: &str) -> Result<Vec<u32>, FfiError> {
-    const BAD: FfiError = FfiError::Backend("malformed SPIR-V assembly");
-    let (mut names, mut floats, mut body) = (
-        std::collections::HashMap::with_capacity(text.len() / 24),
-        Vec::new(),
-        Vec::with_capacity(4096),
-    );
-    let mut toks = Vec::with_capacity(16);
-    let mut words: Vec<u32> = Vec::with_capacity(16);
-    for line in text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with(';'))
-    {
-        toks.clear();
-        toks.extend(line.split_ascii_whitespace());
-        let (result, rest) = match toks.as_slice() {
-            [r, "=", rest @ ..] => (Some(r.strip_prefix('%').ok_or(BAD)?), rest),
-            rest => (None, rest),
-        };
-        let (op, args) = rest.split_first().ok_or(BAD)?;
-        let opcode = op
-            .strip_prefix("Op")
-            .and_then(|o| spv_lookup(SPV_OPS, o))
-            .ok_or(BAD)?;
-        let rid = result.map(|r| spv_id(&mut names, r));
-        words.clear();
-        for &t in args {
-            if let Some(n) = t.strip_prefix('%') {
-                words.push(spv_id(&mut names, n));
-            } else if let Some(s) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                let mut bytes = s.as_bytes().to_vec();
-                bytes.resize((s.len() + 4) & !3, 0);
-                words.extend(
-                    bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|&w| u32::from_le_bytes(w)),
-                );
-            } else if let Some(v) = t
-                .split('|')
-                .try_fold(0, |acc, e| spv_lookup(SPV_ENUMS, e).map(|v| acc | v))
-            {
-                words.push(v);
-            } else if opcode == 43 && words.first().is_some_and(|ty| floats.contains(ty)) {
-                words.push(t.parse::<f32>().map_err(|_| BAD)?.to_bits());
-            } else {
-                words.push(t.parse::<i64>().map_err(|_| BAD)? as u32);
-            }
-        }
-        if let Some(rid) = rid {
-            if opcode == 22 {
-                floats.push(rid);
-            }
-            words.insert(
-                usize::from(!(op.starts_with("OpType") || matches!(opcode, 11 | 248))),
-                rid,
-            );
-        }
-        body.push(((words.len() as u32 + 1) << 16) | opcode);
-        body.extend_from_slice(&words);
-    }
-    Ok([
-        &[0x0723_0203, 0x0001_0300, 0, names.len() as u32 + 1, 0][..],
-        &body,
-    ]
-    .concat())
+    assembly::assemble_spirv(text).map_err(FfiError::Backend)
 }
 
 /// Metal Shading Language (MSL 2.1+) built-in shaders (from `morf-hal-metal`, parity with Vulkan GLSL).
@@ -189,8 +99,7 @@ pub struct DryRunReport {
 pub struct DryRunFfiVerifier {
     max_pipelines: u32,
     staging_capacity: usize,
-    active_pass: Option<(u32, u32)>,
-    root_extent: [u32; 2],
+    active_pass: Option<[u32; 2]>,
     layer_depth: u32,
     bound_pipeline: Option<PipelineId>,
     scissor_set: bool,
@@ -202,13 +111,25 @@ pub struct DryRunFfiVerifier {
 pub type RecordingFfiExecutor = DryRunFfiVerifier;
 
 impl DryRunFfiVerifier {
+    fn pass_extent(&self, command: &'static str) -> Result<[u32; 2], FfiError> {
+        self.active_pass
+            .ok_or(FfiError::CommandOutsideRenderPass(command))
+    }
+
+    fn draw_extent(&self, command: &'static str) -> Result<[u32; 2], FfiError> {
+        let extent = self.pass_extent(command)?;
+        self.bound_pipeline.ok_or(FfiError::NoPipelineBound)?;
+        self.scissor_set
+            .then_some(extent)
+            .ok_or(FfiError::NoScissorSet)
+    }
+
     #[must_use]
     pub const fn new(max_pipelines: u32, staging_capacity: usize) -> Self {
         Self {
             max_pipelines,
             staging_capacity,
             active_pass: None,
-            root_extent: [0; 2],
             layer_depth: 0,
             bound_pipeline: None,
             scissor_set: false,
@@ -262,8 +183,7 @@ impl FfiExecutor for DryRunFfiVerifier {
                 height: desc.height,
             });
         }
-        self.active_pass = Some((desc.width, desc.height));
-        self.root_extent = [desc.width, desc.height];
+        self.active_pass = Some([desc.width, desc.height]);
         self.layer_depth = 0;
         self.bound_pipeline = None;
         self.scissor_set = false;
@@ -271,9 +191,7 @@ impl FfiExecutor for DryRunFfiVerifier {
         Ok(())
     }
     fn bind_pipeline(&mut self, pipeline: PipelineId) -> Result<(), FfiError> {
-        if self.active_pass.is_none() {
-            return Err(FfiError::CommandOutsideRenderPass("BindPipeline"));
-        }
+        self.pass_extent("BindPipeline")?;
         if pipeline.0 >= self.max_pipelines {
             return Err(FfiError::UnknownPipeline(pipeline));
         }
@@ -282,9 +200,7 @@ impl FfiExecutor for DryRunFfiVerifier {
         Ok(())
     }
     fn set_scissor(&mut self, rect: ScissorRect) -> Result<(), FfiError> {
-        let Some((pass_w, pass_h)) = self.active_pass else {
-            return Err(FfiError::CommandOutsideRenderPass("SetScissor"));
-        };
+        let [pass_w, pass_h] = self.pass_extent("SetScissor")?;
         if rect.width == 0
             || rect.height == 0
             || rect.x.checked_add(rect.width).is_none_or(|x| x > pass_w)
@@ -321,15 +237,7 @@ impl FfiExecutor for DryRunFfiVerifier {
         Ok(())
     }
     fn draw_instanced(&mut self, draw: DrawCall) -> Result<(), FfiError> {
-        if self.active_pass.is_none() {
-            return Err(FfiError::CommandOutsideRenderPass("DrawInstanced"));
-        }
-        if self.bound_pipeline.is_none() {
-            return Err(FfiError::NoPipelineBound);
-        }
-        if !self.scissor_set {
-            return Err(FfiError::NoScissorSet);
-        }
+        self.draw_extent("DrawInstanced")?;
         if draw.vertex_count == 0 || draw.instance_count == 0 {
             return Err(FfiError::EmptyDrawCall);
         }
@@ -339,15 +247,7 @@ impl FfiExecutor for DryRunFfiVerifier {
         Ok(())
     }
     fn backdrop_blur(&mut self, b: BackdropBarrier) -> Result<(), FfiError> {
-        let Some((pass_w, pass_h)) = self.active_pass else {
-            return Err(FfiError::CommandOutsideRenderPass("BackdropBlur"));
-        };
-        if self.bound_pipeline.is_none() {
-            return Err(FfiError::NoPipelineBound);
-        }
-        if !self.scissor_set {
-            return Err(FfiError::NoScissorSet);
-        }
+        let [pass_w, pass_h] = self.draw_extent("BackdropBlur")?;
         let [x0, y0, x1, y1] = b.window;
         if x0 >= x1 || y0 >= y1 || x1 > pass_w || y1 > pass_h {
             return Err(FfiError::InvalidDimensions {
@@ -361,20 +261,12 @@ impl FfiExecutor for DryRunFfiVerifier {
         Ok(())
     }
     fn draw_stroke(&mut self, s: StrokeDraw) -> Result<(), FfiError> {
-        let Some((_pw, _ph)) = self.active_pass else {
-            return Err(FfiError::CommandOutsideRenderPass("DrawStroke"));
-        };
-        if self.bound_pipeline.is_none() {
-            return Err(FfiError::NoPipelineBound);
-        }
-        if !self.scissor_set {
-            return Err(FfiError::NoScissorSet);
-        }
+        let extent = self.draw_extent("DrawStroke")?;
         if s.segs == 0 {
             return Err(FfiError::EmptyDrawCall);
         }
         if s.union {
-            validate_stroke_window(s.window, self.root_extent, [u32::MAX; 2])?;
+            validate_stroke_window(s.window, extent, [u32::MAX; 2])?;
         }
         self.report.draw_calls += 1 + u32::from(s.union);
         self.report.total_vertices += if s.union { 12 } else { 6 };
@@ -386,25 +278,19 @@ impl FfiExecutor for DryRunFfiVerifier {
         _slot: Option<u32>,
         _blend: crate::BlendMode,
     ) -> Result<(), FfiError> {
-        if self.active_pass.is_none() {
-            return Err(FfiError::CommandOutsideRenderPass("BindShader"));
-        }
+        self.pass_extent("BindShader")?;
         self.bound_pipeline = Some(PipelineId(0));
         self.report.pipeline_binds += 1;
         Ok(())
     }
     fn push_layer(&mut self, _layer: u32) -> Result<(), FfiError> {
-        if self.active_pass.is_none() {
-            return Err(FfiError::CommandOutsideRenderPass("PushLayer"));
-        }
+        self.pass_extent("PushLayer")?;
         self.layer_depth += 1;
         self.bound_pipeline = Some(PipelineId(0));
         Ok(())
     }
     fn pop_layer(&mut self, _layer: u32) -> Result<(), FfiError> {
-        if self.active_pass.is_none() {
-            return Err(FfiError::CommandOutsideRenderPass("PopLayer"));
-        }
+        self.pass_extent("PopLayer")?;
         if self.layer_depth == 0 {
             return Err(FfiError::Backend("PopLayer without matching PushLayer"));
         }
@@ -417,7 +303,6 @@ impl FfiExecutor for DryRunFfiVerifier {
         if self.active_pass.take().is_none() {
             return Err(FfiError::NoActiveRenderPass);
         }
-        self.root_extent = [0; 2];
         self.layer_depth = 0;
         self.bound_pipeline = None;
         self.scissor_set = false;
@@ -548,11 +433,7 @@ fn frame_spec(prims: &[GpuPrimitive], styles: &[GpuStyle]) -> (bool, bool) {
     (has_clip, has_stroke_grad)
 }
 
-#[cfg(any(
-    all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-    all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-))]
+#[cfg(native_gpu)]
 fn frame_has_effects(frame: &GpuFrame<'_>, fx: &crate::GpuFrameEffects<'_>) -> bool {
     !fx.is_empty()
         || frame.prims.iter().any(|p| {
@@ -578,11 +459,7 @@ type ActiveGpuDevice = d3d11::D3d11Device;
 #[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")))]
 const ACTIVE_BACKEND: GpuActiveBackend = GpuActiveBackend::D3d11;
 
-#[cfg(any(
-    all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-    all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-    all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-))]
+#[cfg(native_gpu)]
 fn probe_active_device(
     filter: &crate::AdapterFilter,
 ) -> (
@@ -680,11 +557,7 @@ pub struct GpuPresenter {
     async_error_wake: DebugAsyncWake,
     /// Optional fine-grained HAL watchdog stage hook preserved across backend rebuilds.
     stage_hook: DebugStageHook,
-    #[cfg(any(
-        all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-        all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-        all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-    ))]
+    #[cfg(native_gpu)]
     device: Option<Box<ActiveGpuDevice>>,
 }
 
@@ -695,11 +568,7 @@ fn rebuild_presenter_backend(presenter: &mut GpuPresenter) -> Result<bool, FfiEr
     presenter.splits.clear();
     presenter.probe_error = None;
     let filter = presenter.adapter_filter;
-    #[cfg(any(
-        all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-        all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-        all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-    ))]
+    #[cfg(native_gpu)]
     {
         presenter.device = None;
         match ActiveGpuDevice::new(&filter) {
@@ -731,11 +600,7 @@ fn rebuild_presenter_backend(presenter: &mut GpuPresenter) -> Result<bool, FfiEr
             Err(e) => Err(e),
         }
     }
-    #[cfg(not(any(
-        all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-        all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-        all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")),
-    )))]
+    #[cfg(not(native_gpu))]
     {
         let _ = filter;
         Ok(false)
@@ -753,17 +618,9 @@ impl GpuPresenter {
     /// adapter passes `filter` or no driver loads.
     #[must_use]
     pub fn probe_with_filter(filter: &crate::AdapterFilter) -> Self {
-        #[cfg(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        ))]
+        #[cfg(native_gpu)]
         let (device, caps, probe_error) = probe_active_device(filter);
-        #[cfg(not(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        )))]
+        #[cfg(not(native_gpu))]
         let (caps, probe_error) = (CPU_CAPS, None);
         let _ = filter;
         let ring = match TripleRingBuffer::new(INITIAL_RING_SLOT_BYTES) {
@@ -799,11 +656,7 @@ impl GpuPresenter {
             last_present_outcome: crate::PresentOutcome::Shown,
             async_error_wake: DebugAsyncWake::default(),
             stage_hook: DebugStageHook::default(),
-            #[cfg(any(
-                all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-                all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-                all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-            ))]
+            #[cfg(native_gpu)]
             device,
         };
         let fp = presenter.driver_fingerprint();
@@ -816,19 +669,11 @@ impl GpuPresenter {
 
     #[inline]
     pub(crate) fn gpu_device(&self) -> Option<&dyn GpuDevice> {
-        #[cfg(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        ))]
+        #[cfg(native_gpu)]
         {
             self.device.as_deref().map(|d| d as &dyn GpuDevice)
         }
-        #[cfg(not(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        )))]
+        #[cfg(not(native_gpu))]
         {
             None
         }
@@ -836,19 +681,11 @@ impl GpuPresenter {
 
     #[inline]
     pub(crate) fn gpu_device_mut(&mut self) -> Option<&mut dyn GpuDevice> {
-        #[cfg(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        ))]
+        #[cfg(native_gpu)]
         {
             self.device.as_deref_mut().map(|d| d as &mut dyn GpuDevice)
         }
-        #[cfg(not(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        )))]
+        #[cfg(not(native_gpu))]
         {
             None
         }
@@ -870,11 +707,7 @@ impl GpuPresenter {
         {
             self.last_error_meta = Some(meta);
         }
-        #[cfg(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        ))]
+        #[cfg(native_gpu)]
         {
             self.device = None;
         }
@@ -926,11 +759,7 @@ impl GpuPresenter {
         {
             morf_hal_d3d11::probe_driver_fingerprint()
         }
-        #[cfg(not(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi")),
-        )))]
+        #[cfg(not(native_gpu))]
         {
             let backend = if cfg!(target_os = "linux") {
                 "vulkan"
@@ -1213,11 +1042,7 @@ impl GpuPresenter {
         frame: &GpuFrame<'_>,
         fx: &crate::GpuFrameEffects<'_>,
     ) -> bool {
-        #[cfg(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        ))]
+        #[cfg(native_gpu)]
         if let Some(dev) = self.gpu_device() {
             return dev.switches_target(
                 hdr_peak(frame),
@@ -1343,6 +1168,7 @@ impl GpuPresenter {
         if width == 0 || height == 0 {
             return Err(FfiError::InvalidDimensions { width, height });
         }
+        surface.validate()?;
         let (res, invalidated) = match self.gpu_device_mut() {
             Some(dev) => {
                 let res = dev.attach_surface_with_alpha(surface, width, height, transparent);
@@ -1453,11 +1279,7 @@ impl GpuPresenter {
         records: &[crate::RecordUpload<'_>],
         fx: &crate::GpuFrameEffects<'_>,
     ) -> Result<GpuSubmitReceipt, GpuSubmitError> {
-        #[cfg(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        ))]
+        #[cfg(native_gpu)]
         {
             let mut dev = self.device.take();
             let (res, retire) = self.submit_frame_with_device(
@@ -1475,11 +1297,7 @@ impl GpuPresenter {
             }
             res
         }
-        #[cfg(not(any(
-            all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")),
-            all(target_os = "macos", any(feature = "metal", feature = "metal-ffi")),
-            all(target_os = "windows", any(feature = "d3d11", feature = "d3d11-ffi"))
-        )))]
+        #[cfg(not(native_gpu))]
         {
             let (res, _retire) = self.submit_frame_with_device(None, frame, records, fx);
             res
@@ -1831,8 +1649,7 @@ impl GpuPresenter {
         self.record_copies.clear();
         let record_copies = &mut self.record_copies;
         let splits = &self.splits;
-        let mut write_ring = |slot: &mut [u8]| {
-            let dst = &mut slot[all.offset_bytes..all.offset_bytes + total];
+        let mut write_ring = |dst: &mut [u8]| {
             let (prim_dst, rest) = dst.split_at_mut(style_off);
             let (style_dst, rec_dst) = rest.split_at_mut(record_off - style_off);
             morf_gpu::glyph::write_prims(prims, 0, prim_dst);
@@ -1895,10 +1712,9 @@ impl GpuPresenter {
             }
         };
         let ring_err = match active_dev.as_deref_mut() {
-            Some(dev) => match GpuDevice::ring_slot_mut(dev, ring_len, all.slot_index, atlas_bytes)
-            {
+            Some(dev) => match GpuDevice::lease_slot(dev, ring_len, all.slot_index, atlas_bytes) {
                 Ok(slot) => {
-                    write_ring(slot);
+                    write_ring(&mut slot[..total]);
                     None
                 }
                 Err(e) => {
@@ -1907,7 +1723,7 @@ impl GpuPresenter {
                 }
             },
             None => {
-                write_ring(self.ring.as_mut_slice());
+                write_ring(&mut self.ring.as_mut_slice()[all.offset_bytes..][..total]);
                 None
             }
         };
@@ -2156,31 +1972,35 @@ impl GpuPresenter {
 
 #[cfg(feature = "scene3d")]
 impl GpuPresenter {
+    fn scene_device(&mut self) -> Result<&mut dyn scene3d::Scene3dExecutor, FfiError> {
+        Ok(self
+            .gpu_device_mut()
+            .ok_or(FfiError::Backend(
+                "scene3d operations require a hardware GPU backend",
+            ))?
+            .as_scene3d_mut())
+    }
+
     /// Queries hardware `scene3d` capabilities of the active native GPU backend.
     #[must_use]
-    pub fn scene3d_capability(&self) -> morf_hal_core::scene3d::Scene3dCapability {
-        self.gpu_device().map_or_else(
-            morf_hal_core::scene3d::Scene3dCapability::unsupported,
-            |dev| dev.as_scene3d().scene3d_capability(),
-        )
+    pub fn scene3d_capability(&self) -> scene3d::Scene3dCapability {
+        self.gpu_device()
+            .map_or_else(scene3d::Scene3dCapability::unsupported, |dev| {
+                dev.as_scene3d().scene3d_capability()
+            })
     }
 
     /// Creates (or replaces) an offscreen 3D render target and registers its resolved 1× color
     /// texture directly in the active backend's atlas table.
     pub fn create_scene3d_target(
         &mut self,
-        desc: morf_hal_core::scene3d::Scene3dTargetDesc,
+        desc: scene3d::Scene3dTargetDesc,
     ) -> Result<AtlasTextureId, FfiError> {
-        self.gpu_device_mut()
-            .ok_or(FfiError::Backend(
-                "scene3d operations require a hardware GPU backend",
-            ))?
-            .as_scene3d_mut()
-            .create_scene3d_target(desc)
+        self.scene_device()?.create_scene3d_target(desc)
     }
 
     /// Destroys a registered 3D render target and its backing attachments if present.
-    pub fn destroy_scene3d_target(&mut self, id: morf_hal_core::scene3d::Scene3dTargetId) {
+    pub fn destroy_scene3d_target(&mut self, id: scene3d::Scene3dTargetId) {
         if let Some(dev) = self.gpu_device_mut() {
             dev.as_scene3d_mut().destroy_scene3d_target(id);
         }
@@ -2188,29 +2008,18 @@ impl GpuPresenter {
 
     /// Returns the registered [`AtlasTextureId`] for `id` if the 3D render target currently exists.
     #[must_use]
-    pub fn target_color_atlas_id(
-        &self,
-        id: morf_hal_core::scene3d::Scene3dTargetId,
-    ) -> Option<AtlasTextureId> {
+    pub fn target_color_atlas_id(&self, id: scene3d::Scene3dTargetId) -> Option<AtlasTextureId> {
         self.gpu_device()
             .and_then(|dev| dev.as_scene3d().target_color_atlas_id(id))
     }
 
     /// Allocates (or replaces) a GPU mesh, index, uniform, or read-only storage buffer.
-    pub fn create_mesh_buffer(
-        &mut self,
-        desc: morf_hal_core::scene3d::MeshBufferDesc,
-    ) -> Result<(), FfiError> {
-        self.gpu_device_mut()
-            .ok_or(FfiError::Backend(
-                "scene3d operations require a hardware GPU backend",
-            ))?
-            .as_scene3d_mut()
-            .create_mesh_buffer(desc)
+    pub fn create_mesh_buffer(&mut self, desc: scene3d::MeshBufferDesc) -> Result<(), FfiError> {
+        self.scene_device()?.create_mesh_buffer(desc)
     }
 
     /// Destroys a registered mesh buffer if present.
-    pub fn destroy_mesh_buffer(&mut self, id: morf_hal_core::scene3d::MeshBufferId) {
+    pub fn destroy_mesh_buffer(&mut self, id: scene3d::MeshBufferId) {
         if let Some(dev) = self.gpu_device_mut() {
             dev.as_scene3d_mut().destroy_mesh_buffer(id);
         }
@@ -2219,31 +2028,21 @@ impl GpuPresenter {
     /// Uploads raw bytes into a registered mesh buffer at `upload.offset`.
     pub fn upload_mesh_buffer(
         &mut self,
-        upload: morf_hal_core::scene3d::Scene3dBufferUpload<'_>,
+        upload: scene3d::Scene3dBufferUpload<'_>,
     ) -> Result<(), FfiError> {
-        self.gpu_device_mut()
-            .ok_or(FfiError::Backend(
-                "scene3d operations require a hardware GPU backend",
-            ))?
-            .as_scene3d_mut()
-            .upload_mesh_buffer(upload)
+        self.scene_device()?.upload_mesh_buffer(upload)
     }
 
     /// Registers (or replaces) a cross-OS 3D graphics pipeline.
     pub fn register_scene3d_pipeline(
         &mut self,
-        desc: morf_hal_core::scene3d::Scene3dPipelineDesc,
+        desc: scene3d::Scene3dPipelineDesc,
     ) -> Result<(), FfiError> {
-        self.gpu_device_mut()
-            .ok_or(FfiError::Backend(
-                "scene3d operations require a hardware GPU backend",
-            ))?
-            .as_scene3d_mut()
-            .register_scene3d_pipeline(desc)
+        self.scene_device()?.register_scene3d_pipeline(desc)
     }
 
     /// Destroys a registered 3D graphics pipeline if present.
-    pub fn destroy_scene3d_pipeline(&mut self, id: morf_hal_core::scene3d::Scene3dPipelineId) {
+    pub fn destroy_scene3d_pipeline(&mut self, id: scene3d::Scene3dPipelineId) {
         if let Some(dev) = self.gpu_device_mut() {
             dev.as_scene3d_mut().destroy_scene3d_pipeline(id);
         }
@@ -2253,76 +2052,28 @@ impl GpuPresenter {
     /// texture ready for zero-copy 2D UI compositing.
     pub fn execute_scene3d_pass(
         &mut self,
-        pass: &morf_hal_core::scene3d::Scene3dPass<'_>,
-    ) -> Result<morf_hal_core::scene3d::Scene3dReceipt, FfiError> {
-        self.gpu_device_mut()
-            .ok_or(FfiError::Backend(
-                "scene3d operations require a hardware GPU backend",
-            ))?
-            .as_scene3d_mut()
-            .execute_scene3d_pass(pass)
+        pass: &scene3d::Scene3dPass<'_>,
+    ) -> Result<scene3d::Scene3dReceipt, FfiError> {
+        self.scene_device()?.execute_scene3d_pass(pass)
     }
 }
 
 #[cfg(feature = "scene3d")]
-impl morf_hal_core::scene3d::Scene3dExecutor for GpuPresenter {
-    fn scene3d_capability(&self) -> morf_hal_core::scene3d::Scene3dCapability {
-        Self::scene3d_capability(self)
-    }
-
-    fn create_scene3d_target(
-        &mut self,
-        desc: morf_hal_core::scene3d::Scene3dTargetDesc,
-    ) -> Result<AtlasTextureId, FfiError> {
-        Self::create_scene3d_target(self, desc)
-    }
-
-    fn destroy_scene3d_target(&mut self, id: morf_hal_core::scene3d::Scene3dTargetId) {
-        Self::destroy_scene3d_target(self, id);
-    }
-
-    fn target_color_atlas_id(
-        &self,
-        id: morf_hal_core::scene3d::Scene3dTargetId,
-    ) -> Option<AtlasTextureId> {
-        Self::target_color_atlas_id(self, id)
-    }
-
-    fn create_mesh_buffer(
-        &mut self,
-        desc: morf_hal_core::scene3d::MeshBufferDesc,
-    ) -> Result<(), FfiError> {
-        Self::create_mesh_buffer(self, desc)
-    }
-
-    fn destroy_mesh_buffer(&mut self, id: morf_hal_core::scene3d::MeshBufferId) {
-        Self::destroy_mesh_buffer(self, id);
-    }
-
-    fn upload_mesh_buffer(
-        &mut self,
-        upload: morf_hal_core::scene3d::Scene3dBufferUpload<'_>,
-    ) -> Result<(), FfiError> {
-        Self::upload_mesh_buffer(self, upload)
-    }
-
-    fn register_scene3d_pipeline(
-        &mut self,
-        desc: morf_hal_core::scene3d::Scene3dPipelineDesc,
-    ) -> Result<(), FfiError> {
-        Self::register_scene3d_pipeline(self, desc)
-    }
-
-    fn destroy_scene3d_pipeline(&mut self, id: morf_hal_core::scene3d::Scene3dPipelineId) {
-        Self::destroy_scene3d_pipeline(self, id);
-    }
-
-    fn execute_scene3d_pass(
-        &mut self,
-        pass: &morf_hal_core::scene3d::Scene3dPass<'_>,
-    ) -> Result<morf_hal_core::scene3d::Scene3dReceipt, FfiError> {
-        Self::execute_scene3d_pass(self, pass)
-    }
+use morf_hal_core::scene3d;
+#[cfg(feature = "scene3d")]
+impl scene3d::Scene3dExecutor for GpuPresenter {
+    morf_hal_core::forward_device_methods!(@delegate
+        scene3d_capability(&self) -> scene3d::Scene3dCapability;
+        create_scene3d_target(&mut self, desc: scene3d::Scene3dTargetDesc) -> Result<AtlasTextureId, FfiError>;
+        destroy_scene3d_target(&mut self, id: scene3d::Scene3dTargetId);
+        target_color_atlas_id(&self, id: scene3d::Scene3dTargetId) -> Option<AtlasTextureId>;
+        create_mesh_buffer(&mut self, desc: scene3d::MeshBufferDesc) -> Result<(), FfiError>;
+        destroy_mesh_buffer(&mut self, id: scene3d::MeshBufferId);
+        upload_mesh_buffer(&mut self, upload: scene3d::Scene3dBufferUpload<'_>) -> Result<(), FfiError>;
+        register_scene3d_pipeline(&mut self, desc: scene3d::Scene3dPipelineDesc) -> Result<(), FfiError>;
+        destroy_scene3d_pipeline(&mut self, id: scene3d::Scene3dPipelineId);
+        execute_scene3d_pass(&mut self, pass: &scene3d::Scene3dPass<'_>) -> Result<scene3d::Scene3dReceipt, FfiError>;
+    );
 }
 
 /// Combines pre-encoded `fx` backdrops/ops with synthesized legacy backdrop blur entries without
@@ -2713,11 +2464,11 @@ mod backdrop_merge_tests {
                 Ok(Vec::new())
             }
             #[cfg(feature = "scene3d")]
-            fn as_scene3d(&self) -> &dyn morf_hal_core::scene3d::Scene3dExecutor {
+            fn as_scene3d(&self) -> &dyn scene3d::Scene3dExecutor {
                 unreachable!("scene3d unused in busy-slot test")
             }
             #[cfg(feature = "scene3d")]
-            fn as_scene3d_mut(&mut self) -> &mut dyn morf_hal_core::scene3d::Scene3dExecutor {
+            fn as_scene3d_mut(&mut self) -> &mut dyn scene3d::Scene3dExecutor {
                 unreachable!("scene3d unused in busy-slot test")
             }
         }
@@ -3021,11 +2772,11 @@ mod backdrop_merge_tests {
             Ok(Vec::new())
         }
         #[cfg(feature = "scene3d")]
-        fn as_scene3d(&self) -> &dyn morf_hal_core::scene3d::Scene3dExecutor {
+        fn as_scene3d(&self) -> &dyn scene3d::Scene3dExecutor {
             unreachable!("scene3d unused in glyph-invalidation test")
         }
         #[cfg(feature = "scene3d")]
-        fn as_scene3d_mut(&mut self) -> &mut dyn morf_hal_core::scene3d::Scene3dExecutor {
+        fn as_scene3d_mut(&mut self) -> &mut dyn scene3d::Scene3dExecutor {
             unreachable!("scene3d unused in glyph-invalidation test")
         }
     }
