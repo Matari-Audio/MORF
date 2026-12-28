@@ -1482,3 +1482,648 @@ fn draw_image_ramp_change_repaints() {
     let blue = value_image_with_ramp([0.0, 0.0, 1.0, 1.0]);
     assert_draw_image_repaints((&red, None), (&blue, None));
 }
+
+#[test]
+fn layout_spring_analytic_bounded_convergence_at_50ms_dt() {
+    for period in [0.10f32, 0.18f32] {
+        let mut ui = Ui::new(Look::StudioDark);
+        let size = Size::new(400.0, 100.0);
+        let build = |shifted: bool| {
+            let lead = if shifted { 220.0 } else { 20.0 };
+            row([
+                block(lead, 40.0),
+                block(40.0, 40.0)
+                    .id("pill")
+                    .fill(Color::from_rgb8(80, 180, 240))
+                    .animate_layout_spring(period, 0.95),
+            ])
+            .size(400.0, 100.0)
+        };
+        let _ = ui
+            .frame(build(false), Some(size), Input::default(), 0.016)
+            .expect("frame 0");
+        let start_x = ui.rect("pill").expect("pill rect").x;
+        assert!((start_x - 20.0).abs() < 1e-3);
+
+        // Step repeatedly at dt = 50ms (20 fps), well past semi-implicit Euler's 24.6ms blowup.
+        let mut max_x = start_x;
+        let mut min_x = start_x;
+        for step in 0..40 {
+            let _ = ui
+                .frame(build(true), Some(size), Input::default(), 0.05)
+                .expect("step frame");
+            let x = ui.rect("pill").expect("pill rect").x;
+            assert!(
+                x.is_finite(),
+                "period={period} step={step}: non-finite x={x}"
+            );
+            max_x = max_x.max(x);
+            min_x = min_x.min(x);
+            assert!(
+                (start_x - 10.0..=220.0 + 10.0).contains(&x),
+                "period={period} step={step}: unbounded overshoot x={x}"
+            );
+        }
+        let end_x = ui.rect("pill").expect("pill rect").x;
+        assert!(
+            (end_x - 220.0).abs() < 0.5,
+            "period={period}: expected convergence to 220.0, got {end_x} (range {min_x}..={max_x})"
+        );
+    }
+}
+
+#[test]
+fn retained_cpu_partial_replay_preserves_set_blend_state() {
+    let (w, h) = (240u32, 140u32);
+    let size = Size::new(w as f32, h as f32);
+    let mut ui_inc = Ui::new(Look::StudioDark);
+    let mut ren_inc = SoftwareRenderer::new(w, h);
+    let mut px_inc = Pixmap::new(w, h);
+
+    let build = |mode: BlendMode, bar_w: f32, tag_alpha: u8| {
+        stack([
+            block(w as f32, h as f32).fill(Color::from_rgb8(48, 72, 110)),
+            row([
+                block(80.0, 80.0)
+                    .id("blend_prefix")
+                    .fill(Color::from_rgba8(180, 90, 40, 220)),
+                block(bar_w, 80.0)
+                    .id("blend_moving")
+                    .fill(Color::from_rgba8(60, 170, 210, tag_alpha)),
+            ])
+            .gap(12.0)
+            .pad(16.0)
+            .blend(mode),
+            block(60.0, 24.0)
+                .id("post_blend")
+                .fill(Color::from_rgb8(210, 60, 90)),
+        ])
+        .size(w as f32, h as f32)
+    };
+
+    for (step, (mode, bar_w, alpha)) in [
+        (BlendMode::Add, 40.0, 200u8),
+        (BlendMode::Add, 95.0, 200u8),
+        (BlendMode::Add, 65.0, 140u8),
+        (BlendMode::Multiply, 65.0, 220u8),
+        (BlendMode::Multiply, 110.0, 220u8),
+        (BlendMode::Screen, 110.0, 180u8),
+        (BlendMode::Screen, 50.0, 255u8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fr = ui_inc
+            .frame(
+                build(mode, bar_w, alpha),
+                Some(size),
+                Input::default(),
+                0.016,
+            )
+            .expect("inc frame");
+        ren_inc.render_scene_scaled(fr.scene, 1.0, &mut px_inc);
+
+        let mut ui_fresh = Ui::new(Look::StudioDark);
+        let fr_fresh = ui_fresh
+            .frame(
+                build(mode, bar_w, alpha),
+                Some(size),
+                Input::default(),
+                0.016,
+            )
+            .expect("fresh frame");
+        let mut ren_fresh = SoftwareRenderer::new(w, h);
+        let mut px_fresh = Pixmap::new(w, h);
+        ren_fresh.render_scene_scaled(fr_fresh.scene, 1.0, &mut px_fresh);
+
+        assert_pixels_bit_exact(
+            &px_inc,
+            &px_fresh,
+            &format!("set_blend step={step} mode={mode:?}"),
+        );
+    }
+}
+
+fn synth_text_ttf(x_hi: i16, y_hi: i16) -> Vec<u8> {
+    let (mut head, mut hhea, mut maxp, mut hmtx) =
+        (vec![0u8; 54], vec![0u8; 36], vec![0u8; 6], Vec::new());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[50..52].copy_from_slice(&1i16.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+    maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+    for adv in [500u16, 650] {
+        hmtx.extend_from_slice(&adv.to_be_bytes());
+        hmtx.extend_from_slice(&20i16.to_be_bytes());
+    }
+    let (mut sub, mut cmap, mut g1) = (Vec::new(), Vec::new(), Vec::new());
+    for v in [12u16, 0] {
+        sub.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [28u32, 0, 1, 65, 122, 1] {
+        sub.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [0u16, 1, 3, 10] {
+        cmap.extend_from_slice(&v.to_be_bytes());
+    }
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&sub);
+    // 4-point rectangle glyph contour `(50, 0) -> (x_hi, 0) -> (x_hi, y_hi) -> (50, y_hi)`.
+    for v in [1i16, 50, 0, x_hi, y_hi] {
+        g1.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [3u16, 0] {
+        g1.extend_from_slice(&v.to_be_bytes());
+    }
+    g1.extend_from_slice(&[1, 1, 1, 1]);
+    for v in [50i16, x_hi - 50, 0, -(x_hi - 50), 0, 0, y_hi, 0] {
+        g1.extend_from_slice(&v.to_be_bytes());
+    }
+    while g1.len() % 4 != 0 {
+        g1.push(0);
+    }
+    let loca: Vec<u8> = [0u32, 0, g1.len() as u32]
+        .into_iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect();
+    let mut tables = vec![
+        (*b"cmap", cmap),
+        (*b"glyf", g1),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+    ];
+    let (mut out, mut off) = (Vec::new(), 12 + tables.len() * 16);
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    for v in [tables.len() as u16, 64, 2, 48] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    for (tag, data) in &mut tables {
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(off as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        off += data.len();
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(&data);
+    }
+    out
+}
+
+#[test]
+fn fixed_canvas_draw_text_font_face_change_repaints() {
+    use morf::font::FontFace;
+    use morf::geometry::vector::DrawText;
+
+    let face_a = Arc::new(FontFace::parse(&synth_text_ttf(250, 750)).expect("face_a"));
+    let face_b = Arc::new(FontFace::parse(&synth_text_ttf(600, 750)).expect("face_b"));
+    let font_a = morf::draw_font(&face_a);
+    let font_b = morf::draw_font(&face_b);
+
+    let (w, h) = (160u32, 64u32);
+    let size = Size::new(w as f32, h as f32);
+    let build = |font: morf::geometry::DrawFont| {
+        let mut dt = DrawText::new(Point::new(10.0, 10.0), "AAA", 36.0, [1.0, 1.0, 1.0, 1.0]);
+        dt.font = Some(font);
+        canvas(vec![Draw::Text(Box::new(dt))])
+            .id("fixed_text_canvas")
+            .size(w as f32, h as f32)
+            .fill(Color::from_rgb8(16, 18, 24))
+    };
+
+    let mut ui = Ui::new(Look::StudioDark);
+    let mut ren = SoftwareRenderer::new(w, h);
+    let mut px_a = Pixmap::new(w, h);
+    let f1 = ui
+        .frame(build(font_a), Some(size), Input::default(), 0.016)
+        .expect("f1");
+    ren.render_scene_scaled(f1.scene, 1.0, &mut px_a);
+
+    let mut px_b = px_a.clone();
+    let f2 = ui
+        .frame(build(font_b.clone()), Some(size), Input::default(), 0.016)
+        .expect("f2");
+    ren.render_scene_scaled(f2.scene, 1.0, &mut px_b);
+
+    let mut ui_fresh = Ui::new(Look::StudioDark);
+    let f_fresh = ui_fresh
+        .frame(build(font_b), Some(size), Input::default(), 0.016)
+        .expect("f_fresh");
+    let mut ren_fresh = SoftwareRenderer::new(w, h);
+    let mut px_fresh = Pixmap::new(w, h);
+    ren_fresh.render_scene_scaled(f_fresh.scene, 1.0, &mut px_fresh);
+
+    assert_ne!(
+        px_a.data(),
+        px_b.data(),
+        "changing only Draw::Text font face must invalidate retained canvas cache and repaint"
+    );
+    assert_pixels_bit_exact(&px_b, &px_fresh, "draw_text font face swap");
+}
+
+#[test]
+fn software_renderer_switching_pixmap_targets_always_renders() {
+    let (w, h) = (128u32, 96u32);
+    let size = Size::new(w as f32, h as f32);
+    let mut ui = Ui::new(Look::StudioDark);
+    let mut ren = SoftwareRenderer::new(w, h);
+
+    let f1 = ui
+        .frame(
+            row([
+                block(60.0, 60.0).fill(Color::from_rgb8(220, 90, 40)),
+                block(40.0, 60.0)
+                    .id("bar")
+                    .fill(Color::from_rgb8(40, 160, 230)),
+            ])
+            .size(w as f32, h as f32)
+            .fill(Color::from_rgb8(24, 28, 36)),
+            Some(size),
+            Input::default(),
+            0.016,
+        )
+        .expect("f1");
+
+    let mut pix_p = Pixmap::new(w, h);
+    ren.render_scene_scaled(f1.scene, 1.0, &mut pix_p);
+    assert!(
+        pix_p.data().iter().any(|&b| b != 0),
+        "pix_p must be rendered"
+    );
+
+    // Rendering the exact same scene into a fresh same-sized pixmap Q must not early-return blank.
+    let mut pix_q = Pixmap::new(w, h);
+    ren.render_scene_scaled(f1.scene, 1.0, &mut pix_q);
+    assert_pixels_bit_exact(&pix_q, &pix_p, "identical scene rendered to fresh pixmap Q");
+
+    // Incremental scene update into a third fresh same-sized pixmap R must match a fresh renderer.
+    let f2 = ui
+        .frame(
+            row([
+                block(60.0, 60.0).fill(Color::from_rgb8(220, 90, 40)),
+                block(40.0, 60.0)
+                    .id("bar")
+                    .fill(Color::from_rgb8(90, 220, 120)),
+            ])
+            .size(w as f32, h as f32)
+            .fill(Color::from_rgb8(24, 28, 36)),
+            Some(size),
+            Input::default(),
+            0.016,
+        )
+        .expect("f2");
+    let mut pix_r = Pixmap::new(w, h);
+    ren.render_scene_scaled(f2.scene, 1.0, &mut pix_r);
+
+    let mut ren_fresh = SoftwareRenderer::new(w, h);
+    let mut pix_fresh = Pixmap::new(w, h);
+    ren_fresh.render_scene_scaled(f2.scene, 1.0, &mut pix_fresh);
+    assert_pixels_bit_exact(&pix_r, &pix_fresh, "incremental update to fresh pixmap R");
+}
+
+#[test]
+fn software_renderer_two_renderers_shared_pixmap_tracks_write_generation() {
+    let (w, h) = (96u32, 64u32);
+    let size = Size::new(w as f32, h as f32);
+    let mut ui_red = Ui::new(Look::StudioDark);
+    let mut ui_blue = Ui::new(Look::StudioDark);
+    let red_scene = ui_red
+        .frame(
+            block(w as f32, h as f32).fill(Color::from_rgb8(220, 36, 36)),
+            Some(size),
+            Input::default(),
+            0.016,
+        )
+        .expect("red")
+        .scene;
+    let blue_scene = ui_blue
+        .frame(
+            block(w as f32, h as f32).fill(Color::from_rgb8(32, 80, 230)),
+            Some(size),
+            Input::default(),
+            0.016,
+        )
+        .expect("blue")
+        .scene;
+
+    let mut ren_a = SoftwareRenderer::new(w, h);
+    let mut ren_b = SoftwareRenderer::new(w, h);
+    let mut pix_p = Pixmap::new(w, h);
+
+    // Renderer A paints red into P.
+    ren_a.render_scene_scaled(red_scene, 1.0, &mut pix_p);
+    let red_ref = pix_p.clone();
+
+    // Renderer B paints blue into the same P (bumping P's write generation).
+    ren_b.render_scene_scaled(blue_scene, 1.0, &mut pix_p);
+    assert_ne!(pix_p.data(), red_ref.data(), "B must paint blue into P");
+
+    // Renderer A repeats the identical red scene into P: generation mismatch must force flush.
+    ren_a.render_scene_scaled(red_scene, 1.0, &mut pix_p);
+    assert_pixels_bit_exact(
+        &pix_p,
+        &red_ref,
+        "A red -> B blue -> A red must restore red",
+    );
+
+    // Repeating A red again with no intervening writes short-circuits without bumping generation.
+    let gen_before = pix_p.generation();
+    ren_a.render_scene_scaled(red_scene, 1.0, &mut pix_p);
+    assert_eq!(pix_p.generation(), gen_before);
+    assert!(ren_a.last_damage_rects().is_empty());
+}
+
+#[test]
+fn gesture_excursion_and_trail_classify_out_and_back_as_drag_not_click() {
+    let mut ui = Ui::new(Look::StudioDark);
+    let size = Size::new(200.0, 120.0);
+    let build = || block(160.0, 80.0).id("pad");
+
+    let mut down = Input::default();
+    down.pointer = PointerInput {
+        pos: Some(Vec2::new(40.0, 40.0)),
+        down: Buttons::PRIMARY,
+        pressed: Some(Button::Primary),
+        ..Default::default()
+    };
+    let _ = ui
+        .frame(build(), Some(size), Input::default(), 0.016)
+        .expect("f0");
+    let _ = ui
+        .frame(build(), Some(size), down.clone(), 0.016)
+        .expect("f1");
+    assert!(ui.active("pad"));
+
+    // Coalesced move: trail travels 24px away then returns to the exact press position.
+    let mut coalesced = down;
+    coalesced.pointer.pressed = None;
+    coalesced.trail = vec![Vec2::new(64.0, 40.0), Vec2::new(40.0, 40.0)];
+    let _ = ui.frame(build(), Some(size), coalesced, 0.016).expect("f2");
+    assert!(ui.active("pad"));
+
+    // Release right back on the press position: must NOT fire clicked.
+    let mut up = Input::default();
+    up.pointer.pos = Some(Vec2::new(40.0, 40.0));
+    up.pointer.released = Some(Button::Primary);
+    let _ = ui.frame(build(), Some(size), up, 0.016).expect("f3");
+    assert!(
+        !ui.clicked("pad"),
+        "releasing back at press_pos after trail excursion must not classify as click"
+    );
+}
+
+#[test]
+fn lane_only_ticks_do_not_postpone_tooltip_deadline_and_clear_clipboard() {
+    struct TipLaneView {
+        emit_clip: bool,
+    }
+    impl View for TipLaneView {
+        fn build(&mut self, ui: &mut Ui) -> El {
+            if self.emit_clip {
+                ui.set_clipboard("one-shot-copy");
+                ui.request_clipboard();
+                self.emit_clip = false;
+            }
+            row([
+                block(80.0, 40.0).id("tip_target").tip("Gain trim"),
+                geometry_lane("meter").size(40.0, 40.0),
+            ])
+            .size(200.0, 80.0)
+        }
+    }
+
+    let mut driver = Driver::new(
+        TipLaneView { emit_clip: true },
+        Ui::new(Look::StudioDark),
+        Size::new(200.0, 80.0),
+        1.0,
+    );
+
+    // Frame 0: initial build emits one-shot clipboard output + request.
+    {
+        let fr = driver.advance(0.016).expect("initial frame");
+        assert_eq!(fr.clipboard.as_deref(), Some("one-shot-copy"));
+        assert!(fr.request_clipboard);
+    }
+
+    // Hover the tooltip target: tooltip is pending and repaint_after must be armed.
+    let mut hover = Input::default();
+    hover.pointer.pos = Some(Vec2::new(20.0, 20.0));
+    driver.push_input(hover);
+    {
+        let fr = driver.advance(0.016).expect("hover frame");
+        assert!(fr.tip.is_none(), "tooltip should not appear immediately");
+        assert!(
+            fr.repaint_after.is_some(),
+            "pending tooltip deadline must arm Frame::repaint_after"
+        );
+    }
+
+    // Drive continuous 60 Hz lane-only ticks for > 600ms; tooltip MUST still fire on deadline,
+    // and transient clipboard outputs must stay cleared on lane-only ticks.
+    let mut saw_tip = false;
+    for i in 0..45 {
+        driver.set_lane(
+            "meter",
+            LaneValue::playhead(
+                (i as f32 * 0.02) % 1.0,
+                2.0,
+                Color::from_rgb8(80, 220, 120),
+                true,
+            ),
+        );
+        if let Some(fr) = driver.advance(0.016) {
+            assert!(
+                fr.clipboard.is_none(),
+                "lane-only tick leaked stale clipboard"
+            );
+            assert!(
+                !fr.request_clipboard,
+                "lane-only tick leaked stale request_clipboard"
+            );
+            if let Some((txt, _)) = &fr.tip {
+                assert_eq!(txt, "Gain trim");
+                saw_tip = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_tip,
+        "continuous lane-only ticks postponed tooltip indefinitely"
+    );
+}
+
+#[test]
+fn geometry_lane_remove_and_recreate_monotonic_revision() {
+    let (w, h) = (120u32, 60u32);
+    let size = Size::new(w as f32, h as f32);
+    let mut ui = Ui::new(Look::StudioDark);
+    let mut ren = SoftwareRenderer::new(w, h);
+    let mut px1 = Pixmap::new(w, h);
+    let mut px2 = Pixmap::new(w, h);
+
+    let mut rect_path = Path::new();
+    rect_path.rect(morf::geometry::Rect::new(0.0, 0.0, 60.0, 40.0));
+    ui.set_lane(
+        "dyn_lane",
+        LaneValue::Draws(Arc::from([Draw::Fill {
+            path: rect_path.clone(),
+            paint: Paint::Solid([1.0, 0.0, 0.0, 1.0]),
+            rule: morf::geometry::vector::FillRule::NonZero,
+        }])),
+    );
+    let f1 = ui
+        .frame(
+            geometry_lane("dyn_lane").size(60.0, 40.0),
+            Some(size),
+            Input::default(),
+            0.016,
+        )
+        .expect("f1");
+    ren.render_scene_scaled(f1.scene, 1.0, &mut px1);
+
+    // Remove and recreate the same LaneId with a new color.
+    // A per-lane revision resetting to 1 would collide with the cached slot revision.
+    ui.remove_lane("dyn_lane");
+    ui.set_lane(
+        "dyn_lane",
+        LaneValue::Draws(Arc::from([Draw::Fill {
+            path: rect_path,
+            paint: Paint::Solid([0.0, 1.0, 0.0, 1.0]),
+            rule: morf::geometry::vector::FillRule::NonZero,
+        }])),
+    );
+    let f2 = ui
+        .frame(
+            geometry_lane("dyn_lane").size(60.0, 40.0),
+            Some(size),
+            Input::default(),
+            0.016,
+        )
+        .expect("f2");
+    ren.render_scene_scaled(f2.scene, 1.0, &mut px2);
+
+    assert_ne!(
+        px1.data(),
+        px2.data(),
+        "removing and recreating a geometry lane must produce a monotonic revision and repaint"
+    );
+}
+
+#[test]
+fn wheel_coalescing_respects_pointer_position_and_routing_target() {
+    struct TwoScrollView;
+    impl View for TwoScrollView {
+        fn build(&mut self, _ui: &mut Ui) -> El {
+            row([
+                col((0..10).map(|_| block(120.0, 40.0)))
+                    .id("left_scroll")
+                    .size(140.0, 100.0)
+                    .scroll_y(),
+                col((0..10).map(|_| block(120.0, 40.0)))
+                    .id("right_scroll")
+                    .size(140.0, 100.0)
+                    .scroll_y(),
+            ])
+            .size(300.0, 100.0)
+        }
+    }
+
+    let mut driver = Driver::new(
+        TwoScrollView,
+        Ui::new(Look::StudioDark),
+        Size::new(300.0, 100.0),
+        1.0,
+    );
+    let _ = driver.advance(0.016);
+
+    // Two consecutive wheel events over DIFFERENT scroll targets must NOT coalesce into target 2.
+    let mut w_left = Input::default();
+    w_left.pointer.pos = Some(Vec2::new(50.0, 50.0));
+    w_left.wheel = Vec2::new(0.0, 30.0);
+
+    let mut w_right = Input::default();
+    w_right.pointer.pos = Some(Vec2::new(200.0, 50.0));
+    w_right.wheel = Vec2::new(0.0, 40.0);
+
+    driver.push_input(w_left);
+    driver.push_input(w_right);
+    let _ = driver.advance(0.016);
+
+    let left_y = driver.ui().scroll_y("left_scroll");
+    let right_y = driver.ui().scroll_y("right_scroll");
+    assert!(
+        (left_y - 30.0).abs() < 1e-2,
+        "first wheel event over left_scroll was lost/coalesced: {left_y}"
+    );
+    assert!(
+        (right_y - 40.0).abs() < 1e-2,
+        "second wheel event over right_scroll was not applied independently: {right_y}"
+    );
+
+    // Two consecutive wheel events at the SAME pointer position DO coalesce.
+    let prev_right = right_y;
+    let mut w_same_a = Input::default();
+    w_same_a.pointer.pos = Some(Vec2::new(200.0, 50.0));
+    w_same_a.wheel = Vec2::new(0.0, 15.0);
+    let mut w_same_b = w_same_a.clone();
+    w_same_b.wheel = Vec2::new(0.0, 25.0);
+    driver.push_input(w_same_a);
+    driver.push_input(w_same_b);
+    let _ = driver.advance(0.016);
+    assert!(
+        (driver.ui().scroll_y("right_scroll") - (prev_right + 40.0)).abs() < 1e-2,
+        "same-target wheel events should sum cleanly"
+    );
+}
+
+#[test]
+fn accessibility_metadata_scoped_to_current_frame_and_spliced_slots() {
+    let mut ui = Ui::new(Look::StudioDark);
+    ui.set_accessibility(true);
+    let size = Size::new(240.0, 120.0);
+
+    let build = |with_x_a11y: bool| {
+        let mut x = block(80.0, 40.0).id("slot_x");
+        if with_x_a11y {
+            x = x.a11y(A11y::new("Gain", A11yRole::Slider).value("0 dB"));
+        }
+        let y = block(80.0, 40.0)
+            .id("slot_y")
+            .a11y(A11y::new("Bypass", A11yRole::Button));
+        row([x, y]).size(240.0, 120.0)
+    };
+
+    let _ = ui
+        .frame(build(true), Some(size), Input::default(), 0.016)
+        .expect("f1");
+    let names1: Vec<&str> = ui
+        .access_nodes()
+        .iter()
+        .map(|n| n.a11y.name.as_str())
+        .collect();
+    assert_eq!(names1, vec!["Gain", "Bypass"]);
+
+    // Drop a11y from slot_x while slot_y is retained & spliced from previous frame.
+    let _ = ui
+        .frame(build(false), Some(size), Input::default(), 0.016)
+        .expect("f2");
+    let names2: Vec<&str> = ui
+        .access_nodes()
+        .iter()
+        .map(|n| n.a11y.name.as_str())
+        .collect();
+    assert_eq!(
+        names2,
+        vec!["Bypass"],
+        "stale accessibility metadata leaked for retained slot_x or dropped for spliced slot_y"
+    );
+}

@@ -424,6 +424,11 @@ impl FontFace {
         Self::parse_with(bytes, false, 0)
     }
 
+    /// Parses a font file at TrueType Collection index `face_index` (or face `0` for non-TTC fonts).
+    pub fn parse_at(bytes: &[u8], face_index: u32) -> Result<Self, FontError> {
+        Self::parse_with(bytes, false, face_index)
+    }
+
     /// Parses a font file of this computer. Its outlines stay in the file's bytes.
     pub(crate) fn parse_system(bytes: &[u8]) -> Result<Self, FontError> {
         Self::parse_with(bytes, true, 0)
@@ -578,7 +583,7 @@ impl FontFace {
             y_min,
             x_max,
             y_max,
-            content_hash: fnv1a_64(bytes),
+            content_hash: fnv1a_64_face(bytes, resolved_index),
             raw_bytes: Arc::from(bytes),
             face_index: resolved_index,
             hint_cache: HintCache::default(),
@@ -600,6 +605,12 @@ impl FontFace {
     #[must_use]
     pub const fn content_hash(&self) -> u64 {
         self.content_hash
+    }
+    /// Resolved TrueType Collection face index (`0` for standalone font files).
+    #[inline]
+    #[must_use]
+    pub const fn face_index(&self) -> u32 {
+        self.face_index
     }
     /// Font-wide ink ascent in font units (`ascent.max(y_max)`, clamped against malformed `head.yMax`).
     #[inline]
@@ -1335,10 +1346,17 @@ impl FontFace {
     }
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+fn fnv1a_64_face(bytes: &[u8], face_index: u32) -> u64 {
+    let h = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    });
+    if face_index == 0 {
+        h
+    } else {
+        face_index.to_le_bytes().iter().fold(h, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
 }
 
 fn hash_location_coords(loc: LocationRef<'_>) -> u64 {

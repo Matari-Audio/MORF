@@ -644,7 +644,7 @@ fn grid_col_widths(
         return base;
     }
     scratch.grid_cws.resize(base + cols, 0.0);
-    let (mut used, mut fr_sum) = (gap * cols.saturating_sub(1) as f32, 0.0f32);
+    let (mut used, mut fr_sum, mut has_auto) = (gap * cols.saturating_sub(1) as f32, 0.0f32, false);
     for (c, tr) in tracks.iter().take(cols).enumerate() {
         match *tr {
             GridTrack::Px(v) => {
@@ -652,35 +652,38 @@ fn grid_col_widths(
                 scratch.grid_cws[base + c] = w;
                 used += w;
             }
-            GridTrack::Auto => {
-                let mut mw = 0.0f32;
-                let mut flow_i = 0usize;
-                for (raw_i, ch) in el.children.iter().enumerate() {
-                    let ch = env.memos.resolve(ch);
-                    if ch.overlay {
-                        continue;
-                    }
-                    if flow_i % cols == c {
-                        let cid = slots.slot(slot_id).children[raw_i];
-                        mw = mw.max(
-                            measure_slot(
-                                slots,
-                                scratch,
-                                ch,
-                                cid,
-                                env,
-                                Size::new(f32::INFINITY, avail_h),
-                                c_avail,
-                            )
-                            .w,
-                        );
-                    }
-                    flow_i += 1;
-                }
-                scratch.grid_cws[base + c] = mw;
-                used += mw;
-            }
+            GridTrack::Auto => has_auto = true,
             GridTrack::Fr(f) => fr_sum += sanitize(f),
+        }
+    }
+    if has_auto {
+        let mut flow_i = 0usize;
+        for (raw_i, ch) in el.children.iter().enumerate() {
+            let ch = env.memos.resolve(ch);
+            if ch.overlay {
+                continue;
+            }
+            let c = flow_i % cols;
+            flow_i += 1;
+            if matches!(tracks[c], GridTrack::Auto) {
+                let cid = slots.slot(slot_id).children[raw_i];
+                let w = measure_slot(
+                    slots,
+                    scratch,
+                    ch,
+                    cid,
+                    env,
+                    Size::new(f32::INFINITY, avail_h),
+                    c_avail,
+                )
+                .w;
+                scratch.grid_cws[base + c] = scratch.grid_cws[base + c].max(w);
+            }
+        }
+        for (c, tr) in tracks.iter().take(cols).enumerate() {
+            if matches!(*tr, GridTrack::Auto) {
+                used += scratch.grid_cws[base + c];
+            }
         }
     }
     let rem = (inner_w - used).max(0.0);

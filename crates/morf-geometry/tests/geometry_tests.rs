@@ -1001,3 +1001,82 @@ fn box_gradients_resolve_in_rect_and_rotate_oracle() {
         "rotated bounds: {b:?}"
     );
 }
+
+#[test]
+fn arc_and_dash_polyline_guard_non_finite_and_precision_stalls() {
+    use morf_geometry::vector::dash_polyline;
+
+    // Path::arc must ignore non-finite parameters and clamp huge sweeps to one full turn.
+    let mut bad = Path::new();
+    bad.arc(Point::new(0.0, 0.0), 10.0, 0.0, f32::NAN);
+    bad.arc(Point::new(0.0, 0.0), 10.0, 0.0, f32::INFINITY);
+    bad.arc(Point::new(0.0, 0.0), 10.0, 0.0, f32::NEG_INFINITY);
+    bad.arc(Point::new(f32::NAN, 0.0), 10.0, 0.0, 1.0);
+    bad.arc(Point::new(0.0, 0.0), f32::INFINITY, 0.0, 1.0);
+    assert!(bad.cmds.is_empty(), "non-finite arcs must emit no commands");
+
+    // Legitimate finite multi-turn arcs (e.g. 2 full turns) emit 1 Move + 8 Cubics = 9 commands.
+    let mut multi = Path::new();
+    multi.arc(
+        Point::new(50.0, 50.0),
+        20.0,
+        0.0,
+        2.0 * std::f32::consts::TAU,
+    );
+    assert_eq!(
+        multi.cmds.len(),
+        9,
+        "2-turn arc must emit 1 Move + 8 Cubics"
+    );
+
+    // Pathological huge finite sweeps clamp cleanly to <= 16 turns (1 Move + 64 Cubics).
+    let mut huge = Path::new();
+    huge.arc(Point::new(50.0, 50.0), 20.0, 0.0, 1.0e12);
+    assert!(
+        huge.cmds.len() <= 65,
+        "clamped arc should emit <= 1 Move + 64 Cubics, got {}",
+        huge.cmds.len()
+    );
+
+    // dash_polyline must guard sub-resolution dash cycles on huge segments in O(1),
+    // cap pathological dense polylines cleanly, and handle non-finite/zero dash entries.
+    let huge_line = [Point::new(0.0, 0.0), Point::new(1.0e9, 0.0)];
+    let sub_res = dash_polyline(&huge_line, false, &[1.0, 1.0], 0.0);
+    assert_eq!(
+        sub_res.len(),
+        1,
+        "sub-resolution dash on 1e9 segment must collapse to 1 solid span without millions of allocs"
+    );
+
+    let dense_poly = [
+        Point::new(0.0, 0.0),
+        Point::new(12_000.0, 0.0),
+        Point::new(12_000.0, 12_000.0),
+    ];
+    let capped = dash_polyline(&dense_poly, false, &[0.5, 0.5], 0.0);
+    assert!(
+        !capped.is_empty() && capped.len() <= 16_384,
+        "dense dashed polyline must obey MAX_DASH_SEGMENTS cap, got {}",
+        capped.len()
+    );
+
+    for (dash, offset) in [
+        (&[f32::NAN, 4.0][..], 0.0),
+        (&[4.0, f32::INFINITY][..], f32::NAN),
+        (&[0.0, 0.0][..], 0.0),
+        (&[0.0, 5.0][..], 0.0),
+        (&[5.0, 0.0][..], 0.0),
+    ] {
+        let segs = dash_polyline(
+            &[Point::new(0.0, 0.0), Point::new(40.0, 0.0)],
+            false,
+            dash,
+            offset,
+        );
+        assert!(
+            segs.len() <= 64,
+            "unexpected segment explosion: {}",
+            segs.len()
+        );
+    }
+}

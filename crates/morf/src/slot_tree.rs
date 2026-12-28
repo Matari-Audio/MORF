@@ -6,13 +6,14 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use morf_core::{Rect, Size};
-use morf_geometry::vector::{Draw, Gradient, Paint, Path, PathCmd};
 use morf_interact::Vec2;
 use morf_theme::{PlaneContext, Theme};
 
+use crate::draw_hash::mix_key;
+
 use crate::dsl::{
-    BorderRamp, CanvasContent, CanvasKey, El, ElKind, ElRare, FastMap, Fill, Font, Id, Outline,
-    Radius, Style, StyleExtra, f32_bits,
+    A11y, BorderRamp, CanvasContent, CanvasKey, El, ElKind, ElRare, FastMap, Fill, Font, Id,
+    Outline, Radius, Style, StyleExtra, f32_bits,
 };
 use crate::geometry_lane::{LaneBinding, LaneStore};
 use crate::layout_el::{el_own_layout_key_parts, text_intrinsic_key};
@@ -264,90 +265,75 @@ pub(crate) struct MemoKeyedSpan {
     pub drawing: u64,
 }
 
+const EMIT_STREAM_COUNT: usize = 12;
+const STREAM_CMDS: usize = 0;
+const STREAM_HITS: usize = 1;
+const STREAM_RECTS: usize = 2;
+const STREAM_DISABLED: usize = 3;
+const STREAM_ANCESTRY: usize = 4;
+const STREAM_FOCUS: usize = 5;
+const STREAM_TEXT_INPUTS: usize = 6;
+const STREAM_SCROLL_BOUNDS: usize = 7;
+const STREAM_GROUPS: usize = 8;
+const STREAM_LANES: usize = 9;
+const STREAM_MEMO_SPANS: usize = 10;
+const STREAM_ACCESS: usize = 11;
+
 /// Contiguous slice ranges inside [`EmitBuffers`] owned by one retained [`Slot`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EmitRanges {
-    pub cmds: Range<u32>,
-    pub hits: Range<u32>,
-    pub rects: Range<u32>,
-    pub disabled: Range<u32>,
-    pub ancestry: Range<u32>,
-    pub focus: Range<u32>,
-    pub text_inputs: Range<u32>,
-    pub scroll_bounds: Range<u32>,
-    pub groups: Range<u32>,
-    pub lanes: Range<u32>,
-    pub memo_spans: Range<u32>,
+    pub ranges: [Range<u32>; EMIT_STREAM_COUNT],
+}
+
+impl EmitRanges {
+    #[inline]
+    pub(crate) const fn cmds_start(&self) -> u32 {
+        self.ranges[STREAM_CMDS].start
+    }
+
+    #[inline]
+    pub(crate) const fn memo_spans_start(&self) -> u32 {
+        self.ranges[STREAM_MEMO_SPANS].start
+    }
 }
 
 /// Lazy signed offset delta accumulated on a spliced parent slot and pushed down only if descended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct EmitShift {
-    pub cmds: i64,
-    pub hits: i64,
-    pub rects: i64,
-    pub disabled: i64,
-    pub ancestry: i64,
-    pub focus: i64,
-    pub text_inputs: i64,
-    pub scroll_bounds: i64,
-    pub groups: i64,
-    pub lanes: i64,
-    pub memo_spans: i64,
-}
+pub(crate) struct EmitShift(pub [i64; EMIT_STREAM_COUNT]);
 
 impl EmitShift {
     #[inline]
-    pub(crate) const fn is_zero(&self) -> bool {
-        self.cmds == 0
-            && self.hits == 0
-            && self.rects == 0
-            && self.disabled == 0
-            && self.ancestry == 0
-            && self.focus == 0
-            && self.text_inputs == 0
-            && self.scroll_bounds == 0
-            && self.groups == 0
-            && self.lanes == 0
-            && self.memo_spans == 0
+    pub(crate) fn diff(new_starts: &EmitRanges, old: &EmitRanges) -> Self {
+        Self(std::array::from_fn(|i| {
+            i64::from(new_starts.ranges[i].start) - i64::from(old.ranges[i].start)
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn is_zero(&self) -> bool {
+        self.0.iter().all(|&d| d == 0)
+    }
+
+    #[inline]
+    pub(crate) fn clear_memo_spans(&mut self) {
+        self.0[STREAM_MEMO_SPANS] = 0;
     }
 
     #[inline]
     pub(crate) fn add_assign(&mut self, other: Self) {
-        self.cmds += other.cmds;
-        self.hits += other.hits;
-        self.rects += other.rects;
-        self.disabled += other.disabled;
-        self.ancestry += other.ancestry;
-        self.focus += other.focus;
-        self.text_inputs += other.text_inputs;
-        self.scroll_bounds += other.scroll_bounds;
-        self.groups += other.groups;
-        self.lanes += other.lanes;
-        self.memo_spans += other.memo_spans;
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            *a += b;
+        }
     }
 
     #[inline]
     pub(crate) fn apply_to(&self, r: &mut EmitRanges) {
-        shift_range(&mut r.cmds, self.cmds);
-        shift_range(&mut r.hits, self.hits);
-        shift_range(&mut r.rects, self.rects);
-        shift_range(&mut r.disabled, self.disabled);
-        shift_range(&mut r.ancestry, self.ancestry);
-        shift_range(&mut r.focus, self.focus);
-        shift_range(&mut r.text_inputs, self.text_inputs);
-        shift_range(&mut r.scroll_bounds, self.scroll_bounds);
-        shift_range(&mut r.groups, self.groups);
-        shift_range(&mut r.lanes, self.lanes);
-        shift_range(&mut r.memo_spans, self.memo_spans);
-    }
-}
-
-#[inline]
-fn shift_range(r: &mut Range<u32>, delta: i64) {
-    if delta != 0 {
-        r.start = (i64::from(r.start) + delta).max(0) as u32;
-        r.end = (i64::from(r.end) + delta).max(0) as u32;
+        for (rng, d) in r.ranges.iter_mut().zip(self.0) {
+            if d != 0 {
+                rng.start = (i64::from(rng.start) + d).max(0) as u32;
+                rng.end = (i64::from(rng.end) + d).max(0) as u32;
+            }
+        }
     }
 }
 
@@ -384,6 +370,7 @@ pub(crate) struct EmitBuffers {
     pub groups: Vec<GroupSpan>,
     pub lanes: Vec<LaneBinding>,
     pub memo_spans: Vec<MemoKeyedSpan>,
+    pub access: Vec<(Id, A11y)>,
 }
 
 impl EmitBuffers {
@@ -399,40 +386,109 @@ impl EmitBuffers {
         self.groups.clear();
         self.lanes.clear();
         self.memo_spans.clear();
+        self.access.clear();
+    }
+
+    #[inline]
+    fn lens(&self) -> [u32; EMIT_STREAM_COUNT] {
+        [
+            self.cmds.len() as u32,
+            self.hits.len() as u32,
+            self.rects.len() as u32,
+            self.disabled.len() as u32,
+            self.ancestry.len() as u32,
+            self.focus.len() as u32,
+            self.text_inputs.len() as u32,
+            self.scroll_bounds.len() as u32,
+            self.groups.len() as u32,
+            self.lanes.len() as u32,
+            self.memo_spans.len() as u32,
+            self.access.len() as u32,
+        ]
     }
 
     #[inline]
     pub(crate) fn snapshot_starts(&self) -> EmitRanges {
         EmitRanges {
-            cmds: self.cmds.len() as u32..self.cmds.len() as u32,
-            hits: self.hits.len() as u32..self.hits.len() as u32,
-            rects: self.rects.len() as u32..self.rects.len() as u32,
-            disabled: self.disabled.len() as u32..self.disabled.len() as u32,
-            ancestry: self.ancestry.len() as u32..self.ancestry.len() as u32,
-            focus: self.focus.len() as u32..self.focus.len() as u32,
-            text_inputs: self.text_inputs.len() as u32..self.text_inputs.len() as u32,
-            scroll_bounds: self.scroll_bounds.len() as u32..self.scroll_bounds.len() as u32,
-            groups: self.groups.len() as u32..self.groups.len() as u32,
-            lanes: self.lanes.len() as u32..self.lanes.len() as u32,
-            memo_spans: self.memo_spans.len() as u32..self.memo_spans.len() as u32,
+            ranges: self.lens().map(|n| n..n),
         }
     }
 
     #[inline]
     pub(crate) fn finish_ranges(&self, starts: EmitRanges) -> EmitRanges {
+        let ends = self.lens();
         EmitRanges {
-            cmds: starts.cmds.start..self.cmds.len() as u32,
-            hits: starts.hits.start..self.hits.len() as u32,
-            rects: starts.rects.start..self.rects.len() as u32,
-            disabled: starts.disabled.start..self.disabled.len() as u32,
-            ancestry: starts.ancestry.start..self.ancestry.len() as u32,
-            focus: starts.focus.start..self.focus.len() as u32,
-            text_inputs: starts.text_inputs.start..self.text_inputs.len() as u32,
-            scroll_bounds: starts.scroll_bounds.start..self.scroll_bounds.len() as u32,
-            groups: starts.groups.start..self.groups.len() as u32,
-            lanes: starts.lanes.start..self.lanes.len() as u32,
-            memo_spans: starts.memo_spans.start..self.memo_spans.len() as u32,
+            ranges: std::array::from_fn(|i| starts.ranges[i].start..ends[i]),
         }
+    }
+
+    /// Splices all 12 emitted streams for a clean retained slot from `prev` into `self`,
+    /// relocating command indices in `groups`, `lanes`, and `memo_spans`.
+    pub(crate) fn splice_from(
+        &mut self,
+        prev: &mut Self,
+        old: &EmitRanges,
+        inside_memo: bool,
+        is_memo: bool,
+        drawing: u64,
+    ) -> (EmitRanges, EmitShift) {
+        let new_starts = self.snapshot_starts();
+        let delta = EmitShift::diff(&new_starts, old);
+        let rng = |i: usize| old.ranges[i].start as usize..old.ranges[i].end as usize;
+        let cmd_rng = rng(STREAM_CMDS);
+        let cmd_len = cmd_rng.end.saturating_sub(cmd_rng.start);
+        self.cmds.reserve(cmd_len);
+        for c in &mut prev.cmds[cmd_rng] {
+            self.cmds.push(std::mem::replace(c, PaintCmd::PopClip));
+        }
+        self.hits.extend_from_slice(&prev.hits[rng(STREAM_HITS)]);
+        self.rects.extend_from_slice(&prev.rects[rng(STREAM_RECTS)]);
+        self.disabled
+            .extend_from_slice(&prev.disabled[rng(STREAM_DISABLED)]);
+        self.ancestry
+            .extend_from_slice(&prev.ancestry[rng(STREAM_ANCESTRY)]);
+        self.focus.extend_from_slice(&prev.focus[rng(STREAM_FOCUS)]);
+        self.text_inputs
+            .extend_from_slice(&prev.text_inputs[rng(STREAM_TEXT_INPUTS)]);
+        self.scroll_bounds
+            .extend_from_slice(&prev.scroll_bounds[rng(STREAM_SCROLL_BOUNDS)]);
+        self.access
+            .extend_from_slice(&prev.access[rng(STREAM_ACCESS)]);
+        let cmd_delta = delta.0[STREAM_CMDS];
+        for g in &prev.groups[rng(STREAM_GROUPS)] {
+            let mut g = *g;
+            g.start = (g.start as i64 + cmd_delta).max(0) as usize;
+            self.groups.push(g);
+        }
+        for l in &prev.lanes[rng(STREAM_LANES)] {
+            let mut l = *l;
+            l.cmd_idx = (i64::from(l.cmd_idx) + cmd_delta).max(0) as u32;
+            self.lanes.push(l);
+        }
+        if !inside_memo {
+            if is_memo {
+                if cmd_len > 0 {
+                    self.memo_spans.push(MemoKeyedSpan {
+                        start: new_starts.ranges[STREAM_CMDS].start,
+                        len: cmd_len as u32,
+                        drawing,
+                    });
+                }
+            } else {
+                let ms_r = rng(STREAM_MEMO_SPANS);
+                let ms_e = ms_r.end.min(prev.memo_spans.len());
+                if ms_r.start < ms_e {
+                    for ms in &prev.memo_spans[ms_r.start..ms_e] {
+                        self.memo_spans.push(MemoKeyedSpan {
+                            start: (i64::from(ms.start) + cmd_delta).max(0) as u32,
+                            len: ms.len,
+                            drawing: ms.drawing,
+                        });
+                    }
+                }
+            }
+        }
+        (self.finish_ranges(new_starts), delta)
     }
 }
 
@@ -763,7 +819,7 @@ impl SlotTree {
         if is_memo {
             // A memo boundary owns its own collapsed `MemoKeyedSpan`; its outer
             // memo_spans offset delta does not apply to inner child ranges.
-            shift.memo_spans = 0;
+            shift.clear_memo_spans();
         }
         let n = self.slot(parent_id).children.len();
         self.shift_scratch.reserve(n);
@@ -802,9 +858,11 @@ impl SlotTree {
         }
         let Some(root_id) = self.root else { return };
         if let Some(r) = self.get_mut(root_id) {
-            r.child_shift.cmds += delta;
+            r.child_shift.0[STREAM_CMDS] += delta;
             if r.emit.valid {
-                shift_range(&mut r.emit.ranges.cmds, delta);
+                let rng = &mut r.emit.ranges.ranges[STREAM_CMDS];
+                rng.start = (i64::from(rng.start) + delta).max(0) as u32;
+                rng.end = (i64::from(rng.end) + delta).max(0) as u32;
             }
         }
     }
@@ -1293,26 +1351,13 @@ fn hash_el_paint_own(el: &El, env: &ReconcileEnv<'_>) -> (u64, bool, bool) {
         ElKind::Text(t) => k = k.u64(8).str(t),
         ElKind::Icon(ch) => k = k.u64(9).u64(u64::from(*ch)),
         ElKind::Image(img) => {
-            let ramp = img.ramp();
-            k = k.u64(10).u64(img.content_hash()).u64(ramp.len() as u64);
-            for st in ramp {
-                k = k
-                    .f32(st.offset)
-                    .f32(st.rgba[0])
-                    .f32(st.rgba[1])
-                    .f32(st.rgba[2])
-                    .f32(st.rgba[3]);
-            }
+            k = mix_key(k.u64(10).u64(img.content_hash()), |h| h.stops(img.ramp()));
         }
         ElKind::Canvas(content) => {
             k = k.u64(11);
             match content {
-                CanvasContent::Fixed(draws) => {
-                    k = hash_draws_key(k.u64(1), draws);
-                }
-                CanvasContent::Unit(draws) => {
-                    k = hash_draws_key(k.u64(2), draws);
-                }
+                CanvasContent::Fixed(draws) => k = mix_key(k.u64(1), |h| h.draws(draws)),
+                CanvasContent::Unit(draws) => k = mix_key(k.u64(2), |h| h.draws(draws)),
                 CanvasContent::Sized(cb) => {
                     k = k
                         .u64(3)
@@ -1392,7 +1437,7 @@ fn hash_el_paint_own(el: &El, env: &ReconcileEnv<'_>) -> (u64, bool, bool) {
         }
         match outline {
             None => k = k.u64(0),
-            Some(Outline::Path(p)) => k = hash_path_key(k.u64(1), p),
+            Some(Outline::Path(p)) => k = mix_key(k.u64(1), |h| h.path(p)),
             Some(Outline::Sized(f)) => {
                 k = k
                     .u64(2)
@@ -1468,7 +1513,7 @@ fn hash_el_hit_own(el: &El, cache_sized: bool) -> (u64, bool) {
             );
         match &r.outline {
             None => k = k.u64(0),
-            Some(Outline::Path(p)) => k = hash_path_key(k.u64(1), p),
+            Some(Outline::Path(p)) => k = mix_key(k.u64(1), |h| h.path(p)),
             Some(Outline::Sized(f)) => {
                 k = k
                     .u64(2)
@@ -1604,25 +1649,14 @@ fn hash_style_key(mut k: CanvasKey, style: &Style, has_live_shader: &mut bool) -
                 };
                 k = match &sp.ramp {
                     None => k.u64(0),
-                    Some(stops) => {
-                        let mut k = k.u64(1).u64(stops.len() as u64);
-                        for st in stops {
-                            k = k
-                                .f32(st.offset)
-                                .f32(st.rgba[0])
-                                .f32(st.rgba[1])
-                                .f32(st.rgba[2])
-                                .f32(st.rgba[3]);
-                        }
-                        k
-                    }
+                    Some(stops) => mix_key(k.u64(1), |h| h.stops(stops)),
                 };
                 k
             }
         };
         k = match alpha_mask {
             None => k.u64(0),
-            Some(p) => hash_paint_key(k.u64(1), p),
+            Some(p) => mix_key(k.u64(1), |h| h.paint(p)),
         };
         k = match effects {
             None => k.u64(0),
@@ -1630,7 +1664,7 @@ fn hash_style_key(mut k: CanvasKey, style: &Style, has_live_shader: &mut bool) -
                 if ch.reads_time() {
                     *has_live_shader = true;
                 }
-                hash_effects_key(k.u64(1), ch)
+                mix_key(k.u64(1), |h| h.effects(ch))
             }
         };
         k = match backdrop_effects {
@@ -1639,7 +1673,7 @@ fn hash_style_key(mut k: CanvasKey, style: &Style, has_live_shader: &mut bool) -
                 if ch.reads_time() {
                     *has_live_shader = true;
                 }
-                hash_effects_key(k.u64(1), ch)
+                mix_key(k.u64(1), |h| h.effects(ch))
             }
         };
     } else {
@@ -1652,375 +1686,6 @@ fn hash_fill_key(k: CanvasKey, fill: &Fill) -> CanvasKey {
     match fill {
         Fill::Color(c) => k.u64(1).color(*c),
         Fill::Role(r) => k.u64(2).of(r),
-        Fill::Paint(p) => hash_paint_key(k.u64(3), p),
+        Fill::Paint(p) => mix_key(k.u64(3), |h| h.paint(p)),
     }
-}
-
-fn hash_effects_key(mut k: CanvasKey, chain: &crate::EffectChain) -> CanvasKey {
-    k = k.u64(chain.effects.len() as u64);
-    for ef in &chain.effects {
-        k = match ef {
-            crate::Effect::Blur { radius } => k.u64(1).f32_norm(*radius),
-            crate::Effect::Bloom {
-                threshold,
-                radius,
-                intensity,
-            } => k
-                .u64(2)
-                .f32_norm(*threshold)
-                .f32_norm(*radius)
-                .f32_norm(*intensity),
-            crate::Effect::Glow {
-                color,
-                radius,
-                intensity,
-            } => k
-                .u64(3)
-                .color(*color)
-                .f32_norm(*radius)
-                .f32_norm(*intensity),
-            crate::Effect::Shadow {
-                offset,
-                radius,
-                color,
-            } => k
-                .u64(4)
-                .f32_norm(offset[0])
-                .f32_norm(offset[1])
-                .f32_norm(*radius)
-                .color(*color),
-            crate::Effect::ColorMatrix(m) => {
-                let mut k = k.u64(5);
-                for &v in m {
-                    k = k.f32(v);
-                }
-                k
-            }
-            crate::Effect::Custom {
-                effect,
-                params,
-                time,
-            } => {
-                let mut k = k.u64(6).u64(effect.id).f32(*time).u64(params.len() as u64);
-                for &p in params {
-                    k = k.f32(p);
-                }
-                k
-            }
-        };
-    }
-    k
-}
-
-fn hash_paint_key(k: CanvasKey, p: &Paint) -> CanvasKey {
-    match p {
-        Paint::Solid(c) => k.u64(1).f32(c[0]).f32(c[1]).f32(c[2]).f32(c[3]),
-        Paint::Gradient(g) => {
-            let hash_stops = |mut k: CanvasKey, stops: &[morf_geometry::vector::ColorStop]| {
-                k = k.u64(stops.len() as u64);
-                for s in stops {
-                    k = k
-                        .f32(s.offset)
-                        .f32(s.rgba[0])
-                        .f32(s.rgba[1])
-                        .f32(s.rgba[2])
-                        .f32(s.rgba[3]);
-                }
-                k
-            };
-            match g {
-                Gradient::Linear { start, end, stops } => hash_stops(
-                    k.u64(2).f32(start.x).f32(start.y).f32(end.x).f32(end.y),
-                    stops,
-                ),
-                Gradient::Radial {
-                    center,
-                    radius,
-                    stops,
-                } => hash_stops(k.u64(3).f32(center.x).f32(center.y).f32(*radius), stops),
-                Gradient::Conic {
-                    center,
-                    start_angle,
-                    stops,
-                } => hash_stops(
-                    k.u64(4).f32(center.x).f32(center.y).f32(*start_angle),
-                    stops,
-                ),
-                Gradient::LinearEx {
-                    start,
-                    end,
-                    stops,
-                    spread,
-                } => hash_stops(
-                    k.u64(5)
-                        .f32(start.x)
-                        .f32(start.y)
-                        .f32(end.x)
-                        .f32(end.y)
-                        .u64(*spread as u64),
-                    stops,
-                ),
-                Gradient::FocalRadial {
-                    center,
-                    radius,
-                    focal,
-                    focal_radius,
-                    stops,
-                    spread,
-                } => hash_stops(
-                    k.u64(6)
-                        .f32(center.x)
-                        .f32(center.y)
-                        .f32(*radius)
-                        .f32(focal.x)
-                        .f32(focal.y)
-                        .f32(*focal_radius)
-                        .u64(*spread as u64),
-                    stops,
-                ),
-                Gradient::ConicEx {
-                    center,
-                    start_angle,
-                    sweep_angle,
-                    stops,
-                    spread,
-                } => hash_stops(
-                    k.u64(7)
-                        .f32(center.x)
-                        .f32(center.y)
-                        .f32(*start_angle)
-                        .f32(*sweep_angle)
-                        .u64(*spread as u64),
-                    stops,
-                ),
-                Gradient::BoxLinear { angle_deg, stops } => {
-                    hash_stops(k.u64(8).f32(*angle_deg), stops)
-                }
-                Gradient::BoxRadial {
-                    center,
-                    radius,
-                    stops,
-                } => hash_stops(k.u64(9).f32(center.x).f32(center.y).f32(*radius), stops),
-            }
-        }
-    }
-}
-
-fn hash_path_key(mut k: CanvasKey, path: &Path) -> CanvasKey {
-    k = k.u64(path.cmds.len() as u64);
-    for cmd in &path.cmds {
-        k = match cmd {
-            PathCmd::MoveTo(p) => k.u64(1).f32(p.x).f32(p.y),
-            PathCmd::LineTo(p) => k.u64(2).f32(p.x).f32(p.y),
-            PathCmd::QuadTo(c, p) => k.u64(3).f32(c.x).f32(c.y).f32(p.x).f32(p.y),
-            PathCmd::CubicTo(c1, c2, p) => k
-                .u64(4)
-                .f32(c1.x)
-                .f32(c1.y)
-                .f32(c2.x)
-                .f32(c2.y)
-                .f32(p.x)
-                .f32(p.y),
-            PathCmd::Close => k.u64(5),
-        };
-    }
-    k
-}
-
-fn hash_draws_key(mut k: CanvasKey, draws: &[Draw]) -> CanvasKey {
-    k = k.u64(draws.len() as u64);
-    for d in draws {
-        k = match d {
-            Draw::Fill { path, paint, rule } => {
-                let k = hash_path_key(k.u64(1).u64(*rule as u64), path);
-                hash_paint_key(k, paint)
-            }
-            Draw::Stroke { path, paint, style } => {
-                let mut k = hash_path_key(k.u64(2), path);
-                k = hash_paint_key(k, paint)
-                    .f32(style.width)
-                    .u64(style.cap as u64)
-                    .u64(style.join as u64)
-                    .f32(style.miter_limit)
-                    .f32(style.dash_offset)
-                    .u64(style.dash.len() as u64);
-                for &v in &style.dash {
-                    k = k.f32(v);
-                }
-                k
-            }
-            Draw::Polyline { points, cap, paint } => {
-                let mut k =
-                    hash_paint_key(k.u64(3).u64(*cap as u64), paint).u64(points.len() as u64);
-                for &(pt, w) in points {
-                    k = k.f32(pt.x).f32(pt.y).f32(w);
-                }
-                k
-            }
-            Draw::Clip { rect, ops } => hash_draws_key(
-                k.u64(4).f32(rect.x).f32(rect.y).f32(rect.w).f32(rect.h),
-                ops,
-            ),
-            Draw::ClipRounded {
-                rect,
-                radii,
-                squircle_n,
-                ops,
-            } => hash_draws_key(
-                k.u64(5)
-                    .f32(rect.x)
-                    .f32(rect.y)
-                    .f32(rect.w)
-                    .f32(rect.h)
-                    .f32(radii[0])
-                    .f32(radii[1])
-                    .f32(radii[2])
-                    .f32(radii[3])
-                    .f32(*squircle_n),
-                ops,
-            ),
-            Draw::ClipPath { path, rule, ops } => {
-                let k = hash_path_key(k.u64(6).u64(*rule as u64), path);
-                hash_draws_key(k, ops)
-            }
-            Draw::Columns {
-                rect,
-                spans,
-                peak,
-                rms,
-            } => {
-                let mut k = k
-                    .u64(7)
-                    .f32(rect.x)
-                    .f32(rect.y)
-                    .f32(rect.w)
-                    .f32(rect.h)
-                    .f32(peak[0])
-                    .f32(peak[1])
-                    .f32(peak[2])
-                    .f32(peak[3])
-                    .f32(rms[0])
-                    .f32(rms[1])
-                    .f32(rms[2])
-                    .f32(rms[3])
-                    .u64(spans.len() as u64);
-                for sp in spans {
-                    k = k.f32(sp[0]).f32(sp[1]).f32(sp[2]).f32(sp[3]);
-                }
-                k
-            }
-            Draw::Wedge {
-                center,
-                radius,
-                start_angle,
-                sweep,
-                paint,
-            } => hash_paint_key(
-                k.u64(8)
-                    .f32(center.x)
-                    .f32(center.y)
-                    .f32(*radius)
-                    .f32(*start_angle)
-                    .f32(*sweep),
-                paint,
-            ),
-            Draw::GraphFill {
-                rect,
-                values,
-                baseline,
-                fill_pos,
-                fill_neg,
-            } => {
-                let mut k = k
-                    .u64(9)
-                    .f32(rect.x)
-                    .f32(rect.y)
-                    .f32(rect.w)
-                    .f32(rect.h)
-                    .f32(*baseline)
-                    .f32(fill_pos[0])
-                    .f32(fill_pos[1])
-                    .f32(fill_pos[2])
-                    .f32(fill_pos[3])
-                    .f32(fill_neg[0])
-                    .f32(fill_neg[1])
-                    .f32(fill_neg[2])
-                    .f32(fill_neg[3])
-                    .u64(values.len() as u64);
-                for &v in values {
-                    k = k.f32(v);
-                }
-                k
-            }
-            Draw::Image { rect, image, style } => {
-                let ramp = image.ramp();
-                let mut k = k
-                    .u64(10)
-                    .f32(rect.x)
-                    .f32(rect.y)
-                    .f32(rect.w)
-                    .f32(rect.h)
-                    .u64(image.content_hash())
-                    .u64(ramp.len() as u64);
-                for st in ramp {
-                    k = k
-                        .f32(st.offset)
-                        .f32(st.rgba[0])
-                        .f32(st.rgba[1])
-                        .f32(st.rgba[2])
-                        .f32(st.rgba[3]);
-                }
-                k = k
-                    .u64(style.filter as u64)
-                    .u64(style.fit as u64)
-                    .f32(style.tint[0])
-                    .f32(style.tint[1])
-                    .f32(style.tint[2])
-                    .f32(style.tint[3])
-                    .f32(style.radii[0])
-                    .f32(style.radii[1])
-                    .f32(style.radii[2])
-                    .f32(style.radii[3])
-                    .f32(style.texel_scale);
-                k = match style.nine_slice {
-                    None => k.u64(0),
-                    Some(ins) => k.u64(1).f32(ins[0]).f32(ins[1]).f32(ins[2]).f32(ins[3]),
-                };
-                match style.tone_map {
-                    None => k.u64(0),
-                    Some(tm) => k
-                        .u64(1)
-                        .f32(tm.cutoff)
-                        .f32(tm.base)
-                        .f32(tm.inv_span)
-                        .f32(tm.gamma),
-                }
-            }
-            Draw::Text(t) => {
-                let mut k = k
-                    .u64(11)
-                    .str(&t.text)
-                    .f32(t.rect.x)
-                    .f32(t.rect.y)
-                    .f32(t.rect.w)
-                    .f32(t.rect.h)
-                    .f32(t.size_px)
-                    .f32(t.color[0])
-                    .f32(t.color[1])
-                    .f32(t.color[2])
-                    .f32(t.color[3])
-                    .u64(u64::from(t.weight))
-                    .u64(t.align as u64);
-                for (tag, v) in &t.axes {
-                    k = k.u64(u64::from(u32::from_le_bytes(*tag))).f32(*v);
-                }
-                if let Some(c) = t.clip {
-                    k = k.u64(1).f32(c.x).f32(c.y).f32(c.w).f32(c.h);
-                }
-                k
-            }
-            Draw::Hit { path, tag } => hash_path_key(k.u64(12).str(tag), path),
-        };
-    }
-    k
 }

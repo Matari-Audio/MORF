@@ -37,6 +37,11 @@ impl TooltipController {
     }
 
     #[inline]
+    pub fn hovered_id(&self) -> Option<&str> {
+        self.hovered_id.as_deref()
+    }
+
+    #[inline]
     pub fn is_pending(&self) -> bool {
         self.hovered_id.is_some() && !self.visible
     }

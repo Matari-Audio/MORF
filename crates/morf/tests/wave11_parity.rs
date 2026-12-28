@@ -25,21 +25,28 @@ fn software_renderer_identical_frame_short_circuits_cleanly() {
     let mut pix = Pixmap::new(120, 80);
     renderer.render_scene_scaled(frame.scene, 1.0, &mut pix);
     let h1 = renderer.last_scene_hash();
+    let gen1 = pix.generation();
+    let orig_px = [pix.data()[0], pix.data()[1]];
     assert!(h1.is_some());
 
-    // Mutate a sentinel pixel; identical second frame must short-circuit without touching pixmap
+    // Identical second frame with no intervening writes must short-circuit without touching pixmap.
+    renderer.render_scene_scaled(frame.scene, 1.0, &mut pix);
+    assert!(renderer.last_damage_rects().is_empty());
+    assert_eq!(pix.generation(), gen1);
+    assert_eq!(renderer.last_scene_hash(), h1);
+
+    // An external mutable write bumps pixmap generation; identical scene must restore pixels.
     pix.data_mut()[0] = 42;
     pix.data_mut()[1] = 99;
     renderer.render_scene_scaled(frame.scene, 1.0, &mut pix);
-    assert_eq!(pix.data()[0], 42);
-    assert_eq!(pix.data()[1], 99);
+    assert_eq!([pix.data()[0], pix.data()[1]], orig_px);
 
-    // Changing the scene invalidates hash and re-renders
+    // Changing the scene invalidates hash and re-renders.
     let tree2 = col![block(60.0, 40.0).fill(Color::from_rgba8(40, 180, 90, 255))];
     let frame2 = ui.frame(tree2, Some(vp), Input::default(), 0.016).unwrap();
     renderer.render_scene_scaled(frame2.scene, 1.0, &mut pix);
     assert_ne!(renderer.last_scene_hash(), h1);
-    assert_ne!(pix.data()[0], 42);
+    assert_ne!([pix.data()[0], pix.data()[1]], orig_px);
 }
 
 #[test]

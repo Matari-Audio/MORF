@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Tree-ordered `PaintCmd` draw list and HiDPI-scaled `SoftwareRenderer` backed by `morf-gpu` & `morf-text`.
 
+use crate::draw_hash::Mix64;
 use crate::dsl::TextAlign;
 use morf_core::Rect;
 pub use morf_font::placement::fallback_glyph_bits;
@@ -8,7 +9,7 @@ use morf_font::placement::{
     FallbackLineMetrics, LineMetrics, PackedAxes, TextAlignMode, align_line_x, outline_for_render,
     resolve_glyph_face, text_ink_bounds,
 };
-use morf_geometry::vector::{Border, BorderAlign, Draw, Gradient, Paint, Path, PathCmd};
+use morf_geometry::vector::{Border, BorderAlign, Draw, Gradient, Paint};
 use morf_gpu::compositor::{ClipMask, LinearFramebuffer, TileGrid};
 use morf_text::{CachedGlyph, RasterGlyphCache, RasterGlyphKey, quantize_subpixel_x, wrap_lines};
 use morf_theme::{Color, LinearRgba};
@@ -160,14 +161,42 @@ impl KeyedSpan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Pixmap {
     width: u32,
     height: u32,
     data: Vec<u8>,
+    id: u64,
+    generation: u64,
 }
 
+impl Clone for Pixmap {
+    fn clone(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            data: self.data.clone(),
+            id: Self::fresh_id(),
+            generation: 0,
+        }
+    }
+}
+
+impl PartialEq for Pixmap {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.data == other.data
+    }
+}
+
+impl Eq for Pixmap {}
+
 impl Pixmap {
+    fn fresh_id() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             width,
@@ -179,6 +208,8 @@ impl Pixmap {
                     .and_then(|n| n.checked_mul(4))
                     .expect("pixmap overflow")
             ],
+            id: Self::fresh_id(),
+            generation: 0,
         }
     }
     #[inline]
@@ -189,12 +220,22 @@ impl Pixmap {
     pub fn height(&self) -> u32 {
         self.height
     }
+    /// Monotonic write generation bumped on renderer writes and mutable pixel access.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    #[inline]
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
     #[inline]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
     #[inline]
     pub fn data_mut(&mut self) -> &mut [u8] {
+        self.bump_generation();
         &mut self.data
     }
     #[inline]
@@ -243,6 +284,12 @@ pub struct SoftwareRenderer {
     last_scale: f32,
     last_clear_color: [f32; 4],
     last_scene_hash: Option<(u64, u32, u32)>,
+    /// Last rendered destination `(pixmap_id, write_generation)` so switching targets or
+    /// intervening writes by another renderer / `data_mut()` never skip flushing.
+    last_target: Option<(u64, u64)>,
+    /// Reusable clip and layer stacks for `replay_commands` (zero per-call heap allocs).
+    replay_clips: Vec<(morf_geometry::Rect, bool)>,
+    replay_layers: Vec<(Vec<morf_gpu::EffectOp>, Option<morf_geometry::Rect>)>,
     /// [`Self::prepare_scaled`] advanced the diff baseline without drawing, so the next render must be full.
     pixels_stale: bool,
     /// Debug hot-reload CPU overrides keyed by the base `ShaderDesc::id`. Empty in release builds.
@@ -272,6 +319,9 @@ impl SoftwareRenderer {
             last_scale: 1.0,
             last_clear_color: cc,
             last_scene_hash: None,
+            last_target: None,
+            replay_clips: Vec::new(),
+            replay_layers: Vec::new(),
             pixels_stale: false,
             shader_overrides: Vec::new(),
             hdr_present: None,
@@ -301,6 +351,7 @@ impl SoftwareRenderer {
     }
     fn invalidate_cache(&mut self, stale: bool) {
         self.last_scene_hash = None;
+        self.last_target = None;
         self.diff.forget();
         self.last_damage_rects.clear();
         self.static_prefix_len = 0;
@@ -381,6 +432,7 @@ impl SoftwareRenderer {
         self.static_fb = None;
         self.static_prefix_len = 0;
         self.static_prefix_hash = 0;
+        self.last_target = None;
         self.last_damage_rects.clear();
     }
     pub fn render_scene(&mut self, scene: &ResolvedScene, pixmap: &mut Pixmap) {
@@ -577,6 +629,7 @@ impl SoftwareRenderer {
         let s = norm_scale(scale);
         if std::mem::take(&mut self.pixels_stale) {
             self.last_scene_hash = None;
+            self.last_target = None;
             self.diff.forget();
         }
         let scene_hash = self
@@ -585,17 +638,33 @@ impl SoftwareRenderer {
         let expected_len = (out.width as usize)
             .saturating_mul(out.height as usize)
             .saturating_mul(4);
+        let target_matches = self.last_target == Some((out.id, out.generation));
         if out.data.len() == expected_len
             && self.last_scene_hash == Some((scene_hash, out.width, out.height))
         {
-            self.last_damage_rects.clear();
-            return;
+            if target_matches {
+                self.last_damage_rects.clear();
+                return;
+            }
+            if self.fb.width == out.width && self.fb.height == out.height {
+                match self.hdr_present {
+                    Some(cfg) => self.fb.write_hdr_srgb_rgba8(cfg, &mut out.data),
+                    None => self.fb.write_srgb_rgba8(true, &mut out.data),
+                }
+                out.bump_generation();
+                self.last_damage_rects.clear();
+                self.last_damage_rects
+                    .push(px_to_rect([0, 0, out.width, out.height]));
+                self.last_target = Some((out.id, out.generation));
+                return;
+            }
         }
         if self.fb.width != out.width || self.fb.height != out.height {
             self.fb.resize(out.width, out.height);
             self.tile_grid.resize(out.width, out.height);
             self.static_prefix_len = 0;
             self.static_prefix_hash = 0;
+            self.last_target = None;
             self.last_damage_rects.clear();
             self.diff.forget();
         }
@@ -650,6 +719,7 @@ impl SoftwareRenderer {
                     ) = (Some(sfb), prefix_len, ph);
                 }
             }
+            let partial_out = target_matches && self.hdr_present.is_none();
             for &px_rect in &spans {
                 let dmg_r = px_to_rect(px_rect);
                 let dmg_clip = to_geo(dmg_r);
@@ -676,12 +746,18 @@ impl SoftwareRenderer {
                         Some(dmg_clip),
                     );
                 }
-                if self.hdr_present.is_none() {
+                if partial_out {
                     self.fb.write_srgb_rgba8_rect(px_rect, true, &mut out.data);
                 }
             }
-            if let Some(cfg) = self.hdr_present {
-                self.fb.write_hdr_srgb_rgba8(cfg, &mut out.data);
+            if !partial_out {
+                match self.hdr_present {
+                    Some(cfg) => self.fb.write_hdr_srgb_rgba8(cfg, &mut out.data),
+                    None => self.fb.write_srgb_rgba8(true, &mut out.data),
+                }
+            }
+            if !partial_out || !spans.is_empty() {
+                out.bump_generation();
             }
             self.diff.spans = spans;
         } else {
@@ -693,12 +769,19 @@ impl SoftwareRenderer {
                 Some(cfg) => self.fb.write_hdr_srgb_rgba8(cfg, &mut out.data),
                 None => self.fb.write_srgb_rgba8(true, &mut out.data),
             }
+            out.bump_generation();
         }
         self.diff.commit();
-        (self.last_scale, self.last_clear_color, self.last_scene_hash) = (
+        (
+            self.last_scale,
+            self.last_clear_color,
+            self.last_scene_hash,
+            self.last_target,
+        ) = (
             s,
             self.clear_color,
             Some((scene_hash, out.width, out.height)),
+            Some((out.id, out.generation)),
         );
     }
 
@@ -713,8 +796,10 @@ impl SoftwareRenderer {
         self.fb.set_clip_rect(base_clip);
         self.fb.set_blend_mode(morf_gpu::BlendMode::SrcOver);
         self.fb.clear_clip_masks();
-        let mut clip_stack: Vec<(morf_geometry::Rect, bool)> = Vec::new();
-        let mut layer_ops: Vec<(Vec<morf_gpu::EffectOp>, Option<morf_geometry::Rect>)> = Vec::new();
+        let mut clip_stack = std::mem::take(&mut self.replay_clips);
+        let mut layer_ops = std::mem::take(&mut self.replay_layers);
+        clip_stack.clear();
+        layer_ops.clear();
         let scaled_s = (s - 1.0).abs() > 1e-6;
         let push_clip = |fb: &mut LinearFramebuffer,
                          cs: &mut Vec<(morf_geometry::Rect, bool)>,
@@ -939,16 +1024,16 @@ impl SoftwareRenderer {
                         .collect();
                     let sborder = stroke.as_ref().map(|b| {
                         if scaled_s {
-                            b.transform(s, s, 0.0, 0.0)
+                            std::borrow::Cow::Owned(b.transform(s, s, 0.0, 0.0))
                         } else {
-                            b.clone()
+                            std::borrow::Cow::Borrowed(b)
                         }
                     });
                     self.fb.composite_weld_plates(
                         &scaled,
                         *k * s,
                         fill.to_linear_rgba(),
-                        sborder.as_ref(),
+                        sborder.as_deref(),
                     );
                 }
                 PaintCmd::Quad {
@@ -963,27 +1048,25 @@ impl SoftwareRenderer {
                     }
                     let sborder = stroke.as_ref().filter(|b| b.width > 0.0).map(|b| {
                         if scaled_s {
-                            b.transform(s, s, 0.0, 0.0)
+                            std::borrow::Cow::Owned(b.transform(s, s, 0.0, 0.0))
                         } else {
-                            b.clone()
+                            std::borrow::Cow::Borrowed(b)
                         }
                     });
                     if fill.is_none() && sborder.is_none() {
                         continue;
                     }
-                    let spaint = fill.as_ref().map_or(Paint::Solid([0.0; 4]), |p| {
-                        if scaled_s {
-                            p.transform(s, s, 0.0, 0.0)
-                        } else {
-                            p.clone()
-                        }
-                    });
+                    let spaint = match fill {
+                        None => std::borrow::Cow::Owned(Paint::Solid([0.0; 4])),
+                        Some(p) if scaled_s => std::borrow::Cow::Owned(p.transform(s, s, 0.0, 0.0)),
+                        Some(p) => std::borrow::Cow::Borrowed(p),
+                    };
                     self.fb.composite_sdf_quad_paint(
                         scale_arr(*rect, s),
                         radius.map(|v| v * s),
                         *squircle_n,
-                        &spaint,
-                        sborder.as_ref(),
+                        spaint.as_ref(),
+                        sborder.as_deref(),
                     );
                 }
                 PaintCmd::Shader {
@@ -1070,23 +1153,23 @@ impl SoftwareRenderer {
                     );
                 }
                 PaintCmd::Draw(draw) => {
-                    let d = if scaled_s {
-                        draw.transform(s, s, 0.0, 0.0)
+                    if scaled_s {
+                        let d = draw.transform(s, s, 0.0, 0.0);
+                        self.render_draw(&d, clip);
                     } else {
-                        draw.clone()
-                    };
-                    self.render_draw(&d, clip);
+                        self.render_draw(draw, clip);
+                    }
                 }
                 PaintCmd::Draws { draws, offset } => {
                     let (tx, ty) = (offset[0] * s, offset[1] * s);
                     let xform = scaled_s || tx != 0.0 || ty != 0.0;
                     for draw in draws.iter() {
-                        let d = if xform {
-                            draw.transform(s, s, tx, ty)
+                        if xform {
+                            let d = draw.transform(s, s, tx, ty);
+                            self.render_draw(&d, clip);
                         } else {
-                            draw.clone()
-                        };
-                        self.render_draw(&d, clip);
+                            self.render_draw(draw, clip);
+                        }
                     }
                 }
                 PaintCmd::Text {
@@ -1124,6 +1207,10 @@ impl SoftwareRenderer {
         self.fb.set_clip_rect(None);
         self.fb.set_blend_mode(morf_gpu::BlendMode::SrcOver);
         self.fb.clear_clip_masks();
+        clip_stack.clear();
+        layer_ops.clear();
+        self.replay_clips = clip_stack;
+        self.replay_layers = layer_ops;
     }
 
     fn render_draw(&mut self, draw: &Draw, clip: Option<morf_geometry::Rect>) {
@@ -1417,351 +1504,6 @@ fn intersect_geo_rects(
     (w > 0.0 && h > 0.0).then_some(morf_geometry::Rect { x: x0, y: y0, w, h })
 }
 
-/// The diff's content hash, delegating its FxHash core to [`crate::dsl::CanvasKey`].
-struct Mix64(crate::dsl::CanvasKey);
-impl Mix64 {
-    #[inline]
-    fn new() -> Self {
-        Self(crate::dsl::CanvasKey::raw(0xcbf2_9ce4_8422_2325))
-    }
-    #[inline]
-    fn finish(self) -> u64 {
-        self.0.finish()
-    }
-    #[inline]
-    fn u64(&mut self, v: u64) {
-        self.0 = self.0.u64(v);
-    }
-    #[inline]
-    fn u32(&mut self, v: u32) {
-        self.u64(u64::from(v));
-    }
-    #[inline]
-    fn f32(&mut self, v: f32) {
-        self.u32(v.to_bits());
-    }
-    #[inline]
-    fn f32s(&mut self, xs: &[f32]) {
-        for &v in xs {
-            self.f32(v);
-        }
-    }
-    #[inline]
-    fn bytes(&mut self, bs: &[u8]) {
-        self.0 = self.0.bytes(bs);
-    }
-    #[inline]
-    fn rect(&mut self, r: Rect) {
-        self.f32s(&[r.x, r.y, r.w, r.h]);
-    }
-    #[inline]
-    fn color(&mut self, c: Color) {
-        self.f32s(&c.to_linear_rgba().to_array());
-    }
-    #[inline]
-    fn pt(&mut self, p: morf_geometry::Point) {
-        self.u64(u64::from(p.x.to_bits()) | u64::from(p.y.to_bits()) << 32);
-    }
-    fn stops(&mut self, stops: &[morf_geometry::vector::ColorStop]) {
-        self.u32(stops.len() as u32);
-        for st in stops {
-            self.f32(st.offset);
-            self.f32s(&st.rgba);
-        }
-    }
-    fn opt_border(&mut self, stroke: Option<&Border>) {
-        match stroke {
-            None => self.u32(0),
-            Some(b) => {
-                self.u32(1);
-                self.paint(&b.paint);
-                self.f32(b.width);
-                self.u32(b.align as u32);
-            }
-        }
-    }
-    fn paint(&mut self, p: &Paint) {
-        match p {
-            Paint::Solid(a) => {
-                self.u32(1);
-                self.f32s(a);
-            }
-            Paint::Gradient(g) => {
-                self.u32(2);
-                let stops = match g {
-                    Gradient::Linear { start, end, stops } => {
-                        self.u32(1);
-                        self.pt(*start);
-                        self.pt(*end);
-                        stops
-                    }
-                    Gradient::Radial {
-                        center,
-                        radius,
-                        stops,
-                    } => {
-                        self.u32(2);
-                        self.pt(*center);
-                        self.f32(*radius);
-                        stops
-                    }
-                    Gradient::Conic {
-                        center,
-                        start_angle,
-                        stops,
-                    } => {
-                        self.u32(3);
-                        self.pt(*center);
-                        self.f32(*start_angle);
-                        stops
-                    }
-                    Gradient::LinearEx {
-                        start,
-                        end,
-                        spread,
-                        stops,
-                    } => {
-                        self.u32(4);
-                        self.pt(*start);
-                        self.pt(*end);
-                        self.u32(spread.code());
-                        stops
-                    }
-                    Gradient::FocalRadial {
-                        center,
-                        radius,
-                        focal,
-                        focal_radius,
-                        spread,
-                        stops,
-                    } => {
-                        self.u32(5);
-                        self.pt(*center);
-                        self.f32(*radius);
-                        self.pt(*focal);
-                        self.f32(*focal_radius);
-                        self.u32(spread.code());
-                        stops
-                    }
-                    Gradient::ConicEx {
-                        center,
-                        start_angle,
-                        sweep_angle,
-                        spread,
-                        stops,
-                    } => {
-                        self.u32(6);
-                        self.pt(*center);
-                        self.f32(*start_angle);
-                        self.f32(*sweep_angle);
-                        self.u32(spread.code());
-                        stops
-                    }
-                    Gradient::BoxLinear { angle_deg, stops } => {
-                        self.u32(7);
-                        self.f32(*angle_deg);
-                        stops
-                    }
-                    Gradient::BoxRadial {
-                        center,
-                        radius,
-                        stops,
-                    } => {
-                        self.u32(8);
-                        self.pt(*center);
-                        self.f32(*radius);
-                        stops
-                    }
-                };
-                self.stops(stops);
-            }
-        }
-    }
-    fn path(&mut self, p: &Path) {
-        self.u32(p.cmds.len() as u32);
-        for c in &p.cmds {
-            match *c {
-                PathCmd::MoveTo(a) => {
-                    self.u32(1);
-                    self.pt(a);
-                }
-                PathCmd::LineTo(a) => {
-                    self.u32(2);
-                    self.pt(a);
-                }
-                PathCmd::QuadTo(a, b) => {
-                    self.u32(3);
-                    self.pt(a);
-                    self.pt(b);
-                }
-                PathCmd::CubicTo(a, b, c) => {
-                    self.u32(4);
-                    self.pt(a);
-                    self.pt(b);
-                    self.pt(c);
-                }
-                PathCmd::Close => self.u32(5),
-            }
-        }
-    }
-    fn draws(&mut self, ops: &[Draw]) {
-        self.u32(ops.len() as u32);
-        for op in ops {
-            self.draw(op);
-        }
-    }
-    fn draw(&mut self, d: &Draw) {
-        match d {
-            Draw::Fill { path, paint, rule } => {
-                self.u32(1);
-                self.path(path);
-                self.paint(paint);
-                self.u32(*rule as u32);
-            }
-            Draw::Stroke { path, paint, style } => {
-                self.u32(2);
-                self.path(path);
-                self.paint(paint);
-                self.f32(style.width);
-                self.u32(style.cap as u32);
-                self.u32(style.join as u32);
-                self.f32(style.miter_limit);
-                self.u32(style.dash.len() as u32);
-                self.f32s(&style.dash);
-                self.f32(style.dash_offset);
-            }
-            Draw::Clip { rect, ops } => {
-                self.u32(3);
-                self.rect(to_core(*rect));
-                self.draws(ops);
-            }
-            Draw::ClipRounded {
-                rect,
-                radii,
-                squircle_n,
-                ops,
-            } => {
-                self.u32(10);
-                self.rect(to_core(*rect));
-                self.f32s(radii);
-                self.f32(*squircle_n);
-                self.draws(ops);
-            }
-            Draw::ClipPath { path, rule, ops } => {
-                self.u32(11);
-                self.path(path);
-                self.u32(*rule as u32);
-                self.draws(ops);
-            }
-            Draw::Hit { path, tag } => {
-                self.u32(4);
-                self.path(path);
-                self.bytes(tag.as_bytes());
-            }
-            Draw::Polyline { points, paint, cap } => {
-                self.u32(5);
-                self.u32(points.len() as u32);
-                for &(p, w) in points {
-                    self.pt(p);
-                    self.f32(w);
-                }
-                self.paint(paint);
-                self.u32(*cap as u32);
-            }
-            Draw::Columns {
-                rect,
-                spans,
-                peak,
-                rms,
-            } => {
-                self.u32(6);
-                self.rect(to_core(*rect));
-                self.u32(spans.len() as u32);
-                for v in spans.iter().flatten().chain(peak).chain(rms) {
-                    self.f32(*v);
-                }
-            }
-            Draw::Wedge {
-                center,
-                radius,
-                start_angle,
-                sweep,
-                paint,
-            } => {
-                self.u32(7);
-                self.pt(*center);
-                self.f32s(&[*radius, *start_angle, *sweep]);
-                self.paint(paint);
-            }
-            Draw::GraphFill {
-                rect,
-                values,
-                baseline,
-                fill_pos,
-                fill_neg,
-            } => {
-                self.u32(8);
-                self.rect(to_core(*rect));
-                self.u32(values.len() as u32);
-                self.f32(*baseline);
-                self.f32s(values);
-                self.f32s(fill_pos);
-                self.f32s(fill_neg);
-            }
-            Draw::Image { rect, image, style } => {
-                self.u32(9);
-                self.rect(to_core(*rect));
-                self.image(image, style);
-            }
-            Draw::Text(t) => {
-                self.u32(10);
-                self.rect(to_core(t.rect));
-                self.bytes(t.text.as_bytes());
-                self.f32(t.size_px);
-                self.f32s(&t.color);
-                self.u64(t.font.as_ref().map_or(0, |f| f.content_hash()));
-                self.u32(u32::from(t.weight));
-                self.u32(t.axes.len() as u32);
-                for (tag, val) in &t.axes {
-                    self.bytes(tag);
-                    self.f32(*val);
-                }
-                self.u32(t.align as u32);
-                match t.clip {
-                    None => self.u32(0),
-                    Some(c) => {
-                        self.u32(1);
-                        self.rect(to_core(c));
-                    }
-                }
-            }
-        }
-    }
-    fn image(&mut self, image: &crate::image::Image, style: &crate::image::ImageStyle) {
-        self.u64(image.content_hash());
-        self.stops(image.ramp());
-        self.u32(style.filter as u32);
-        self.f32s(&style.tint);
-        self.u32(style.fit as u32);
-        self.f32s(&style.radii);
-        match style.nine_slice {
-            None => self.u32(0),
-            Some(ins) => {
-                self.u32(1);
-                self.f32s(&ins);
-            }
-        }
-        self.f32(style.texel_scale);
-        match style.tone_map {
-            None => self.u32(0),
-            Some(tm) => {
-                self.u32(1);
-                self.f32s(&[tm.cutoff, tm.base, tm.inv_span, tm.gamma]);
-            }
-        }
-    }
-}
-
 /// Content hash of one command (the diff's equality: equal hashes are treated as identical commands).
 /// Debug hot-reload CPU trampoline so `composite_shader` can run the `morf-shade` interpreter across parallel rows.
 static HOT_SHADER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1878,7 +1620,7 @@ pub(crate) fn hash_cmd(cmd: &PaintCmd) -> u64 {
             hsh.u32(12);
             hsh.rect(*rect);
             hsh.f32s(radius);
-            hash_effects(&mut hsh, effects);
+            hsh.effects(effects);
             hsh.color(*tint);
         }
         PaintCmd::TopSpecular {
@@ -2035,64 +1777,11 @@ pub(crate) fn hash_cmd(cmd: &PaintCmd) -> u64 {
                     hsh.paint(p);
                 }
             }
-            hash_effects(&mut hsh, effects);
+            hsh.effects(effects);
         }
         PaintCmd::PopLayer => hsh.u32(14),
     }
     hsh.finish()
-}
-
-fn hash_effects(hsh: &mut Mix64, chain: &crate::EffectChain) {
-    hsh.u32(chain.effects.len() as u32);
-    for e in &chain.effects {
-        match e {
-            crate::Effect::Blur { radius } => {
-                hsh.u32(1);
-                hsh.f32(*radius);
-            }
-            crate::Effect::Bloom {
-                threshold,
-                radius,
-                intensity,
-            } => {
-                hsh.u32(2);
-                hsh.f32s(&[*threshold, *radius, *intensity]);
-            }
-            crate::Effect::Glow {
-                color,
-                radius,
-                intensity,
-            } => {
-                hsh.u32(3);
-                hsh.color(*color);
-                hsh.f32s(&[*radius, *intensity]);
-            }
-            crate::Effect::Shadow {
-                offset,
-                radius,
-                color,
-            } => {
-                hsh.u32(4);
-                hsh.f32s(&[offset[0], offset[1], *radius]);
-                hsh.color(*color);
-            }
-            crate::Effect::ColorMatrix(m) => {
-                hsh.u32(5);
-                hsh.f32s(m);
-            }
-            crate::Effect::Custom {
-                effect,
-                params,
-                time,
-            } => {
-                hsh.u32(6);
-                hsh.u64(effect.id);
-                hsh.u32(params.len() as u32);
-                hsh.f32s(params);
-                hsh.f32(*time);
-            }
-        }
-    }
 }
 
 fn hash_records(recs: &[CmdRec], scale: f32, w: u32, h: u32, clear: [f32; 4]) -> u64 {
@@ -2125,10 +1814,7 @@ fn find_opaque_cover(cmds: &[PaintCmd], s: f32, target: Rect) -> Option<(usize, 
                 stroke: None,
                 ..
             } if depth == 0
-                && matches!(
-                    blend,
-                    morf_gpu::BlendMode::SrcOver | morf_gpu::BlendMode::Opaque
-                )
+                && blend == morf_gpu::BlendMode::SrcOver
                 && lin[3] >= 0.999_99
                 && lin.iter().all(|v| v.is_finite())
                 && radius.iter().all(|&r| r <= 0.0) =>
@@ -2351,6 +2037,7 @@ enum RecKind {
     Pop,
     PushLayer(Rect),
     PopLayer,
+    Blend(morf_gpu::BlendMode),
     /// A solid quad: style hash, device-px rect, `[edge, corner]` inward reach, and whether it has a stroke.
     Rect(u64, Rect, [f32; 2], bool),
 }
@@ -2402,6 +2089,7 @@ struct DiffScratch {
     prev: Vec<CmdRec>,
     curr: Vec<CmdRec>,
     clips: Vec<Rect>,
+    layers: Vec<Rect>,
     spans: Vec<[u32; 4]>,
     /// Each keyed drawing's first record, count, and clip/layer balance in `prev` / `curr`, plus scale.
     prev_drawn: Drawn,
@@ -2444,9 +2132,11 @@ struct Drawn {
 }
 
 /// Returns true iff `recs` has balanced `Push`/`Pop` and `PushLayer`/`PopLayer` nesting (depth never drops
-/// below 0 and ends at 0), so skipping the entire span leaves the caller's clip and layer stacks unchanged.
+/// below 0 and ends at 0) and ends in neutral `SrcOver` blend mode, so skipping the entire span from a
+/// neutral state leaves the caller's clip, layer, and blend state unchanged.
 fn is_stack_balanced(recs: &[CmdRec]) -> bool {
-    let (mut clip_depth, mut layer_depth) = (0isize, 0isize);
+    let (mut clip_depth, mut layer_depth, mut blend) =
+        (0isize, 0isize, morf_gpu::BlendMode::SrcOver);
     for r in recs {
         match r.kind {
             RecKind::Push(_) => clip_depth += 1,
@@ -2463,10 +2153,11 @@ fn is_stack_balanced(recs: &[CmdRec]) -> bool {
                     return false;
                 }
             }
+            RecKind::Blend(m) => blend = m,
             _ => {}
         }
     }
-    clip_depth == 0 && layer_depth == 0
+    clip_depth == 0 && layer_depth == 0 && blend == morf_gpu::BlendMode::SrcOver
 }
 
 fn hash_draws_local(draws: &[Draw]) -> u64 {
@@ -2477,7 +2168,7 @@ fn hash_draws_local(draws: &[Draw]) -> u64 {
 }
 #[inline]
 fn hash_draws_at(local_hash: u64, offset: [f32; 2]) -> u64 {
-    let mut hsh = Mix64(crate::dsl::CanvasKey::raw(local_hash));
+    let mut hsh = Mix64::from_key(crate::dsl::CanvasKey::raw(local_hash));
     hsh.f32s(&offset);
     hsh.finish()
 }
@@ -2589,6 +2280,7 @@ fn cmd_rec(c: &PaintCmd, s: f32) -> CmdRec {
             PaintCmd::PushPathClip { path, .. } => RecKind::Push(snapped(to_core(path.bounds()))),
             PaintCmd::PushLayer { .. } => RecKind::PushLayer(bounds.unwrap_or_default()),
             PaintCmd::PopLayer => RecKind::PopLayer,
+            PaintCmd::SetBlend(m) => RecKind::Blend(*m),
             PaintCmd::Quad {
                 rect: r,
                 radius,
@@ -2945,7 +2637,8 @@ impl DiffScratch {
         self.clips.clear();
         let vp = px_to_rect([0, 0, vw, vh]);
         let min_len = self.prev.len().min(self.curr.len());
-        let (mut c_dep, mut l_dep, mut prefix) = (0usize, 0usize, 0usize);
+        let (mut c_dep, mut l_dep, mut blend, mut prefix) =
+            (0usize, 0usize, morf_gpu::BlendMode::SrcOver, 0usize);
         for i in 0..min_len {
             if self.prev[i].hash != self.curr[i].hash {
                 break;
@@ -2955,9 +2648,10 @@ impl DiffScratch {
                 RecKind::Pop => c_dep = c_dep.saturating_sub(1),
                 RecKind::PushLayer(_) => l_dep += 1,
                 RecKind::PopLayer => l_dep = l_dep.saturating_sub(1),
+                RecKind::Blend(m) => blend = m,
                 _ => {}
             }
-            if c_dep == 0 && l_dep == 0 {
+            if c_dep == 0 && l_dep == 0 && blend == morf_gpu::BlendMode::SrcOver {
                 prefix = i + 1;
             }
         }
@@ -3023,9 +2717,12 @@ impl DiffScratch {
         let c_clips = &mut self.c_clips;
         let p_layers = &mut self.p_layers;
         let c_layers = &mut self.c_layers;
+        let (mut p_blend, mut c_blend) =
+            (morf_gpu::BlendMode::SrcOver, morf_gpu::BlendMode::SrcOver);
         let step_stacks = |c: &CmdRec,
                            clips: &mut Vec<(Rect, u64)>,
-                           layers: &mut Vec<(Rect, u64)>| {
+                           layers: &mut Vec<(Rect, u64)>,
+                           blend: &mut morf_gpu::BlendMode| {
             match c.kind {
                 RecKind::Push(sr) => {
                     let next = clips.last().map_or(sr, |&(p, _)| intersect_core(p, sr));
@@ -3041,6 +2738,7 @@ impl DiffScratch {
                 RecKind::PopLayer => {
                     layers.pop();
                 }
+                RecKind::Blend(m) => *blend = m,
                 _ => {}
             }
         };
@@ -3105,6 +2803,8 @@ impl DiffScratch {
             // O(1) balanced GroupSpan skip when both cursors sit at identical matched groups.
             if p_clips == c_clips
                 && p_layers == c_layers
+                && p_blend == morf_gpu::BlendMode::SrcOver
+                && c_blend == morf_gpu::BlendMode::SrcOver
                 && let Some(&pg) = self.prev_groups.get(pg_cursor)
                 && pg.balanced
                 && pg.hash != 0
@@ -3130,9 +2830,10 @@ impl DiffScratch {
                 && p_slice[pi].hash == c_slice[ci].hash
                 && p_clips == c_clips
                 && p_layers == c_layers
+                && p_blend == c_blend
             {
-                step_stacks(&p_slice[pi], p_clips, p_layers);
-                step_stacks(&c_slice[ci], c_clips, c_layers);
+                step_stacks(&p_slice[pi], p_clips, p_layers, &mut p_blend);
+                step_stacks(&c_slice[ci], c_clips, c_layers, &mut c_blend);
                 pi += 1;
                 ci += 1;
                 continue;
@@ -3223,6 +2924,9 @@ impl DiffScratch {
                 }
             }
         }
+        if p_blend != c_blend {
+            return None;
+        }
         self.expand_blur_damage(grid, vw, vh).then_some(prefix)
     }
 
@@ -3235,8 +2939,10 @@ impl DiffScratch {
         }
         grid.clear();
         self.clips.clear();
+        self.layers.clear();
         let vp = px_to_rect([0, 0, vw, vh]);
-        let (mut first_diff, mut safe_prefix, mut layers) = (None, 0usize, Vec::<Rect>::new());
+        let (mut first_diff, mut safe_prefix, mut blend) =
+            (None, 0usize, morf_gpu::BlendMode::SrcOver);
         let mut mark = |r: Rect| {
             if r.w > 0.0 && r.h > 0.0 {
                 let px = to_px_rect(r, vw, vh);
@@ -3264,8 +2970,9 @@ impl DiffScratch {
             }
             if let Some(&(s_start, s_end)) = self.unchanged_spans.get(span_idx)
                 && i == s_start
+                && blend == morf_gpu::BlendMode::SrcOver
             {
-                if first_diff.is_none() && self.clips.is_empty() && layers.is_empty() {
+                if first_diff.is_none() && self.clips.is_empty() && self.layers.is_empty() {
                     safe_prefix = i;
                 }
                 #[cfg(test)]
@@ -3279,7 +2986,10 @@ impl DiffScratch {
             let a = &self.prev[i];
             let b = &self.curr[i];
             if first_diff.is_none() {
-                if self.clips.is_empty() && layers.is_empty() {
+                if self.clips.is_empty()
+                    && self.layers.is_empty()
+                    && blend == morf_gpu::BlendMode::SrcOver
+                {
                     safe_prefix = i;
                 }
                 if a.hash != b.hash {
@@ -3288,8 +2998,8 @@ impl DiffScratch {
             }
             if a.hash != b.hash {
                 let clip = self.clips.last().copied().unwrap_or(vp);
-                if !layers.is_empty() {
-                    mark(intersect_core(layers[0], clip));
+                if !self.layers.is_empty() {
+                    mark(intersect_core(self.layers[0], clip));
                 } else if let (RecKind::Rect(ka, ra, [e, c], stroked), RecKind::Rect(kb, rb, _, _)) =
                     (a.kind, b.kind)
                     && ka == kb
@@ -3348,12 +3058,16 @@ impl DiffScratch {
                 RecKind::Pop => {
                     self.clips.pop();
                 }
-                RecKind::PushLayer(lr) => {
-                    layers.push(layers.last().copied().map_or(lr, |p| union_rect(p, lr)))
-                }
+                RecKind::PushLayer(lr) => self.layers.push(
+                    self.layers
+                        .last()
+                        .copied()
+                        .map_or(lr, |p| union_rect(p, lr)),
+                ),
                 RecKind::PopLayer => {
-                    layers.pop();
+                    self.layers.pop();
                 }
+                RecKind::Blend(m) => blend = m,
                 _ => {}
             }
             i += 1;
@@ -3525,6 +3239,7 @@ fn draw_fallback_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use morf_geometry::vector::{Path, PathCmd};
 
     /// The diff misses a changed command only if its hash collides: equally long inputs that differ in any one
     /// word, and byte strings that differ only in length (a trailing zero), must hash differently.

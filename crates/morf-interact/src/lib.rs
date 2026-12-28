@@ -744,6 +744,7 @@ pub struct Gesture {
     held: bool,
     total: Vec2,
     shifted: Vec2,
+    max_excursion: f32,
     dragged: bool,
     payload: Option<Payload>,
     dropped: Option<(Id, Payload)>,
@@ -788,7 +789,42 @@ impl Gesture {
         if shift {
             (self.shifted.x, self.shifted.y) = (self.shifted.x + d.x, self.shifted.y + d.y);
         }
-        self.dragged |= self.total.len() > DRAG_THRESHOLD;
+        self.record_excursion(self.total.len());
+    }
+    /// Advances travel across coalesced intermediate pointer samples (`trail`) ending at `cur`,
+    /// recording the maximum excursion from press origin so out-and-back moves still classify as drags.
+    pub fn travel_trail(&mut self, prev: Vec2, trail: &[Vec2], cur: Vec2, shift: bool) {
+        if !self.held {
+            return;
+        }
+        let mut last = prev;
+        for p in trail.iter().copied().chain(std::iter::once(cur)) {
+            let d = Vec2::new(p.x - last.x, p.y - last.y);
+            if d.x != 0.0 || d.y != 0.0 {
+                self.travel(d, shift);
+                last = p;
+            }
+        }
+    }
+    /// Records an observed Euclidean excursion from the press origin (used for drag/click classification).
+    #[inline]
+    pub fn record_excursion(&mut self, dist: f32) {
+        if dist.is_finite() {
+            self.max_excursion = self.max_excursion.max(dist);
+            self.dragged |= self.max_excursion > DRAG_THRESHOLD;
+        }
+    }
+    /// Maximum Euclidean distance reached from press origin during the active or most recently released gesture.
+    #[inline]
+    #[must_use]
+    pub const fn max_excursion(&self) -> f32 {
+        self.max_excursion
+    }
+    /// Whether the active or most recently released gesture ever exceeded [`DRAG_THRESHOLD`].
+    #[inline]
+    #[must_use]
+    pub const fn ever_dragged(&self) -> bool {
+        self.dragged
     }
     /// The press ended over `over`: a carried payload becomes that target's drop.
     pub fn release(&mut self, over: Option<Id>) {

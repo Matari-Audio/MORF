@@ -346,13 +346,12 @@ fn begin_frame_zero_lag_click_drag_double_click_wheel_and_local_pos() {
     assert_eq!(ui.wheel_over("pad"), Vec2::new(0.0, -2.5));
     let _ = ui.end_frame(col![block(80.0, 40.0).id("pad")].pad(10.0));
 
-    // Click #1 (down + up)
+    // Drag past DRAG_THRESHOLD then release back at origin -> classified as drag, not click.
     let (down1, up1) = click_at(Vec2::new(25.0, 20.0));
     ui.begin_frame(down1, vp, 0.05);
     assert!(ui.active("pad"));
     let _ = ui.end_frame(col![block(80.0, 40.0).id("pad")].pad(10.0));
 
-    // Drag raw pixel delta before release
     let drag = Input::from(PointerInput {
         pos: Some(Vec2::new(37.0, 15.0)),
         down: Buttons::PRIMARY,
@@ -362,8 +361,16 @@ fn begin_frame_zero_lag_click_drag_double_click_wheel_and_local_pos() {
     assert_eq!(ui.drag_delta_px("pad"), Vec2::new(12.0, -5.0));
     let _ = ui.end_frame(col![block(80.0, 40.0).id("pad")].pad(10.0));
 
-    // Release -> clicked immediately on same frame
     ui.begin_frame(up1, vp, 0.05);
+    assert!(!ui.clicked("pad"));
+    let _ = ui.end_frame(col![block(80.0, 40.0).id("pad")].pad(10.0));
+
+    // Clean click #1 (down + up within DRAG_THRESHOLD) -> clicked immediately on same frame.
+    let (c_down1, c_up1) = click_at(Vec2::new(25.0, 20.0));
+    ui.begin_frame(c_down1, vp, 0.05);
+    assert!(ui.active("pad"));
+    let _ = ui.end_frame(col![block(80.0, 40.0).id("pad")].pad(10.0));
+    ui.begin_frame(c_up1, vp, 0.05);
     assert!(ui.clicked("pad"));
     let _ = ui.end_frame(col![block(80.0, 40.0).id("pad")].pad(10.0));
 

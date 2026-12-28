@@ -129,6 +129,38 @@ impl ScrollBounds {
     }
 }
 
+#[inline]
+fn axis_get(v: Vec2, axis: Axis) -> f32 {
+    match axis {
+        Axis::X => v.x,
+        Axis::Y => v.y,
+    }
+}
+
+#[inline]
+fn axis_mut(v: &mut Vec2, axis: Axis) -> &mut f32 {
+    match axis {
+        Axis::X => &mut v.x,
+        Axis::Y => &mut v.y,
+    }
+}
+
+#[inline]
+fn consume_scroll_axis(cur: &mut f32, rem: &mut f32, max: f32) -> bool {
+    if rem.abs() <= 1e-4 || max <= 0.0 {
+        return false;
+    }
+    let prev = cur.clamp(0.0, max);
+    let next = (prev + *rem).clamp(0.0, max);
+    let consumed = next - prev;
+    if consumed.abs() <= 1e-4 {
+        return false;
+    }
+    *cur = next;
+    *rem -= consumed;
+    true
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ScrollbarHit {
     scroll_id: Id,
@@ -320,6 +352,8 @@ pub struct Ui {
     dismissed_dialogs: Vec<Id>,
     text_buf: String,
     tooltip_ctrl: TooltipController,
+    tooltip_deadline_s: Option<f64>,
+    tooltip_last_clock_s: f64,
     active_tooltip: Option<(String, Vec2)>,
     motion: MotionPolicy,
     system_reduced_motion: bool,
@@ -327,9 +361,6 @@ pub struct Ui {
     tip_policy: TipPolicy,
     animating_requested: bool,
     accessibility: bool,
-    /// What each named element last said it is. Retained subtrees keep their entry; only ids in
-    /// the current frame are read.
-    access: FastMap<Id, A11y>,
     last_scene: ResolvedScene,
     keyed: KeyedCanvases,
     sized: SizedCanvases,
@@ -870,6 +901,8 @@ impl Ui {
             dismissed_dialogs: Vec::new(),
             text_buf: String::new(),
             tooltip_ctrl: TooltipController::new(),
+            tooltip_deadline_s: None,
+            tooltip_last_clock_s: 0.0,
             active_tooltip: None,
             motion: MotionPolicy::Full,
             system_reduced_motion: false,
@@ -877,7 +910,6 @@ impl Ui {
             tip_policy: TipPolicy::Default,
             animating_requested: false,
             accessibility: false,
-            access: FastMap::default(),
             last_scene: ResolvedScene::default(),
             keyed: KeyedCanvases::default(),
             sized: SizedCanvases::default(),
@@ -1393,13 +1425,55 @@ impl Ui {
     pub fn request_frame(&mut self) {
         self.animating_requested = true;
     }
+    /// Whether two pointer positions route wheel events to the exact same hit and scroll-container target.
+    pub(crate) fn same_wheel_target(&self, a: Option<Vec2>, b: Option<Vec2>) -> bool {
+        let (Some(pa), Some(pb)) = (a, b) else {
+            return a == b;
+        };
+        if self.hit_entries.is_empty() {
+            return false;
+        }
+        let top_at = |p: Vec2| {
+            let min_order = self.top_overlay_order(p, None);
+            let top = self
+                .hit_entries
+                .iter()
+                .rev()
+                .find(|e| !e.disabled && e.overlay_order >= min_order && e.contains(p))
+                .map(|e| {
+                    (
+                        e.id,
+                        e.overlay_order,
+                        e.scrollbar.map(|sb| (sb.scroll_id, sb.axis)),
+                    )
+                });
+            (min_order, top)
+        };
+        let (min_a, top_a) = top_at(pa);
+        let (min_b, top_b) = top_at(pb);
+        if min_a != min_b || top_a != top_b {
+            return false;
+        }
+        let scroll_iter = |p: Vec2, min_order: u32| {
+            self.hit_entries.iter().rev().filter_map(move |e| {
+                (!e.disabled
+                    && e.id.is_named()
+                    && e.overlay_order >= min_order
+                    && e.contains(p)
+                    && self.scroll_bounds.contains_key(&e.id))
+                .then_some(e.id)
+            })
+        };
+        scroll_iter(pa, min_a).eq(scroll_iter(pb, min_b))
+    }
+
     /// An accessibility client is attached (the host says so): controls then build their accessible names and
     /// values every frame. Off, they may skip text only assistive tech reads.
     #[inline]
     pub fn set_accessibility(&mut self, on: bool) {
         if self.accessibility != on {
             self.accessibility = on;
-            self.access.clear();
+            self.slots.prev_emit.access.clear();
             // Retained elements were emitted without their names.
             self.theme_gen += 1;
         }
@@ -1407,10 +1481,17 @@ impl Ui {
     /// The named controls of the last frame, parents before children, for a screen reader.
     #[must_use]
     pub fn access_nodes(&self) -> Vec<AccessNode<'_>> {
-        let mut nodes: Vec<AccessNode<'_>> = Vec::with_capacity(self.access.len());
+        let mut by_id: FastMap<Id, &A11y> = FastMap::with_capacity_and_hasher(
+            self.slots.prev_emit.access.len(),
+            Default::default(),
+        );
+        for (id, a11y) in &self.slots.prev_emit.access {
+            by_id.insert(*id, a11y);
+        }
+        let mut nodes: Vec<AccessNode<'_>> = Vec::with_capacity(by_id.len());
         let mut at: FastMap<Id, usize> = FastMap::default();
         for &(id, _) in &self.slots.prev_emit.rects {
-            let (Some(a11y), Some(&rect)) = (self.access.get(&id), self.rects.get(&id)) else {
+            let (Some(&a11y), Some(&rect)) = (by_id.get(&id), self.rects.get(&id)) else {
                 continue;
             };
             if at.contains_key(&id) {
@@ -1539,31 +1620,24 @@ impl Ui {
     pub const fn scroll_gen(&self) -> u64 {
         self.scroll_gen
     }
+    fn set_scroll_axis(&mut self, id: Id, axis: Axis, val: f32) {
+        let nv = if val.is_finite() { val.max(0.0) } else { 0.0 };
+        self.scroll_set_this_frame.push(id);
+        let off = self.scroll_offsets.entry(id).or_insert(Vec2::ZERO);
+        let slot = axis_mut(off, axis);
+        let changed = (*slot - nv).abs() > 1e-4;
+        *slot = nv;
+        if changed {
+            self.bump_scroll_id(id);
+        }
+    }
     /// Programmatically sets horizontal scroll offset for `id` (clamped to `>= 0.0` now, and to real bounds after layout).
     pub fn set_scroll_x(&mut self, id: impl Into<Id>, x: f32) {
-        let key = id.into();
-        let nx = if x.is_finite() { x.max(0.0) } else { 0.0 };
-        self.scroll_set_this_frame.push(key);
-        let off = self.scroll_offsets.entry(key).or_insert(Vec2::ZERO);
-        if (off.x - nx).abs() > 1e-4 {
-            off.x = nx;
-            self.bump_scroll_id(key);
-        } else {
-            off.x = nx;
-        }
+        self.set_scroll_axis(id.into(), Axis::X, x);
     }
     /// Programmatically sets vertical scroll offset for `id` (clamped to `>= 0.0` now, and to real bounds after layout).
     pub fn set_scroll_y(&mut self, id: impl Into<Id>, y: f32) {
-        let key = id.into();
-        let ny = if y.is_finite() { y.max(0.0) } else { 0.0 };
-        self.scroll_set_this_frame.push(key);
-        let off = self.scroll_offsets.entry(key).or_insert(Vec2::ZERO);
-        if (off.y - ny).abs() > 1e-4 {
-            off.y = ny;
-            self.bump_scroll_id(key);
-        } else {
-            off.y = ny;
-        }
+        self.set_scroll_axis(id.into(), Axis::Y, y);
     }
     /// Programmatically sets both horizontal and vertical scroll offsets for `id` (clamped to real bounds after layout).
     pub fn set_scroll_offset(&mut self, id: impl Into<Id>, offset: Vec2) {
@@ -1998,6 +2072,9 @@ impl Ui {
         self.triple_clicked_ids.clear();
         self.drag_deltas_px.clear();
         self.dismissed_dialogs.clear();
+        self.frame_clipboard_out = None;
+        self.frame_clipboard_request = false;
+        self.frame_file_drag_out = None;
     }
 
     /// Reuses `build`'s subtree, layout key and emitted commands/hits across frames while `key` is unchanged.
@@ -2048,9 +2125,7 @@ impl Ui {
         if self.tip_policy == TipPolicy::Off {
             return None;
         }
-        self.tooltip_ctrl
-            .remaining_delay_s()
-            .map(|rem| self.clock_s + f64::from(rem))
+        self.tooltip_deadline_s
     }
     /// Whether a text caret shows this frame: it blinks from the last edit unless motion is off.
     #[inline]
@@ -2642,18 +2717,40 @@ impl Ui {
             .filter(|_| self.hovered.is_some())
             .map(|(id, t)| (id.as_str(), t.as_ref()))
             .or(hov_tip);
-        let eff_dt = match self.tip_policy {
-            TipPolicy::Off => 0.0,
-            TipPolicy::Immediate => DEFAULT_TOOLTIP_DELAY_SECS,
-            TipPolicy::Default => dt.max(0.0) as f32,
-        };
+        let tip_elapsed = (self.clock_s - self.tooltip_last_clock_s).max(0.0);
+        self.tooltip_last_clock_s = self.clock_s;
         let tip_txt = if self.tip_policy == TipPolicy::Off {
             self.tooltip_ctrl.update(None, 0.0, true);
+            self.tooltip_deadline_s = None;
             None
         } else {
-            self.tooltip_ctrl
-                .update(hov_tip, eff_dt, !input.pointer.down.is_empty())
-                .map(str::to_owned)
+            let down = !input.pointer.down.is_empty();
+            let eff_dt = match self.tip_policy {
+                TipPolicy::Off => 0.0,
+                TipPolicy::Immediate => DEFAULT_TOOLTIP_DELAY_SECS,
+                TipPolicy::Default => {
+                    let same_target =
+                        hov_tip.is_some_and(|(id, _)| self.tooltip_ctrl.hovered_id() == Some(id));
+                    if hov_tip.is_none() || same_target {
+                        tip_elapsed as f32
+                    } else {
+                        let prior_dt = (tip_elapsed - dt).max(0.0) as f32;
+                        if prior_dt > 0.0 && self.tooltip_ctrl.hovered_id().is_none() {
+                            self.tooltip_ctrl.update(None, prior_dt, false);
+                        }
+                        dt as f32
+                    }
+                }
+            };
+            let txt = self
+                .tooltip_ctrl
+                .update(hov_tip, eff_dt, down)
+                .map(str::to_owned);
+            self.tooltip_deadline_s = self
+                .tooltip_ctrl
+                .remaining_delay_s()
+                .map(|rem| self.clock_s + f64::from(rem));
+            txt
         };
         self.active_tooltip = tip_txt.zip(pos);
 
@@ -2698,31 +2795,11 @@ impl Ui {
                 let sid = e.id;
                 let mut cur = self.scroll_offsets.get(&sid).copied().unwrap_or(Vec2::ZERO);
                 let mut changed = false;
-                if rem_x.abs() > 1e-4 && bounds.scroll_x {
-                    let max_x = bounds.max_x();
-                    if max_x > 0.0 {
-                        let prev = cur.x.clamp(0.0, max_x);
-                        let next = (prev + rem_x).clamp(0.0, max_x);
-                        let consumed = next - prev;
-                        if consumed.abs() > 1e-4 {
-                            cur.x = next;
-                            rem_x -= consumed;
-                            changed = true;
-                        }
-                    }
+                if bounds.scroll_x {
+                    changed |= consume_scroll_axis(&mut cur.x, &mut rem_x, bounds.max_x());
                 }
-                if rem_y.abs() > 1e-4 && bounds.scroll_y {
-                    let max_y = bounds.max_y();
-                    if max_y > 0.0 {
-                        let prev = cur.y.clamp(0.0, max_y);
-                        let next = (prev + rem_y).clamp(0.0, max_y);
-                        let consumed = next - prev;
-                        if consumed.abs() > 1e-4 {
-                            cur.y = next;
-                            rem_y -= consumed;
-                            changed = true;
-                        }
-                    }
+                if bounds.scroll_y {
+                    changed |= consume_scroll_axis(&mut cur.y, &mut rem_y, bounds.max_y());
                 }
                 if changed {
                     self.scroll_offsets.insert(sid, cur);
@@ -2807,10 +2884,7 @@ impl Ui {
             {
                 self.press_pos = pos;
                 just_pressed_scrollbar = true;
-                let ptr_coord = match sb.axis {
-                    Axis::Y => p.y,
-                    Axis::X => p.x,
-                };
+                let ptr_coord = axis_get(p, sb.axis);
                 let max_scroll = (sb.content_len - sb.viewport_len).max(0.0);
                 let track_travel = (sb.track_len - sb.thumb_len).max(0.0);
                 let on_thumb =
@@ -2820,11 +2894,7 @@ impl Ui {
                     .get(&sb.scroll_id)
                     .copied()
                     .unwrap_or(Vec2::ZERO);
-                let cur_off = match sb.axis {
-                    Axis::Y => cur_vec.y,
-                    Axis::X => cur_vec.x,
-                }
-                .clamp(0.0, max_scroll);
+                let cur_off = axis_get(cur_vec, sb.axis).clamp(0.0, max_scroll);
                 let start_off = if on_thumb {
                     cur_off
                 } else if track_travel > 0.0 && max_scroll > 0.0 {
@@ -2837,10 +2907,7 @@ impl Ui {
                             .scroll_offsets
                             .entry(sb.scroll_id)
                             .or_insert(Vec2::ZERO);
-                        match sb.axis {
-                            Axis::Y => off.y = target,
-                            Axis::X => off.x = target,
-                        }
+                        *axis_mut(off, sb.axis) = target;
                     }
                     target
                 } else {
@@ -2939,10 +3006,7 @@ impl Ui {
                 && drag.track_travel > 0.0
                 && drag.max_scroll > 0.0
             {
-                let ptr_coord = match drag.axis {
-                    Axis::Y => cur.y,
-                    Axis::X => cur.x,
-                };
+                let ptr_coord = axis_get(cur, drag.axis);
                 let new_off = (drag.drag_start_offset
                     + (ptr_coord - drag.drag_start_ptr) * (drag.max_scroll / drag.track_travel))
                     .clamp(0.0, drag.max_scroll);
@@ -2950,15 +3014,9 @@ impl Ui {
                     .scroll_offsets
                     .entry(drag.scroll_id)
                     .or_insert(Vec2::ZERO);
-                let old_off = match drag.axis {
-                    Axis::Y => off.y,
-                    Axis::X => off.x,
-                };
-                if (new_off - old_off).abs() > 1e-4 {
-                    match drag.axis {
-                        Axis::Y => off.y = new_off,
-                        Axis::X => off.x = new_off,
-                    }
+                let slot = axis_mut(off, drag.axis);
+                if (new_off - *slot).abs() > 1e-4 {
+                    *slot = new_off;
                     self.bump_scroll_id(drag.scroll_id);
                 }
             }
@@ -2995,13 +3053,21 @@ impl Ui {
                 (&self.active, self.active_button, pos, self.last_pointer)
             && input.pointer.down.contains(active_btn)
         {
+            self.gesture
+                .travel_trail(prev, &input.trail, cur, input.pointer.mods.shift);
             let (dx, dy) = (cur.x - prev.x, cur.y - prev.y);
             if dx.abs() > 0.0 || dy.abs() > 0.0 {
-                self.gesture
-                    .travel(Vec2::new(dx, dy), input.pointer.mods.shift);
                 let e = self.drag_deltas_px.entry(*active_id).or_insert(Vec2::ZERO);
                 e.x += dx;
                 e.y += dy;
+            }
+        }
+        if self.active.is_some()
+            && let Some(pp) = self.press_pos
+        {
+            for p in input.trail.iter().copied().chain(pos) {
+                self.gesture
+                    .record_excursion((p.x - pp.x).hypot(p.y - pp.y));
             }
         }
 
@@ -3012,9 +3078,7 @@ impl Ui {
             self.active_button = None;
             self.edits.push((active_id, Edit::End));
             self.gesture.release(self.pointed);
-            let within = pos
-                .zip(self.press_pos)
-                .is_none_or(|(a, b)| (a.x - b.x).hypot(a.y - b.y) <= DRAG_THRESHOLD);
+            let within = !self.gesture.ever_dragged();
             if self.hovered == Some(active_id) && within {
                 self.clicked_ids.push((active_id, active_btn));
             } else if active_btn == Button::Primary {
@@ -3563,7 +3627,10 @@ impl Ui {
         let repaint_after = if animating {
             Some(Duration::from_millis(16))
         } else {
-            self.next_blink_deadline()
+            [self.next_blink_deadline(), self.next_tooltip_deadline()]
+                .into_iter()
+                .flatten()
+                .reduce(f64::min)
                 .map(|dl| Duration::from_secs_f64((dl - self.clock_s).max(0.001)))
         };
         Frame {
@@ -3658,94 +3725,9 @@ impl Ui {
                     s.is_memo,
                 )
             };
-            let new_starts = ctx.curr.snapshot_starts();
-            let delta = EmitShift {
-                cmds: i64::from(new_starts.cmds.start) - i64::from(old_ranges.cmds.start),
-                hits: i64::from(new_starts.hits.start) - i64::from(old_ranges.hits.start),
-                rects: i64::from(new_starts.rects.start) - i64::from(old_ranges.rects.start),
-                disabled: i64::from(new_starts.disabled.start)
-                    - i64::from(old_ranges.disabled.start),
-                ancestry: i64::from(new_starts.ancestry.start)
-                    - i64::from(old_ranges.ancestry.start),
-                focus: i64::from(new_starts.focus.start) - i64::from(old_ranges.focus.start),
-                text_inputs: i64::from(new_starts.text_inputs.start)
-                    - i64::from(old_ranges.text_inputs.start),
-                scroll_bounds: i64::from(new_starts.scroll_bounds.start)
-                    - i64::from(old_ranges.scroll_bounds.start),
-                groups: i64::from(new_starts.groups.start) - i64::from(old_ranges.groups.start),
-                lanes: i64::from(new_starts.lanes.start) - i64::from(old_ranges.lanes.start),
-                memo_spans: i64::from(new_starts.memo_spans.start)
-                    - i64::from(old_ranges.memo_spans.start),
-            };
-            let cmd_s = old_ranges.cmds.start as usize;
-            let cmd_e = old_ranges.cmds.end as usize;
-            let cmd_len = cmd_e.saturating_sub(cmd_s);
-            ctx.curr.cmds.reserve(cmd_len);
-            for c in &mut ctx.prev.cmds[cmd_s..cmd_e] {
-                ctx.curr.cmds.push(std::mem::replace(c, PaintCmd::PopClip));
-            }
-            ctx.curr.hits.extend_from_slice(
-                &ctx.prev.hits[old_ranges.hits.start as usize..old_ranges.hits.end as usize],
-            );
-            ctx.curr.rects.extend_from_slice(
-                &ctx.prev.rects[old_ranges.rects.start as usize..old_ranges.rects.end as usize],
-            );
-            ctx.curr.disabled.extend_from_slice(
-                &ctx.prev.disabled
-                    [old_ranges.disabled.start as usize..old_ranges.disabled.end as usize],
-            );
-            ctx.curr.ancestry.extend_from_slice(
-                &ctx.prev.ancestry
-                    [old_ranges.ancestry.start as usize..old_ranges.ancestry.end as usize],
-            );
-            ctx.curr.focus.extend_from_slice(
-                &ctx.prev.focus[old_ranges.focus.start as usize..old_ranges.focus.end as usize],
-            );
-            ctx.curr.text_inputs.extend_from_slice(
-                &ctx.prev.text_inputs
-                    [old_ranges.text_inputs.start as usize..old_ranges.text_inputs.end as usize],
-            );
-            ctx.curr.scroll_bounds.extend_from_slice(
-                &ctx.prev.scroll_bounds[old_ranges.scroll_bounds.start as usize
-                    ..old_ranges.scroll_bounds.end as usize],
-            );
-            for g in
-                &ctx.prev.groups[old_ranges.groups.start as usize..old_ranges.groups.end as usize]
-            {
-                let mut g = *g;
-                g.start = (g.start as i64 + delta.cmds).max(0) as usize;
-                ctx.curr.groups.push(g);
-            }
-            for l in &ctx.prev.lanes[old_ranges.lanes.start as usize..old_ranges.lanes.end as usize]
-            {
-                let mut l = *l;
-                l.cmd_idx = (i64::from(l.cmd_idx) + delta.cmds).max(0) as u32;
-                ctx.curr.lanes.push(l);
-            }
-            if !inside_memo {
-                if is_memo {
-                    if cmd_len > 0 {
-                        ctx.curr.memo_spans.push(MemoKeyedSpan {
-                            start: new_starts.cmds.start,
-                            len: cmd_len as u32,
-                            drawing,
-                        });
-                    }
-                } else if old_ranges.memo_spans.start < old_ranges.memo_spans.end {
-                    let ms_s = old_ranges.memo_spans.start as usize;
-                    let ms_e = (old_ranges.memo_spans.end as usize).min(ctx.prev.memo_spans.len());
-                    if ms_s < ms_e {
-                        for ms in &ctx.prev.memo_spans[ms_s..ms_e] {
-                            ctx.curr.memo_spans.push(MemoKeyedSpan {
-                                start: (i64::from(ms.start) + delta.cmds).max(0) as u32,
-                                len: ms.len,
-                                drawing: ms.drawing,
-                            });
-                        }
-                    }
-                }
-            }
-            let new_ranges = ctx.curr.finish_ranges(new_starts);
+            let (new_ranges, delta) =
+                ctx.curr
+                    .splice_from(&mut ctx.prev, &old_ranges, inside_memo, is_memo, drawing);
             {
                 let s = self.slots.slot_mut(slot_id);
                 s.emit.ranges = new_ranges;
@@ -3944,23 +3926,16 @@ impl Ui {
                     return None;
                 }
                 collect_union_slot_rects(el, slot_id, &self.memos, &self.slots, &mut union_rects);
-                if union_rects.is_empty()
-                    || morf_geometry::vector::Path::rects_cover_single_rect(&union_rects).is_some()
-                {
-                    union_rects.clear();
-                    return None;
-                }
                 let convex = resolve_radii(el.style.radius, rect)[0];
                 let concave = r.concave_radius.unwrap_or(0.0);
-                let p = morf_geometry::vector::Path::union_rects_filleted(
+                let Some(p) = morf_geometry::vector::Path::union_rects_filleted_if_compound(
                     &union_rects,
                     convex,
                     concave,
-                );
-                if p.cmds.is_empty() {
+                ) else {
                     union_rects.clear();
                     return None;
-                }
+                };
                 is_union_outline = true;
                 Some(std::sync::Arc::new(p))
             });
@@ -4051,7 +4026,7 @@ impl Ui {
         if self.accessibility
             && let (Some(id), Some(a)) = (el.id, &el.a11y)
         {
-            self.access.insert(id, (**a).clone());
+            ctx.curr.access.push((id, (**a).clone()));
         }
         if let (Some(id), Some(a)) = (el.id, &el.a11y)
             && matches!(a.role, A11yRole::TextBox | A11yRole::SpinButton)
@@ -4783,212 +4758,135 @@ impl Ui {
                 .and_then(|id| self.scroll_offsets.get(&id).copied())
                 .unwrap_or(Vec2::ZERO);
 
-            if show_v {
-                let track_len = (inner_h - corner).max(0.0);
-                if track_len > 4.0 {
-                    let max_y = (laid.content_h - inner_h).max(0.0);
-                    let sy = raw_off.y.clamp(0.0, max_y);
-                    let thumb_h = (track_len * (inner_h / laid.content_h).clamp(0.0, 1.0))
-                        .max(SCROLLBAR_MIN_THUMB.min(track_len))
-                        .min(track_len);
-                    let travel = (track_len - thumb_h).max(0.0);
-                    let track_y = rect.y + pad_top;
-                    let thumb_y = track_y
-                        + if max_y > 0.0 {
-                            (sy / max_y).clamp(0.0, 1.0) * travel
-                        } else {
-                            0.0
-                        };
-                    let is_drag = el.id.is_some_and(|id| {
-                        self.active_scrollbar
-                            .is_some_and(|s| s.scroll_id == id && s.axis == Axis::Y)
-                    });
-                    let is_hov = el
-                        .id
-                        .is_some_and(|id| self.hovered_scrollbar == Some((id, Axis::Y)));
-                    let thick = if is_drag || is_hov {
-                        SCROLLBAR_HOVER_THICKNESS
-                    } else {
-                        SCROLLBAR_VISUAL_THICKNESS
-                    };
-                    let x = rect.x + rect.w - SCROLLBAR_EDGE_MARGIN - thick;
-                    if is_drag || is_hov {
-                        let track_vis = Rect {
-                            x,
-                            y: track_y,
-                            w: thick,
-                            h: track_len,
-                        };
-                        inner_ink.add(track_vis);
-                        ctx.cmds(is_overlay).push(PaintCmd::Quad {
-                            rect: track_vis,
-                            radius: [thick * 0.5; 4],
-                            squircle_n: 2.0,
-                            fill: Some(Paint::Solid(
-                                self.colors.ink.with_alpha(0.08).to_linear_rgba().to_array(),
-                            )),
-                            stroke: None,
-                        });
-                    }
-                    let thumb_color = if is_drag {
-                        self.colors.ink.with_alpha(0.80)
-                    } else if is_hov {
-                        self.colors.ink.with_alpha(0.55)
-                    } else {
-                        self.colors.dim.with_alpha(0.45)
-                    };
-                    let tr = Rect {
-                        x,
-                        y: thumb_y,
-                        w: thick,
-                        h: thumb_h,
-                    };
-                    inner_ink.add(tr);
-                    ctx.cmds(is_overlay).push(PaintCmd::Quad {
-                        rect: tr,
-                        radius: [thick * 0.5; 4],
-                        squircle_n: 2.0,
-                        fill: Some(Paint::Solid(thumb_color.to_linear_rgba().to_array())),
-                        stroke: None,
-                    });
-                    if let Some(id) = el.id {
-                        let gutter_w = SCROLLBAR_HIT_GUTTER.min(rect.w);
-                        let gutter = Rect {
-                            x: rect.x + rect.w - gutter_w,
-                            y: track_y,
-                            w: gutter_w,
-                            h: track_len,
-                        };
-                        let hit_rect = eff_clip.map_or(gutter, |c| intersect_core(gutter, c));
-                        if hit_rect.w > 0.0 && hit_rect.h > 0.0 {
-                            ctx.hits(is_overlay).push(HitEntry {
-                                id: Id::default(),
-                                rect: hit_rect,
-                                path: None,
-                                cursor: Cursor::Pointer,
-                                tip: None,
-                                disabled: is_disabled,
-                                overlay_order: order,
-                                scrollbar: Some(ScrollbarHit {
-                                    scroll_id: id,
-                                    axis: Axis::Y,
-                                    track_start: track_y,
-                                    track_len,
-                                    thumb_start: thumb_y,
-                                    thumb_len: thumb_h,
-                                    content_len: laid.content_h,
-                                    viewport_len: inner_h,
-                                }),
-                                capture_buttons: None,
-                                pass_through_buttons: Buttons::default(),
-                                takes_input: true,
-                            });
-                        }
-                    }
+            let axes = [
+                (
+                    show_v,
+                    Axis::Y,
+                    rect.y + pad_top,
+                    inner_h,
+                    laid.content_h,
+                    raw_off.y,
+                ),
+                (
+                    show_h,
+                    Axis::X,
+                    rect.x + pad_left,
+                    inner_w,
+                    laid.content_w,
+                    raw_off.x,
+                ),
+            ];
+            for (show, axis, track_start, viewport_len, content_len, off) in axes {
+                if !show {
+                    continue;
                 }
-            }
-
-            if show_h {
-                let track_len = (inner_w - corner).max(0.0);
-                if track_len > 4.0 {
-                    let max_x = (laid.content_w - inner_w).max(0.0);
-                    let sx = raw_off.x.clamp(0.0, max_x);
-                    let thumb_w = (track_len * (inner_w / laid.content_w).clamp(0.0, 1.0))
-                        .max(SCROLLBAR_MIN_THUMB.min(track_len))
-                        .min(track_len);
-                    let travel = (track_len - thumb_w).max(0.0);
-                    let track_x = rect.x + pad_left;
-                    let thumb_x = track_x
-                        + if max_x > 0.0 {
-                            (sx / max_x).clamp(0.0, 1.0) * travel
-                        } else {
-                            0.0
-                        };
-                    let is_drag = el.id.is_some_and(|id| {
-                        self.active_scrollbar
-                            .is_some_and(|s| s.scroll_id == id && s.axis == Axis::X)
-                    });
-                    let is_hov = el
-                        .id
-                        .is_some_and(|id| self.hovered_scrollbar == Some((id, Axis::X)));
-                    let thick = if is_drag || is_hov {
-                        SCROLLBAR_HOVER_THICKNESS
+                let track_len = (viewport_len - corner).max(0.0);
+                if track_len <= 4.0 {
+                    continue;
+                }
+                let max_scroll = (content_len - viewport_len).max(0.0);
+                let clamped = off.clamp(0.0, max_scroll);
+                let thumb_len = (track_len * (viewport_len / content_len).clamp(0.0, 1.0))
+                    .max(SCROLLBAR_MIN_THUMB.min(track_len))
+                    .min(track_len);
+                let travel = (track_len - thumb_len).max(0.0);
+                let thumb_start = track_start
+                    + if max_scroll > 0.0 {
+                        (clamped / max_scroll).clamp(0.0, 1.0) * travel
                     } else {
-                        SCROLLBAR_VISUAL_THICKNESS
+                        0.0
                     };
-                    let y = rect.y + rect.h - SCROLLBAR_EDGE_MARGIN - thick;
-                    if is_drag || is_hov {
-                        let track_vis = Rect {
-                            x: track_x,
-                            y,
-                            w: track_len,
-                            h: thick,
-                        };
-                        inner_ink.add(track_vis);
-                        ctx.cmds(is_overlay).push(PaintCmd::Quad {
-                            rect: track_vis,
-                            radius: [thick * 0.5; 4],
-                            squircle_n: 2.0,
-                            fill: Some(Paint::Solid(
-                                self.colors.ink.with_alpha(0.08).to_linear_rgba().to_array(),
-                            )),
-                            stroke: None,
-                        });
-                    }
-                    let thumb_color = if is_drag {
-                        self.colors.ink.with_alpha(0.80)
-                    } else if is_hov {
-                        self.colors.ink.with_alpha(0.55)
-                    } else {
-                        self.colors.dim.with_alpha(0.45)
+                let is_drag = el.id.is_some_and(|id| {
+                    self.active_scrollbar
+                        .is_some_and(|s| s.scroll_id == id && s.axis == axis)
+                });
+                let is_hov = el
+                    .id
+                    .is_some_and(|id| self.hovered_scrollbar == Some((id, axis)));
+                let thick = if is_drag || is_hov {
+                    SCROLLBAR_HOVER_THICKNESS
+                } else {
+                    SCROLLBAR_VISUAL_THICKNESS
+                };
+                let bar_rect =
+                    |along_start: f32, along_len: f32, cross_len: f32, inset: f32| match axis {
+                        Axis::Y => Rect {
+                            x: rect.x + rect.w - inset - cross_len,
+                            y: along_start,
+                            w: cross_len,
+                            h: along_len,
+                        },
+                        Axis::X => Rect {
+                            x: along_start,
+                            y: rect.y + rect.h - inset - cross_len,
+                            w: along_len,
+                            h: cross_len,
+                        },
                     };
-                    let tr = Rect {
-                        x: thumb_x,
-                        y,
-                        w: thumb_w,
-                        h: thick,
-                    };
-                    inner_ink.add(tr);
+                if is_drag || is_hov {
+                    let track_vis = bar_rect(track_start, track_len, thick, SCROLLBAR_EDGE_MARGIN);
+                    inner_ink.add(track_vis);
                     ctx.cmds(is_overlay).push(PaintCmd::Quad {
-                        rect: tr,
+                        rect: track_vis,
                         radius: [thick * 0.5; 4],
                         squircle_n: 2.0,
-                        fill: Some(Paint::Solid(thumb_color.to_linear_rgba().to_array())),
+                        fill: Some(Paint::Solid(
+                            self.colors.ink.with_alpha(0.08).to_linear_rgba().to_array(),
+                        )),
                         stroke: None,
                     });
-                    if let Some(id) = el.id {
-                        let gutter_h = SCROLLBAR_HIT_GUTTER.min(rect.h);
-                        let gutter = Rect {
-                            x: track_x,
-                            y: rect.y + rect.h - gutter_h,
-                            w: track_len,
-                            h: gutter_h,
-                        };
-                        let hit_rect = eff_clip.map_or(gutter, |c| intersect_core(gutter, c));
-                        if hit_rect.w > 0.0 && hit_rect.h > 0.0 {
-                            ctx.hits(is_overlay).push(HitEntry {
-                                id: Id::default(),
-                                rect: hit_rect,
-                                path: None,
-                                cursor: Cursor::Pointer,
-                                tip: None,
-                                disabled: is_disabled,
-                                overlay_order: order,
-                                scrollbar: Some(ScrollbarHit {
-                                    scroll_id: id,
-                                    axis: Axis::X,
-                                    track_start: track_x,
-                                    track_len,
-                                    thumb_start: thumb_x,
-                                    thumb_len: thumb_w,
-                                    content_len: laid.content_w,
-                                    viewport_len: inner_w,
-                                }),
-                                capture_buttons: None,
-                                pass_through_buttons: Buttons::default(),
-                                takes_input: true,
-                            });
-                        }
+                }
+                let thumb_color = if is_drag {
+                    self.colors.ink.with_alpha(0.80)
+                } else if is_hov {
+                    self.colors.ink.with_alpha(0.55)
+                } else {
+                    self.colors.dim.with_alpha(0.45)
+                };
+                let tr = bar_rect(thumb_start, thumb_len, thick, SCROLLBAR_EDGE_MARGIN);
+                inner_ink.add(tr);
+                ctx.cmds(is_overlay).push(PaintCmd::Quad {
+                    rect: tr,
+                    radius: [thick * 0.5; 4],
+                    squircle_n: 2.0,
+                    fill: Some(Paint::Solid(thumb_color.to_linear_rgba().to_array())),
+                    stroke: None,
+                });
+                if let Some(id) = el.id {
+                    let cross_bound = match axis {
+                        Axis::Y => rect.w,
+                        Axis::X => rect.h,
+                    };
+                    let gutter = bar_rect(
+                        track_start,
+                        track_len,
+                        SCROLLBAR_HIT_GUTTER.min(cross_bound),
+                        0.0,
+                    );
+                    let hit_rect = eff_clip.map_or(gutter, |c| intersect_core(gutter, c));
+                    if hit_rect.w > 0.0 && hit_rect.h > 0.0 {
+                        ctx.hits(is_overlay).push(HitEntry {
+                            id: Id::default(),
+                            rect: hit_rect,
+                            path: None,
+                            cursor: Cursor::Pointer,
+                            tip: None,
+                            disabled: is_disabled,
+                            overlay_order: order,
+                            scrollbar: Some(ScrollbarHit {
+                                scroll_id: id,
+                                axis,
+                                track_start,
+                                track_len,
+                                thumb_start,
+                                thumb_len,
+                                content_len,
+                                viewport_len,
+                            }),
+                            capture_buttons: None,
+                            pass_through_buttons: Buttons::default(),
+                            takes_input: true,
+                        });
                     }
                 }
             }
@@ -5072,10 +4970,10 @@ impl Ui {
         if publish_memo_here && !has_overlay && !has_live_shader {
             ctx.curr
                 .memo_spans
-                .truncate(starts.memo_spans.start as usize);
+                .truncate(starts.memo_spans_start() as usize);
             if cmd_len > 0 {
                 ctx.curr.memo_spans.push(MemoKeyedSpan {
-                    start: starts.cmds.start,
+                    start: starts.cmds_start(),
                     len: cmd_len as u32,
                     drawing,
                 });
@@ -5815,7 +5713,7 @@ impl Ui {
         let springs = &mut self.layout_springs;
 
         fn shift_slot_subtree(slots: &mut SlotTree, slot_id: SlotId, dx: f32, dy: f32) {
-            let (changed, parent, children) = {
+            let (changed, parent, child_len) = {
                 let s = slots.slot_mut(slot_id);
                 let new_x = s.target_rect.x + dx;
                 let new_y = s.target_rect.y + dy;
@@ -5827,7 +5725,7 @@ impl Ui {
                     s.dirty
                         .insert(DirtyFlags::DIRTY_PAINT.union(DirtyFlags::DIRTY_HIT));
                 }
-                (changed, s.parent, s.children.clone())
+                (changed, s.parent, s.children.len())
             };
             if changed {
                 slots.mark_ancestors(
@@ -5835,7 +5733,8 @@ impl Ui {
                     DirtyFlags::DIRTY_SUBTREE_PAINT.union(DirtyFlags::DIRTY_SUBTREE_HIT),
                 );
             }
-            for cid in children {
+            for i in 0..child_len {
+                let cid = slots.slot(slot_id).children[i];
                 shift_slot_subtree(slots, cid, dx, dy);
             }
         }
@@ -5886,32 +5785,35 @@ impl Ui {
                         st.offset[1] += jump_y;
                         st.target = target;
                     }
-                    if st.offset[0].abs() > 0.25
-                        || st.offset[1].abs() > 0.25
-                        || st.vel[0].abs() > 0.5
-                        || st.vel[1].abs() > 0.5
-                    {
-                        let omega = std::f32::consts::TAU / period_s.max(0.01);
-                        let zeta = damping.clamp(0.1, 4.0);
-                        for axis in 0..2 {
-                            let acc = -omega * omega * st.offset[axis]
-                                - 2.0 * zeta * omega * st.vel[axis];
-                            st.vel[axis] += acc * dt;
-                            st.offset[axis] += st.vel[axis] * dt;
-                        }
-                        if st.offset[0].abs() <= 0.25
-                            && st.offset[1].abs() <= 0.25
-                            && st.vel[0].abs() <= 0.5
-                            && st.vel[1].abs() <= 0.5
-                        {
-                            st.offset = [0.0; 2];
-                            st.vel = [0.0; 2];
-                            shift_slot_subtree(slots, slot_id, 0.0, 0.0);
+                    let omega = std::f32::consts::TAU / period_s.max(0.01);
+                    let stiffness = omega * omega;
+                    let damping_ratio = damping.clamp(0.1, 4.0);
+                    let mut moving = false;
+                    for axis in 0..2 {
+                        let mut sp = morf_layout::motion::Spring {
+                            value: st.offset[axis],
+                            target: 0.0,
+                            velocity: st.vel[axis],
+                            stiffness,
+                            damping_ratio,
+                            pos_eps: 0.25,
+                            vel_eps: 0.5,
+                        };
+                        let axis_moving = if dt > 0.0 {
+                            sp.step(dt)
                         } else {
-                            shift_slot_subtree(slots, slot_id, st.offset[0], st.offset[1]);
-                            *any_moving = true;
-                        }
+                            !sp.is_settled()
+                        };
+                        st.offset[axis] = sp.value;
+                        st.vel[axis] = sp.velocity;
+                        moving |= axis_moving;
+                    }
+                    if moving {
+                        shift_slot_subtree(slots, slot_id, st.offset[0], st.offset[1]);
+                        *any_moving = true;
                     } else {
+                        st.offset = [0.0; 2];
+                        st.vel = [0.0; 2];
                         shift_slot_subtree(slots, slot_id, 0.0, 0.0);
                     }
                 }

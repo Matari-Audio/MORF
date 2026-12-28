@@ -14,6 +14,7 @@ pub use morf_theme as theme;
 pub use morf_weld as weld;
 
 pub mod compute;
+pub(crate) mod draw_hash;
 pub mod dsl;
 pub mod effect;
 pub mod geometry_lane;

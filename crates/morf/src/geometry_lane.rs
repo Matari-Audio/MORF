@@ -765,17 +765,31 @@ pub(crate) struct LaneStore {
     bindings: Vec<LaneBinding>,
     dirty_count: usize,
     patches_applied: u64,
+    /// Store-wide monotonic revision generator so removing & recreating a lane never collides with revision 1.
+    next_rev: u64,
 }
 
 impl LaneStore {
+    #[inline]
+    fn alloc_rev(&mut self) -> u64 {
+        self.next_rev = self.next_rev.wrapping_add(1);
+        if self.next_rev == 0 {
+            self.next_rev = 1;
+        }
+        self.next_rev
+    }
+
     /// Sets or updates `id`'s value. Marks only this lane dirty (never marks layout or tree dirty).
     pub(crate) fn set(&mut self, id: LaneId, value: LaneValue) {
+        if let Some(e) = self.entries.get(&id)
+            && e.value.same_value(&value)
+        {
+            return;
+        }
+        let rev = self.alloc_rev();
         if let Some(e) = self.entries.get_mut(&id) {
-            if e.value.same_value(&value) {
-                return;
-            }
             e.value = value;
-            e.rev = e.rev.wrapping_add(1);
+            e.rev = rev;
             if !e.dirty {
                 e.dirty = true;
                 self.dirty_count += 1;
@@ -785,7 +799,7 @@ impl LaneStore {
                 id,
                 LaneEntry {
                     value,
-                    rev: 1,
+                    rev,
                     dirty: true,
                     cached_size: None,
                     cached_rev: 0,
@@ -805,21 +819,28 @@ impl LaneStore {
 
     /// Registers `initial` only if `id` is not yet stored in this `LaneStore`.
     pub(crate) fn ensure_initial(&mut self, id: LaneId, initial: LaneValue) {
-        self.entries.entry(id).or_insert_with(|| LaneEntry {
-            value: initial,
-            rev: 1,
-            dirty: false,
-            cached_size: None,
-            cached_rev: 0,
-            cached_draws: Arc::from(Vec::new()),
-            cached_bounds: [
-                f32::INFINITY,
-                f32::INFINITY,
-                f32::NEG_INFINITY,
-                f32::NEG_INFINITY,
-            ],
-            cached_drawing: KeyedSpan::fresh_drawing(),
-        });
+        if self.entries.contains_key(&id) {
+            return;
+        }
+        let rev = self.alloc_rev();
+        self.entries.insert(
+            id,
+            LaneEntry {
+                value: initial,
+                rev,
+                dirty: false,
+                cached_size: None,
+                cached_rev: 0,
+                cached_draws: Arc::from(Vec::new()),
+                cached_bounds: [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ],
+                cached_drawing: KeyedSpan::fresh_drawing(),
+            },
+        );
     }
 
     /// Removes a lane from storage.
