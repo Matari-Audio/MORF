@@ -85,7 +85,7 @@ pub use morf_os::{
 };
 pub use plugin::{
     EditorBoundsHandle, EditorWindows, Param, Params, PluginEditor, PluginWindowManager,
-    Transaction, WakeSlot, WakeToken,
+    Transaction, WakeSlot, WakeToken, with_param_begin_observer,
 };
 pub use popup_window::{PopupWindowHost, PopupWindowSpec, supports_native_popups};
 pub use standalone::{MorfStandaloneWindowHost, standalone_window_host};

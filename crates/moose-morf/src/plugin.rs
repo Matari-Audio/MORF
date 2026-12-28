@@ -41,6 +41,178 @@ pub trait Param: ParamIndex + Into<u32> + Debug {
 }
 impl<P: ParamIndex + Into<u32> + Debug> Param for P {}
 
+struct LocalCommitState {
+    running: bool,
+    pending: usize,
+}
+
+/// Re-entrant, panic-safe local-commit serializer: preserves `impl Fn() + Send + 'static` without
+/// self-deadlocking when a `commit` callback synchronously finishes another gesture on the same
+/// store, preserving an exact once-per-finished-gesture commit count with zero lost wakeups.
+struct LocalCommit {
+    state: Mutex<LocalCommitState>,
+    callback: Mutex<Box<dyn Fn() + Send>>,
+}
+
+impl LocalCommit {
+    fn new(commit: impl Fn() + Send + 'static) -> Self {
+        Self {
+            state: Mutex::new(LocalCommitState {
+                running: false,
+                pending: 0,
+            }),
+            callback: Mutex::new(Box::new(commit)),
+        }
+    }
+
+    fn run(&self) {
+        {
+            let mut st = lock_unpoison(&self.state);
+            st.pending = st.pending.saturating_add(1);
+            if st.running {
+                return;
+            }
+            st.running = true;
+        }
+
+        // Ensures `running` resets cleanly on panic unwind so subsequent commits are never stuck.
+        struct RunningReset<'a> {
+            state: &'a Mutex<LocalCommitState>,
+            armed: bool,
+        }
+        impl Drop for RunningReset<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut st = lock_unpoison(self.state);
+                    st.pending = st.pending.saturating_sub(1);
+                    st.running = false;
+                }
+            }
+        }
+
+        let mut reset = RunningReset {
+            state: &self.state,
+            armed: true,
+        };
+        let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
+        loop {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let cb = lock_unpoison(&self.callback);
+                (*cb)();
+            }));
+            if let Err(payload) = res
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
+            let mut st = lock_unpoison(&self.state);
+            st.pending = st.pending.saturating_sub(1);
+            if st.pending == 0 {
+                st.running = false;
+                reset.armed = false;
+                break;
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
+type DeferredPostRelease = Box<dyn FnOnce() + Send>;
+
+struct HostDeliveryState {
+    owner: Option<ThreadId>,
+    depth: usize,
+    deferred: Vec<DeferredPostRelease>,
+}
+
+/// Re-entrant mutual-exclusion gate serializing host `PluginContext` delivery (`Begin -> Set ->
+/// End`) across threads for one [`Params`] store while remaining deadlock-free when a host
+/// callback re-enters on the same thread.
+///
+/// Post-delivery actions (`LocalCommit::run`, `History::push`) queued via
+/// [`Self::defer_post_release`] execute in FIFO order only after the outermost
+/// [`HostDeliveryGuard`] on the current thread releases the gate.
+///
+/// Lock ordering: ALWAYS acquire `HostDeliveryGate` BEFORE `ParamsCore` (never while holding
+/// `ParamsCore`), and run `LocalCommit` / `History` / begin observers only outside the gate.
+struct HostDeliveryGate {
+    state: Mutex<HostDeliveryState>,
+    cv: Condvar,
+}
+
+impl HostDeliveryGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HostDeliveryState {
+                owner: None,
+                depth: 0,
+                deferred: Vec::new(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> HostDeliveryGuard {
+        let me = std::thread::current().id();
+        let mut st = lock_unpoison(&self.state);
+        while let Some(owner) = st.owner {
+            if owner == me {
+                break;
+            }
+            st = self
+                .cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.owner = Some(me);
+        st.depth += 1;
+        HostDeliveryGuard {
+            gate: Arc::clone(self),
+        }
+    }
+
+    fn defer_post_release(&self, f: DeferredPostRelease) {
+        lock_unpoison(&self.state).deferred.push(f);
+    }
+}
+
+struct HostDeliveryGuard {
+    gate: Arc<HostDeliveryGate>,
+}
+
+impl Drop for HostDeliveryGuard {
+    fn drop(&mut self) {
+        let to_run = {
+            let mut st = lock_unpoison(&self.gate.state);
+            st.depth = st.depth.saturating_sub(1);
+            if st.depth == 0 {
+                st.owner = None;
+                let deferred = std::mem::take(&mut st.deferred);
+                self.gate.cv.notify_one();
+                deferred
+            } else {
+                Vec::new()
+            }
+        };
+        let unwinding = std::thread::panicking();
+        let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
+        for f in to_run {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            if let Err(payload) = res
+                && !unwinding
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
 /// Where a [`Params`]' edits go.
 enum Sink<P> {
     /// Host automation: gestures queue in the [`TypedBridge`] and reach the host's
@@ -52,32 +224,300 @@ enum Sink<P> {
     /// Plugin state the host never sees (moose `LocalParams`, `Prefs`): each set writes the store,
     /// each finished gesture runs `commit`.
     Local {
-        set: Box<dyn Fn(u32, f64) + Send>,
-        commit: Box<dyn Fn() + Send>,
+        set: Arc<dyn Fn(u32, f64) + Send + Sync>,
+        commit: Arc<LocalCommit>,
     },
 }
 
 /// A param that the open action moves.
 struct Touched<P> {
     p: P,
+    name: &'static str,
     before: f64,
     after: f64,
     /// Its host gesture is open.
     held: bool,
+    /// Monotonic generation stamped each time `held` transitions `false -> true`, preventing stale
+    /// closers from an earlier gesture from closing a later gesture on the same param.
+    hold_gen: u64,
+}
+
+/// Interior mutable gesture & sink state shared between [`Params`] and its owner-backed
+/// [`Params::gesture_closer`] closures.
+///
+/// Lock discipline:
+/// - Strict lock order: `delivery` -> `core` -> `bridge.edits`.
+/// - `core` is NEVER held while calling host `PluginContext` callbacks, `Sink::Local::{set,commit}`,
+///   `History`, or begin observers.
+/// - `delivery` is dropped before invoking `LocalCommit`, `History`, or begin observers.
+struct ParamsCore<P> {
+    sink: Sink<P>,
+    /// The open action, in the order its params were first touched.
+    touched: Vec<Touched<P>>,
+    next_hold_gen: u64,
+    /// Active [`Transaction`] nesting count; while `> 0`, external closers are no-ops and
+    /// `touched` stays owned by the transaction until [`Transaction::commit`] or [`Transaction::cancel`].
+    transaction_depth: usize,
+    /// Per-parameter flag set when an external closer closes a held gesture out from under an
+    /// active drag and cleared on the next `begin(p)` / `end(p)` / `cancel()`, preventing a
+    /// racing `update(p, ..)` from emitting a post-`End` host `Set`.
+    closed_by_closer: Box<[bool]>,
+}
+
+type ParamBeginEvent = (u64, usize, Box<dyn FnOnce()>);
+
+thread_local! {
+    static PARAM_BEGIN_OBSERVERS: RefCell<Vec<Vec<ParamBeginEvent>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` while observing every [`Params::begin`] gesture transition (`held: false -> true`)
+/// executed on the current thread within `f` outside an active [`Transaction`].
+///
+/// Each captured gesture delivers `(store_id, param_index, closer)` to `observer` in FIFO order
+/// when the scope exits (including on panic unwind), where `closer` immediately closes that
+/// gesture if it is still held. Nested scopes isolate their own events and restore the enclosing
+/// observer via an RAII [`Drop`] guard (never double-panicking if `observer` panics during unwind).
+pub fn with_param_begin_observer<R>(
+    observer: &mut dyn FnMut(u64, usize, Box<dyn FnOnce()>),
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ObserverGuard<'a> {
+        observer: &'a mut dyn FnMut(u64, usize, Box<dyn FnOnce()>),
+        pushed: bool,
+    }
+    impl Drop for ObserverGuard<'_> {
+        fn drop(&mut self) {
+            if !self.pushed {
+                return;
+            }
+            let events = PARAM_BEGIN_OBSERVERS
+                .try_with(|stack| stack.try_borrow_mut().ok().and_then(|mut s| s.pop()))
+                .ok()
+                .flatten();
+            if let Some(events) = events {
+                for (store_id, param_index, closer) in events {
+                    if std::thread::panicking() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            (self.observer)(store_id, param_index, closer);
+                        }));
+                    } else {
+                        (self.observer)(store_id, param_index, closer);
+                    }
+                }
+            }
+        }
+    }
+
+    let pushed = PARAM_BEGIN_OBSERVERS
+        .try_with(|stack| {
+            if let Ok(mut s) = stack.try_borrow_mut() {
+                s.push(Vec::new());
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    let _guard = ObserverGuard { observer, pushed };
+    f()
+}
+
+fn emit_param_begin_event(
+    store_id: u64,
+    param_index: usize,
+    make_closer: impl FnOnce() -> Box<dyn FnOnce()>,
+) {
+    let has_observer = PARAM_BEGIN_OBSERVERS
+        .try_with(|stack| stack.try_borrow().is_ok_and(|s| !s.is_empty()))
+        .unwrap_or(false);
+    if !has_observer {
+        return;
+    }
+    let closer = make_closer();
+    let _ = PARAM_BEGIN_OBSERVERS.try_with(|stack| {
+        if let Ok(mut s) = stack.try_borrow_mut()
+            && let Some(frame) = s.last_mut()
+        {
+            frame.push((store_id, param_index, closer));
+        }
+    });
+}
+
+fn deliver_flushed_edits<P: Param>(
+    core: &Mutex<ParamsCore<P>>,
+    ctx: &PluginContext,
+    mut edits: Vec<ParamEdit<P>>,
+) {
+    if edits.is_empty() {
+        return;
+    }
+    for edit in edits.drain(..) {
+        match edit {
+            ParamEdit::Begin(p) => ctx.begin_edit(p),
+            ParamEdit::Set(p, v) => ctx.set_param(p, f64::from(v)),
+            ParamEdit::End(p) => ctx.end_edit(p),
+        }
+    }
+    let mut guard = lock_unpoison(core);
+    if let Sink::Host { buf, .. } = &mut guard.sink
+        && buf.capacity() < edits.capacity()
+    {
+        *buf = edits;
+    }
+}
+
+fn flush_core<P: Param>(core: &Mutex<ParamsCore<P>>, bridge: &TypedBridge<P>) {
+    let flushed = {
+        let mut guard = lock_unpoison(core);
+        let Sink::Host {
+            ctx: Some(ctx),
+            buf,
+        } = &mut guard.sink
+        else {
+            return;
+        };
+        bridge.drain_edits(buf);
+        if buf.is_empty() {
+            return;
+        }
+        (ctx.clone(), std::mem::take(buf))
+    };
+    deliver_flushed_edits(core, &flushed.0, flushed.1);
+}
+
+fn release_param_core<P: Param>(
+    core: &Mutex<ParamsCore<P>>,
+    bridge: &TypedBridge<P>,
+    owner: u64,
+    p: P,
+) {
+    let host_release = {
+        let mut guard = lock_unpoison(core);
+        match &mut guard.sink {
+            Sink::Host {
+                ctx: Some(ctx),
+                buf,
+            } => {
+                bridge.drain_edits(buf);
+                let pre_flush = std::mem::take(buf);
+                let emit_end = bridge.release_edit_holder(p, owner);
+                Some((ctx.clone(), pre_flush, emit_end))
+            }
+            Sink::Host { ctx: None, .. } => {
+                bridge.end_edit_owned(p, owner);
+                None
+            }
+            Sink::Local { .. } => None,
+        }
+    };
+    if let Some((ctx, pre_flush, emit_end)) = host_release {
+        deliver_flushed_edits(core, &ctx, pre_flush);
+        if emit_end {
+            ctx.end_edit(p);
+        }
+    }
+}
+
+struct CloserHandle<P: Param> {
+    delivery: Arc<HostDeliveryGate>,
+    core: Arc<Mutex<ParamsCore<P>>>,
+    bridge: TypedBridge<P>,
+    history: Option<Arc<Mutex<History>>>,
+    owner: u64,
+}
+
+impl<P: Param> CloserHandle<P> {
+    fn close(&self, p: P, fallback_name: &'static str, expected_gen: Option<u64>) {
+        let _delivery = self.delivery.enter();
+        let (host_release, finished_action) = {
+            let mut guard = lock_unpoison(&self.core);
+            if expected_gen.is_none() {
+                // Normal `Params::end(p)` concludes the caller's gesture tracking even if an
+                // external closer already closed `p`.
+                guard.closed_by_closer[p.index()] = false;
+            } else if guard.transaction_depth > 0 {
+                return;
+            }
+            let Some(t) = guard
+                .touched
+                .iter_mut()
+                .find(|t| t.p == p && t.held && expected_gen.is_none_or(|g| t.hold_gen == g))
+            else {
+                return;
+            };
+            t.held = false;
+            if expected_gen.is_some() {
+                guard.closed_by_closer[p.index()] = true;
+            }
+
+            let host_release = match &mut guard.sink {
+                Sink::Host {
+                    ctx: Some(ctx),
+                    buf,
+                } => {
+                    self.bridge.drain_edits(buf);
+                    let pre_flush = std::mem::take(buf);
+                    let emit_end = self.bridge.release_edit_holder(p, self.owner);
+                    Some((ctx.clone(), pre_flush, emit_end))
+                }
+                Sink::Host { ctx: None, .. } => {
+                    self.bridge.end_edit_owned(p, self.owner);
+                    None
+                }
+                Sink::Local { .. } => None,
+            };
+
+            let finished_action =
+                if guard.transaction_depth == 0 && !guard.touched.iter().any(|t| t.held) {
+                    let label = guard.touched.first().map_or(fallback_name, |t| t.name);
+                    let mut step = Step::new(label);
+                    for t in guard.touched.drain(..) {
+                        step.param(t.p.into(), t.before, t.after);
+                    }
+                    let local_commit = match &guard.sink {
+                        Sink::Local { commit, .. } => Some(Arc::clone(commit)),
+                        Sink::Host { .. } => None,
+                    };
+                    Some((step, local_commit))
+                } else {
+                    None
+                };
+
+            (host_release, finished_action)
+        };
+
+        if let Some((ctx, pre_flush, emit_end)) = host_release {
+            deliver_flushed_edits(&self.core, &ctx, pre_flush);
+            if emit_end {
+                ctx.end_edit(p);
+            }
+        }
+
+        if let Some((step, local_commit)) = finished_action {
+            let history = self.history.clone();
+            self.delivery.defer_post_release(Box::new(move || {
+                if let Some(commit) = local_commit {
+                    commit.run();
+                }
+                if let Some(history) = history {
+                    lock_unpoison(&history).push(step);
+                }
+            }));
+        }
+    }
 }
 
 /// Monotonic non-zero owner ID generator so sibling [`Params`] instances sharing one
 /// [`TypedBridge`] hold independent gesture claims per parameter.
-static NEXT_PARAMS_GESTURE_OWNER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_PARAMS_GESTURE_OWNER: AtomicU64 = AtomicU64::new(1);
 
 fn next_gesture_owner() -> u64 {
-    loop {
-        let id = NEXT_PARAMS_GESTURE_OWNER.fetch_add(1, Ordering::Relaxed);
-        if id != 0 {
-            return id;
-        }
-    }
+    NEXT_PARAMS_GESTURE_OWNER
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1)
+        })
+        .expect("Params store_id space exhausted (u64::MAX)")
 }
 
 /// Param-bound control state. Reads the store's values and sends each UI change either to the
@@ -91,9 +531,9 @@ pub struct Params<P: Param> {
     infos: Vec<ParamInfo>,
     bridge: TypedBridge<P>,
     gesture_owner: u64,
-    sink: Sink<P>,
-    /// The open action, in the order its params were first touched.
-    touched: Vec<Touched<P>>,
+    is_local: bool,
+    delivery: Arc<HostDeliveryGate>,
+    core: Arc<Mutex<ParamsCore<P>>>,
     history: Option<Arc<Mutex<History>>>,
     /// Each param's interned [`Param::id`], made on first use.
     ids: Box<[std::sync::OnceLock<morf::Id>]>,
@@ -127,11 +567,18 @@ impl<P: Param> Params<P> {
             store,
             bridge,
             gesture_owner: next_gesture_owner(),
-            sink: Sink::Host {
-                ctx,
-                buf: Vec::new(),
-            },
-            touched: Vec::new(),
+            is_local: false,
+            delivery: Arc::new(HostDeliveryGate::new()),
+            core: Arc::new(Mutex::new(ParamsCore {
+                sink: Sink::Host {
+                    ctx,
+                    buf: Vec::new(),
+                },
+                touched: Vec::new(),
+                next_hold_gen: 1,
+                transaction_depth: 0,
+                closed_by_closer: vec![false; P::COUNT].into_boxed_slice(),
+            })),
             history: None,
             ids: Self::no_locks(),
             info_idx: Self::no_locks(),
@@ -152,16 +599,23 @@ impl<P: Param> Params<P> {
         let params: Arc<dyn moose_params::Params> = store.params().clone();
         let writer = store.clone();
         let sink = Sink::Local {
-            set: Box::new(move |id, norm| writer.set_normalized(id, norm)),
-            commit: Box::new(commit),
+            set: Arc::new(move |id, norm| writer.set_normalized(id, norm)),
+            commit: Arc::new(LocalCommit::new(commit)),
         };
         Self {
             infos: params.param_infos(),
             store: params,
             bridge: TypedBridge::new(0),
             gesture_owner: next_gesture_owner(),
-            sink,
-            touched: Vec::new(),
+            is_local: true,
+            delivery: Arc::new(HostDeliveryGate::new()),
+            core: Arc::new(Mutex::new(ParamsCore {
+                sink,
+                touched: Vec::new(),
+                next_hold_gen: 1,
+                transaction_depth: 0,
+                closed_by_closer: vec![false; P::COUNT].into_boxed_slice(),
+            })),
             history: None,
             ids: Self::no_locks(),
             info_idx: Self::no_locks(),
@@ -172,6 +626,12 @@ impl<P: Param> Params<P> {
 
     /// Records each finished action in `history`. Keep the history with the plugin's params to
     /// have it outlive the editor window.
+    ///
+    /// # Re-entrancy
+    /// [`StatePart::swap`] invoked during [`History::undo`] / [`History::redo`] replay runs while
+    /// `history`'s mutex is locked; implementations must not synchronously invoke
+    /// [`Self::gesture_closer`] (or [`Self::end`]) on a [`Params`] store sharing that same
+    /// `history`.
     #[must_use]
     pub fn with_history(mut self, history: Arc<Mutex<History>>) -> Self {
         self.history = Some(history);
@@ -181,6 +641,62 @@ impl<P: Param> Params<P> {
     fn no_locks<T>() -> Box<[std::sync::OnceLock<T>]> {
         (0..P::COUNT).map(|_| std::sync::OnceLock::new()).collect()
     }
+    /// Stable monotonic non-zero identity of this [`Params`] store.
+    ///
+    /// Never changes when [`Params`] is moved in memory and is never reused after drop.
+    #[must_use]
+    pub const fn store_id(&self) -> u64 {
+        self.gesture_owner
+    }
+    /// Returns an owned, thread-safe closer that immediately closes `p`'s currently held gesture
+    /// on this [`Params`] instance.
+    ///
+    /// If `p` is not currently held (or a [`Transaction`] is active), returns a pure no-op closure
+    /// that will never affect future gestures on `p`. Invoking the returned closure is idempotent
+    /// (a no-op if `p` was already closed via [`Self::end`], [`Self::cancel`],
+    /// [`Self::cancel_all_active_edits`], or [`Drop`]), safe to call from any thread and after
+    /// moving this [`Params`] in memory, and commits local stores / records an undo step when `p`
+    /// was the last held parameter of the action.
+    ///
+    /// # Re-entrancy
+    /// Must not be invoked synchronously from inside a [`StatePart::swap`] callback running under
+    /// [`History::undo`] / [`History::redo`] on a store sharing the same [`History`].
+    pub fn gesture_closer(&self, p: P) -> Box<dyn FnOnce() + Send>
+    where
+        P: Send,
+    {
+        let expected_gen = {
+            let guard = lock_unpoison(&self.core);
+            if guard.transaction_depth > 0 {
+                return Box::new(|| {});
+            }
+            guard
+                .touched
+                .iter()
+                .find(|t| t.p == p && t.held)
+                .map(|t| t.hold_gen)
+        };
+        let Some(hold_gen) = expected_gen else {
+            return Box::new(|| {});
+        };
+        let handle = self.closer_handle();
+        let name = self.name(p);
+        Box::new(move || handle.close(p, name, Some(hold_gen)))
+    }
+    fn closer_handle(&self) -> CloserHandle<P> {
+        CloserHandle {
+            delivery: Arc::clone(&self.delivery),
+            core: Arc::clone(&self.core),
+            bridge: self.bridge.clone(),
+            history: self.history.clone(),
+            owner: self.gesture_owner,
+        }
+    }
+    fn observer_closer_for_gen(&self, p: P, hold_gen: u64) -> Box<dyn FnOnce()> {
+        let handle = self.closer_handle();
+        let name = self.name(p);
+        Box::new(move || handle.close(p, name, Some(hold_gen)))
+    }
     /// `p`'s control id ([`Param::id`]) as an interned [`morf::Id`]: formatted once per param, then a copy.
     #[must_use]
     pub fn id(&self, p: P) -> morf::Id {
@@ -189,7 +705,7 @@ impl<P: Param> Params<P> {
     /// Whether edits go to a local store rather than the host.
     #[must_use]
     pub const fn is_local(&self) -> bool {
-        matches!(self.sink, Sink::Local { .. })
+        self.is_local
     }
     #[must_use]
     pub const fn bridge(&self) -> &TypedBridge<P> {
@@ -324,47 +840,131 @@ impl<P: Param> Params<P> {
         self.info(p).map(|i| i.range.normalize(plain))
     }
 
+    fn host_ctx(&self) -> Option<PluginContext> {
+        let guard = lock_unpoison(&self.core);
+        match &guard.sink {
+            Sink::Host { ctx: Some(ctx), .. } => Some(ctx.clone()),
+            _ => None,
+        }
+    }
+
     /// Forwards queued gesture edits to the host, if one is attached.
     pub fn flush(&mut self) {
-        let Sink::Host {
-            ctx: Some(ctx),
-            buf,
-        } = &mut self.sink
-        else {
-            return;
-        };
-        self.bridge.drain_edits(buf);
-        for edit in buf.drain(..) {
-            match edit {
-                ParamEdit::Begin(p) => ctx.begin_edit(p),
-                ParamEdit::Set(p, v) => ctx.set_param(p, f64::from(v)),
-                ParamEdit::End(p) => ctx.end_edit(p),
-            }
-        }
+        let _delivery = self.delivery.enter();
+        flush_core(&self.core, &self.bridge);
     }
 
     /// Opens a gesture on `p` (a host `begin_edit`; nothing for local params).
     pub fn begin(&mut self, p: P) {
         let before = self.norm(p);
-        match self.touched.iter_mut().find(|t| t.p == p) {
-            Some(t) if t.held => return,
-            Some(t) => t.held = true,
-            None => self.touched.push(Touched {
-                p,
-                before,
-                after: before,
-                held: true,
-            }),
-        }
-        self.flush();
-        match &self.sink {
-            Sink::Host { ctx: Some(ctx), .. } => {
-                if self.bridge.acquire_edit_holder(p, self.gesture_owner) {
+        let name = self.name(p);
+        let (hold_gen, in_transaction) = {
+            let _delivery = self.delivery.enter();
+            let (hold_gen, was_existing, in_transaction, host_begin) = {
+                let mut guard = lock_unpoison(&self.core);
+                let hold_gen = guard.next_hold_gen;
+                let next_gen = hold_gen
+                    .checked_add(1)
+                    .expect("Params hold_gen space exhausted (u64::MAX)");
+                let was_existing = match guard.touched.iter_mut().find(|t| t.p == p) {
+                    Some(t) if t.held => return,
+                    Some(t) => {
+                        t.held = true;
+                        t.hold_gen = hold_gen;
+                        true
+                    }
+                    None => {
+                        guard.touched.push(Touched {
+                            p,
+                            name,
+                            before,
+                            after: before,
+                            held: true,
+                            hold_gen,
+                        });
+                        false
+                    }
+                };
+                guard.next_hold_gen = next_gen;
+                guard.closed_by_closer[p.index()] = false;
+                let in_transaction = guard.transaction_depth > 0;
+                let host_begin = match &mut guard.sink {
+                    Sink::Host {
+                        ctx: Some(ctx),
+                        buf,
+                    } => {
+                        self.bridge.drain_edits(buf);
+                        let pre_flush = std::mem::take(buf);
+                        let emit_begin = self.bridge.acquire_edit_holder(p, self.gesture_owner);
+                        Some((ctx.clone(), pre_flush, emit_begin, true))
+                    }
+                    Sink::Host { ctx: None, .. } => {
+                        self.bridge.begin_edit_owned(p, self.gesture_owner);
+                        None
+                    }
+                    Sink::Local { .. } => None,
+                };
+                (hold_gen, was_existing, in_transaction, host_begin)
+            };
+            if let Some((ctx, pre_flush, emit_begin, bridge_claimed)) = host_begin {
+                // Roll back `touched` and this owner's bridge holder claim if a host callback
+                // panics before `begin_edit` returns — including during `pre_flush` when a
+                // sibling editor already held the param (`emit_begin == false`).
+                struct BeginRollback<'a, P: Param> {
+                    core: &'a Mutex<ParamsCore<P>>,
+                    bridge: &'a TypedBridge<P>,
+                    owner: u64,
+                    p: P,
+                    hold_gen: u64,
+                    was_existing: bool,
+                    bridge_claimed: bool,
+                    armed: bool,
+                }
+                impl<P: Param> Drop for BeginRollback<'_, P> {
+                    fn drop(&mut self) {
+                        if !self.armed {
+                            return;
+                        }
+                        let mut guard = lock_unpoison(self.core);
+                        if self.bridge_claimed {
+                            let _ = self.bridge.release_edit_holder(self.p, self.owner);
+                        }
+                        if let Some(pos) = guard
+                            .touched
+                            .iter()
+                            .position(|t| t.p == self.p && t.hold_gen == self.hold_gen)
+                        {
+                            if self.was_existing {
+                                guard.touched[pos].held = false;
+                            } else {
+                                guard.touched.remove(pos);
+                            }
+                        }
+                    }
+                }
+
+                let mut rollback = BeginRollback {
+                    core: &self.core,
+                    bridge: &self.bridge,
+                    owner: self.gesture_owner,
+                    p,
+                    hold_gen,
+                    was_existing,
+                    bridge_claimed,
+                    armed: true,
+                };
+                deliver_flushed_edits(&self.core, &ctx, pre_flush);
+                if emit_begin {
                     ctx.begin_edit(p);
                 }
+                rollback.armed = false;
             }
-            Sink::Host { .. } => self.bridge.begin_edit_owned(p, self.gesture_owner),
-            Sink::Local { .. } => {}
+            (hold_gen, in_transaction)
+        };
+        if !in_transaction {
+            emit_param_begin_event(self.gesture_owner, p.index(), || {
+                self.observer_closer_for_gen(p, hold_gen)
+            });
         }
     }
 
@@ -375,24 +975,69 @@ impl<P: Param> Params<P> {
             return;
         }
         let norm = norm.clamp(0.0, 1.0);
-        if let Some(t) = self.touched.iter_mut().find(|t| t.p == p) {
-            t.after = norm;
-        }
-        self.write(p, norm);
+        let _delivery = self.delivery.enter();
+        self.write_inner(p, norm, true);
     }
 
     fn write(&mut self, p: P, norm: f64) {
-        self.flush();
-        let now = self.norm(p);
-        match &self.sink {
-            Sink::Local { set, .. } => set(p.into(), norm),
-            Sink::Host { ctx: Some(ctx), .. } => {
+        self.write_inner(p, norm, false);
+    }
+
+    fn write_inner(&mut self, p: P, norm: f64, record_after: bool) {
+        enum WriteTarget<P> {
+            Local(Arc<dyn Fn(u32, f64) + Send + Sync>),
+            HostCtx(PluginContext, Vec<ParamEdit<P>>),
+            BridgeOnly,
+        }
+        let target = {
+            let mut guard = lock_unpoison(&self.core);
+            if record_after && guard.closed_by_closer[p.index()] {
+                return;
+            }
+            match &mut guard.sink {
+                Sink::Local { set, .. } => {
+                    let set = Arc::clone(set);
+                    if record_after && let Some(t) = guard.touched.iter_mut().find(|t| t.p == p) {
+                        t.after = norm;
+                    }
+                    WriteTarget::Local(set)
+                }
+                Sink::Host {
+                    ctx: Some(ctx),
+                    buf,
+                } => {
+                    self.bridge.drain_edits(buf);
+                    WriteTarget::HostCtx(ctx.clone(), std::mem::take(buf))
+                }
+                Sink::Host { ctx: None, .. } => {
+                    if record_after && let Some(t) = guard.touched.iter_mut().find(|t| t.p == p) {
+                        t.after = norm;
+                    }
+                    WriteTarget::BridgeOnly
+                }
+            }
+        };
+        match target {
+            WriteTarget::Local(set) => set(p.into(), norm),
+            WriteTarget::HostCtx(ctx, pre_flush) => {
+                deliver_flushed_edits(&self.core, &ctx, pre_flush);
+                if record_after {
+                    let mut guard = lock_unpoison(&self.core);
+                    if guard.closed_by_closer[p.index()] {
+                        return;
+                    }
+                    if let Some(t) = guard.touched.iter_mut().find(|t| t.p == p) {
+                        t.after = norm;
+                    }
+                }
+                let now = self.norm(p);
                 self.bridge.set_from_host(p, norm as f32);
                 if now.to_bits() != norm.to_bits() {
                     ctx.set_param(p, norm);
                 }
             }
-            Sink::Host { .. } => {
+            WriteTarget::BridgeOnly => {
+                let now = self.norm(p);
                 self.bridge.set_from_host(p, now as f32);
                 self.bridge.set_param(p, norm as f32);
             }
@@ -400,43 +1045,14 @@ impl<P: Param> Params<P> {
     }
 
     fn release(&mut self, p: P) {
-        self.flush();
-        match &self.sink {
-            Sink::Host { ctx: Some(ctx), .. } => {
-                if self.bridge.release_edit_holder(p, self.gesture_owner) {
-                    ctx.end_edit(p);
-                }
-            }
-            Sink::Host { .. } => self.bridge.end_edit_owned(p, self.gesture_owner),
-            Sink::Local { .. } => {}
-        }
+        release_param_core(&self.core, &self.bridge, self.gesture_owner, p);
     }
 
     /// Closes the gesture on `p` (a host `end_edit`). The last open gesture ends the action: the
     /// commit for local params, and an undo step.
     pub fn end(&mut self, p: P) {
-        let Some(t) = self.touched.iter_mut().find(|t| t.p == p && t.held) else {
-            return;
-        };
-        t.held = false;
-        self.release(p);
-        if !self.touched.iter().any(|t| t.held) {
-            let label = self.touched.first().map_or("", |t| self.name(t.p));
-            self.record(Step::new(label));
-        }
-    }
-
-    /// Ends the action: adds the moved params to `step` and records it.
-    fn record(&mut self, mut step: Step) {
-        for t in self.touched.drain(..) {
-            step.param(t.p.into(), t.before, t.after);
-        }
-        if let Sink::Local { commit, .. } = &self.sink {
-            commit();
-        }
-        if let Some(history) = &self.history {
-            lock_unpoison(history).push(step);
-        }
+        let name = self.name(p);
+        self.closer_handle().close(p, name, None);
     }
 
     /// One whole gesture: begin, set, end.
@@ -449,12 +1065,18 @@ impl<P: Param> Params<P> {
     /// Returns `true` if any parameter edit gesture is still held open.
     #[must_use]
     pub fn has_active_edits(&self) -> bool {
-        self.touched.iter().any(|t| t.held)
+        lock_unpoison(&self.core).touched.iter().any(|t| t.held)
     }
 
     /// Closes every open gesture and keeps the values.
     pub fn finish(&mut self) {
-        while let Some(p) = self.touched.iter().find(|t| t.held).map(|t| t.p) {
+        loop {
+            let next = lock_unpoison(&self.core)
+                .touched
+                .iter()
+                .find(|t| t.held)
+                .map(|t| t.p);
+            let Some(p) = next else { break };
             self.end(p);
         }
     }
@@ -466,25 +1088,45 @@ impl<P: Param> Params<P> {
     ///
     /// Called automatically on [`Drop`] (editor close/teardown) and safe to call on frame cleanup.
     pub fn cancel_all_active_edits(&mut self) {
-        while let Some(t) = self.touched.pop() {
-            if t.held {
-                self.release(t.p);
-            }
+        let _delivery = self.delivery.enter();
+        let held_params: Vec<P> = {
+            let mut guard = lock_unpoison(&self.core);
+            guard.closed_by_closer.fill(false);
+            guard
+                .touched
+                .drain(..)
+                .rev()
+                .filter_map(|t| t.held.then_some(t.p))
+                .collect()
+        };
+        for p in held_params {
+            self.release(p);
         }
-        self.flush();
+        flush_core(&self.core, &self.bridge);
     }
 
     /// Takes the open action back, e.g. from [`View::cancel`]: its params return to their start
     /// values, its gestures end, and no undo step is left. Scoped strictly to gestures owned by
     /// this [`Params`] instance so sibling editors sharing a bridge are never disturbed.
     pub fn cancel(&mut self) {
-        while let Some(t) = self.touched.pop() {
-            self.write(t.p, t.before);
-            if t.held {
-                self.release(t.p);
+        let _delivery = self.delivery.enter();
+        let entries: Vec<(P, f64, bool)> = {
+            let mut guard = lock_unpoison(&self.core);
+            guard.closed_by_closer.fill(false);
+            guard
+                .touched
+                .drain(..)
+                .rev()
+                .map(|t| (t.p, t.before, t.held))
+                .collect()
+        };
+        for (p, before, was_held) in entries {
+            self.write(p, before);
+            if was_held {
+                self.release(p);
             }
         }
-        self.flush();
+        flush_core(&self.core, &self.bridge);
     }
 
     /// Starts one action that changes several things at once. Gestures that are still open finish
@@ -492,8 +1134,12 @@ impl<P: Param> Params<P> {
     pub fn transaction(&mut self, label: impl Into<Cow<'static, str>>) -> Transaction<'_, P> {
         self.finish();
         let label = label.into();
-        if let Sink::Host { ctx: Some(ctx), .. } = &self.sink {
-            ctx.begin_group_named(&label);
+        {
+            let _delivery = self.delivery.enter();
+            if let Some(ctx) = self.host_ctx() {
+                ctx.begin_group_named(&label);
+            }
+            lock_unpoison(&self.core).transaction_depth += 1;
         }
         Transaction {
             params: self,
@@ -518,7 +1164,7 @@ impl<P: Param> Params<P> {
     /// Takes the last action back; the host sees one group of edits. An action that is still
     /// open is what gets taken back.
     pub fn undo(&mut self) -> bool {
-        if self.touched.is_empty() {
+        if lock_unpoison(&self.core).touched.is_empty() {
             self.replay("Undo", History::undo)
         } else {
             self.cancel();
@@ -544,8 +1190,28 @@ impl<P: Param> Params<P> {
         else {
             return false;
         };
-        match &self.sink {
-            Sink::Host { ctx: Some(ctx), .. } => {
+        enum ReplayTarget {
+            HostCtx(PluginContext),
+            BridgeOnly,
+            Local {
+                set: Arc<dyn Fn(u32, f64) + Send + Sync>,
+                commit: Arc<LocalCommit>,
+            },
+        }
+        let _delivery = self.delivery.enter();
+        let target = {
+            let guard = lock_unpoison(&self.core);
+            match &guard.sink {
+                Sink::Host { ctx: Some(ctx), .. } => ReplayTarget::HostCtx(ctx.clone()),
+                Sink::Host { ctx: None, .. } => ReplayTarget::BridgeOnly,
+                Sink::Local { set, commit } => ReplayTarget::Local {
+                    set: Arc::clone(set),
+                    commit: Arc::clone(commit),
+                },
+            }
+        };
+        match target {
+            ReplayTarget::HostCtx(ctx) => {
                 ctx.begin_group_named(label);
                 for (id, norm) in values {
                     self.store.set_normalized(id, norm);
@@ -554,16 +1220,18 @@ impl<P: Param> Params<P> {
                 ctx.end_group_named(label);
                 ctx.mark_dirty();
             }
-            Sink::Host { .. } => {
+            ReplayTarget::BridgeOnly => {
                 for (id, norm) in values {
                     self.store.set_normalized(id, norm);
                 }
             }
-            Sink::Local { set, commit } => {
+            ReplayTarget::Local { set, commit } => {
                 for (id, norm) in values {
                     set(id, norm);
                 }
-                commit();
+                self.delivery.defer_post_release(Box::new(move || {
+                    commit.run();
+                }));
             }
         }
         true
@@ -619,18 +1287,45 @@ impl<P: Param> Transaction<'_, P> {
 
     /// Keeps the changes as one undo step.
     pub fn commit(mut self) {
-        let Some(step) = self.step.take() else { return };
-        for i in 0..self.params.touched.len() {
-            let p = self.params.touched[i].p;
+        let Some(mut step) = self.step.take() else {
+            return;
+        };
+        let has_state_parts = !step.is_empty();
+        let _delivery = self.params.delivery.enter();
+        let (to_release, local_commit) = {
+            let mut guard = lock_unpoison(&self.params.core);
+            let mut to_release = Vec::new();
+            for t in guard.touched.drain(..) {
+                if t.held {
+                    to_release.push(t.p);
+                }
+                step.param(t.p.into(), t.before, t.after);
+            }
+            guard.transaction_depth = guard.transaction_depth.saturating_sub(1);
+            let local_commit = match &guard.sink {
+                Sink::Local { commit, .. } => Some(Arc::clone(commit)),
+                Sink::Host { .. } => None,
+            };
+            (to_release, local_commit)
+        };
+        for p in to_release {
             self.params.release(p);
         }
-        if let Sink::Host { ctx: Some(ctx), .. } = &self.params.sink {
+        if let Some(ctx) = self.params.host_ctx() {
             ctx.end_group_named(step.label());
-            if !step.is_empty() {
+            if has_state_parts {
                 ctx.mark_dirty();
             }
         }
-        self.params.record(step);
+        let history = self.params.history.clone();
+        self.params.delivery.defer_post_release(Box::new(move || {
+            if let Some(commit) = local_commit {
+                commit.run();
+            }
+            if let Some(history) = history {
+                lock_unpoison(&history).push(step);
+            }
+        }));
     }
 
     /// Puts the start values back.
@@ -644,9 +1339,14 @@ impl<P: Param> Drop for Transaction<'_, P> {
         let Some(mut step) = self.step.take() else {
             return;
         };
+        let _delivery = self.params.delivery.enter();
         self.params.cancel();
+        {
+            let mut guard = lock_unpoison(&self.params.core);
+            guard.transaction_depth = guard.transaction_depth.saturating_sub(1);
+        }
         let _ = step.swap_parts(true);
-        if let Sink::Host { ctx: Some(ctx), .. } = &self.params.sink {
+        if let Some(ctx) = self.params.host_ctx() {
             ctx.end_group_named(step.label());
         }
     }
@@ -7681,6 +8381,979 @@ mod child_window_tests {
             edits,
             vec![ParamEdit::End(M2Param::Gain)],
             "last teardown must emit exactly one End"
+        );
+    }
+
+    #[derive(Default)]
+    struct HostGestureCounts {
+        begins: HashMap<u32, usize>,
+        ends: HashMap<u32, usize>,
+        sets: Vec<(u32, f64)>,
+    }
+
+    fn recording_host_context(
+        store: Arc<dyn MooseParams>,
+    ) -> (PluginContext, Arc<Mutex<HostGestureCounts>>) {
+        use moose_core::editor::ClosureBridge;
+        use moose_core::events::TransportInfo;
+
+        let counts = Arc::new(Mutex::new(HostGestureCounts::default()));
+        let c_begin = Arc::clone(&counts);
+        let c_set = Arc::clone(&counts);
+        let c_end = Arc::clone(&counts);
+        let p_set = Arc::clone(&store);
+        let p_get = Arc::clone(&store);
+        let p_plain = Arc::clone(&store);
+        let p_fmt = Arc::clone(&store);
+        let transport = TransportInfo::for_screenshot();
+        let ctx = PluginContext::from_closures(
+            ClosureBridge {
+                begin_edit: Box::new(move |id| {
+                    *lock_unpoison(&c_begin).begins.entry(id).or_default() += 1;
+                }),
+                set_param: Box::new(move |id, value| {
+                    p_set.set_normalized(id, value);
+                    lock_unpoison(&c_set).sets.push((id, value));
+                }),
+                end_edit: Box::new(move |id| {
+                    *lock_unpoison(&c_end).ends.entry(id).or_default() += 1;
+                }),
+                request_resize: Box::new(|_, _| false),
+                get_param: Box::new(move |id| p_get.get_normalized(id).unwrap_or(0.0)),
+                get_param_plain: Box::new(move |id| p_plain.get_plain(id).unwrap_or(0.0)),
+                format_param: Box::new(move |id| {
+                    let plain = p_fmt.get_plain(id).unwrap_or(0.0);
+                    p_fmt
+                        .format_value(id, plain)
+                        .unwrap_or_else(|| format!("{plain:.2}"))
+                }),
+                get_meter: Box::new(|_| 0.0),
+                get_state: Box::new(Vec::new),
+                set_state: Box::new(|_| {}),
+                transport: Box::new(move || Some(transport)),
+            },
+            store,
+        );
+        (ctx, counts)
+    }
+
+    #[test]
+    fn params_gesture_closer_closes_attached_host_after_move_and_records_undo() {
+        const fn assert_send<T: Send>() {}
+        assert_send::<Params<M2Param>>();
+
+        let store: Arc<dyn MooseParams> = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let (ctx, counts) = recording_host_context(Arc::clone(&store));
+        let history = Arc::new(Mutex::new(History::new(16, 1024 * 1024)));
+        let bridge = TypedBridge::<M2Param>::new(0);
+        let mut params = Params::new(Arc::clone(&store), bridge.clone(), Some(ctx.clone()))
+            .with_history(Arc::clone(&history));
+
+        let orig_addr = std::ptr::from_ref(&params) as usize;
+        params.begin(M2Param::Gain);
+        params.update(M2Param::Gain, 0.75);
+        let closer = params.gesture_closer(M2Param::Gain);
+        assert!(params.has_active_edits());
+        assert!(!params.can_undo());
+        assert_eq!(lock_unpoison(&counts).begins.get(&0).copied(), Some(1));
+        assert_eq!(lock_unpoison(&counts).ends.get(&0).copied(), None);
+
+        // Move `Params` to a distinct heap address and invoke the closer without calling
+        // `Params::end` or rebinding any control.
+        let mut moved = Box::new(params);
+        let moved_addr = std::ptr::from_ref(&*moved) as usize;
+        assert_ne!(
+            orig_addr, moved_addr,
+            "Box::new must relocate Params to a distinct address"
+        );
+
+        closer();
+
+        assert_eq!(
+            lock_unpoison(&counts).ends.get(&0).copied(),
+            Some(1),
+            "attached-host closer must emit ctx.end_edit immediately"
+        );
+        assert!(
+            !moved.has_active_edits(),
+            "closer must clear touched.held on moved Params"
+        );
+        assert!(
+            moved.can_undo(),
+            "closing the last held gesture via closer must record an undo Step"
+        );
+        assert!(moved.undo());
+        assert!(
+            moved.norm(M2Param::Gain).abs() < 1e-6,
+            "undoing the closer-recorded Step must restore Gain to 0.0"
+        );
+
+        // Stale closer from gesture 1 must NOT close a subsequent gesture 2 on the same param.
+        // (`moved.undo()` above replayed via `ctx.automate`, which emits its own Begin/End.)
+        let ends_after_undo = lock_unpoison(&counts).ends.get(&0).copied().unwrap_or(0);
+        moved.begin(M2Param::Gain);
+        let stale_closer = moved.gesture_closer(M2Param::Gain);
+        moved.end(M2Param::Gain);
+        assert_eq!(
+            lock_unpoison(&counts).ends.get(&0).copied(),
+            Some(ends_after_undo + 1)
+        );
+        moved.begin(M2Param::Gain);
+        stale_closer();
+        assert!(
+            moved.has_active_edits(),
+            "stale closer from an earlier gesture must not close a newer gesture"
+        );
+        assert_eq!(
+            lock_unpoison(&counts).ends.get(&0).copied(),
+            Some(ends_after_undo + 1)
+        );
+        moved.end(M2Param::Gain);
+        assert_eq!(
+            lock_unpoison(&counts).ends.get(&0).copied(),
+            Some(ends_after_undo + 2)
+        );
+
+        // Attached-host multi-editor refcounting via gesture_closer: first closer emits zero End,
+        // last closer emits exactly one End.
+        let mut ed_a = Params::new(Arc::clone(&store), bridge.clone(), Some(ctx.clone()));
+        let mut ed_b = Params::new(Arc::clone(&store), bridge, Some(ctx));
+        ed_a.begin(M2Param::Mix);
+        ed_b.begin(M2Param::Mix);
+        assert_eq!(lock_unpoison(&counts).begins.get(&1).copied(), Some(1));
+        let closer_a = ed_a.gesture_closer(M2Param::Mix);
+        let closer_b = ed_b.gesture_closer(M2Param::Mix);
+        closer_a();
+        assert_eq!(
+            lock_unpoison(&counts).ends.get(&1).copied(),
+            None,
+            "closing editor A while editor B holds Mix must emit zero End"
+        );
+        closer_b();
+        assert_eq!(
+            lock_unpoison(&counts).ends.get(&1).copied(),
+            Some(1),
+            "closing last holder editor B must emit exactly one End"
+        );
+
+        // Local params closer must run commit and push undo Step.
+        let local_store = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let local = LocalParams::new(local_store);
+        let local_commits = Arc::new(AtomicUsize::new(0));
+        let commits_cb = Arc::clone(&local_commits);
+        let local_history = Arc::new(Mutex::new(History::new(8, 1024 * 1024)));
+        let mut local_params: Params<M2Param> = Params::local(&local, move || {
+            commits_cb.fetch_add(1, Ordering::AcqRel);
+        })
+        .with_history(local_history);
+        local_params.begin(M2Param::Gain);
+        local_params.update(M2Param::Gain, 0.4);
+        let local_closer = local_params.gesture_closer(M2Param::Gain);
+        local_closer();
+        assert!(!local_params.has_active_edits());
+        assert_eq!(local_commits.load(Ordering::Acquire), 1);
+        assert!(local_params.can_undo());
+    }
+
+    #[test]
+    fn params_gesture_closer_cross_thread_and_idempotent_with_end_and_drop() {
+        let store: Arc<dyn MooseParams> = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let (ctx, counts) = recording_host_context(Arc::clone(&store));
+        let history = Arc::new(Mutex::new(History::new(16, 1024 * 1024)));
+        let mut params = Params::new(
+            Arc::clone(&store),
+            TypedBridge::<M2Param>::new(0),
+            Some(ctx.clone()),
+        )
+        .with_history(history);
+
+        // Case 1: closer invoked on another thread, followed by normal end() + Drop -> single End.
+        params.begin(M2Param::Gain);
+        params.update(M2Param::Gain, 0.6);
+        let closer = params.gesture_closer(M2Param::Gain);
+        std::thread::spawn(closer)
+            .join()
+            .expect("closer thread panicked");
+        assert_eq!(lock_unpoison(&counts).ends.get(&0).copied(), Some(1));
+        assert!(!params.has_active_edits());
+        assert!(params.can_undo());
+        params.end(M2Param::Gain);
+        assert_eq!(
+            lock_unpoison(&counts).ends.get(&0).copied(),
+            Some(1),
+            "normal end() after cross-thread closer must be a no-op"
+        );
+
+        // Case 2: normal end() first, then cross-thread closer -> single End.
+        params.begin(M2Param::Mix);
+        let mix_closer = params.gesture_closer(M2Param::Mix);
+        params.end(M2Param::Mix);
+        assert_eq!(lock_unpoison(&counts).ends.get(&1).copied(), Some(1));
+        std::thread::spawn(mix_closer)
+            .join()
+            .expect("closer thread panicked");
+        assert_eq!(
+            lock_unpoison(&counts).ends.get(&1).copied(),
+            Some(1),
+            "cross-thread closer after end() must be a no-op"
+        );
+
+        // Case 3: Drop first, then cross-thread closer -> single End.
+        params.begin(M2Param::Gain);
+        let drop_closer = params.gesture_closer(M2Param::Gain);
+        drop(params);
+        assert_eq!(lock_unpoison(&counts).ends.get(&0).copied(), Some(2));
+        std::thread::spawn(drop_closer)
+            .join()
+            .expect("closer thread panicked");
+        assert_eq!(
+            lock_unpoison(&counts).ends.get(&0).copied(),
+            Some(2),
+            "cross-thread closer after Drop must be a no-op"
+        );
+
+        // Case 4: bridge-only (ctx = None) cross-thread closer + Drop -> single End.
+        let bridge = TypedBridge::<M2Param>::new(0);
+        let mut bridge_params = Params::new(Arc::clone(&store), bridge.clone(), None);
+        bridge_params.begin(M2Param::Gain);
+        let mut edits = Vec::new();
+        bridge.drain_edits(&mut edits);
+        assert_eq!(edits, vec![ParamEdit::Begin(M2Param::Gain)]);
+        edits.clear();
+
+        let bridge_closer = bridge_params.gesture_closer(M2Param::Gain);
+        std::thread::spawn(bridge_closer)
+            .join()
+            .expect("bridge closer thread panicked");
+        bridge.drain_edits(&mut edits);
+        assert_eq!(edits, vec![ParamEdit::End(M2Param::Gain)]);
+        edits.clear();
+
+        drop(bridge_params);
+        bridge.drain_edits(&mut edits);
+        assert!(
+            edits.is_empty(),
+            "Drop after bridge-only closer must emit zero duplicate End, got {edits:?}"
+        );
+    }
+
+    #[test]
+    fn params_store_id_stable_across_move_and_distinct_after_drop() {
+        let store: Arc<dyn MooseParams> = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let bridge = TypedBridge::<M2Param>::new(0);
+
+        let p1 = Params::new(Arc::clone(&store), bridge.clone(), None);
+        let id1 = p1.store_id();
+        let addr1 = std::ptr::from_ref(&p1) as usize;
+        assert_ne!(id1, 0, "store_id must be non-zero");
+
+        let moved = Box::new(p1);
+        let addr_moved = std::ptr::from_ref(&*moved) as usize;
+        assert_ne!(addr1, addr_moved);
+        assert_eq!(
+            moved.store_id(),
+            id1,
+            "store_id must remain identical after moving Params in memory"
+        );
+        drop(moved);
+
+        // Reuse the exact same memory slot after drop.
+        let mut slot: Option<Params<M2Param>> =
+            Some(Params::new(Arc::clone(&store), bridge.clone(), None));
+        let slot_ref_1 = slot.as_ref().expect("slot 1");
+        let slot_id_1 = slot_ref_1.store_id();
+        let slot_addr_1 = std::ptr::from_ref(slot_ref_1) as usize;
+
+        drop(slot.take());
+        slot = Some(Params::new(Arc::clone(&store), bridge, None));
+        let slot_ref_2 = slot.as_ref().expect("slot 2");
+        let slot_id_2 = slot_ref_2.store_id();
+        let slot_addr_2 = std::ptr::from_ref(slot_ref_2) as usize;
+
+        assert_eq!(
+            slot_addr_1, slot_addr_2,
+            "second Params must occupy the exact dropped Option slot"
+        );
+        assert_ne!(
+            slot_id_1, slot_id_2,
+            "new Params in a dropped slot must receive a strictly distinct store_id"
+        );
+        assert!(
+            slot_id_2 > slot_id_1,
+            "store_id must advance monotonically ({slot_id_1} -> {slot_id_2})"
+        );
+    }
+
+    #[test]
+    fn with_param_begin_observer_delegating_wrapper_nesting_and_panic_unwind() {
+        use std::panic::AssertUnwindSafe;
+
+        struct DelegatingAdapter<'a> {
+            params: &'a mut Params<M2Param>,
+            p: M2Param,
+        }
+        impl DelegatingAdapter<'_> {
+            fn begin(&mut self) {
+                self.params.begin(self.p);
+            }
+        }
+
+        let store: Arc<dyn MooseParams> = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let (ctx, counts) = recording_host_context(Arc::clone(&store));
+        let mut params = Params::new(
+            Arc::clone(&store),
+            TypedBridge::<M2Param>::new(0),
+            Some(ctx),
+        );
+        let expected_store_id = params.store_id();
+
+        // 1. Delegating wrapper capture + duplicate begin suppression + immediate closer execution.
+        let mut captured: Vec<ParamBeginEvent> = Vec::new();
+        with_param_begin_observer(
+            &mut |store_id, idx, closer| captured.push((store_id, idx, closer)),
+            || {
+                let mut adapter = DelegatingAdapter {
+                    params: &mut params,
+                    p: M2Param::Mix,
+                };
+                adapter.begin();
+                // Repeated begin while already held must NOT emit a second observer event.
+                adapter.begin();
+            },
+        );
+        assert_eq!(captured.len(), 1);
+        let (sid, idx, closer) = captured.pop().expect("captured event");
+        assert_eq!(sid, expected_store_id);
+        assert_eq!(idx, M2Param::Mix.index());
+        assert!(params.has_active_edits());
+        closer();
+        assert!(!params.has_active_edits());
+        assert_eq!(lock_unpoison(&counts).ends.get(&1).copied(), Some(1));
+
+        // 2. Nested observers isolate inner events and restore outer observer cleanly.
+        let mut outer_events: Vec<ParamBeginEvent> = Vec::new();
+        let mut inner_events: Vec<ParamBeginEvent> = Vec::new();
+        with_param_begin_observer(
+            &mut |sid, idx, closer| outer_events.push((sid, idx, closer)),
+            || {
+                params.begin(M2Param::Gain);
+                with_param_begin_observer(
+                    &mut |sid, idx, closer| inner_events.push((sid, idx, closer)),
+                    || {
+                        params.begin(M2Param::Mix);
+                    },
+                );
+                // Inner exited: outer observer is active again.
+                params.end(M2Param::Gain);
+                params.begin(M2Param::Gain);
+            },
+        );
+        assert_eq!(
+            inner_events
+                .iter()
+                .map(|(s, i, _)| (*s, *i))
+                .collect::<Vec<_>>(),
+            vec![(expected_store_id, M2Param::Mix.index())]
+        );
+        assert_eq!(
+            outer_events
+                .iter()
+                .map(|(s, i, _)| (*s, *i))
+                .collect::<Vec<_>>(),
+            vec![
+                (expected_store_id, M2Param::Gain.index()),
+                (expected_store_id, M2Param::Gain.index()),
+            ]
+        );
+        for (_, _, closer) in inner_events.into_iter().chain(outer_events) {
+            closer();
+        }
+        assert!(!params.has_active_edits());
+
+        // 3. Panic unwind right after `Params::begin`: caller's RAII guard receives the closer
+        // during unwind, closes the gesture immediately, and TLS observer stack is cleanly restored.
+        struct CallerGuard(Option<Box<dyn FnOnce()>>);
+        impl Drop for CallerGuard {
+            fn drop(&mut self) {
+                if let Some(closer) = self.0.take() {
+                    closer();
+                }
+            }
+        }
+        let ends_before = lock_unpoison(&counts).ends.get(&0).copied().unwrap_or(0);
+        let unwind_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut guard = CallerGuard(None);
+            with_param_begin_observer(
+                &mut |_sid, _idx, closer| {
+                    guard.0 = Some(closer);
+                },
+                || {
+                    params.begin(M2Param::Gain);
+                    panic!("adapter panicked right after Params::begin");
+                },
+            );
+        }));
+        assert!(
+            unwind_res.is_err(),
+            "expected inner closure panic to unwind"
+        );
+        assert!(
+            !params.has_active_edits(),
+            "caller RAII guard must have closed Gain during panic unwind"
+        );
+        assert_eq!(
+            lock_unpoison(&counts).ends.get(&0).copied().unwrap_or(0),
+            ends_before + 1,
+            "attached host must have received ctx.end_edit during unwind"
+        );
+
+        // 4. Secondary panic inside observer during unwind must NOT double-panic abort and must
+        // still restore TLS observer state cleanly.
+        let double_panic_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            with_param_begin_observer(
+                &mut |_sid, _idx, closer| {
+                    closer();
+                    panic!("observer panicked during unwind");
+                },
+                || {
+                    params.begin(M2Param::Gain);
+                    panic!("primary panic");
+                },
+            );
+        }));
+        assert!(
+            double_panic_res.is_err(),
+            "primary panic should unwind without aborting on observer panic"
+        );
+        assert!(!params.has_active_edits());
+
+        // Verify TLS stack was cleanly popped on unwind (subsequent observer works cleanly).
+        let mut after_panic: Vec<(u64, usize)> = Vec::new();
+        with_param_begin_observer(
+            &mut |sid, idx, closer| {
+                after_panic.push((sid, idx));
+                closer();
+            },
+            || {
+                params.begin(M2Param::Mix);
+            },
+        );
+        assert_eq!(after_panic, vec![(expected_store_id, M2Param::Mix.index())]);
+        assert!(!params.has_active_edits());
+    }
+
+    #[test]
+    fn params_jester_regressions_non_send_idle_closer_transaction_reentrant_commit_and_ordering() {
+        use std::marker::PhantomData;
+        use std::panic::AssertUnwindSafe;
+
+        use moose_core::editor::ClosureBridge;
+        use moose_core::events::TransportInfo;
+
+        // 6a: Non-`Send` `Param` impl remains 100% source-compatible with `Params` and
+        // `with_param_begin_observer`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct NonSendParam(u32, PhantomData<*const ()>);
+        impl From<NonSendParam> for u32 {
+            fn from(p: NonSendParam) -> u32 {
+                p.0
+            }
+        }
+        impl ParamIndex for NonSendParam {
+            const COUNT: usize = 2;
+            fn index(self) -> usize {
+                self.0 as usize
+            }
+        }
+        let non_send_store: Arc<dyn MooseParams> = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let mut non_send_params = Params::new(
+            Arc::clone(&non_send_store),
+            TypedBridge::<NonSendParam>::new(0),
+            None,
+        );
+        let gain_ns = NonSendParam(0, PhantomData);
+        let mut ns_closer: Option<Box<dyn FnOnce()>> = None;
+        with_param_begin_observer(&mut |_sid, _idx, closer| ns_closer = Some(closer), || {
+            non_send_params.begin(gain_ns);
+        });
+        assert!(non_send_params.has_active_edits());
+        ns_closer.take().expect("captured non-Send closer")();
+        assert!(!non_send_params.has_active_edits());
+
+        // 4b: Idle closer captured BEFORE `begin()` MUST be a pure no-op and never close a future
+        // gesture on the same param.
+        let store: Arc<dyn MooseParams> = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let (ctx, counts) = recording_host_context(Arc::clone(&store));
+        let history = Arc::new(Mutex::new(History::new(16, 1024 * 1024)));
+        let mut params = Params::new(
+            Arc::clone(&store),
+            TypedBridge::<M2Param>::new(0),
+            Some(ctx),
+        )
+        .with_history(Arc::clone(&history));
+
+        let idle_closer = params.gesture_closer(M2Param::Gain);
+        params.begin(M2Param::Gain);
+        idle_closer();
+        assert!(
+            params.has_active_edits(),
+            "4b: idle closer captured before begin() must leave Gain held"
+        );
+        assert_eq!(lock_unpoison(&counts).ends.get(&0).copied(), None);
+        params.end(M2Param::Gain);
+        assert_eq!(lock_unpoison(&counts).ends.get(&0).copied(), Some(1));
+
+        // 4e: Transaction ownership: observer closer captured during a transaction (or a closer
+        // invoked while a transaction is open) cannot corrupt transaction rollback or push undo.
+        params.set(M2Param::Gain, 0.25);
+        assert!((params.norm(M2Param::Gain) - 0.25).abs() < 1e-6);
+        let undo_count_before = lock_unpoison(&history).undo_len();
+        let ends_before_tx = lock_unpoison(&counts).ends.get(&0).copied().unwrap_or(0);
+        let mut tx_observed: Vec<ParamBeginEvent> = Vec::new();
+        {
+            let mut tx = params.transaction("Rollback Tx");
+            with_param_begin_observer(
+                &mut |sid, idx, closer| tx_observed.push((sid, idx, closer)),
+                || {
+                    tx.set_norm(M2Param::Gain, 0.9);
+                },
+            );
+            // Any captured closer must not disturb the open transaction.
+            for (_, _, closer) in tx_observed.drain(..) {
+                closer();
+            }
+            // Dropping `tx` without commit rolls Gain back to 0.25 and records no undo step.
+        }
+        assert!(
+            (params.norm(M2Param::Gain) - 0.25).abs() < 1e-6,
+            "4e: transaction rollback must restore Gain to 0.25, got {}",
+            params.norm(M2Param::Gain)
+        );
+        assert_eq!(
+            lock_unpoison(&history).undo_len(),
+            undo_count_before,
+            "4e: rolled-back transaction must not record an undo Step"
+        );
+        assert_eq!(
+            lock_unpoison(&counts).ends.get(&0).copied().unwrap_or(0),
+            ends_before_tx + 1,
+            "4e: rolled-back transaction must emit exactly one End"
+        );
+        assert!(!params.has_active_edits());
+
+        // 1b: Re-entrant `Sink::Local::commit` must never self-deadlock and must coalesce/run
+        // pending commits cleanly.
+        let local_store = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let local = LocalParams::new(local_store);
+        let commit_runs = Arc::new(AtomicUsize::new(0));
+        type SendCloser = Box<dyn FnOnce() + Send>;
+        let reenter_closer: Arc<Mutex<Option<SendCloser>>> = Arc::new(Mutex::new(None));
+        let runs_cb = Arc::clone(&commit_runs);
+        let reenter_cb = Arc::clone(&reenter_closer);
+        let mut local_params: Params<M2Param> = Params::local(&local, move || {
+            let n = runs_cb.fetch_add(1, Ordering::AcqRel);
+            if n == 0
+                && let Some(closer) = lock_unpoison(&reenter_cb).take()
+            {
+                // Synchronously invoke a closer for another gesture from inside `commit`,
+                // triggering a re-entrant `LocalCommit::run()`.
+                closer();
+            }
+        });
+        // Start Gain + Mix, arm re-entrant closer for Mix, then close Gain -> commit triggers
+        // Mix's closer re-entrantly without deadlocking and runs commit twice.
+        local_params.begin(M2Param::Gain);
+        local_params.update(M2Param::Gain, 0.5);
+        // Install a second local store whose closer runs synchronously inside our commit.
+        let inner_store = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let inner_local = LocalParams::new(inner_store);
+        let inner_runs = Arc::new(AtomicUsize::new(0));
+        let inner_runs_cb = Arc::clone(&inner_runs);
+        let mut inner_params: Params<M2Param> = Params::local(&inner_local, move || {
+            inner_runs_cb.fetch_add(1, Ordering::AcqRel);
+        });
+        inner_params.begin(M2Param::Mix);
+        inner_params.update(M2Param::Mix, 0.7);
+        let inner_closer = inner_params.gesture_closer(M2Param::Mix);
+        // Also verify direct self-re-entry on the SAME `LocalCommit` (closing a second gesture
+        // on the same store via `closer` after first action finishes).
+        let self_commit_handle = {
+            let guard = lock_unpoison(&local_params.core);
+            match &guard.sink {
+                Sink::Local { commit, .. } => Arc::clone(commit),
+                Sink::Host { .. } => unreachable!(),
+            }
+        };
+        *lock_unpoison(&reenter_closer) = Some(Box::new(move || {
+            inner_closer();
+            self_commit_handle.run();
+        }));
+        local_params.end(M2Param::Gain);
+        assert_eq!(
+            commit_runs.load(Ordering::Acquire),
+            2,
+            "1b: re-entrant LocalCommit::run() must drain pending commit without deadlocking"
+        );
+        assert_eq!(inner_runs.load(Ordering::Acquire), 1);
+
+        // 5b: Panicking host `begin_edit` must roll back `touched` and bridge holder cleanly so no
+        // unclosed `held` entry leaks.
+        let panic_store: Arc<dyn MooseParams> = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let p_set = Arc::clone(&panic_store);
+        let p_get = Arc::clone(&panic_store);
+        let p_plain = Arc::clone(&panic_store);
+        let p_fmt = Arc::clone(&panic_store);
+        let transport = TransportInfo::for_screenshot();
+        let should_panic = Arc::new(AtomicBool::new(true));
+        let should_panic_cb = Arc::clone(&should_panic);
+        let begin_calls = Arc::new(AtomicUsize::new(0));
+        let begin_calls_cb = Arc::clone(&begin_calls);
+        let panic_ctx = PluginContext::from_closures(
+            ClosureBridge {
+                begin_edit: Box::new(move |_| {
+                    begin_calls_cb.fetch_add(1, Ordering::AcqRel);
+                    if should_panic_cb.load(Ordering::Acquire) {
+                        panic!("host begin_edit exploded");
+                    }
+                }),
+                set_param: Box::new(move |id, v| p_set.set_normalized(id, v)),
+                end_edit: Box::new(|_| {}),
+                request_resize: Box::new(|_, _| false),
+                get_param: Box::new(move |id| p_get.get_normalized(id).unwrap_or(0.0)),
+                get_param_plain: Box::new(move |id| p_plain.get_plain(id).unwrap_or(0.0)),
+                format_param: Box::new(move |id| {
+                    format!("{:.2}", p_fmt.get_plain(id).unwrap_or(0.0))
+                }),
+                get_meter: Box::new(|_| 0.0),
+                get_state: Box::new(Vec::new),
+                set_state: Box::new(|_| {}),
+                transport: Box::new(move || Some(transport)),
+            },
+            Arc::clone(&panic_store),
+        );
+        let panic_bridge = TypedBridge::<M2Param>::new(0);
+        let mut panic_params = Params::new(panic_store, panic_bridge, Some(panic_ctx));
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            panic_params.begin(M2Param::Gain);
+        }));
+        assert!(res.is_err());
+        assert!(
+            !panic_params.has_active_edits(),
+            "5b: panicking ctx.begin_edit must roll back touched.held"
+        );
+        // Subsequent non-panicking begin must succeed and emit begin_edit (proving bridge holder
+        // was also rolled back).
+        should_panic.store(false, Ordering::Release);
+        panic_params.begin(M2Param::Gain);
+        assert!(panic_params.has_active_edits());
+        assert_eq!(begin_calls.load(Ordering::Acquire), 2);
+        panic_params.end(M2Param::Gain);
+
+        // 4c + 4d: Deterministic concurrency test proving strict `Begin -> Set -> End` ordering
+        // when a closer thread races right inside `ctx.set_param`, and atomic `cancel()` vs closer.
+        #[derive(Debug, PartialEq)]
+        enum HostOp {
+            Begin(u32),
+            Set(u32),
+            End(u32),
+        }
+        let seq_store: Arc<dyn MooseParams> = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let ops: Arc<Mutex<Vec<HostOp>>> = Arc::new(Mutex::new(Vec::new()));
+        let (entered_set_tx, entered_set_rx) = mpsc::channel::<()>();
+        let (release_set_tx, release_set_rx) = mpsc::channel::<()>();
+        let entered_set_tx = Mutex::new(Some(entered_set_tx));
+        let release_set_rx = Mutex::new(release_set_rx);
+        let ops_b = Arc::clone(&ops);
+        let ops_s = Arc::clone(&ops);
+        let ops_e = Arc::clone(&ops);
+        let s_set = Arc::clone(&seq_store);
+        let s_get = Arc::clone(&seq_store);
+        let s_plain = Arc::clone(&seq_store);
+        let s_fmt = Arc::clone(&seq_store);
+        let seq_ctx = PluginContext::from_closures(
+            ClosureBridge {
+                begin_edit: Box::new(move |id| lock_unpoison(&ops_b).push(HostOp::Begin(id))),
+                set_param: Box::new(move |id, v| {
+                    if let Some(tx) = lock_unpoison(&entered_set_tx).take() {
+                        let _ = tx.send(());
+                        let _ = lock_unpoison(&release_set_rx).recv_timeout(Duration::from_secs(2));
+                    }
+                    s_set.set_normalized(id, v);
+                    lock_unpoison(&ops_s).push(HostOp::Set(id));
+                }),
+                end_edit: Box::new(move |id| lock_unpoison(&ops_e).push(HostOp::End(id))),
+                request_resize: Box::new(|_, _| false),
+                get_param: Box::new(move |id| s_get.get_normalized(id).unwrap_or(0.0)),
+                get_param_plain: Box::new(move |id| s_plain.get_plain(id).unwrap_or(0.0)),
+                format_param: Box::new(move |id| {
+                    format!("{:.2}", s_fmt.get_plain(id).unwrap_or(0.0))
+                }),
+                get_meter: Box::new(|_| 0.0),
+                get_state: Box::new(Vec::new),
+                set_state: Box::new(|_| {}),
+                transport: Box::new(move || Some(transport)),
+            },
+            Arc::clone(&seq_store),
+        );
+        let seq_history = Arc::new(Mutex::new(History::new(16, 1024 * 1024)));
+        let mut seq_params = Params::new(
+            Arc::clone(&seq_store),
+            TypedBridge::<M2Param>::new(0),
+            Some(seq_ctx),
+        )
+        .with_history(Arc::clone(&seq_history));
+
+        seq_params.begin(M2Param::Gain);
+        let race_closer = seq_params.gesture_closer(M2Param::Gain);
+        let closer_thread = std::thread::spawn(move || {
+            // Wait until `update()` is inside `ctx.set_param`, then immediately race the closer
+            // and release `ctx.set_param` slightly afterward so `HostDeliveryGate` must block
+            // the closer until `Set` finishes.
+            entered_set_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("update entered set_param");
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                let _ = release_set_tx.send(());
+            });
+            race_closer();
+            releaser.join().expect("releaser joined");
+        });
+        seq_params.update(M2Param::Gain, 0.75);
+        closer_thread.join().expect("closer thread joined");
+        assert_eq!(
+            *lock_unpoison(&ops),
+            vec![HostOp::Begin(0), HostOp::Set(0), HostOp::End(0)],
+            "4c: HostDeliveryGate must strictly serialize Begin -> Set -> End"
+        );
+        assert!(!seq_params.has_active_edits());
+        assert!(seq_params.can_undo());
+
+        // 4d: Concurrent `cancel()` vs closer on multi-param action never emits bogus undo step.
+        lock_unpoison(&ops).clear();
+        let undo_before_cancel = lock_unpoison(&seq_history).undo_len();
+        seq_params.begin(M2Param::Gain);
+        seq_params.update(M2Param::Gain, 0.3);
+        seq_params.begin(M2Param::Mix);
+        seq_params.update(M2Param::Mix, 0.6);
+        let mix_closer = seq_params.gesture_closer(M2Param::Mix);
+        let t_cancel = std::thread::spawn(mix_closer);
+        seq_params.cancel();
+        t_cancel.join().expect("cancel closer joined");
+        assert!(!seq_params.has_active_edits());
+        assert_eq!(
+            lock_unpoison(&seq_history).undo_len(),
+            undo_before_cancel,
+            "4d: atomic cancel() must prevent a racing closer from pushing a bogus undo Step"
+        );
+
+        // Round-2 4c(a): Post-End update suppression when an external closer already closed `p`
+        // before `update()` enters `HostDeliveryGate` (and fresh `begin()` re-enables updates).
+        lock_unpoison(&ops).clear();
+        seq_params.begin(M2Param::Gain);
+        let early_closer = seq_params.gesture_closer(M2Param::Gain);
+        early_closer();
+        seq_params.update(M2Param::Gain, 0.9);
+        assert_eq!(
+            *lock_unpoison(&ops),
+            vec![HostOp::Begin(0), HostOp::End(0)],
+            "4c: update() after external closer must not emit a post-End host Set"
+        );
+        // Next begin clears closed_by_closer and delivers normal Begin -> Set -> End.
+        lock_unpoison(&ops).clear();
+        seq_params.begin(M2Param::Gain);
+        seq_params.update(M2Param::Gain, 0.9);
+        seq_params.end(M2Param::Gain);
+        assert_eq!(
+            *lock_unpoison(&ops),
+            vec![HostOp::Begin(0), HostOp::Set(0), HostOp::End(0)],
+        );
+
+        // Round-2 4c(b): Re-entrant closer invoked inside `ctx.set_param` defers `History::push`
+        // until the outermost `HostDeliveryGuard` drops (never while `set_param` is still active).
+        let reent_store: Arc<dyn MooseParams> = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let reent_history = Arc::new(Mutex::new(History::new(16, 1024 * 1024)));
+        let reent_slot: Arc<Mutex<Option<SendCloser>>> = Arc::new(Mutex::new(None));
+        let history_seen_inside_set = Arc::new(AtomicUsize::new(usize::MAX));
+        let reent_slot_cb = Arc::clone(&reent_slot);
+        let reent_hist_cb = Arc::clone(&reent_history);
+        let seen_cb = Arc::clone(&history_seen_inside_set);
+        let r_set = Arc::clone(&reent_store);
+        let r_get = Arc::clone(&reent_store);
+        let r_plain = Arc::clone(&reent_store);
+        let r_fmt = Arc::clone(&reent_store);
+        let reent_ctx = PluginContext::from_closures(
+            ClosureBridge {
+                begin_edit: Box::new(|_| {}),
+                set_param: Box::new(move |id, v| {
+                    r_set.set_normalized(id, v);
+                    if let Some(c) = lock_unpoison(&reent_slot_cb).take() {
+                        c();
+                        // Inside the outer `HostDeliveryGuard`, deferred History::push must NOT
+                        // have executed yet.
+                        seen_cb.store(lock_unpoison(&reent_hist_cb).undo_len(), Ordering::Release);
+                    }
+                }),
+                end_edit: Box::new(|_| {}),
+                request_resize: Box::new(|_, _| false),
+                get_param: Box::new(move |id| r_get.get_normalized(id).unwrap_or(0.0)),
+                get_param_plain: Box::new(move |id| r_plain.get_plain(id).unwrap_or(0.0)),
+                format_param: Box::new(move |id| {
+                    format!("{:.2}", r_fmt.get_plain(id).unwrap_or(0.0))
+                }),
+                get_meter: Box::new(|_| 0.0),
+                get_state: Box::new(Vec::new),
+                set_state: Box::new(|_| {}),
+                transport: Box::new(move || Some(transport)),
+            },
+            Arc::clone(&reent_store),
+        );
+        let mut reent_params =
+            Params::new(reent_store, TypedBridge::<M2Param>::new(0), Some(reent_ctx))
+                .with_history(Arc::clone(&reent_history));
+        reent_params.begin(M2Param::Gain);
+        *lock_unpoison(&reent_slot) = Some(reent_params.gesture_closer(M2Param::Gain));
+        reent_params.update(M2Param::Gain, 0.5);
+        assert_eq!(
+            history_seen_inside_set.load(Ordering::Acquire),
+            0,
+            "4c: re-entrant close must defer History::push until outermost HostDeliveryGuard drops"
+        );
+        assert_eq!(
+            lock_unpoison(&reent_history).undo_len(),
+            1,
+            "4c: deferred History::push must execute once outermost HostDeliveryGuard drops"
+        );
+
+        // Round-2 1b: Synchronized `LocalCommit` exact count across multiple re-entrant requests
+        // and clean recovery after a panicking commit callback.
+        let exact_runs = Arc::new(AtomicUsize::new(0));
+        let panic_once = Arc::new(AtomicBool::new(false));
+        let exact_runs_cb = Arc::clone(&exact_runs);
+        let panic_once_cb = Arc::clone(&panic_once);
+        let lc = Arc::new(LocalCommit::new(move || {
+            exact_runs_cb.fetch_add(1, Ordering::AcqRel);
+            if panic_once_cb.swap(false, Ordering::AcqRel) {
+                panic!("local commit exploded");
+            }
+        }));
+        // Queue 3 concurrent runs from two threads + main thread -> exact count 3.
+        let lc_t1 = Arc::clone(&lc);
+        let lc_t2 = Arc::clone(&lc);
+        let h1 = std::thread::spawn(move || lc_t1.run());
+        let h2 = std::thread::spawn(move || lc_t2.run());
+        lc.run();
+        h1.join().expect("lc thread 1");
+        h2.join().expect("lc thread 2");
+        assert_eq!(
+            exact_runs.load(Ordering::Acquire),
+            3,
+            "1b: LocalCommit must preserve exact commit count with zero lost wakeups"
+        );
+        // Panic inside callback must reset `running = false` so subsequent commits still execute.
+        panic_once.store(true, Ordering::Release);
+        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| lc.run())).is_err());
+        lc.run();
+        assert_eq!(
+            exact_runs.load(Ordering::Acquire),
+            5,
+            "1b: LocalCommit must reset running flag on panic unwind"
+        );
+
+        // Round-2 5b: Sibling editor already holding `Gain` (`emit_begin == false`), `ed_b.begin`
+        // panics during `pre_flush` -> `BeginRollback` must still release `ed_b`'s bridge holder
+        // claim so `ed_a.end(Gain)` emits `ctx.end_edit(Gain)`.
+        let sib_store: Arc<dyn MooseParams> = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let (ctx_a, counts_a) = recording_host_context(Arc::clone(&sib_store));
+        let sb_set = Arc::clone(&sib_store);
+        let sb_get = Arc::clone(&sib_store);
+        let sb_plain = Arc::clone(&sib_store);
+        let sb_fmt = Arc::clone(&sib_store);
+        let ctx_b_panic_preflush = PluginContext::from_closures(
+            ClosureBridge {
+                begin_edit: Box::new(|_| {}),
+                set_param: Box::new(move |_id, _v| {
+                    let _ = &sb_set;
+                    panic!("pre_flush set_param panic");
+                }),
+                end_edit: Box::new(|_| {}),
+                request_resize: Box::new(|_, _| false),
+                get_param: Box::new(move |id| sb_get.get_normalized(id).unwrap_or(0.0)),
+                get_param_plain: Box::new(move |id| sb_plain.get_plain(id).unwrap_or(0.0)),
+                format_param: Box::new(move |id| {
+                    format!("{:.2}", sb_fmt.get_plain(id).unwrap_or(0.0))
+                }),
+                get_meter: Box::new(|_| 0.0),
+                get_state: Box::new(Vec::new),
+                set_state: Box::new(|_| {}),
+                transport: Box::new(move || Some(transport)),
+            },
+            Arc::clone(&sib_store),
+        );
+        let sib_bridge = TypedBridge::<M2Param>::new(0);
+        let mut ed_a = Params::new(Arc::clone(&sib_store), sib_bridge.clone(), Some(ctx_a));
+        let mut ed_b = Params::new(
+            Arc::clone(&sib_store),
+            sib_bridge.clone(),
+            Some(ctx_b_panic_preflush),
+        );
+        ed_a.begin(M2Param::Gain);
+        assert_eq!(lock_unpoison(&counts_a).begins.get(&0).copied(), Some(1));
+        // Queue a pending bridge edit so `ed_b.begin(Gain)` runs `deliver_flushed_edits` while
+        // `emit_begin == false` (because `ed_a` already holds Gain).
+        sib_bridge.set_param(M2Param::Mix, 0.5);
+        let pf_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            ed_b.begin(M2Param::Gain);
+        }));
+        assert!(pf_res.is_err(), "expected pre_flush set_param to panic");
+        assert!(
+            !ed_b.has_active_edits(),
+            "5b: ed_b must roll back touched.held after pre_flush panic"
+        );
+        ed_a.end(M2Param::Gain);
+        assert_eq!(
+            lock_unpoison(&counts_a).ends.get(&0).copied(),
+            Some(1),
+            "5b: ed_b pre_flush panic with emit_begin==false must still release its bridge holder so ed_a.end emits End"
         );
     }
 
