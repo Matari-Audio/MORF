@@ -1,6 +1,7 @@
 //! What a control edits, and the one gesture driver that edits it: every kit control opens one
 //! `begin` on press, `set`s while held and `end`s on release, so a host sees whole gestures.
 
+use std::any::TypeId;
 use std::borrow::Cow;
 
 use morf::prelude::{FINE_DRAG, Mods};
@@ -90,6 +91,32 @@ impl ModReach {
     }
 }
 
+/// Stable identity for an active [`Value`] binding: distinguishes both stores of the same
+/// parameter type and distinct items bound to the same element id across frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BindingKey {
+    pub kind: TypeId,
+    pub store: u64,
+    pub item: u64,
+}
+
+#[cfg(feature = "moose")]
+struct MooseParamStore;
+
+#[cfg(feature = "moose")]
+impl BindingKey {
+    /// Identity for a `moose_morf::Params` gesture keyed by its monotonic `store_id` and
+    /// `param_index`.
+    #[must_use]
+    pub(crate) fn moose(store_id: u64, param_index: u64) -> Self {
+        Self {
+            kind: TypeId::of::<MooseParamStore>(),
+            store: store_id,
+            item: param_index,
+        }
+    }
+}
+
 /// A value a control edits, normalized to `0..=1`.
 pub trait Value {
     /// The control's hit id.
@@ -170,6 +197,19 @@ pub trait Value {
     fn begin(&mut self);
     fn set(&mut self, norm: f64);
     fn end(&mut self);
+
+    /// Optional identity distinguishing both the backing store and the bound item. When a
+    /// different binding reuses the same element id mid-drag, the previous edit is closed before
+    /// the new binding starts.
+    fn binding_key(&self) -> Option<BindingKey> {
+        None
+    }
+
+    /// Optional `'static` terminal closer invoked if an open gesture on this value is orphaned
+    /// (for example when its control unmounts mid-drag or the `Ui` is torn down).
+    fn orphan_closer(&self) -> Option<Box<dyn FnOnce()>> {
+        None
+    }
 }
 
 /// So a control takes `params.bind(P::Gain)` and `&mut params.bind(P::Gain)` alike.
@@ -236,6 +276,12 @@ impl<V: Value + ?Sized> Value for &mut V {
     }
     fn end(&mut self) {
         (**self).end();
+    }
+    fn binding_key(&self) -> Option<BindingKey> {
+        (**self).binding_key()
+    }
+    fn orphan_closer(&self) -> Option<Box<dyn FnOnce()>> {
+        (**self).orphan_closer()
     }
 }
 

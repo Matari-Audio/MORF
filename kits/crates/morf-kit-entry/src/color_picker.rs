@@ -207,122 +207,124 @@ pub fn color_picker_with_mode(
     }
 }
 
-fn color_picker_hsv(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El, bool) {
-    let sv_id = format!("{id}::sv");
-    let hue_id = format!("{id}::hue");
-    let cur_rgba = color.to_srgb_rgba8();
+struct PadSpec {
+    pad_suffix: &'static str,
+    pad_tag: u64,
+    hue_tag: u64,
+    pad_a11y: &'static str,
+    hue_a11y: &'static str,
+    x_max: f32,
+    x_quant: f32,
+    key_step_x: f32,
+    key_step_y: f32,
+}
 
-    let mut state = *ui.local::<HsvPickerState>(id);
-    if !state.init || state.last_rgba != cur_rgba {
-        let (h, s, v) = srgb_to_hsv(cur_rgba, state.hue);
-        state.hue = h;
-        state.sat = s;
-        state.val = v;
-        state.last_rgba = cur_rgba;
-        state.init = true;
-    }
-
+fn drive_pad_and_hue(
+    ui: &Ui,
+    pad_id: &str,
+    hue_id: &str,
+    spec: &PadSpec,
+    x: &mut f32,
+    y: &mut f32,
+    hue: &mut f32,
+) -> bool {
     let mut changed = false;
-    if (ui.active(&sv_id) || ui.dragged(&sv_id))
-        && let (Some(r), Some(pos)) = (ui.rect(&sv_id), ui.local_pos(&sv_id))
+    if (ui.active(pad_id) || ui.dragged(pad_id))
+        && let (Some(r), Some(pos)) = (ui.rect(pad_id), ui.local_pos(pad_id))
         && r.w > 1.0
         && r.h > 1.0
     {
-        let ns = (pos.x / r.w).clamp(0.0, 1.0);
-        let nv = (1.0 - pos.y / r.h).clamp(0.0, 1.0);
-        if (ns - state.sat).abs() > 1e-4 || (nv - state.val).abs() > 1e-4 {
-            state.sat = ns;
-            state.val = nv;
-            changed = true;
+        let nx = (pos.x / r.w).clamp(0.0, 1.0) * spec.x_max;
+        let ny = (1.0 - pos.y / r.h).clamp(0.0, 1.0);
+        if (nx - *x).abs() > 1e-4 || (ny - *y).abs() > 1e-4 {
+            (*x, *y, changed) = (nx, ny, true);
         }
     }
-    if (ui.active(&hue_id) || ui.dragged(&hue_id))
-        && let (Some(r), Some(pos)) = (ui.rect(&hue_id), ui.local_pos(&hue_id))
+    if (ui.active(hue_id) || ui.dragged(hue_id))
+        && let (Some(r), Some(pos)) = (ui.rect(hue_id), ui.local_pos(hue_id))
         && r.w > 1.0
     {
         let nh = ((pos.x / r.w).clamp(0.0, 1.0) * 360.0).min(HUE_MAX);
-        if (nh - state.hue).abs() > 1e-3 {
-            state.hue = nh;
-            changed = true;
+        if (nh - *hue).abs() > 1e-3 {
+            (*hue, changed) = (nh, true);
         }
     }
-    let sv_wheel = wheel_dir(ui, &sv_id);
-    if sv_wheel != 0.0 {
-        let d = 0.04 * if ui.mods().shift { 0.1 } else { 1.0 };
-        let nv = (state.val + sv_wheel * d).clamp(0.0, 1.0);
-        if (nv - state.val).abs() > 1e-5 {
-            state.val = nv;
-            changed = true;
+    let fine = if ui.mods().shift { 0.1 } else { 1.0 };
+    let pad_wheel = wheel_dir(ui, pad_id);
+    if pad_wheel != 0.0 {
+        let ny = (*y + pad_wheel * 0.04 * fine).clamp(0.0, 1.0);
+        if (ny - *y).abs() > 1e-5 {
+            (*y, changed) = (ny, true);
         }
     }
-    let hue_wheel = wheel_dir(ui, &hue_id);
+    let hue_wheel = wheel_dir(ui, hue_id);
     if hue_wheel != 0.0 {
-        let d = 12.0 * if ui.mods().shift { 0.1 } else { 1.0 };
-        let nh = (state.hue + hue_wheel * d).clamp(0.0, HUE_MAX);
-        if (nh - state.hue).abs() > 1e-4 {
-            state.hue = nh;
-            changed = true;
+        let nh = (*hue + hue_wheel * 12.0 * fine).clamp(0.0, HUE_MAX);
+        if (nh - *hue).abs() > 1e-4 {
+            (*hue, changed) = (nh, true);
         }
     }
-    if ui.focused(&sv_id) {
-        const STEP: f32 = 0.05;
+    if ui.focused(pad_id) {
         for k in ui.keys() {
-            let fine = if k.mods.shift { 0.1 } else { 1.0 };
-            let d = STEP * fine;
-            let (ns, nv) = match k.key {
-                Key::Left => ((state.sat - d).clamp(0.0, 1.0), state.val),
-                Key::Right => ((state.sat + d).clamp(0.0, 1.0), state.val),
-                Key::Down => (state.sat, (state.val - d).clamp(0.0, 1.0)),
-                Key::Up => (state.sat, (state.val + d).clamp(0.0, 1.0)),
+            let kf = if k.mods.shift { 0.1 } else { 1.0 };
+            let (nx, ny) = match k.key {
+                Key::Left => ((*x - spec.key_step_x * kf).clamp(0.0, spec.x_max), *y),
+                Key::Right => ((*x + spec.key_step_x * kf).clamp(0.0, spec.x_max), *y),
+                Key::Down => (*x, (*y - spec.key_step_y * kf).clamp(0.0, 1.0)),
+                Key::Up => (*x, (*y + spec.key_step_y * kf).clamp(0.0, 1.0)),
                 _ => continue,
             };
-            if (ns - state.sat).abs() > 1e-5 || (nv - state.val).abs() > 1e-5 {
-                state.sat = ns;
-                state.val = nv;
-                changed = true;
+            if (nx - *x).abs() > 1e-5 || (ny - *y).abs() > 1e-5 {
+                (*x, *y, changed) = (nx, ny, true);
             }
         }
-    } else if ui.focused(&hue_id) {
-        const HUE_STEP: f32 = 18.0;
+    } else if ui.focused(hue_id) {
         for k in ui.keys() {
-            let fine = if k.mods.shift { 0.1 } else { 1.0 };
-            let d = HUE_STEP * fine;
+            let d = 18.0 * if k.mods.shift { 0.1 } else { 1.0 };
             let nh = match k.key {
-                Key::Left | Key::Down => (state.hue - d).clamp(0.0, HUE_MAX),
-                Key::Right | Key::Up => (state.hue + d).clamp(0.0, HUE_MAX),
+                Key::Left | Key::Down => (*hue - d).clamp(0.0, HUE_MAX),
+                Key::Right | Key::Up => (*hue + d).clamp(0.0, HUE_MAX),
                 _ => continue,
             };
-            if (nh - state.hue).abs() > 1e-4 {
-                state.hue = nh;
-                changed = true;
+            if (nh - *hue).abs() > 1e-4 {
+                (*hue, changed) = (nh, true);
             }
         }
     }
+    changed
+}
 
-    if changed {
-        *color = hsv_to_color(state.hue, state.sat, state.val);
-        state.last_rgba = color.to_srgb_rgba8();
-    }
-    *ui.local::<HsvPickerState>(id) = state;
-
-    let (hue, sat, val) = (state.hue, state.sat, state.val);
-    let sv_focus = ui
-        .focus_visible(&sv_id)
+fn paint_pad_and_hue<FBand, FHue>(
+    ui: &Ui,
+    t: &Tokens,
+    (id, pad_id, hue_id): (&str, String, String),
+    spec: &PadSpec,
+    [x, y, hue]: [f32; 3],
+    band_stops: FBand,
+    hue_stops: FHue,
+) -> El
+where
+    FBand: Fn(f32, f32) -> Vec<ColorStop> + Send + Sync + 'static,
+    FHue: Fn() -> Vec<ColorStop> + Send + Sync + 'static,
+{
+    let pad_focus = ui
+        .focus_visible(&pad_id)
         .then(|| t.tone(t.chrome.focus_ring));
     let hue_focus = ui
         .focus_visible(&hue_id)
         .then(|| t.tone(t.chrome.focus_ring));
     let focus_w = t.chrome.focus_width;
     let radius = t.chrome.field.radius;
-    let sv_key = CanvasKey::new(0x6370_7376)
+    let x_frac = (x / spec.x_max).clamp(0.0, 1.0);
+    let pad_key = CanvasKey::new(spec.pad_tag)
         .f32((hue * 8.0).round())
-        .f32((sat * 512.0).round())
-        .f32((val * 512.0).round())
-        .opt_color(sv_focus)
+        .f32((x * spec.x_quant).round())
+        .f32((y * 512.0).round())
+        .opt_color(pad_focus)
         .f32(focus_w)
         .f32(radius)
         .finish();
-    let sv_el = canvas_keyed(sv_key, move |r| {
+    let pad_el = canvas_keyed(pad_key, move |r| {
         if r.w <= 1.0 || r.h <= 1.0 {
             return vec![];
         }
@@ -330,30 +332,25 @@ fn color_picker_hsv(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
         let mut draws = Vec::with_capacity(bands + 4);
         let bh = r.h / bands as f32;
         for b in 0..bands {
-            let v_mid = 1.0 - (b as f32 + 0.5) / bands as f32;
+            let y_mid = 1.0 - (b as f32 + 0.5) / bands as f32;
             let y0 = r.y + b as f32 * bh;
             let h_band = if b + 1 == bands {
                 r.h - b as f32 * bh
             } else {
                 bh + 0.75
             };
-            let c0 = hsv_to_color(hue, 0.0, v_mid);
-            let cm = hsv_to_color(hue, 0.5, v_mid);
-            let c1 = hsv_to_color(hue, 1.0, v_mid);
             draws.push(Draw::fill(
                 box_path(r.x, y0, r.w, h_band),
                 Paint::Gradient(Gradient::linear(
                     Point::new(r.x, y0),
                     Point::new(r.x + r.w, y0),
-                    vec![stop(0.0, c0), stop(0.5, cm), stop(1.0, c1)],
+                    band_stops(y_mid, hue),
                 )),
             ));
         }
-        let cx = r.x + sat * r.w;
-        let cy = r.y + (1.0 - val) * r.h;
         let pt = Point::new(
-            cx.clamp(r.x + 4.0, r.x + r.w - 4.0),
-            cy.clamp(r.y + 4.0, r.y + r.h - 4.0),
+            (r.x + x_frac * r.w).clamp(r.x + 4.0, r.x + r.w - 4.0),
+            (r.y + (1.0 - y) * r.h).clamp(r.y + 4.0, r.y + r.h - 4.0),
         );
         draws.push(Draw::stroke(
             disc(pt, 5.8),
@@ -365,7 +362,7 @@ fn color_picker_hsv(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
             solid(Color::from_rgba8(255, 255, 255, 245)),
             stroke(1.5, false),
         ));
-        if let Some(fc) = sv_focus {
+        if let Some(fc) = pad_focus {
             draws.push(focus_rect_draw(r, fc, focus_w, radius));
         }
         draws
@@ -375,10 +372,10 @@ fn color_picker_hsv(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
     .radius(radius)
     .clip()
     .cursor(Cursor::Crosshair)
-    .control(A11y::new("Saturation and brightness", "slider"))
-    .id(sv_id);
+    .control(A11y::new(spec.pad_a11y, "slider"))
+    .id(pad_id);
 
-    let hue_key = CanvasKey::new(0x6370_6875)
+    let hue_key = CanvasKey::new(spec.hue_tag)
         .f32((hue * 8.0).round())
         .opt_color(hue_focus)
         .f32(focus_w)
@@ -388,16 +385,12 @@ fn color_picker_hsv(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
         if r.w <= 1.0 || r.h <= 1.0 {
             return vec![];
         }
-        let stops: Vec<_> = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0, 360.0]
-            .into_iter()
-            .map(|deg| stop(deg / 360.0, hsv_to_color(deg, 1.0, 1.0)))
-            .collect();
         let mut draws = vec![Draw::fill(
             box_path(r.x, r.y, r.w, r.h),
             Paint::Gradient(Gradient::linear(
                 Point::new(r.x, r.y),
                 Point::new(r.x + r.w, r.y),
-                stops,
+                hue_stops(),
             )),
         )];
         let tx = (r.x + (hue / 360.0) * r.w).clamp(r.x + 3.0, r.x + r.w - 3.0);
@@ -421,115 +414,112 @@ fn color_picker_hsv(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El
     .radius(radius)
     .clip()
     .cursor(Cursor::EwResize)
-    .control(A11y::new("Hue", "slider"))
+    .control(A11y::new(spec.hue_a11y, "slider"))
     .id(hue_id);
 
-    let root = col([sv_el, hue_el])
+    col([pad_el, hue_el])
         .gap(t.space.xs)
         .align(Align::Stretch)
         .w(Len::Fill)
-        .id(id);
+        .id(id)
+}
+
+const HSV_SPEC: PadSpec = PadSpec {
+    pad_suffix: "sv",
+    pad_tag: 0x6370_7376,
+    hue_tag: 0x6370_6875,
+    pad_a11y: "Saturation and brightness",
+    hue_a11y: "Hue",
+    x_max: 1.0,
+    x_quant: 512.0,
+    key_step_x: 0.05,
+    key_step_y: 0.05,
+};
+
+const OKLCH_SPEC: PadSpec = PadSpec {
+    pad_suffix: "lc",
+    pad_tag: 0x6370_6c63,
+    hue_tag: 0x6370_6f68,
+    pad_a11y: "OKLCH chroma and lightness",
+    hue_a11y: "OKLCH hue",
+    x_max: OKLCH_MAX_CHROMA,
+    x_quant: 1024.0,
+    key_step_x: 0.02,
+    key_step_y: 0.05,
+};
+
+fn color_picker_hsv(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El, bool) {
+    let pad_id = format!("{id}::{}", HSV_SPEC.pad_suffix);
+    let hue_id = format!("{id}::hue");
+    let cur_rgba = color.to_srgb_rgba8();
+
+    let mut state = *ui.local::<HsvPickerState>(id);
+    if !state.init || state.last_rgba != cur_rgba {
+        (state.hue, state.sat, state.val) = srgb_to_hsv(cur_rgba, state.hue);
+        state.last_rgba = cur_rgba;
+        state.init = true;
+    }
+
+    let changed = drive_pad_and_hue(
+        ui,
+        &pad_id,
+        &hue_id,
+        &HSV_SPEC,
+        &mut state.sat,
+        &mut state.val,
+        &mut state.hue,
+    );
+    if changed {
+        *color = hsv_to_color(state.hue, state.sat, state.val);
+        state.last_rgba = color.to_srgb_rgba8();
+    }
+    *ui.local::<HsvPickerState>(id) = state;
+
+    let root = paint_pad_and_hue(
+        ui,
+        t,
+        (id, pad_id, hue_id),
+        &HSV_SPEC,
+        [state.sat, state.val, state.hue],
+        |v_mid, hue| {
+            vec![
+                stop(0.0, hsv_to_color(hue, 0.0, v_mid)),
+                stop(0.5, hsv_to_color(hue, 0.5, v_mid)),
+                stop(1.0, hsv_to_color(hue, 1.0, v_mid)),
+            ]
+        },
+        || {
+            [0.0, 60.0, 120.0, 180.0, 240.0, 300.0, 360.0]
+                .into_iter()
+                .map(|deg| stop(deg / 360.0, hsv_to_color(deg, 1.0, 1.0)))
+                .collect()
+        },
+    );
     (root, changed)
 }
 
 fn color_picker_oklch_impl(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color) -> (El, bool) {
-    let lc_id = format!("{id}::lc");
+    let pad_id = format!("{id}::{}", OKLCH_SPEC.pad_suffix);
     let hue_id = format!("{id}::hue");
     let cur_bits = oklch_bits(*color);
 
     let mut state = *ui.local::<OklchPickerState>(id);
     if !state.init || state.last_bits != cur_bits {
         let o = extract_oklch(*color, state.h);
-        state.l = o.l;
-        state.c = o.c;
-        state.h = o.h;
+        (state.l, state.c, state.h) = (o.l, o.c, o.h);
         state.last_bits = cur_bits;
         state.init = true;
     }
 
-    let mut changed = false;
-    if (ui.active(&lc_id) || ui.dragged(&lc_id))
-        && let (Some(r), Some(pos)) = (ui.rect(&lc_id), ui.local_pos(&lc_id))
-        && r.w > 1.0
-        && r.h > 1.0
-    {
-        let nc = (pos.x / r.w).clamp(0.0, 1.0) * OKLCH_MAX_CHROMA;
-        let nl = (1.0 - pos.y / r.h).clamp(0.0, 1.0);
-        if (nc - state.c).abs() > 1e-4 || (nl - state.l).abs() > 1e-4 {
-            state.c = nc;
-            state.l = nl;
-            changed = true;
-        }
-    }
-    if (ui.active(&hue_id) || ui.dragged(&hue_id))
-        && let (Some(r), Some(pos)) = (ui.rect(&hue_id), ui.local_pos(&hue_id))
-        && r.w > 1.0
-    {
-        let nh = ((pos.x / r.w).clamp(0.0, 1.0) * 360.0).min(HUE_MAX);
-        if (nh - state.h).abs() > 1e-3 {
-            state.h = nh;
-            changed = true;
-        }
-    }
-    let lc_wheel = wheel_dir(ui, &lc_id);
-    if lc_wheel != 0.0 {
-        let d = 0.04 * if ui.mods().shift { 0.1 } else { 1.0 };
-        let nl = (state.l + lc_wheel * d).clamp(0.0, 1.0);
-        if (nl - state.l).abs() > 1e-5 {
-            state.l = nl;
-            changed = true;
-        }
-    }
-    let hue_wheel = wheel_dir(ui, &hue_id);
-    if hue_wheel != 0.0 {
-        let d = 12.0 * if ui.mods().shift { 0.1 } else { 1.0 };
-        let nh = (state.h + hue_wheel * d).clamp(0.0, HUE_MAX);
-        if (nh - state.h).abs() > 1e-4 {
-            state.h = nh;
-            changed = true;
-        }
-    }
-    if ui.focused(&lc_id) {
-        const STEP_L: f32 = 0.05;
-        const STEP_C: f32 = 0.02;
-        for k in ui.keys() {
-            let fine = if k.mods.shift { 0.1 } else { 1.0 };
-            let (nc, nl) = match k.key {
-                Key::Left => (
-                    (state.c - STEP_C * fine).clamp(0.0, OKLCH_MAX_CHROMA),
-                    state.l,
-                ),
-                Key::Right => (
-                    (state.c + STEP_C * fine).clamp(0.0, OKLCH_MAX_CHROMA),
-                    state.l,
-                ),
-                Key::Down => (state.c, (state.l - STEP_L * fine).clamp(0.0, 1.0)),
-                Key::Up => (state.c, (state.l + STEP_L * fine).clamp(0.0, 1.0)),
-                _ => continue,
-            };
-            if (nc - state.c).abs() > 1e-5 || (nl - state.l).abs() > 1e-5 {
-                state.c = nc;
-                state.l = nl;
-                changed = true;
-            }
-        }
-    } else if ui.focused(&hue_id) {
-        const HUE_STEP: f32 = 18.0;
-        for k in ui.keys() {
-            let fine = if k.mods.shift { 0.1 } else { 1.0 };
-            let d = HUE_STEP * fine;
-            let nh = match k.key {
-                Key::Left | Key::Down => (state.h - d).clamp(0.0, HUE_MAX),
-                Key::Right | Key::Up => (state.h + d).clamp(0.0, HUE_MAX),
-                _ => continue,
-            };
-            if (nh - state.h).abs() > 1e-4 {
-                state.h = nh;
-                changed = true;
-            }
-        }
-    }
-
+    let changed = drive_pad_and_hue(
+        ui,
+        &pad_id,
+        &hue_id,
+        &OKLCH_SPEC,
+        &mut state.c,
+        &mut state.l,
+        &mut state.h,
+    );
     if changed {
         let alpha = if color.0.a.is_finite() {
             color.0.a.clamp(0.0, 1.0)
@@ -542,132 +532,26 @@ fn color_picker_oklch_impl(ui: &mut Ui, t: &Tokens, id: &str, color: &mut Color)
     }
     *ui.local::<OklchPickerState>(id) = state;
 
-    let (l, c, h) = (state.l, state.c, state.h);
-    let lc_focus = ui
-        .focus_visible(&lc_id)
-        .then(|| t.tone(t.chrome.focus_ring));
-    let hue_focus = ui
-        .focus_visible(&hue_id)
-        .then(|| t.tone(t.chrome.focus_ring));
-    let focus_w = t.chrome.focus_width;
-    let radius = t.chrome.field.radius;
-    let lc_key = CanvasKey::new(0x6370_6c63)
-        .f32((h * 8.0).round())
-        .f32((c * 1024.0).round())
-        .f32((l * 512.0).round())
-        .opt_color(lc_focus)
-        .f32(focus_w)
-        .f32(radius)
-        .finish();
-    let lc_el = canvas_keyed(lc_key, move |r| {
-        if r.w <= 1.0 || r.h <= 1.0 {
-            return vec![];
-        }
-        let bands = (r.h.ceil() as usize).clamp(32, 256);
-        let mut draws = Vec::with_capacity(bands + 4);
-        let bh = r.h / bands as f32;
-        for b in 0..bands {
-            let l_mid = 1.0 - (b as f32 + 0.5) / bands as f32;
-            let y0 = r.y + b as f32 * bh;
-            let h_band = if b + 1 == bands {
-                r.h - b as f32 * bh
-            } else {
-                bh + 0.75
-            };
-            let stops: Vec<_> = [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0]
+    let root = paint_pad_and_hue(
+        ui,
+        t,
+        (id, pad_id, hue_id),
+        &OKLCH_SPEC,
+        [state.c, state.l, state.h],
+        |l_mid, h| {
+            [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0]
                 .into_iter()
                 .map(|t| stop(t, Color::oklch(l_mid, t * OKLCH_MAX_CHROMA, h)))
-                .collect();
-            draws.push(Draw::fill(
-                box_path(r.x, y0, r.w, h_band),
-                Paint::Gradient(Gradient::linear(
-                    Point::new(r.x, y0),
-                    Point::new(r.x + r.w, y0),
-                    stops,
-                )),
-            ));
-        }
-        let cx = r.x + (c / OKLCH_MAX_CHROMA).clamp(0.0, 1.0) * r.w;
-        let cy = r.y + (1.0 - l) * r.h;
-        let pt = Point::new(
-            cx.clamp(r.x + 4.0, r.x + r.w - 4.0),
-            cy.clamp(r.y + 4.0, r.y + r.h - 4.0),
-        );
-        draws.push(Draw::stroke(
-            disc(pt, 5.8),
-            solid(Color::from_rgba8(0, 0, 0, 180)),
-            stroke(1.8, false),
-        ));
-        draws.push(Draw::stroke(
-            disc(pt, 4.8),
-            solid(Color::from_rgba8(255, 255, 255, 245)),
-            stroke(1.5, false),
-        ));
-        if let Some(fc) = lc_focus {
-            draws.push(focus_rect_draw(r, fc, focus_w, radius));
-        }
-        draws
-    })
-    .w(Len::Fill)
-    .h(116.0)
-    .radius(radius)
-    .clip()
-    .cursor(Cursor::Crosshair)
-    .control(A11y::new("OKLCH chroma and lightness", "slider"))
-    .id(lc_id);
-
-    let hue_key = CanvasKey::new(0x6370_6f68)
-        .f32((h * 8.0).round())
-        .opt_color(hue_focus)
-        .f32(focus_w)
-        .f32(radius)
-        .finish();
-    let hue_el = canvas_keyed(hue_key, move |r| {
-        if r.w <= 1.0 || r.h <= 1.0 {
-            return vec![];
-        }
-        let stops: Vec<_> = (0..=12)
-            .map(|i| {
-                let frac = i as f32 / 12.0;
-                stop(frac, Color::oklch(0.72, 0.18, frac * 360.0))
-            })
-            .collect();
-        let mut draws = vec![Draw::fill(
-            box_path(r.x, r.y, r.w, r.h),
-            Paint::Gradient(Gradient::linear(
-                Point::new(r.x, r.y),
-                Point::new(r.x + r.w, r.y),
-                stops,
-            )),
-        )];
-        let tx = (r.x + (h / 360.0) * r.w).clamp(r.x + 3.0, r.x + r.w - 3.0);
-        draws.push(Draw::stroke(
-            box_path(tx - 2.5, r.y + 1.0, 5.0, (r.h - 2.0).max(1.0)),
-            solid(Color::from_rgba8(0, 0, 0, 190)),
-            stroke(2.0, false),
-        ));
-        draws.push(Draw::stroke(
-            box_path(tx - 2.0, r.y + 1.5, 4.0, (r.h - 3.0).max(1.0)),
-            solid(Color::from_rgba8(255, 255, 255, 248)),
-            stroke(1.4, false),
-        ));
-        if let Some(fc) = hue_focus {
-            draws.push(focus_rect_draw(r, fc, focus_w, radius));
-        }
-        draws
-    })
-    .w(Len::Fill)
-    .h(14.0)
-    .radius(radius)
-    .clip()
-    .cursor(Cursor::EwResize)
-    .control(A11y::new("OKLCH hue", "slider"))
-    .id(hue_id);
-
-    let root = col([lc_el, hue_el])
-        .gap(t.space.xs)
-        .align(Align::Stretch)
-        .w(Len::Fill)
-        .id(id);
+                .collect()
+        },
+        || {
+            (0..=12)
+                .map(|i| {
+                    let frac = i as f32 / 12.0;
+                    stop(frac, Color::oklch(0.72, 0.18, frac * 360.0))
+                })
+                .collect()
+        },
+    );
     (root, changed)
 }

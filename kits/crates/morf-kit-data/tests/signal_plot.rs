@@ -1059,3 +1059,234 @@ fn signal_plot_hover_hud_marks_do_not_invalidate_trace_key() {
         );
     }
 }
+
+#[test]
+fn signal_plot_renders_narrow_bump_between_coarse_samples_and_supports_explicit_revision() {
+    use morf::prelude::Size;
+    use morf_kit_data::signal_plot::{signal_plot_cached, signal_plot_trace_key_with_revision};
+
+    let style = test_plot_style();
+    let base_points = vec![[0.0, 0.5], [1.0, 0.5]];
+
+    // A narrow bump strictly inside (0.501, 0.509) sits strictly between 16/32 (0.500) and
+    // 17/32 (0.53125), so any 32-interval coarse probe would miss it. Without an explicit
+    // curve_revision, opaque `Plot::evaluate` closures must bypass stale trace caching and
+    // render the bump on a warm Ui at 1000 px width.
+    let flat = Plot {
+        points: base_points.clone(),
+        evaluate: Box::new(|_| 0.5),
+        ..Plot::default()
+    };
+    let narrow_bump = Plot {
+        points: base_points.clone(),
+        evaluate: Box::new(|t| {
+            if t > 0.501 && t < 0.509 {
+                0.5 + 0.4 * ((t - 0.501) / 0.008 * std::f32::consts::PI).sin()
+            } else {
+                0.5
+            }
+        }),
+        ..Plot::default()
+    };
+
+    let size = Size::new(1000.0, 200.0);
+    let mut ui = Ui::default();
+    ui.frame(
+        signal_plot("narrow", style.clone(), flat),
+        Some(size),
+        Default::default(),
+        1.0 / 60.0,
+    )
+    .expect("flat frame");
+    let flat_cmds = format!("{:?}", ui.scene().commands);
+
+    ui.frame(
+        signal_plot("narrow", style.clone(), narrow_bump),
+        Some(size),
+        Default::default(),
+        1.0 / 60.0,
+    )
+    .expect("bump frame");
+    let bump_cmds = format!("{:?}", ui.scene().commands);
+    assert_ne!(
+        flat_cmds, bump_cmds,
+        "narrow bump in 0.501..0.509 at 1000 px must not reuse stale cached trace geometry"
+    );
+
+    // Explicit caller curve_revision via `signal_plot_cached` / `signal_plot_trace_key_with_revision`
+    // invalidates deterministically without breaking exhaustive `Plot { .. }` struct literals.
+    let p_a = Plot {
+        points: base_points.clone(),
+        evaluate: Box::new(|_| 0.5),
+        ..Plot::default()
+    };
+    let p_b = Plot {
+        points: base_points.clone(),
+        evaluate: Box::new(|_| 0.5),
+        ..Plot::default()
+    };
+    struct EvalA;
+    struct EvalB;
+    assert_ne!(
+        signal_plot_trace_key_with_revision(
+            "narrow_cached",
+            std::any::TypeId::of::<EvalA>(),
+            &style,
+            &p_a,
+            false,
+            1
+        ),
+        signal_plot_trace_key_with_revision(
+            "narrow_cached",
+            std::any::TypeId::of::<EvalA>(),
+            &style,
+            &p_b,
+            false,
+            2
+        ),
+        "advancing explicit curve_revision must invalidate signal_plot_trace_key_with_revision"
+    );
+    assert_ne!(
+        signal_plot_trace_key_with_revision(
+            "plot_a",
+            std::any::TypeId::of::<EvalA>(),
+            &style,
+            &p_a,
+            false,
+            1
+        ),
+        signal_plot_trace_key_with_revision(
+            "plot_b",
+            std::any::TypeId::of::<EvalA>(),
+            &style,
+            &p_b,
+            false,
+            1
+        ),
+        "distinct plot element IDs with identical revision must never collide"
+    );
+    assert_ne!(
+        signal_plot_trace_key_with_revision(
+            "same_slot",
+            std::any::TypeId::of::<EvalA>(),
+            &style,
+            &p_a,
+            false,
+            1
+        ),
+        signal_plot_trace_key_with_revision(
+            "same_slot",
+            std::any::TypeId::of::<EvalB>(),
+            &style,
+            &p_b,
+            false,
+            1
+        ),
+        "distinct evaluator types with identical ID and revision must never collide"
+    );
+
+    // End-to-end 2-independent-plot cache isolation on a warm Ui: two plots sharing the exact
+    // same revision (1) and identical knots/style but different evaluators must render distinct
+    // scene geometry without colliding in KEYED_FNS.
+    let mut ui2 = Ui::default();
+    let plot_flat = Plot {
+        points: base_points.clone(),
+        evaluate: Box::new(|_| 0.25),
+        ..Plot::default()
+    };
+    let plot_ramp = Plot {
+        points: base_points,
+        evaluate: Box::new(|t| 0.25 + 0.5 * t),
+        ..Plot::default()
+    };
+    ui2.frame(
+        signal_plot_cached("plot_left", style.clone(), plot_flat, 1),
+        Some(size),
+        Default::default(),
+        1.0 / 60.0,
+    )
+    .expect("plot_left frame");
+    let left_cmds = format!("{:?}", ui2.scene().commands);
+    ui2.frame(
+        signal_plot_cached("plot_right", style, plot_ramp, 1),
+        Some(size),
+        Default::default(),
+        1.0 / 60.0,
+    )
+    .expect("plot_right frame");
+    let right_cmds = format!("{:?}", ui2.scene().commands);
+    assert_ne!(
+        left_cmds, right_cmds,
+        "two independent cached plots with the same revision must render their own curves without colliding"
+    );
+}
+
+#[test]
+fn signal_plot_ghost_curves_with_nan_bounds_do_not_panic() {
+    use morf::prelude::Size;
+
+    let style = test_plot_style();
+    let mut ui = Ui::default();
+    let size = Size::new(400.0, 160.0);
+
+    // 1. Non-finite PlotView value bounds [NaN, NaN] with valid ghost curve.
+    let p_nan_view = Plot {
+        view: PlotView {
+            value: [f32::NAN, f32::NAN],
+            ..PlotView::default()
+        },
+        ghost_curves: vec![vec![[0.0, 0.2], [0.5, 0.8], [1.0, 0.4]]],
+        ..Plot::default()
+    };
+    ui.frame(
+        signal_plot("ghost_nan_view", style.clone(), p_nan_view),
+        Some(size),
+        Default::default(),
+        1.0 / 60.0,
+    )
+    .expect("nan view bounds frame");
+
+    // 2. Valid PlotView with NaN ghost segment coordinates.
+    let p_nan_pts = Plot {
+        ghost_curves: vec![vec![[0.0, 0.2], [f32::NAN, f32::NAN], [1.0, 0.8]]],
+        ..Plot::default()
+    };
+    ui.frame(
+        signal_plot("ghost_nan_pts", style, p_nan_pts),
+        Some(size),
+        Default::default(),
+        1.0 / 60.0,
+    )
+    .expect("nan ghost coords frame");
+}
+
+#[test]
+fn closest_on_curve_guards_non_finite_inputs_without_panicking() {
+    let frame = PlotFrame::new(Rect::new(0.0, 0.0, 400.0, 120.0), PlotView::default());
+    let bad_knots = [[f32::NAN, 0.5], [1.0, 0.5]];
+    assert!(
+        frame
+            .closest_on_curve(&bad_knots, |_| 0.5, Point::new(100.0, 60.0), 12.0)
+            .is_none(),
+        "NaN knot x must return None without panicking"
+    );
+    let ok_knots = [[0.0, 0.5], [1.0, 0.5]];
+    assert!(
+        frame
+            .closest_on_curve(&ok_knots, |_| f32::NAN, Point::new(100.0, 60.0), 12.0)
+            .is_none(),
+        "NaN evaluator must return None without panicking"
+    );
+    assert!(
+        frame
+            .closest_on_curve(&ok_knots, |_| 0.5, Point::new(f32::NAN, 60.0), 12.0)
+            .is_none(),
+        "NaN cursor must return None without panicking"
+    );
+    assert!(
+        frame
+            .closest_on_curve(&ok_knots, |_| 0.5, Point::new(100.0, 60.0), f32::NAN)
+            .is_none(),
+        "NaN radius must return None without panicking"
+    );
+}

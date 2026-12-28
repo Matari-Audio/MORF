@@ -51,7 +51,7 @@ pub use marquee::{Marquee, MarqueeState, SelectMode};
 pub use pan_zoom::{PanAxes, PanZoom, PanZoomState, Span, View};
 pub use press::{Press, PressOut, PressState};
 pub use reorder::{Reorder, ReorderState, landing, move_item, moved_index};
-pub use router::{consume_escape, escape_consumed};
+pub use router::{consume_escape, escape_consumed, prune_orphans, take_escape, unconsumed_escape};
 
 /// One interaction, as a pure reducer. The implementing type is this frame's configuration;
 /// what lasts between frames lives in [`Behavior::State`].

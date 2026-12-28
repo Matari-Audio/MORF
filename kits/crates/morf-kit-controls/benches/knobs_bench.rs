@@ -126,9 +126,14 @@ mod linux {
         }
     }
 
-    fn median(v: &mut [f64]) -> f64 {
+    fn percentiles(v: &mut [f64]) -> (f64, f64, f64) {
+        assert!(!v.is_empty(), "percentile sample slice must not be empty");
         v.sort_by(f64::total_cmp);
-        v[v.len() / 2]
+        let at = |pct: f64| -> f64 {
+            let idx = ((v.len() - 1) as f64 * pct).round() as usize;
+            v[idx.min(v.len() - 1)]
+        };
+        (at(0.50), at(0.95), at(0.99))
     }
 
     pub(super) fn run() {
@@ -199,8 +204,13 @@ mod linux {
             if i < warm {
                 continue;
             }
+            let r =
+                r.expect("kit knobs bench requires a fresh GPU receipt on every measured frame");
+            let gpu_ns = r.gpu_ns.expect(
+                "kit knobs bench requires hardware GPU timestamps (gpu_ns); refusing to report 0.0 ms",
+            );
             wall.push(ms);
-            gpu.push(r.and_then(|r| r.gpu_ns).map_or(0.0, |ns| ns as f64 / 1e6));
+            gpu.push(gpu_ns as f64 / 1e6);
             all.push(allocs as f64);
         }
         // Pass 2: the same frames, only `View::build` counted.
@@ -214,12 +224,12 @@ mod linux {
             ed.gpu_encoder().is_complete(),
             "the kit knob scene must stay on the GPU path"
         );
+        let (wall_p50, wall_p95, wall_p99) = percentiles(&mut wall);
+        let (gpu_p50, gpu_p95, gpu_p99) = percentiles(&mut gpu);
+        let (all_p50, all_p95, all_p99) = percentiles(&mut all);
+        let (build_p50, build_p95, build_p99) = percentiles(&mut build);
         eprintln!(
-            "FRAME kit knobs one   wall {:.3} ms  gpu {:.3} ms  allocs {:.0}  in build {:.0}  ({scale}x, load {})",
-            median(&mut wall),
-            median(&mut gpu),
-            median(&mut all),
-            median(&mut build),
+            "FRAME kit knobs one   wall p50/p95/p99 {wall_p50:.3}/{wall_p95:.3}/{wall_p99:.3} ms  gpu p50/p95/p99 {gpu_p50:.3}/{gpu_p95:.3}/{gpu_p99:.3} ms  allocs p50/p95/p99 {all_p50:.0}/{all_p95:.0}/{all_p99:.0}  in build p50/p95/p99 {build_p50:.0}/{build_p95:.0}/{build_p99:.0}  ({scale}x, load {})",
             load.split_whitespace().next().unwrap_or("?")
         );
     }

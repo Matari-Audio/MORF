@@ -2652,3 +2652,65 @@ fn bar_ticks_stay_below_text_skip_edges_and_bipolar_origin_and_reveal_on_hover()
         ">2 detents must reveal cleanly on hovered bar"
     );
 }
+
+#[test]
+fn readout_mode_default_resets_spread_and_floating_on_drag() {
+    let t = Tokens::studio();
+
+    // 1. ReadoutMode::Default after ReadoutMode::Spread (or .spread()) resets spread cleanly
+    //    so layout & scene commands match a plain non-spread bar identically.
+    let render_scene = |mode_chain: u8| {
+        let mut raw = 0.4_f32;
+        let mut build = |ui: &mut Ui| {
+            let mut v = Ranged::new("mix", &mut raw, 0.0..=100.0);
+            let c = bar_slider(&mut v).label("Mix");
+            let c = match mode_chain {
+                0 => c,
+                1 => c.readout_mode(ReadoutMode::Spread),
+                2 => c
+                    .readout_mode(ReadoutMode::Spread)
+                    .readout_mode(ReadoutMode::Default),
+                _ => c.spread().readout_mode(ReadoutMode::Default),
+            };
+            col([c.el(ui, &t)]).pad(20.0).w(240.0).h(120.0)
+        };
+        let h = Host::sized((240.0, 120.0), &mut build);
+        format!("{:?}", h.bench.ui.scene().commands)
+    };
+    let plain = render_scene(0);
+    let spread = render_scene(1);
+    let reset_from_mode = render_scene(2);
+    let reset_from_builder = render_scene(3);
+    assert_ne!(plain, spread, "ReadoutMode::Spread must alter bar layout");
+    assert_eq!(
+        plain, reset_from_mode,
+        "ReadoutMode::Default must reset ReadoutMode::Spread back to default"
+    );
+    assert_eq!(
+        plain, reset_from_builder,
+        "ReadoutMode::Default must reset .spread() back to default"
+    );
+
+    // 2. ReadoutMode::Default after ReadoutMode::FloatingOnDrag disables floating drag pill.
+    let mut raw = 0.5_f32;
+    let mut build = |ui: &mut Ui| {
+        let mut v = Ranged::new("gain", &mut raw, 0.0..=100.0);
+        col([bar_slider(&mut v)
+            .label("Gain")
+            .readout_mode(ReadoutMode::FloatingOnDrag)
+            .readout_mode(ReadoutMode::Default)
+            .el(ui, &t)])
+        .pad(40.0)
+        .w(280.0)
+        .h(200.0)
+    };
+    let mut h = Host::sized((280.0, 200.0), &mut build);
+    let p = h.centre("gain");
+    h.press(p, &mut build);
+    h.go(Vec2::new(p.x + 20.0, p.y), &mut build);
+    assert!(
+        h.bench.ui.rect("gain::drag_readout").is_none(),
+        "ReadoutMode::Default must suppress FloatingOnDrag pill"
+    );
+    h.release(Vec2::new(p.x + 20.0, p.y), &mut build);
+}

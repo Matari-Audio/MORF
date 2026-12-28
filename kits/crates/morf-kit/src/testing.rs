@@ -1,13 +1,17 @@
 //! Headless bench for kit component tests: a `Ui` stepped a frame at a time, rendered at any
 //! scale, and a [`Recorder`] value that logs every gesture call as an independent oracle.
 
+use std::any::TypeId;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
 use morf::InputState;
 use morf::prelude::{
     Button, Buttons, El, Input, Key, KeyPress, Mods, PointerInput, Rect, Size, Ui, Vec2,
 };
 use morf::raw::{Pixmap, SoftwareRenderer};
 
-use crate::value::Value;
+use crate::value::{BindingKey, Value};
 
 /// One `Ui` at a fixed logical size.
 #[derive(Debug)]
@@ -38,6 +42,7 @@ impl Bench {
         let out = self.ui.end_frame(root);
         self.clipboard = out.clipboard;
         self.clipboard_requested = out.request_clipboard;
+        crate::behavior::prune_orphans(&mut self.ui);
     }
 
     /// The last frame rendered at `scale` (physical pixels, RGBA).
@@ -215,14 +220,29 @@ pub enum Call {
     End,
 }
 
+static NEXT_RECORDER_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A value that only records: the oracle for gesture brackets.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Recorder {
     pub id: morf::Id,
     pub norm: f64,
     pub default: f64,
     pub steps: usize,
     pub calls: Vec<Call>,
+    store_id: u64,
+    /// Terminal calls recorded by orphan pruning/teardown when this control unmounted mid-drag.
+    orphan_calls: Arc<Mutex<Vec<Call>>>,
+}
+
+impl PartialEq for Recorder {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.norm == other.norm
+            && self.default == other.default
+            && self.steps == other.steps
+            && self.all_calls() == other.all_calls()
+    }
 }
 
 impl Recorder {
@@ -234,18 +254,42 @@ impl Recorder {
             default: 0.5,
             steps: 0,
             calls: Vec::new(),
+            store_id: NEXT_RECORDER_STORE_ID.fetch_add(1, Ordering::Relaxed),
+            orphan_calls: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+    /// Flushes any terminal calls emitted by orphan pruning/teardown into [`Self::calls`].
+    pub fn sync(&mut self) {
+        let mut pending = self.orphan_calls.lock().expect("lock poisoned");
+        if !pending.is_empty() {
+            self.calls.append(&mut pending);
+        }
+    }
+    /// Snapshot of all recorded calls, including any terminal calls emitted after unmount.
+    #[must_use]
+    pub fn all_calls(&self) -> Vec<Call> {
+        let pending = self.orphan_calls.lock().expect("lock poisoned");
+        let mut out = Vec::with_capacity(self.calls.len() + pending.len());
+        out.extend_from_slice(&self.calls);
+        out.extend_from_slice(&pending);
+        out
     }
     /// Calls of one kind.
     #[must_use]
     pub fn count(&self, want: fn(&Call) -> bool) -> usize {
-        self.calls.iter().filter(|c| want(c)).count()
+        let pending = self.orphan_calls.lock().expect("lock poisoned");
+        self.calls
+            .iter()
+            .chain(pending.iter())
+            .filter(|c| want(c))
+            .count()
     }
     /// Every `Set` lies inside a `Begin … End` bracket, and brackets never nest or stay open.
     #[must_use]
     pub fn bracketed(&self) -> bool {
+        let pending = self.orphan_calls.lock().expect("lock poisoned");
         let mut open = false;
-        for c in &self.calls {
+        for c in self.calls.iter().chain(pending.iter()) {
             match c {
                 Call::Begin if open => return false,
                 Call::Begin => open = true,
@@ -285,13 +329,29 @@ impl Value for Recorder {
         format!("{:.2}", self.norm)
     }
     fn begin(&mut self) {
+        self.sync();
         self.calls.push(Call::Begin);
     }
     fn set(&mut self, norm: f64) {
+        self.sync();
         self.norm = norm;
         self.calls.push(Call::Set(norm));
     }
     fn end(&mut self) {
+        self.sync();
         self.calls.push(Call::End);
+    }
+    fn binding_key(&self) -> Option<BindingKey> {
+        Some(BindingKey {
+            kind: TypeId::of::<Self>(),
+            store: self.store_id,
+            item: 0,
+        })
+    }
+    fn orphan_closer(&self) -> Option<Box<dyn FnOnce()>> {
+        let log = Arc::clone(&self.orphan_calls);
+        Some(Box::new(move || {
+            log.lock().expect("lock poisoned").push(Call::End);
+        }))
     }
 }

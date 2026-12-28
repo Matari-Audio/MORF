@@ -195,14 +195,9 @@ impl KnobStyle {
     pub const fn flat() -> Self {
         Self {
             ring: 0.87,
-            width: 0.14,
             hover_width: 0.20,
             inset: 0.03,
-            round: false,
             body: KnobBody::Solid,
-            gradient: false,
-            track: Tone::Well,
-            arc: Tone::Accent,
             face: Some(Tone::Dim),
             pointer: Some(Pointer {
                 from: 0.20,
@@ -211,10 +206,8 @@ impl KnobStyle {
                 dot: 0.0,
                 tone: Some(Tone::Well),
             }),
-            captions: true,
             readout_above: true,
-            cap_shadow: 0.0,
-            mod_lane: 0.0,
+            ..Self::studio()
         }
     }
 
@@ -230,17 +223,9 @@ impl KnobStyle {
             width: 0.21,
             hover_width: 0.24,
             inset: 0.09,
-            round: false,
             body: KnobBody::Machined,
-            gradient: false,
-            track: Tone::Well,
-            arc: Tone::Accent,
-            face: Some(Tone::Raised),
-            pointer: None,
-            captions: true,
             readout_above: true,
-            cap_shadow: 0.0,
-            mod_lane: 0.0,
+            ..Self::studio()
         }
     }
 
@@ -337,7 +322,6 @@ impl KnobStyle {
     #[must_use]
     pub const fn hollow_ring() -> Self {
         Self {
-            ring: 0.85,
             width: 0.125,
             hover_width: 0.148,
             inset: 0.0,
@@ -345,13 +329,9 @@ impl KnobStyle {
             body: KnobBody::Hollow,
             gradient: true,
             track: Tone::Ink,
-            arc: Tone::Accent,
             face: None,
-            pointer: None,
             captions: false,
-            readout_above: false,
-            cap_shadow: 0.0,
-            mod_lane: 0.0,
+            ..Self::studio()
         }
     }
 
@@ -419,22 +399,12 @@ pub struct Knob<'t> {
     memo: MemoToken,
     id: Id,
     norm: f64,
-    hover: f32,
-    press: f32,
     hovered: bool,
     active: bool,
-    focus: bool,
     a11y: bool,
-    style: KnobStyle,
-    polarity: Polarity,
-    arc: KnobArc,
-    modulation: Option<ModSpan>,
-    mod_reach: Option<ModReach>,
-    glyph: Option<DialGlyph>,
+    args: FaceArgs,
     value_pill: KnobValuePill,
     size: Option<f32>,
-    ticks: Ticks,
-    ring_color: Option<Color>,
     disabled: bool,
     reserve_readout: Option<Cow<'t, str>>,
     captions: Option<KnobCaptions>,
@@ -446,11 +416,11 @@ impl std::fmt::Debug for Knob<'_> {
         f.debug_struct("Knob")
             .field("id", &self.id)
             .field("norm", &self.norm)
-            .field("style", &self.style)
-            .field("polarity", &self.polarity)
-            .field("arc", &self.arc)
-            .field("modulation", &self.modulation)
-            .field("glyph", &self.glyph)
+            .field("style", &self.args.style)
+            .field("polarity", &self.args.polarity)
+            .field("arc", &self.args.arc)
+            .field("modulation", &self.args.modulation)
+            .field("glyph", &self.args.glyph)
             .field("value_pill", &self.value_pill)
             .field("size", &self.size)
             .field("disabled", &self.disabled)
@@ -481,92 +451,142 @@ pub fn knob_with<'t, V: Value + 't>(
     v: &'t mut V,
     drag: &DragValue<'_>,
 ) -> Knob<'t> {
-    let norm = Cx::new(ui).drag(v, drag);
     let id = v.hit_id();
-    let polarity = if v.bipolar() {
+    let disabled = !drag.is_enabled();
+    let norm = if disabled {
+        // Only pump DragValue when a drag is open so mid-drag disable cancels cleanly without
+        // processing idle or transition-frame input.
+        if Cx::new(ui).state::<DragValue<'_>>(id).live().is_some() || ui.active(id) {
+            Cx::new(ui).drag(v, drag)
+        } else {
+            v.norm()
+        }
+    } else {
+        Cx::new(ui).drag(v, drag)
+    };
+    let (hover, press, hovered, active, focus) = if disabled {
+        (0.0, 0.0, false, false, false)
+    } else {
+        (
+            morf_kit::hover(ui, t, id),
+            morf_kit::press(ui, t, id),
+            ui.hovered(id),
+            ui.active(id),
+            ui.focus_visible(id),
+        )
+    };
+    let mut args = FaceArgs::new(t, norm as f32);
+    args.polarity = if v.bipolar() {
         Polarity::Bipolar
     } else {
         Polarity::Unipolar
     };
+    args.hover = hover;
+    args.press = press;
+    args.focus = focus;
     Knob {
         t,
         v,
         memo: ui.memo_token(),
-        hover: morf_kit::hover(ui, t, id),
-        press: morf_kit::press(ui, t, id),
-        hovered: ui.hovered(id),
-        active: ui.active(id),
-        focus: ui.focus_visible(id),
-        a11y: ui.accessibility(),
         id,
         norm,
-        style: KnobStyle::from_tokens(t),
-        polarity,
-        arc: KnobArc::Standard,
-        modulation: None,
-        mod_reach: None,
-        glyph: None,
+        hovered,
+        active,
+        a11y: ui.accessibility(),
+        args,
         value_pill: KnobValuePill::Off,
         size: None,
-        ticks: Ticks::NONE,
-        ring_color: None,
-        disabled: !drag.is_enabled(),
+        disabled,
         reserve_readout: None,
         captions: None,
         fill: false,
     }
 }
 
+/// Shared dial-face builders for [`Knob`] and [`KnobFace`], both of which own `args: FaceArgs`
+/// and `fill: bool`.
+macro_rules! impl_face_builders {
+    () => {
+        #[must_use]
+        pub fn style(mut self, style: KnobStyle) -> Self {
+            self.args.style = style;
+            self
+        }
+        #[must_use]
+        pub fn polarity(mut self, polarity: Polarity) -> Self {
+            self.args.polarity = polarity;
+            self
+        }
+        #[must_use]
+        pub fn bipolar(mut self, on: bool) -> Self {
+            self.args.polarity = if on {
+                Polarity::Bipolar
+            } else {
+                Polarity::Unipolar
+            };
+            self
+        }
+        /// Selects how the value maps onto the 270° progress ring (defaults to [`KnobArc::Standard`]).
+        #[must_use]
+        pub fn arc(mut self, arc: KnobArc) -> Self {
+            self.args.arc = arc;
+            self
+        }
+        /// Draws a secondary modulation arc from `norm` to `(norm + delta).clamp(0.0, 1.0)`.
+        #[must_use]
+        pub fn modulation(mut self, delta: f32) -> Self {
+            self.args.modulation = Some(ModSpan::new(delta));
+            self
+        }
+        /// Draws a secondary modulation arc with an optional colour role override.
+        #[must_use]
+        pub fn mod_span(mut self, span: ModSpan) -> Self {
+            self.args.modulation = Some(span);
+            self
+        }
+        /// Draws a multi-route modulation reach `(lo..=hi)` plus optional instantaneous live arc.
+        #[must_use]
+        pub fn mod_reach(mut self, reach: ModReach) -> Self {
+            self.args.mod_reach = Some(reach);
+            self
+        }
+        /// Draws a centered procedural vector instrument glyph inside the dial.
+        #[must_use]
+        pub fn glyph(mut self, g: DialGlyph) -> Self {
+            self.args.glyph = Some(g);
+            self
+        }
+        /// Draws snap/detent tick marks at normalized positions `at` (`0.0..=1.0`) on supported
+        /// faces (`Solid`, `Outline`, `Floating`, `Donut`, `Machined`). Brighter while `active`.
+        /// Inputs exceeding [`MAX_TICKS`] are uniformly decimated while preserving the `0.5` center
+        /// symmetrically (and endpoints when uncentered or stride-aligned).
+        #[must_use]
+        pub fn ticks(mut self, at: &[f32], active: bool) -> Self {
+            self.args.ticks = Ticks::new(at, active);
+            self
+        }
+        /// Overrides the body (cap / donut ring) colour in place of `KnobStyle::face`.
+        #[must_use]
+        pub fn ring_color(mut self, c: Color) -> Self {
+            self.args.ring = Some(c);
+            self
+        }
+        /// Fills the box its parent gives it instead of using the default knob diameter.
+        #[must_use]
+        pub fn fill(mut self) -> Self {
+            self.fill = true;
+            self
+        }
+        #[must_use]
+        pub fn el(self) -> El {
+            self.into_el()
+        }
+    };
+}
+
 impl<'t> Knob<'t> {
-    #[must_use]
-    pub fn style(mut self, style: KnobStyle) -> Self {
-        self.style = style;
-        self
-    }
-    #[must_use]
-    pub fn polarity(mut self, polarity: Polarity) -> Self {
-        self.polarity = polarity;
-        self
-    }
-    #[must_use]
-    pub fn bipolar(mut self, on: bool) -> Self {
-        self.polarity = if on {
-            Polarity::Bipolar
-        } else {
-            Polarity::Unipolar
-        };
-        self
-    }
-    /// Selects how the value maps onto the 270° progress ring (defaults to [`KnobArc::Standard`]).
-    #[must_use]
-    pub fn arc(mut self, arc: KnobArc) -> Self {
-        self.arc = arc;
-        self
-    }
-    /// Draws a secondary modulation arc from `norm` to `(norm + delta).clamp(0.0, 1.0)`.
-    #[must_use]
-    pub fn modulation(mut self, delta: f32) -> Self {
-        self.modulation = Some(ModSpan::new(delta));
-        self
-    }
-    /// Draws a secondary modulation arc with an optional colour role override.
-    #[must_use]
-    pub fn mod_span(mut self, span: ModSpan) -> Self {
-        self.modulation = Some(span);
-        self
-    }
-    /// Draws a multi-route modulation reach `(lo..=hi)` plus optional instantaneous live arc.
-    #[must_use]
-    pub fn mod_reach(mut self, reach: ModReach) -> Self {
-        self.mod_reach = Some(reach);
-        self
-    }
-    /// Draws a centered procedural vector instrument glyph inside the dial.
-    #[must_use]
-    pub fn glyph(mut self, g: DialGlyph) -> Self {
-        self.glyph = Some(g);
-        self
-    }
+    impl_face_builders!();
+
     /// Configures an optional floating hover/drag value pill pinned above or below the knob
     /// without inflating its resting layout bounds.
     #[must_use]
@@ -585,19 +605,6 @@ impl<'t> Knob<'t> {
         if px.is_finite() && px > 0.0 {
             self.size = Some(px);
         }
-        self
-    }
-    /// Draws snap/detent tick marks at normalized positions `at` (`0.0..=1.0`) on supported
-    /// faces (`Solid`, `Outline`, `Floating`, `Donut`, `Machined`). Brighter while `active`.
-    #[must_use]
-    pub fn ticks(mut self, at: &[f32], active: bool) -> Self {
-        self.ticks = Ticks::new(at, active);
-        self
-    }
-    /// Overrides the body (cap / donut ring) colour in place of `KnobStyle::face`.
-    #[must_use]
-    pub fn ring_color(mut self, c: Color) -> Self {
-        self.ring_color = Some(c);
         self
     }
     /// Visually dims the knob and disables hit-testing/focus on the emitted element.
@@ -632,7 +639,7 @@ impl<'t> Knob<'t> {
     /// [`KnobCaptions::BelowReadoutTop`].
     #[must_use]
     pub fn readout_above(mut self, above: bool) -> Self {
-        self.style.readout_above = above;
+        self.args.style.readout_above = above;
         if matches!(
             self.captions,
             Some(KnobCaptions::Below | KnobCaptions::BelowReadoutTop)
@@ -643,12 +650,6 @@ impl<'t> Knob<'t> {
                 KnobCaptions::Below
             });
         }
-        self
-    }
-    /// The face fills the box its parent gives it, captions included, instead of the knob size.
-    #[must_use]
-    pub fn fill(mut self) -> Self {
-        self.fill = true;
         self
     }
     /// The value `0..=1` it draws.
@@ -664,12 +665,20 @@ impl<'t> Knob<'t> {
     /// Current eased hover progress (`0.0..=1.0`), sampled once for this frame.
     #[must_use]
     pub const fn hover(&self) -> f32 {
-        self.hover
+        self.args.hover
     }
     /// Current eased press progress (`0.0..=1.0`), sampled once for this frame.
     #[must_use]
     pub const fn press(&self) -> f32 {
-        self.press
+        self.args.press
+    }
+    fn draw_args(&self, focus: bool) -> FaceArgs {
+        FaceArgs {
+            hover: if self.disabled { 0.0 } else { self.args.hover },
+            press: if self.disabled { 0.0 } else { self.args.press },
+            focus: focus && !self.disabled && self.args.focus,
+            ..self.args
+        }
     }
     /// Composes `[hollow_ring_face.size(face_px, face_px).pass_through(), readout.pass_through()]`
     /// inside a unified interactive pill capsule bound to `v.hit_id()`, so pointer drag,
@@ -677,21 +686,8 @@ impl<'t> Knob<'t> {
     /// 100% of the capsule (both ring and readout) with a single [`morf_kit::hover`] sample.
     #[must_use]
     pub fn capsule(self, face_px: f32, readout: El) -> El {
-        let (t, norm) = (self.t, self.norm as f32);
-        let args = FaceArgs {
-            style: self.style,
-            polarity: self.polarity,
-            arc: self.arc,
-            modulation: self.modulation,
-            mod_reach: self.mod_reach,
-            glyph: self.glyph,
-            norm,
-            hover: if self.disabled { 0.0 } else { self.hover },
-            press: if self.disabled { 0.0 } else { self.press },
-            focus: false,
-            ticks: self.ticks,
-            ring: self.ring_color,
-        };
+        let t = self.t;
+        let args = self.draw_args(false);
         let pal = resolve_face(t, &args);
         let fkey = face_key(t, &args, &pal);
         let ring = face(t, &args, &pal, fkey)
@@ -711,16 +707,12 @@ impl<'t> Knob<'t> {
             el = el.disabled().opacity(0.42);
         } else {
             el = el.cursor(Cursor::NsResize);
-            if self.focus {
+            if self.args.focus {
                 // Capsule has no opaque fill; Ring::Inset avoids a solid focus-color rectangle behind it.
                 el = plane::apply_ring(el, t, Ring::Inset);
             }
         }
         el.control(a11y).id(self.id)
-    }
-    #[must_use]
-    pub fn el(self) -> El {
-        self.into_el()
     }
 }
 
@@ -739,51 +731,15 @@ pub struct KnobFace<'t> {
 pub fn knob_face(t: &Tokens, norm: f32) -> KnobFace<'_> {
     KnobFace {
         t,
-        args: FaceArgs {
-            style: KnobStyle::from_tokens(t),
-            polarity: Polarity::Unipolar,
-            arc: KnobArc::Standard,
-            modulation: None,
-            mod_reach: None,
-            glyph: None,
-            norm: norm.clamp(0.0, 1.0),
-            hover: 0.0,
-            press: 0.0,
-            focus: false,
-            ticks: Ticks::NONE,
-            ring: None,
-        },
+        args: FaceArgs::new(t, norm.clamp(0.0, 1.0)),
         size: None,
         fill: false,
     }
 }
 
 impl KnobFace<'_> {
-    #[must_use]
-    pub fn style(mut self, style: KnobStyle) -> Self {
-        self.args.style = style;
-        self
-    }
-    #[must_use]
-    pub fn polarity(mut self, polarity: Polarity) -> Self {
-        self.args.polarity = polarity;
-        self
-    }
-    #[must_use]
-    pub fn bipolar(mut self, on: bool) -> Self {
-        self.args.polarity = if on {
-            Polarity::Bipolar
-        } else {
-            Polarity::Unipolar
-        };
-        self
-    }
-    /// Selects how the value maps onto the 270° progress ring (defaults to [`KnobArc::Standard`]).
-    #[must_use]
-    pub fn arc(mut self, arc: KnobArc) -> Self {
-        self.args.arc = arc;
-        self
-    }
+    impl_face_builders!();
+
     #[must_use]
     pub fn hover(mut self, hover: f32) -> Self {
         self.args.hover = hover.clamp(0.0, 1.0);
@@ -800,55 +756,9 @@ impl KnobFace<'_> {
         self
     }
     #[must_use]
-    pub fn modulation(mut self, delta: f32) -> Self {
-        self.args.modulation = Some(ModSpan::new(delta));
-        self
-    }
-    #[must_use]
-    pub fn mod_span(mut self, span: ModSpan) -> Self {
-        self.args.modulation = Some(span);
-        self
-    }
-    #[must_use]
-    pub fn mod_reach(mut self, reach: ModReach) -> Self {
-        self.args.mod_reach = Some(reach);
-        self
-    }
-    /// Tick marks at the normalized snap positions `at` on [`KnobBody::Solid`],
-    /// [`KnobBody::Outline`], [`KnobBody::Floating`], [`KnobBody::Donut`], and
-    /// [`KnobBody::Machined`] faces: faint at rest, brighter while `active` (snapping live).
-    /// Inputs exceeding [`MAX_TICKS`] are uniformly decimated while preserving the `0.5` center
-    /// symmetrically (and endpoints when uncentered or stride-aligned).
-    #[must_use]
-    pub fn ticks(mut self, at: &[f32], active: bool) -> Self {
-        self.args.ticks = Ticks::new(at, active);
-        self
-    }
-    /// Paints the body (the [`KnobBody::Donut`] ring, or the cap) in `c` instead of the style's
-    /// `face` tone, for a design crate whose ring colour is not one of the kit's tones.
-    #[must_use]
-    pub fn ring_color(mut self, c: Color) -> Self {
-        self.args.ring = Some(c);
-        self
-    }
-    #[must_use]
-    pub fn glyph(mut self, g: DialGlyph) -> Self {
-        self.args.glyph = Some(g);
-        self
-    }
-    #[must_use]
     pub fn size(mut self, px: f32) -> Self {
         self.size = Some(px);
         self
-    }
-    #[must_use]
-    pub fn fill(mut self) -> Self {
-        self.fill = true;
-        self
-    }
-    #[must_use]
-    pub fn el(self) -> El {
-        self.into_el()
     }
 }
 
@@ -881,6 +791,25 @@ struct FaceArgs {
     ticks: Ticks,
     /// Body colour override (see [`KnobFace::ring_color`]).
     ring: Option<Color>,
+}
+
+impl FaceArgs {
+    fn new(t: &Tokens, norm: f32) -> Self {
+        Self {
+            style: KnobStyle::from_tokens(t),
+            polarity: Polarity::Unipolar,
+            arc: KnobArc::Standard,
+            modulation: None,
+            mod_reach: None,
+            glyph: None,
+            norm,
+            hover: 0.0,
+            press: 0.0,
+            focus: false,
+            ticks: Ticks::NONE,
+            ring: None,
+        }
+    }
 }
 
 /// Maximum number of snap ticks stored on a face (matches `morf_kit::snap::MAX_COARSE_TICKS`).
@@ -1117,24 +1046,23 @@ pub(crate) fn decimate_ticks(ticks: &[f32], min_step: f32, out: &mut [f32; MAX_T
     }
 }
 
-/// Snap-increment tick marks on a [`KnobBody::Donut`], [`KnobBody::Machined`], or
-/// [`KnobBody::Floating`] face, at normalized positions.
+/// Snap-increment tick marks shared across knobs, fill bars, and fader meters.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Ticks {
+pub(crate) struct Ticks {
     at: [f32; MAX_TICKS],
-    len: u8,
-    /// Snapping is live (the snap modifier is held on this knob): ticks draw brighter.
-    active: bool,
+    pub(crate) len: u8,
+    /// Snapping is live (the snap modifier is held on this control): ticks draw brighter.
+    pub(crate) active: bool,
 }
 
 impl Ticks {
-    const NONE: Self = Self {
+    pub(crate) const NONE: Self = Self {
         at: [0.0; MAX_TICKS],
         len: 0,
         active: false,
     };
 
-    fn new(at: &[f32], active: bool) -> Self {
+    pub(crate) fn new(at: &[f32], active: bool) -> Self {
         let (buf, len) = collect_ticks(at);
         Self {
             at: buf,
@@ -1143,8 +1071,36 @@ impl Ticks {
         }
     }
 
-    fn as_slice(&self) -> &[f32] {
+    pub(crate) fn as_slice(&self) -> &[f32] {
         &self.at[..usize::from(self.len)]
+    }
+
+    pub(crate) fn key(&self, k: CanvasKey) -> CanvasKey {
+        self.as_slice()
+            .iter()
+            .fold(k.u64(u64::from(self.len)).bool(self.active), |k, &at| {
+                k.f32(at)
+            })
+    }
+
+    pub(crate) fn visible_alpha(
+        &self,
+        hover: f32,
+        press: f32,
+        active_alpha: f32,
+        idle_alpha: f32,
+    ) -> Option<f32> {
+        let reveal = hover.max(press).clamp(0.0, 1.0);
+        if self.len == 0 || (!self.active && reveal == 0.0 && self.len > 2) {
+            return None;
+        }
+        Some(if self.active {
+            active_alpha
+        } else if self.len > 2 {
+            idle_alpha * reveal
+        } else {
+            idle_alpha
+        })
     }
 }
 
@@ -1294,20 +1250,10 @@ fn resolve_face(t: &Tokens, a: &FaceArgs) -> FacePalette {
                 a.modulation
                     .map(|m| t.tone(m.tone.unwrap_or(t.chrome.mod_tone)))
             }),
-        notch: {
-            let reveal = a.hover.max(a.press).clamp(0.0, 1.0);
-            let resting_suppressed = !a.ticks.active && reveal == 0.0 && a.ticks.len > 2;
-            (a.ticks.len > 0 && !resting_suppressed).then(|| {
-                let alpha = if a.ticks.active {
-                    0.60
-                } else if a.ticks.len > 2 {
-                    0.35 * reveal
-                } else {
-                    0.35
-                };
-                Notch { alpha }
-            })
-        },
+        notch: a
+            .ticks
+            .visible_alpha(a.hover, a.press, 0.60, 0.35)
+            .map(|alpha| Notch { alpha }),
         machined: machined_pal,
     }
 }
@@ -1348,10 +1294,7 @@ fn face_key(t: &Tokens, a: &FaceArgs, p: &FacePalette) -> u64 {
             .opt_color(mp.pointer_backing),
         None => k.u64(0),
     };
-    let k = a.ticks.as_slice().iter().fold(
-        k.u64(u64::from(a.ticks.len)).bool(a.ticks.active),
-        |k, &at| k.f32(at),
-    );
+    let k = a.ticks.key(k);
     let k = a
         .modulation
         .map_or_else(|| k.u64(0), |m| k.u64(1).f32(m.delta));
@@ -1467,84 +1410,32 @@ fn on_arc_mod_span(
     reach.or(mod_span)
 }
 
-/// Paints inverted inlaid micro-dots inside the value ring (`p.track` over lit arc / modulation,
-/// `p.arc` over unfilled track), fading smoothly near track ends and value fill edges.
-#[expect(clippy::too_many_arguments, reason = "internal inlaid dot painter")]
-fn draw_ring_dots(
+/// Shared inlaid tick-dot painter across value-ring and donut bodies: decimates `ticks` to
+/// prevent visual crowding and invokes `style(at, arc_px) -> Option<Color>` for each dot.
+fn draw_tick_dots(
     out: &mut Vec<Draw>,
     c: Point,
     tick_r: f32,
     dot_r: f32,
     ticks: &[f32],
-    lo: f32,
-    hi: f32,
-    mod_span: Option<(f32, f32)>,
-    track_col: Color,
-    arc_col: Color,
     alpha: f32,
+    mut style: impl FnMut(f32, f32) -> Option<(Color, f32)>,
 ) {
     if dot_r <= 0.25 || tick_r <= 0.5 || alpha <= 0.0 {
         return;
     }
     let arc_px = (tick_r * 1.5 * std::f32::consts::PI).max(1.0);
-    let min_step = 7.0 / arc_px;
     let mut kept = [0.0_f32; MAX_TICKS];
-    let len = decimate_ticks(ticks, min_step, &mut kept);
-    let has_arc = hi - lo > 1e-4;
+    let len = decimate_ticks(ticks, 7.0 / arc_px, &mut kept);
     for &at in &kept[..len] {
-        let d = [0.0_f32, 1.0, lo, hi]
-            .into_iter()
-            .map(|e| (at - e).abs() * arc_px)
-            .fold(f32::MAX, f32::min);
-        let clear = ((d - dot_r) / dot_r).clamp(0.0, 1.0);
-        if clear <= 0.0 {
-            continue;
+        if let Some((col, clear)) = style(at, arc_px)
+            && clear > 0.0
+        {
+            out.push(Draw::fill(
+                disc(on_sweep(c, tick_r, at), dot_r),
+                solid(col.with_alpha(alpha * clear)),
+            ));
         }
-        let on_arc = has_arc && at > lo && at < hi;
-        let on_mod = mod_span.is_some_and(|(mlo, mhi)| mhi - mlo > 1e-4 && at > mlo && at < mhi);
-        let col = if on_arc || on_mod { track_col } else { arc_col };
-        out.push(Draw::fill(
-            disc(on_sweep(c, tick_r, at), dot_r),
-            solid(col.with_alpha(alpha * clear)),
-        ));
-    }
-}
-
-/// Paints micro-dots on a flat [`KnobBody::Donut`] inner ring (full circle, so endpoints stay
-/// visible and only positions near `norm` fade where a pointer crosses).
-#[expect(clippy::too_many_arguments, reason = "internal donut dot painter")]
-fn draw_donut_dots(
-    out: &mut Vec<Draw>,
-    c: Point,
-    tick_r: f32,
-    dot_r: f32,
-    ticks: &[f32],
-    norm: f32,
-    has_pointer: bool,
-    ink: Color,
-    alpha: f32,
-) {
-    if dot_r <= 0.25 || tick_r <= 0.5 || alpha <= 0.0 {
-        return;
-    }
-    let arc_px = (tick_r * 1.5 * std::f32::consts::PI).max(1.0);
-    let min_step = 7.0 / arc_px;
-    let mut kept = [0.0_f32; MAX_TICKS];
-    let len = decimate_ticks(ticks, min_step, &mut kept);
-    for &at in &kept[..len] {
-        let clear = if has_pointer {
-            let d = (at - norm).abs() * arc_px;
-            ((d - dot_r) / dot_r).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        if clear <= 0.0 {
-            continue;
-        }
-        out.push(Draw::fill(
-            disc(on_sweep(c, tick_r, at), dot_r),
-            solid(ink.with_alpha(alpha * clear)),
-        ));
     }
 }
 
@@ -1804,42 +1695,45 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
             ));
         }
         if let Some(fill) = p.face {
-            match s.body {
-                KnobBody::Solid => {
-                    let cap_r = (ring_r - w / 2.0 - rad * s.inset).max(0.0);
-                    if cap_r > 0.0 {
-                        out.push(Draw::fill(disc(c, cap_r), solid(fill)));
-                    }
-                    if let Some(n) = p.notch
-                        && arc != KnobArc::Split
-                    {
-                        let (tick_r, dot_r) = ring_dot_geometry(s, rad, ring_r, w);
-                        let on_arc_mod = on_arc_mod_span(
-                            lane,
-                            reach_info.and_then(|(b, _, _)| b),
-                            reach_info.and_then(|(_, l, _)| l.map(|(sp, _)| sp)),
-                            mod_info.map(|(sp, _, _)| sp),
-                        );
-                        draw_ring_dots(
-                            &mut out,
-                            c,
-                            tick_r,
-                            dot_r,
-                            ticks.as_slice(),
-                            lo,
-                            hi,
-                            on_arc_mod,
-                            p.track,
-                            p.arc,
-                            n.alpha,
-                        );
-                    }
+            let paint_ring_dots = |out: &mut Vec<Draw>| {
+                if let Some(n) = p.notch {
+                    let (tick_r, dot_r) = ring_dot_geometry(s, rad, ring_r, w);
+                    let on_arc_mod = on_arc_mod_span(
+                        lane,
+                        reach_info.and_then(|(b, _, _)| b),
+                        reach_info.and_then(|(_, l, _)| l.map(|(sp, _)| sp)),
+                        mod_info.map(|(sp, _, _)| sp),
+                    );
+                    let has_arc = hi - lo > 1e-4;
+                    draw_tick_dots(
+                        out,
+                        c,
+                        tick_r,
+                        dot_r,
+                        ticks.as_slice(),
+                        n.alpha,
+                        |at, arc_px| {
+                            let d = [0.0_f32, 1.0, lo, hi]
+                                .into_iter()
+                                .map(|e| (at - e).abs() * arc_px)
+                                .fold(f32::MAX, f32::min);
+                            let clear = ((d - dot_r) / dot_r).clamp(0.0, 1.0);
+                            let on_arc = has_arc && at > lo && at < hi;
+                            let on_mod = on_arc_mod
+                                .is_some_and(|(mlo, mhi)| mhi - mlo > 1e-4 && at > mlo && at < mhi);
+                            Some((if on_arc || on_mod { p.track } else { p.arc }, clear))
+                        },
+                    );
                 }
-                KnobBody::Outline { rim } => {
+            };
+            match s.body {
+                KnobBody::Solid | KnobBody::Outline { .. } => {
                     let cap_r = (ring_r - w / 2.0 - rad * s.inset).max(0.0);
                     if cap_r > 0.0 {
                         out.push(Draw::fill(disc(c, cap_r), solid(fill)));
-                        if let Some(rc) = p.rim {
+                        if let KnobBody::Outline { rim } = s.body
+                            && let Some(rc) = p.rim
+                        {
                             out.push(Draw::stroke(
                                 disc(c, cap_r),
                                 solid(rc),
@@ -1847,29 +1741,8 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                             ));
                         }
                     }
-                    if let Some(n) = p.notch
-                        && arc != KnobArc::Split
-                    {
-                        let (tick_r, dot_r) = ring_dot_geometry(s, rad, ring_r, w);
-                        let on_arc_mod = on_arc_mod_span(
-                            lane,
-                            reach_info.and_then(|(b, _, _)| b),
-                            reach_info.and_then(|(_, l, _)| l.map(|(sp, _)| sp)),
-                            mod_info.map(|(sp, _, _)| sp),
-                        );
-                        draw_ring_dots(
-                            &mut out,
-                            c,
-                            tick_r,
-                            dot_r,
-                            ticks.as_slice(),
-                            lo,
-                            hi,
-                            on_arc_mod,
-                            p.track,
-                            p.arc,
-                            n.alpha,
-                        );
+                    if arc != KnobArc::Split {
+                        paint_ring_dots(&mut out);
                     }
                 }
                 KnobBody::Floating { shadow } => {
@@ -1900,28 +1773,7 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                         fill
                     };
                     out.push(Draw::fill(disc(c, cap_r), solid(cap_fill)));
-                    if let Some(n) = p.notch {
-                        let (tick_r, dot_r) = ring_dot_geometry(s, rad, ring_r, w);
-                        let on_arc_mod = on_arc_mod_span(
-                            lane,
-                            reach_info.and_then(|(b, _, _)| b),
-                            reach_info.and_then(|(_, l, _)| l.map(|(sp, _)| sp)),
-                            mod_info.map(|(sp, _, _)| sp),
-                        );
-                        draw_ring_dots(
-                            &mut out,
-                            c,
-                            tick_r,
-                            dot_r,
-                            ticks.as_slice(),
-                            lo,
-                            hi,
-                            on_arc_mod,
-                            p.track,
-                            p.arc,
-                            n.alpha,
-                        );
-                    }
+                    paint_ring_dots(&mut out);
                 }
                 KnobBody::Donut {
                     ring: dr,
@@ -1952,16 +1804,22 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                     if let Some(n) = p.notch {
                         let tick_r = rad * (dr + dw * 0.22);
                         let dot_r = (rad * 0.028).clamp(0.7, 1.0).min(rad * dw * 0.25);
-                        draw_donut_dots(
+                        let has_pointer = s.pointer.is_some();
+                        draw_tick_dots(
                             &mut out,
                             c,
                             tick_r,
                             dot_r,
                             ticks.as_slice(),
-                            norm,
-                            s.pointer.is_some(),
-                            p.ink,
                             n.alpha,
+                            |at, arc_px| {
+                                let clear = if has_pointer {
+                                    (((at - norm).abs() * arc_px - dot_r) / dot_r).clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                };
+                                Some((p.ink, clear))
+                            },
                         );
                     }
                 }
@@ -2056,28 +1914,7 @@ fn face(t: &Tokens, a: &FaceArgs, p: &FacePalette, key: u64) -> El {
                         }
                     }
                     // Precision inlaid micro-dots inside the value ring (rest geometry, inverted).
-                    if let Some(n) = p.notch {
-                        let (tick_r, dot_r) = ring_dot_geometry(s, rad, ring_r, w);
-                        let on_arc_mod = on_arc_mod_span(
-                            lane,
-                            reach_info.and_then(|(b, _, _)| b),
-                            reach_info.and_then(|(_, l, _)| l.map(|(sp, _)| sp)),
-                            mod_info.map(|(sp, _, _)| sp),
-                        );
-                        draw_ring_dots(
-                            &mut out,
-                            c,
-                            tick_r,
-                            dot_r,
-                            ticks.as_slice(),
-                            lo,
-                            hi,
-                            on_arc_mod,
-                            p.track,
-                            p.arc,
-                            n.alpha,
-                        );
-                    }
+                    paint_ring_dots(&mut out);
                 }
                 KnobBody::Hollow => {}
             }
@@ -2279,26 +2116,13 @@ fn build_knob(
 
 impl IntoEl for Knob<'_> {
     fn into_el(self) -> El {
-        let (t, norm) = (self.t, self.norm as f32);
-        let args = FaceArgs {
-            style: self.style,
-            polarity: self.polarity,
-            arc: self.arc,
-            modulation: self.modulation,
-            mod_reach: self.mod_reach,
-            glyph: self.glyph,
-            norm,
-            hover: if self.disabled { 0.0 } else { self.hover },
-            press: if self.disabled { 0.0 } else { self.press },
-            focus: !self.disabled && self.focus,
-            ticks: self.ticks,
-            ring: self.ring_color,
-        };
+        let t = self.t;
+        let args = self.draw_args(true);
         let pal = resolve_face(t, &args);
         let fkey = face_key(t, &args, &pal);
-        let caption_mode = self.captions.unwrap_or(if !self.style.captions {
+        let caption_mode = self.captions.unwrap_or(if !self.args.style.captions {
             KnobCaptions::None
-        } else if self.style.readout_above {
+        } else if self.args.style.readout_above {
             KnobCaptions::BelowReadoutTop
         } else {
             KnobCaptions::Below
@@ -2313,7 +2137,7 @@ impl IntoEl for Knob<'_> {
         let needs_text = caption_mode != KnobCaptions::None;
         let show_pill = !self.disabled
             && self.value_pill != KnobValuePill::Off
-            && (self.hover > 0.0 || self.press > 0.0 || self.hovered || self.active);
+            && (self.args.hover > 0.0 || self.args.press > 0.0 || self.hovered || self.active);
         let label = needs_label.then(|| self.v.label());
         let text = needs_text.then(|| self.v.text());
         let pill = show_pill.then(|| {
@@ -3472,5 +3296,51 @@ mod tests {
                 "{name}: active snap dot must draw brighter than resting dot: active={active:?} rest={rest:?} plain={plain:?}"
             );
         }
+    }
+
+    #[test]
+    fn knob_disabled_skips_idle_interaction_and_hover_press() {
+        use morf::Ui;
+        use morf::prelude::{Button, Input, PointerInput, Vec2};
+        use morf_kit::testing::Host;
+
+        let t = Tokens::studio();
+        let mut v = Recorder::new("k_dis", 0.4);
+        let last_state = std::cell::Cell::new((0.0_f32, 0.0_f32, false));
+        let mut build = |ui: &mut Ui| {
+            let k = knob_disabled(ui, &t, &mut v).size(56.0);
+            last_state.set((k.args.hover, k.args.press, k.args.focus));
+            row([k.el()]).pad(20.0)
+        };
+        let mut h = Host::sized((140.0, 140.0), &mut build);
+        let c = h.centre("k_dis");
+
+        // Hover, press, drag, wheel, release: disabled knob must remain inert with zero edits
+        // and zero hover/press animation energy.
+        h.go(c, &mut build);
+        assert_eq!(last_state.get(), (0.0, 0.0, false));
+        h.press(c, &mut build);
+        assert_eq!(last_state.get(), (0.0, 0.0, false));
+        h.go(Vec2::new(c.x, c.y - 40.0), &mut build);
+        h.bench.frame(
+            Input {
+                pointer: PointerInput {
+                    pos: Some(c),
+                    down: Button::Primary.into(),
+                    ..PointerInput::default()
+                },
+                wheel: Vec2::new(0.0, 3.0),
+                ..Input::default()
+            },
+            &mut build,
+        );
+        h.release(Vec2::new(c.x, c.y - 40.0), &mut build);
+        assert_eq!(last_state.get(), (0.0, 0.0, false));
+        assert!(
+            v.calls.is_empty(),
+            "disabled knob must not emit any edit calls, got {:?}",
+            v.calls
+        );
+        assert!((v.norm - 0.4).abs() < 1e-6);
     }
 }

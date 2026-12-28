@@ -338,25 +338,62 @@ impl<T: Tag> CurveState<T> {
             return Hit::Ground;
         }
 
-        let samples = 128usize;
-        let mut best: Option<(usize, Point, f32, f32, f32)> = None;
-        let [x0, x1] = self.view.x;
-        let span = (x1 - x0).max(1e-5);
-        for i in 0..=samples {
-            let x = (x0 + span * (i as f32 / samples as f32)).clamp(0.0, 1.0);
-            let y = model.eval(x);
-            let p = self.view.to_px(x, y, rect, y_range, self.ruler_height);
-            let d = (p.x - pos.x).hypot(p.y - pos.y);
-            if d <= SEGMENT_HIT_PX && best.is_none_or(|b| d < b.4) {
-                best = Some((model.segment_at(x), p, x, y, d));
+        let [vx0, vx1] = self.view.x;
+        let knots = model.knots();
+        let mut best: Option<morf_kit::CurveHit> = None;
+        let to_px = |x: f32, y: f32| self.view.to_px(x, y, rect, y_range, self.ruler_height);
+        for (seg_idx, pair) in knots.windows(2).enumerate() {
+            let x0 = pair[0].x.max(vx0);
+            let x1 = pair[1].x.min(vx1);
+            if x1 < x0 {
+                continue;
+            }
+            let pa = to_px(x0, pair[0].y);
+            let pb = to_px(x1, pair[1].y);
+            let px_lo = pa.x.min(pb.x);
+            let px_hi = pa.x.max(pb.x);
+            if pos.x < px_lo - SEGMENT_HIT_PX || pos.x > px_hi + SEGMENT_HIT_PX {
+                continue;
+            }
+            let (xa, xb) = if px_hi - px_lo > 2.6 * SEGMENT_HIT_PX {
+                let lo_px = (pos.x - 1.3 * SEGMENT_HIT_PX).max(px_lo);
+                let hi_px = (pos.x + 1.3 * SEGMENT_HIT_PX).min(px_hi);
+                let u0 =
+                    self.view
+                        .from_px(Point::new(lo_px, pos.y), rect, y_range, self.ruler_height)[0]
+                        .clamp(x0, x1);
+                let u1 =
+                    self.view
+                        .from_px(Point::new(hi_px, pos.y), rect, y_range, self.ruler_height)[0]
+                        .clamp(u0, x1);
+                (u0, u1)
+            } else {
+                (x0, x1)
+            };
+            let radius = best.map_or(SEGMENT_HIT_PX, |b| b.distance);
+            if let Some(hit) = morf_kit::closest_on_segment(
+                seg_idx,
+                xa,
+                xb,
+                xa,
+                xb,
+                48,
+                |w| w,
+                |x| model.eval(x),
+                to_px,
+                pos,
+                radius,
+            ) && best.is_none_or(|b| hit.distance < b.distance)
+            {
+                best = Some(hit);
             }
         }
-        if let Some((index, closest, x, y, _)) = best {
+        if let Some(hit) = best {
             Hit::Segment {
-                index,
-                closest,
-                x,
-                y,
+                index: hit.segment,
+                closest: hit.closest,
+                x: hit.x,
+                y: hit.y,
             }
         } else {
             Hit::Ground
@@ -399,6 +436,18 @@ impl<T: Tag> CurveState<T> {
         rect: Rect,
         input: &GestureInput,
     ) -> CurveAction<T> {
+        self.process_input_with_hit(model, rect, input, None)
+    }
+
+    /// Like [`Self::process_input`], reusing a precomputed [`Hit`] when the caller already
+    /// hit-tested the same `(model, rect, pos)` this frame.
+    pub(crate) fn process_input_with_hit(
+        &mut self,
+        model: &mut CurveModel<T>,
+        rect: Rect,
+        input: &GestureInput,
+        precomputed_hit: Option<Hit>,
+    ) -> CurveAction<T> {
         let y_range = model.constraints().y_range;
 
         if input.escape {
@@ -419,7 +468,9 @@ impl<T: Tag> CurveState<T> {
 
         let pos = input.pos.unwrap_or(Point::new(-1000.0, -1000.0));
         let data_at = self.view.from_px(pos, rect, y_range, self.ruler_height);
-        let hit = if input.hovered || self.grab.is_some() {
+        let hit = if let Some(h) = precomputed_hit {
+            h
+        } else if input.hovered || self.grab.is_some() {
             self.hit_test(model, rect, pos)
         } else {
             Hit::Ground

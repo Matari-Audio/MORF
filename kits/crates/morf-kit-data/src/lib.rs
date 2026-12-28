@@ -140,46 +140,92 @@ pub enum MeterPalette {
     },
 }
 
+const RAMP_ACCENT: [(f32, Tone); 4] = [
+    (0.0, Tone::Danger),
+    (0.15, Tone::Warning),
+    (0.35, Tone::Accent),
+    (1.0, Tone::Accent),
+];
+const RAMP_STUDIO: [(f32, Tone); 4] = [
+    (0.0, Tone::Danger),
+    (0.14, Tone::Warning),
+    (0.34, Tone::Success),
+    (1.0, Tone::Success),
+];
+const RAMP_NEUTRAL: [(f32, Tone); 4] = [
+    (0.0, Tone::Ink),
+    (0.25, Tone::Ink),
+    (0.65, Tone::Dim),
+    (1.0, Tone::Dim),
+];
+
+#[derive(Debug, Clone)]
+enum MeterRamp {
+    Static(&'static [(f32, Tone)]),
+    Fixed([(f32, Tone); 4]),
+    Custom(Vec<(f32, Tone)>),
+}
+
+impl MeterRamp {
+    fn as_slice(&self) -> &[(f32, Tone)] {
+        match self {
+            Self::Static(s) => s,
+            Self::Fixed(arr) => arr.as_slice(),
+            Self::Custom(v) => v.as_slice(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MeterLook {
+    ramp: MeterRamp,
+    well: Tone,
+    hold: Tone,
+    muted: Tone,
+}
+
+impl MeterLook {
+    const fn from_palette(palette: MeterPalette) -> Self {
+        let ramp = match palette {
+            MeterPalette::Studio => MeterRamp::Static(&RAMP_STUDIO),
+            MeterPalette::Accent => MeterRamp::Static(&RAMP_ACCENT),
+            MeterPalette::Neutral => MeterRamp::Static(&RAMP_NEUTRAL),
+            MeterPalette::Custom {
+                low,
+                mid,
+                hot,
+                clip,
+            } => MeterRamp::Fixed([(0.0, clip), (0.15, hot), (0.38, mid), (1.0, low)]),
+        };
+        Self {
+            ramp,
+            well: Tone::Well,
+            hold: Tone::Ink,
+            muted: Tone::Dim,
+        }
+    }
+
+    fn from_style(style: MeterStyle) -> Self {
+        Self {
+            ramp: MeterRamp::Custom(style.ramp),
+            well: style.well,
+            hold: style.hold,
+            muted: style.muted,
+        }
+    }
+}
+
 impl MeterPalette {
     /// Converts this palette into a [`MeterStyle`] ramp (offset `0.0` at the hot end, `1.0` at
     /// the floor).
     #[must_use]
     pub fn to_style(self) -> MeterStyle {
-        match self {
-            Self::Studio => MeterStyle {
-                ramp: vec![
-                    (0.0, Tone::Danger),
-                    (0.14, Tone::Warning),
-                    (0.34, Tone::Success),
-                    (1.0, Tone::Success),
-                ],
-                well: Tone::Well,
-                hold: Tone::Ink,
-                muted: Tone::Dim,
-            },
-            Self::Accent => MeterStyle::peak(),
-            Self::Neutral => MeterStyle {
-                ramp: vec![
-                    (0.0, Tone::Ink),
-                    (0.25, Tone::Ink),
-                    (0.65, Tone::Dim),
-                    (1.0, Tone::Dim),
-                ],
-                well: Tone::Well,
-                hold: Tone::Ink,
-                muted: Tone::Dim,
-            },
-            Self::Custom {
-                low,
-                mid,
-                hot,
-                clip,
-            } => MeterStyle {
-                ramp: vec![(0.0, clip), (0.15, hot), (0.38, mid), (1.0, low)],
-                well: Tone::Well,
-                hold: Tone::Ink,
-                muted: Tone::Dim,
-            },
+        let look = MeterLook::from_palette(self);
+        MeterStyle {
+            ramp: look.ramp.as_slice().to_vec(),
+            well: look.well,
+            hold: look.hold,
+            muted: look.muted,
         }
     }
 
@@ -297,7 +343,7 @@ pub type LevelMeter<'t> = Meter<'t>;
 pub struct Meter<'t> {
     t: &'t Tokens,
     channels: MeterChannels,
-    style: MeterStyle,
+    look: MeterLook,
     clip_tone: Tone,
     muted: bool,
     orientation: MeterOrientation,
@@ -312,18 +358,7 @@ pub struct Meter<'t> {
 /// [`MeterPalette::Accent`] defaults).
 #[must_use]
 pub fn meter(t: &Tokens, b: Ballistics) -> Meter<'_> {
-    Meter {
-        t,
-        channels: MeterChannels::Mono(b),
-        style: MeterStyle::peak(),
-        clip_tone: Tone::Danger,
-        muted: false,
-        orientation: MeterOrientation::Vertical,
-        db_scale: false,
-        handle: None,
-        clip: [false, false],
-        width: None,
-    }
+    Meter::mono(t, b)
 }
 
 impl<'t> Meter<'t> {
@@ -331,11 +366,11 @@ impl<'t> Meter<'t> {
     /// [`MeterOrientation::Vertical`].
     #[must_use]
     pub fn new(t: &'t Tokens, channels: MeterChannels) -> Self {
-        let palette = MeterPalette::default();
+        let palette = MeterPalette::Accent;
         Self {
             t,
             channels,
-            style: palette.to_style(),
+            look: MeterLook::from_palette(palette),
             clip_tone: palette.clip_tone(),
             muted: false,
             orientation: MeterOrientation::Vertical,
@@ -360,14 +395,14 @@ impl<'t> Meter<'t> {
 
     #[must_use]
     pub fn style(mut self, s: MeterStyle) -> Self {
-        self.style = s;
+        self.look = MeterLook::from_style(s);
         self
     }
 
     /// Applies a token-driven [`MeterPalette`].
     #[must_use]
     pub fn palette(mut self, palette: MeterPalette) -> Self {
-        self.style = palette.to_style();
+        self.look = MeterLook::from_palette(palette);
         self.clip_tone = palette.clip_tone();
         self
     }
@@ -434,10 +469,27 @@ impl<'t> Meter<'t> {
     }
 }
 
+enum SmallStops {
+    Inline { buf: [ColorStop; 8], len: usize },
+    Heap(Vec<ColorStop>),
+}
+
+impl SmallStops {
+    fn as_slice(&self) -> &[ColorStop] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+    fn to_vec(&self) -> Vec<ColorStop> {
+        self.as_slice().to_vec()
+    }
+}
+
 fn render_meter_rail(
     t: &Tokens,
     b: Ballistics,
-    s: &MeterStyle,
+    s: &MeterLook,
     muted: bool,
     horizontal: bool,
     clipped: bool,
@@ -445,35 +497,41 @@ fn render_meter_rail(
 ) -> El {
     let tone = |x: Tone| t.tone(if muted { s.muted } else { x });
     let well = t.tone(s.well);
-    let mut ramp: Vec<(f32, morf::Color)> = s.ramp.iter().map(|&(o, x)| (o, tone(x))).collect();
-    if t.chrome.gradient_accent
-        && let Some(last) = ramp.last_mut()
-    {
-        last.1 = last.1.mix(well, 0.72);
-    }
+    let raw = s.ramp.as_slice();
+    let n = raw.len();
+    let make_stop = |idx: usize| -> ColorStop {
+        let src_idx = if horizontal { n - 1 - idx } else { idx };
+        let (o, x) = raw[src_idx];
+        let mut c = tone(x);
+        if t.chrome.gradient_accent && src_idx + 1 == n {
+            c = c.mix(well, 0.72);
+        }
+        let offset = if horizontal { 1.0 - o } else { o }.clamp(0.0, 1.0);
+        ColorStop {
+            offset,
+            rgba: c.to_linear_rgba().to_array(),
+        }
+    };
+    let static_stops = if n <= 8 {
+        let mut buf = [ColorStop {
+            offset: 0.0,
+            rgba: [0.0; 4],
+        }; 8];
+        for (i, slot) in buf.iter_mut().take(n).enumerate() {
+            *slot = make_stop(i);
+        }
+        SmallStops::Inline { buf, len: n }
+    } else {
+        SmallStops::Heap((0..n).map(make_stop).collect())
+    };
     let cover = b.depth(b.shown);
     let lit = (1.0 - cover).clamp(0.0, 1.0);
-    let static_stops: Vec<ColorStop> = if horizontal {
-        ramp.iter()
-            .rev()
-            .map(|&(o, c)| ColorStop {
-                offset: (1.0 - o).clamp(0.0, 1.0),
-                rgba: c.to_linear_rgba().to_array(),
-            })
-            .collect()
-    } else {
-        ramp.iter()
-            .map(|&(offset, c)| ColorStop {
-                offset: offset.clamp(0.0, 1.0),
-                rgba: c.to_linear_rgba().to_array(),
-            })
-            .collect()
-    };
     let corner = t.chrome.field.radius.min(t.space.xxs);
     let well_rgba = well.to_linear_rgba().to_array();
     let clip_color = tone(clip_tone);
     let clip_cap = (t.stroke.bold * 1.5).max(t.space.xxs);
-    let key = static_stops
+    let stops_slice = static_stops.as_slice();
+    let key = stops_slice
         .iter()
         .fold(
             rgba_key(
@@ -484,7 +542,7 @@ fn render_meter_rail(
                     .f32(lit)
                     .f32(clip_cap)
                     .color(clip_color)
-                    .u64(static_stops.len() as u64),
+                    .u64(stops_slice.len() as u64),
                 well_rgba,
             ),
             |k, s| rgba_key(k.f32(s.offset), s.rgba),
@@ -515,7 +573,7 @@ fn render_meter_rail(
             fill_path.rect(lit_rect);
             clipped_ops.push(Draw::fill(
                 fill_path,
-                Paint::Gradient(Gradient::linear(p0, p1, static_stops.clone())),
+                Paint::Gradient(Gradient::linear(p0, p1, static_stops.to_vec())),
             ));
         }
         if clipped && r.w > 0.0 && r.h > 0.0 {
@@ -607,7 +665,7 @@ impl IntoEl for Meter<'_> {
             MeterChannels::Mono(b) => render_meter_rail(
                 t,
                 b,
-                &self.style,
+                &self.look,
                 self.muted,
                 horizontal,
                 self.clip[0],
@@ -617,7 +675,7 @@ impl IntoEl for Meter<'_> {
                 let left = render_meter_rail(
                     t,
                     l,
-                    &self.style,
+                    &self.look,
                     self.muted,
                     horizontal,
                     self.clip[0],
@@ -628,7 +686,7 @@ impl IntoEl for Meter<'_> {
                 let right = render_meter_rail(
                     t,
                     r,
-                    &self.style,
+                    &self.look,
                     self.muted,
                     horizontal,
                     self.clip[1],
@@ -666,7 +724,7 @@ impl IntoEl for Meter<'_> {
                 vec![(0.0, y), (1.0, y)]
             };
             let handle_tone = if self.muted {
-                self.style.muted
+                self.look.muted
             } else {
                 Tone::Ink
             };
@@ -957,6 +1015,12 @@ pub fn curve(t: &Tokens, pts: Arc<[(f32, f32)]>, tone: Tone, width: f32) -> El {
     curve_filled(t, pts, tone, width, 0.0)
 }
 
+fn pts_key(k: CanvasKey, pts: &[(f32, f32)]) -> u64 {
+    pts.iter()
+        .fold(k.u64(pts.len() as u64), |k, &(x, y)| k.f32(x).f32(y))
+        .finish()
+}
+
 /// Like [`curve`], plus an optional vertical gradient under-fill (`fill_alpha > 0.0`) fading to
 /// transparent at the bottom and subtle hairline reference grid lines.
 #[must_use]
@@ -971,19 +1035,15 @@ pub fn curve_filled(
     let grid = t.tone(Tone::Hairline);
     let hair = t.stroke.hairline;
     let fill_alpha = fill_alpha.clamp(0.0, 1.0);
-    let key = pts
-        .iter()
-        .fold(
-            CanvasKey::new(0x6375_7276)
-                .color(ink)
-                .color(grid)
-                .f32(hair)
-                .f32(width)
-                .f32(fill_alpha)
-                .u64(pts.len() as u64),
-            |k, &(x, y)| k.f32(x).f32(y),
-        )
-        .finish();
+    let key = pts_key(
+        CanvasKey::new(0x6375_7276)
+            .color(ink)
+            .color(grid)
+            .f32(hair)
+            .f32(width)
+            .f32(fill_alpha),
+        &pts,
+    );
     canvas_keyed(key, move |r| {
         if pts.len() < 2 {
             return vec![];
@@ -1059,20 +1119,16 @@ pub fn curve_glow(
     zero_y: Option<f32>,
     dot_radius: f32,
 ) -> El {
-    let key = pts
-        .iter()
-        .fold(
-            CanvasKey::new(0x6372_7667)
-                .color(color)
-                .color(head_ink)
-                .f32(width)
-                .bool(zero_y.is_some())
-                .f32(zero_y.unwrap_or(0.0))
-                .f32(dot_radius)
-                .u64(pts.len() as u64),
-            |k, &(x, y)| k.f32(x).f32(y),
-        )
-        .finish();
+    let key = pts_key(
+        CanvasKey::new(0x6372_7667)
+            .color(color)
+            .color(head_ink)
+            .f32(width)
+            .bool(zero_y.is_some())
+            .f32(zero_y.unwrap_or(0.0))
+            .f32(dot_radius),
+        &pts,
+    );
     canvas_keyed(key, move |r| {
         if pts.is_empty() {
             return vec![];
@@ -1144,17 +1200,13 @@ pub fn curve_glow(
 /// top), drawn in `color` at `width` px: threshold rails, target level guides, gate boundaries.
 #[must_use]
 pub fn guide_line(pts: Arc<[(f32, f32)]>, color: Color, width: f32, dashed: bool) -> El {
-    let key = pts
-        .iter()
-        .fold(
-            CanvasKey::new(0x6775_6964)
-                .color(color)
-                .f32(width)
-                .bool(dashed)
-                .u64(pts.len() as u64),
-            |k, &(x, y)| k.f32(x).f32(y),
-        )
-        .finish();
+    let key = pts_key(
+        CanvasKey::new(0x6775_6964)
+            .color(color)
+            .f32(width)
+            .bool(dashed),
+        &pts,
+    );
     canvas_keyed(key, move |r| {
         if pts.len() < 2 {
             return vec![];
@@ -1205,15 +1257,7 @@ pub fn band_fill(y0: f32, y1: f32, color: Color) -> El {
 /// painted in `color`: vertical balance ribbons, filled envelopes, arbitrary data regions.
 #[must_use]
 pub fn poly_fill(pts: Arc<[(f32, f32)]>, color: Color) -> El {
-    let key = pts
-        .iter()
-        .fold(
-            CanvasKey::new(0x706f_6c79)
-                .color(color)
-                .u64(pts.len() as u64),
-            |k, &(x, y)| k.f32(x).f32(y),
-        )
-        .finish();
+    let key = pts_key(CanvasKey::new(0x706f_6c79).color(color), &pts);
     canvas_keyed(key, move |r| {
         if pts.len() < 3 {
             return vec![];
@@ -1618,29 +1662,25 @@ fn quantize_into(values: &[f32], scratch: &mut Vec<u8>) {
 }
 
 /// `tones` spread evenly from 0 to 1: a heat ramp made of design tokens.
-#[must_use]
-pub fn heat_ramp(t: &Tokens, tones: &[Tone]) -> Vec<ColorStop> {
-    let last = tones.len().saturating_sub(1).max(1) as f32;
-    tones
+fn stops_from_colors<T>(items: &[T], mut color_of: impl FnMut(&T) -> Color) -> Vec<ColorStop> {
+    let last = items.len().saturating_sub(1).max(1) as f32;
+    items
         .iter()
         .enumerate()
-        .map(|(i, &tone)| ColorStop {
+        .map(|(i, item)| ColorStop {
             offset: i as f32 / last,
-            rgba: t.tone(tone).to_linear_rgba().to_array(),
+            rgba: color_of(item).to_linear_rgba().to_array(),
         })
         .collect()
 }
 
+#[must_use]
+pub fn heat_ramp(t: &Tokens, tones: &[Tone]) -> Vec<ColorStop> {
+    stops_from_colors(tones, |&tone| t.tone(tone))
+}
+
 fn hex_ramp(hexes: &[u32]) -> Vec<ColorStop> {
-    let last = hexes.len().saturating_sub(1).max(1) as f32;
-    hexes
-        .iter()
-        .enumerate()
-        .map(|(i, &hex)| ColorStop {
-            offset: i as f32 / last,
-            rgba: Color::from_hex(hex).to_linear_rgba().to_array(),
-        })
-        .collect()
+    stops_from_colors(hexes, |&hex| Color::from_hex(hex))
 }
 
 /// Smooth perceptual Magma spectral ramp (dark-indigo -> crimson -> amber -> cream).

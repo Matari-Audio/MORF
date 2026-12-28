@@ -19,7 +19,7 @@ use morf_kit::{
 };
 
 use crate::info_strip::{ParamHintFlags, report_hover_str};
-use crate::knob::{KnobArc, KnobStyle, MAX_TICKS, collect_ticks, decimate_ticks, knob_face};
+use crate::knob::{KnobArc, KnobStyle, MAX_TICKS, Ticks, decimate_ticks, knob_face};
 use crate::slider::{FaderStyle, SliderStyle, fader_at, slider_face};
 
 /// Vertical px a number box travels over its range; its own height would be far too touchy.
@@ -128,7 +128,7 @@ type Parse<'a> = Box<dyn Fn(&str) -> Option<f64> + 'a>;
 /// How a control looks and behaves, whatever value it shows.
 #[derive(Default)]
 struct Spec<'a> {
-    label: Option<String>,
+    label: Option<Cow<'a, str>>,
     description: Option<Cow<'a, str>>,
     hover_hints: Option<ParamHintFlags>,
     no_hover_info: bool,
@@ -151,7 +151,6 @@ struct Spec<'a> {
     reserve: Option<Cow<'a, str>>,
     readout_align: Option<TextAlign>,
     ticks: Option<(&'a [f32], bool)>,
-    readout_mode: ReadoutMode,
     floating_readout: bool,
     bare: bool,
     disabled: bool,
@@ -174,7 +173,8 @@ impl<V> std::fmt::Debug for ValueControl<'_, V> {
             .field("face", &self.spec.face)
             .field("size", &self.spec.size)
             .field("edit_trigger", &self.spec.edit_trigger)
-            .field("readout_mode", &self.spec.readout_mode)
+            .field("spread", &self.spec.spread)
+            .field("floating_readout", &self.spec.floating_readout)
             .finish_non_exhaustive()
     }
 }
@@ -342,7 +342,12 @@ impl<'a, V: Value> ValueControl<'a, V> {
     }
     /// The name shown and spoken, in place of the value's own.
     pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.spec.label = Some(label.into());
+        self.spec.label = Some(Cow::Owned(label.into()));
+        self
+    }
+    /// Borrowed zero-allocation variant of [`Self::label`].
+    pub fn label_ref(mut self, label: &'a str) -> Self {
+        self.spec.label = Some(Cow::Borrowed(label));
         self
     }
     /// Overrides [`Value::description`] when reporting hover/drag status to [`crate::info_strip`].
@@ -475,11 +480,19 @@ impl<'a, V: Value> ValueControl<'a, V> {
     }
     /// Chooses how the control presents its readout ([`ReadoutMode`]).
     pub fn readout_mode(mut self, mode: ReadoutMode) -> Self {
-        self.spec.readout_mode = mode;
         match mode {
-            ReadoutMode::Spread => self.spec.spread = true,
-            ReadoutMode::FloatingOnDrag => self.spec.floating_readout = true,
-            ReadoutMode::Default => {}
+            ReadoutMode::Default => {
+                self.spec.spread = false;
+                self.spec.floating_readout = false;
+            }
+            ReadoutMode::Spread => {
+                self.spec.spread = true;
+                self.spec.floating_readout = false;
+            }
+            ReadoutMode::FloatingOnDrag => {
+                self.spec.spread = false;
+                self.spec.floating_readout = true;
+            }
         }
         self
     }
@@ -487,9 +500,6 @@ impl<'a, V: Value> ValueControl<'a, V> {
     /// `FINE`/`SNAP` micro-badges) near the control while dragging.
     pub fn floating_readout(mut self, on: bool) -> Self {
         self.spec.floating_readout = on;
-        if !on && self.spec.readout_mode == ReadoutMode::FloatingOnDrag {
-            self.spec.readout_mode = ReadoutMode::Default;
-        }
         self
     }
     /// A stepper's buttons go round from one end to the other.
@@ -513,6 +523,7 @@ impl<'a, V: Value> ValueControl<'a, V> {
         let already_editing = Cx::new(ui).state::<InlineEdit>(field).is_editing();
         let drag_open = Cx::new(ui).state::<DragValue<'_>>(id).live().is_some();
         let (edit, submitted) = if disabled {
+            let _ = Cx::new(ui).take_queued_edit(field);
             if already_editing {
                 if ui.focused(field) {
                     ui.blur();
@@ -557,10 +568,8 @@ impl<'a, V: Value> ValueControl<'a, V> {
         let mods = ui.mods();
         let hovered = !disabled && ui.hovered(id);
         let active = !disabled && ui.active(id);
-        let is_spread = self.spec.spread || self.spec.readout_mode == ReadoutMode::Spread;
-        let show_floating = dragging
-            && (self.spec.floating_readout
-                || self.spec.readout_mode == ReadoutMode::FloatingOnDrag);
+        let is_spread = self.spec.spread;
+        let show_floating = dragging && self.spec.floating_readout;
 
         let hover_f = if disabled { 0.0 } else { hover(ui, t, id) };
         let press_f = if disabled { 0.0 } else { press(ui, t, id) };
@@ -600,10 +609,10 @@ impl<'a, V: Value> ValueControl<'a, V> {
             || show_floating
             || self.spec.face == ControlFace::Bar
             || (!self.spec.bare && self.spec.face != ControlFace::Stepper);
-        let name = match self.spec.label.take() {
-            Some(label) => label,
-            None if needs_name => self.v.label().into_owned(),
-            None => String::new(),
+        let name: Cow<'_, str> = match self.spec.label.as_deref() {
+            Some(label) => Cow::Borrowed(label),
+            None if needs_name => self.v.label(),
+            None => Cow::Borrowed(""),
         };
         let a11y_fallback: Cow<'static, str> = if (a11y || edit.is_some()) && name.is_empty() {
             self.v.label()
@@ -652,7 +661,7 @@ impl<'a, V: Value> ValueControl<'a, V> {
         };
         if wants_hover_report {
             let hover_name: Cow<'_, str> = if !name.is_empty() {
-                Cow::Borrowed(name.as_str())
+                Cow::Borrowed(name.as_ref())
             } else {
                 self.v.label()
             };
@@ -924,34 +933,6 @@ struct BarModPaint {
 }
 
 /// Compact copyable detent/snap tick payload for a bar canvas (same cap as [`KnobFace::ticks`]).
-#[derive(Clone, Copy)]
-struct BarTicks {
-    at: [f32; MAX_TICKS],
-    len: u8,
-    active: bool,
-}
-
-impl BarTicks {
-    const NONE: Self = Self {
-        at: [0.0; MAX_TICKS],
-        len: 0,
-        active: false,
-    };
-
-    fn from_slice(at: &[f32], active: bool) -> Self {
-        let (buf, len) = collect_ticks(at);
-        Self {
-            at: buf,
-            len,
-            active,
-        }
-    }
-
-    fn as_slice(&self) -> &[f32] {
-        &self.at[..usize::from(self.len)]
-    }
-}
-
 /// Everything painted by the single `canvas_keyed` fill layer of [`ControlFace::Bar`].
 #[derive(Clone, Copy)]
 struct BarPaint {
@@ -964,7 +945,7 @@ struct BarPaint {
     hairline: f32,
     mod_thick: f32,
     modulation: Option<BarModPaint>,
-    ticks: BarTicks,
+    ticks: Ticks,
 }
 
 fn rect_path(r: Rect) -> Path {
@@ -994,11 +975,7 @@ impl BarPaint {
             }
             None => k.u64(0),
         };
-        k = k.u64(u64::from(self.ticks.len)).bool(self.ticks.active);
-        for &at in self.ticks.as_slice() {
-            k = k.f32(at);
-        }
-        k.finish()
+        self.ticks.key(k).finish()
     }
 
     fn canvas(self, key: u64) -> El {
@@ -1007,18 +984,21 @@ impl BarPaint {
             if r.w <= 0.0 || r.h <= 0.0 {
                 return out;
             }
+            let span_rect = |lo: f32, hi: f32, edge_thick: Option<f32>| {
+                if self.vertical {
+                    let (x, w) = edge_thick.map_or((r.x, r.w), |th| (r.x + r.w - th, th));
+                    Rect::new(x, r.y + (1.0 - hi) * r.h, w, (hi - lo) * r.h)
+                } else {
+                    let (y, h) = edge_thick.map_or((r.y, r.h), |th| (r.y + r.h - th, th));
+                    Rect::new(r.x + lo * r.w, y, (hi - lo) * r.w, h)
+                }
+            };
             let (lo, hi) = (self.norm.min(self.origin), self.norm.max(self.origin));
             if hi - lo > 1e-5 {
-                let rect = if self.vertical {
-                    let y0 = r.y + (1.0 - hi) * r.h;
-                    let h = (hi - lo) * r.h;
-                    Rect::new(r.x, y0, r.w, h)
-                } else {
-                    let x0 = r.x + lo * r.w;
-                    let w = (hi - lo) * r.w;
-                    Rect::new(x0, r.y, w, r.h)
-                };
-                out.push(DrawCmd::fill(rect_path(rect), solid(self.bar_fill)));
+                out.push(DrawCmd::fill(
+                    rect_path(span_rect(lo, hi, None)),
+                    solid(self.bar_fill),
+                ));
             }
 
             // Origin / bipolar center hairline tick when origin sits inside (0, 1).
@@ -1026,11 +1006,9 @@ impl BarPaint {
             if has_origin_line {
                 let hair = self.hairline.max(1.0);
                 let tick_rect = if self.vertical {
-                    let y = r.y + (1.0 - self.origin) * r.h - hair * 0.5;
-                    Rect::new(r.x, y, r.w, hair)
+                    Rect::new(r.x, r.y + (1.0 - self.origin) * r.h - hair * 0.5, r.w, hair)
                 } else {
-                    let x = r.x + self.origin * r.w - hair * 0.5;
-                    Rect::new(x, r.y, hair, r.h)
+                    Rect::new(r.x + self.origin * r.w - hair * 0.5, r.y, hair, r.h)
                 };
                 out.push(DrawCmd::fill(
                     rect_path(tick_rect),
@@ -1040,34 +1018,24 @@ impl BarPaint {
 
             // Modulation strip along the bottom (horizontal) or right (vertical) edge.
             if let Some(m) = self.modulation {
-                let thick = self.mod_thick;
-                let reach_alpha = if m.live.is_some() { 0.45 } else { 1.0 };
-                let reach_color = if reach_alpha < 1.0 {
-                    m.color.with_alpha(m.color.0.a * reach_alpha)
+                let reach_color = if m.live.is_some() {
+                    m.color.with_alpha(m.color.0.a * 0.45)
                 } else {
                     m.color
                 };
                 if m.hi - m.lo > 1e-5 {
-                    let rect = if self.vertical {
-                        let y0 = r.y + (1.0 - m.hi) * r.h;
-                        Rect::new(r.x + r.w - thick, y0, thick, (m.hi - m.lo) * r.h)
-                    } else {
-                        let x0 = r.x + m.lo * r.w;
-                        Rect::new(x0, r.y + r.h - thick, (m.hi - m.lo) * r.w, thick)
-                    };
-                    out.push(DrawCmd::fill(rect_path(rect), solid(reach_color)));
+                    out.push(DrawCmd::fill(
+                        rect_path(span_rect(m.lo, m.hi, Some(self.mod_thick))),
+                        solid(reach_color),
+                    ));
                 }
                 if let Some((llo, lhi)) = m.live
                     && lhi - llo > 1e-5
                 {
-                    let rect = if self.vertical {
-                        let y0 = r.y + (1.0 - lhi) * r.h;
-                        Rect::new(r.x + r.w - thick, y0, thick, (lhi - llo) * r.h)
-                    } else {
-                        let x0 = r.x + llo * r.w;
-                        Rect::new(x0, r.y + r.h - thick, (lhi - llo) * r.w, thick)
-                    };
-                    out.push(DrawCmd::fill(rect_path(rect), solid(m.color)));
+                    out.push(DrawCmd::fill(
+                        rect_path(span_rect(llo, lhi, Some(self.mod_thick))),
+                        solid(m.color),
+                    ));
                 }
             }
 
@@ -1117,7 +1085,7 @@ struct Draw<'d, 'a> {
     t: &'d Tokens,
     memo: MemoToken,
     id: Id,
-    name: String,
+    name: Cow<'d, str>,
     a11y_fallback: Cow<'static, str>,
     text: String,
     mod_live: Option<String>,
@@ -1166,7 +1134,7 @@ impl Draw<'_, '_> {
             let pill = drag_readout(
                 self.t,
                 anchor,
-                self.name.as_str(),
+                self.name.as_ref(),
                 readout_text.as_ref(),
                 self.mods.shift,
                 self.snap_active,
@@ -1183,7 +1151,7 @@ impl Draw<'_, '_> {
         if self.name.is_empty() {
             self.a11y_fallback.as_ref()
         } else {
-            self.name.as_str()
+            self.name.as_ref()
         }
     }
 
@@ -1212,7 +1180,7 @@ impl Draw<'_, '_> {
         let ink = self.t.tone(Tone::Dim);
         ink_text(
             self.t,
-            self.name.as_str(),
+            self.name.as_ref(),
             self.spec.size.text(),
             Face::Body,
             ink,
@@ -1524,30 +1492,21 @@ impl Draw<'_, '_> {
             }
             el
         } else {
-            ink_text(t, self.name.as_str(), Type::Label, Face::Body, ink).lines(1)
+            ink_text(t, self.name.as_ref(), Type::Label, Face::Body, ink).lines(1)
         }
     }
 
     fn bar_paint(&self, vertical: bool, bar_fill: Color, ink: Color) -> (BarPaint, u64) {
         let t = self.t;
         let norm = (self.norm as f32).clamp(0.0, 1.0);
-        let raw_ticks = self.ticks.map_or(BarTicks::NONE, |(at, active)| {
-            BarTicks::from_slice(at, active)
-        });
-        let reveal = self.hover.max(self.press).clamp(0.0, 1.0);
-        let resting_suppressed = !raw_ticks.active && reveal == 0.0 && raw_ticks.len > 2;
-        let ticks = if resting_suppressed {
-            BarTicks::NONE
-        } else {
-            raw_ticks
-        };
-        let detent_alpha = if ticks.active {
-            0.40
-        } else if ticks.len > 2 {
-            0.20 * reveal
-        } else {
-            0.20
-        };
+        let raw_ticks = self
+            .ticks
+            .map_or(Ticks::NONE, |(at, active)| Ticks::new(at, active));
+        let (ticks, detent_alpha) =
+            match raw_ticks.visible_alpha(self.hover, self.press, 0.40, 0.20) {
+                Some(alpha) => (raw_ticks, alpha),
+                None => (Ticks::NONE, 0.20),
+            };
         let detent_color = ink.with_alpha(detent_alpha);
         let paint = BarPaint {
             vertical,
@@ -1581,7 +1540,7 @@ impl Draw<'_, '_> {
         let build = || {
             let fill_layer = paint.canvas(canvas_key);
             let text_layer = if spread {
-                let name = ink_text(t, self.name.as_str(), Type::Label, Face::Body, ink).lines(1);
+                let name = ink_text(t, self.name.as_ref(), Type::Label, Face::Body, ink).lines(1);
                 let value = self.readout_styled(ui, false, Type::Label, ink, TextAlign::End);
                 row([name.min_w(0.0), spacer(), value.shrink(0.0)])
                     .gap(t.rhythm().pair)

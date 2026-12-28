@@ -3,15 +3,16 @@
 use morf::Ui;
 use morf::geometry::Point;
 use morf::prelude::{
-    A11y, Align, Cursor, El, Id, Justify, Key, Len, Pin, Vec2, block, col, row, spacer,
+    A11y, Align, Cursor, El, Id, Justify, Len, Pin, Vec2, block, col, row, spacer,
 };
 use morf_kit::behavior::{Cx, Dismiss, DismissCause};
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
 use morf_kit::{Face, Symbol, Tokens, Tone, Type, focus_line, hover, ink_text, part_id, symbol};
 
 use crate::{
-    apply_popup_chrome, claim_active_popup, is_active_popup, menu_part_id, popup_scrim,
-    popup_scrim_id, popup_scrim_pressed, release_active_popup,
+    ListNavCmd, ListNavConfig, apply_popup_chrome, claim_active_popup, is_active_popup,
+    menu_part_id, popup_scrim, popup_scrim_id, popup_scrim_pressed, release_active_popup,
+    step_list_nav,
 };
 
 /// Seconds the pointer rests on a row before submenus follow it, so the way to an open submenu
@@ -222,29 +223,6 @@ impl<M> Level<'_, M> {
     }
     fn row(&self, i: usize) -> Id {
         part_id(self.base, i)
-    }
-    /// The next enabled row from `from` going `step`, round the end.
-    fn next(&self, from: Option<usize>, forward: bool) -> Option<usize> {
-        let n = self.items.len();
-        let start = match (from, forward) {
-            (Some(i), true) => i + 1,
-            (Some(i), false) => i + n - 1,
-            (None, true) => 0,
-            (None, false) => n.saturating_sub(1),
-        };
-        (0..n)
-            .map(|k| (start + if forward { k } else { n * 2 - k }) % n)
-            .find(|&i| self.items[i].enabled)
-    }
-    /// The enabled row `columns` away from `from`, or `from` at the edge.
-    fn across(&self, from: usize, columns: usize, forward: bool) -> usize {
-        let to = if forward {
-            from.checked_add(columns)
-        } else {
-            from.checked_sub(columns)
-        };
-        to.filter(|&i| self.items.get(i).is_some_and(|item| item.enabled))
-            .unwrap_or(from)
     }
 }
 
@@ -457,41 +435,43 @@ fn steer<M>(
         if k.mods.command() || k.mods.alt {
             continue;
         }
-        let on = state.cursor.and_then(|i| deepest.items.get(i).zip(Some(i)));
-        match k.key {
-            Key::Down | Key::Up if columns > 1 && state.cursor.is_some() => {
-                let down = k.key == Key::Down;
-                state.cursor = state.cursor.map(|i| deepest.across(i, columns, down));
-            }
-            Key::Left | Key::Right if columns > 1 => {
-                state.cursor = deepest.next(state.cursor, k.key == Key::Right);
-            }
-            Key::Down => state.cursor = deepest.next(state.cursor, true),
-            Key::Up => state.cursor = deepest.next(state.cursor, false),
-            Key::Home => state.cursor = deepest.next(None, true),
-            Key::End => state.cursor = deepest.next(None, false),
-            Key::Left if open.len() > 1 => {
+        let cfg = ListNavConfig {
+            len: deepest.items.len(),
+            columns,
+            page_rows: 0,
+            wrap: true,
+            has_parent: open.len() > 1,
+        };
+        let Some(cmd) = step_list_nav(k.key, state.cursor, cfg, |i| deepest.items[i].enabled)
+        else {
+            continue;
+        };
+        match cmd {
+            ListNavCmd::Move(next) => state.cursor = Some(next),
+            ListNavCmd::LeaveSubmenu => {
                 state.path.truncate(open.len() - 1);
                 state.cursor = state.path.pop();
                 break;
             }
-            Key::Right | Key::Enter | Key::Space => {
-                let Some((item, i)) = on.filter(|(item, _)| item.enabled) else {
+            ListNavCmd::EnterSubmenu | ListNavCmd::Confirm => {
+                let Some((item, i)) = state
+                    .cursor
+                    .and_then(|i| deepest.items.get(i).zip(Some(i)))
+                    .filter(|(item, _)| item.enabled)
+                else {
                     continue;
                 };
                 let mut path = state.path[..open.len() - 1].to_vec();
                 path.push(i);
                 if let Some(items) = item.children() {
-                    let base = deepest.row(i);
                     state.path = path;
-                    state.cursor = Level { base, items }.next(None, true);
+                    state.cursor = items.iter().position(|it| it.enabled);
                     break;
                 }
-                if k.key != Key::Right {
+                if matches!(cmd, ListNavCmd::Confirm) {
                     return Some(path);
                 }
             }
-            _ => {}
         }
     }
     None

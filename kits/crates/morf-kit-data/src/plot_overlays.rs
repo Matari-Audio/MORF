@@ -461,65 +461,14 @@ struct WedgeStyle {
     depth: f32,
 }
 
-/// Draws a sleek inward-pointing acoustic pointer inside an external [`BandFocusOverlay::handle_rail`]
-/// cell, flush against the plot-facing edge of the rail.
-fn draw_rail_wedge(draws: &mut Vec<Draw>, rect: GeoRect, st: WedgeStyle) {
-    if rect.w <= 2.0 || rect.h <= 2.0 {
-        return;
-    }
-    let inset = 1.0_f32.min(0.15 * rect.w.min(rect.h));
-    let max_depth = st.depth.max(1.0);
-    let dir = st.inward_sign;
-    let (p0, p1, p2, p3) = match st.orientation {
-        BandOrientation::Horizontal => {
-            let x0 = if dir > 0.0 {
-                rect.x + inset
-            } else {
-                rect.x + rect.w - inset
-            };
-            let along = (rect.w - 2.0 * inset).max(1.0);
-            let depth = (rect.h - 2.0 * inset).clamp(1.0, max_depth);
-            // Plot sits below Top rail and above Bottom rail.
-            let (base_y, es) = match st.edge {
-                BandRailEdge::Bottom => (rect.y + inset, 1.0),
-                _ => (rect.y + rect.h - inset, -1.0),
-            };
-            (
-                Point::new(x0, base_y),
-                Point::new(x0 + dir * (along * 0.72), base_y),
-                Point::new(x0 + dir * along, base_y + es * (depth * 0.38)),
-                Point::new(x0, base_y + es * depth),
-            )
-        }
-        BandOrientation::Vertical => {
-            let y0 = if dir > 0.0 {
-                rect.y + inset
-            } else {
-                rect.y + rect.h - inset
-            };
-            let along = (rect.h - 2.0 * inset).max(1.0);
-            let depth = (rect.w - 2.0 * inset).clamp(1.0, max_depth);
-            // Plot sits right of Left rail and left of Right rail.
-            let (base_x, es) = match st.edge {
-                BandRailEdge::Right => (rect.x + inset, 1.0),
-                _ => (rect.x + rect.w - inset, -1.0),
-            };
-            (
-                Point::new(base_x, y0),
-                Point::new(base_x, y0 + dir * (along * 0.72)),
-                Point::new(base_x + es * (depth * 0.38), y0 + dir * along),
-                Point::new(base_x + es * depth, y0),
-            )
-        }
-    };
-
+/// Emits the filled/stroked chamfered quad for external-rail wedges.
+fn push_wedge_quad(draws: &mut Vec<Draw>, pts: [Point; 4], st: WedgeStyle) {
     let mut path = Path::new();
-    path.move_to(p0);
-    path.line_to(p1);
-    path.line_to(p2);
-    path.line_to(p3);
+    path.move_to(pts[0]);
+    for &p in &pts[1..] {
+        path.line_to(p);
+    }
     path.close();
-
     if st.hot {
         draws.push(Draw::fill(path, solid(st.hot_color)));
     } else {
@@ -532,6 +481,67 @@ fn draw_rail_wedge(draws: &mut Vec<Draw>, rect: GeoRect, st: WedgeStyle) {
             stroke(st.hair_w.min(1.0), false),
         ));
     }
+}
+
+/// Builds the 4 chamfered wedge corners in `(along, cross)` coordinates and maps to `(x, y)`.
+fn wedge_quad(
+    orientation: BandOrientation,
+    a0: f32,
+    (a_min, a_max): (f32, f32),
+    along_signed: f32,
+    edge_c: f32,
+    depth_signed: f32,
+) -> [Point; 4] {
+    let pt = |a: f32, c: f32| match orientation {
+        BandOrientation::Horizontal => Point::new(a, c),
+        BandOrientation::Vertical => Point::new(c, a),
+    };
+    let shoulder = (a0 + along_signed * 0.72).clamp(a_min, a_max);
+    let tip = (a0 + along_signed).clamp(a_min, a_max);
+    [
+        pt(a0, edge_c),
+        pt(shoulder, edge_c),
+        pt(tip, edge_c + depth_signed * 0.38),
+        pt(a0, edge_c + depth_signed),
+    ]
+}
+/// Draws a sleek inward-pointing acoustic pointer inside an external [`BandFocusOverlay::handle_rail`]
+/// cell, flush against the plot-facing edge of the rail.
+fn draw_rail_wedge(draws: &mut Vec<Draw>, rect: GeoRect, st: WedgeStyle) {
+    if rect.w <= 2.0 || rect.h <= 2.0 {
+        return;
+    }
+    let inset = 1.0_f32.min(0.15 * rect.w.min(rect.h));
+    let (a_start, axis_len, c_start, cross_len) = match st.orientation {
+        BandOrientation::Horizontal => (rect.x, rect.w, rect.y, rect.h),
+        BandOrientation::Vertical => (rect.y, rect.h, rect.x, rect.w),
+    };
+    let a0 = if st.inward_sign > 0.0 {
+        a_start + inset
+    } else {
+        a_start + axis_len - inset
+    };
+    let along = (axis_len - 2.0 * inset).max(1.0);
+    let depth = (cross_len - 2.0 * inset).clamp(1.0, st.depth.max(1.0));
+    let far_edge = matches!(
+        (st.orientation, st.edge),
+        (BandOrientation::Horizontal, BandRailEdge::Bottom)
+            | (BandOrientation::Vertical, BandRailEdge::Right)
+    );
+    let (base_c, es) = if far_edge {
+        (c_start + inset, 1.0)
+    } else {
+        (c_start + cross_len - inset, -1.0)
+    };
+    let pts = wedge_quad(
+        st.orientation,
+        a0,
+        (f32::NEG_INFINITY, f32::INFINITY),
+        st.inward_sign * along,
+        base_c,
+        es * depth,
+    );
+    push_wedge_quad(draws, pts, st);
 }
 
 #[derive(Clone, Copy, PartialEq)]

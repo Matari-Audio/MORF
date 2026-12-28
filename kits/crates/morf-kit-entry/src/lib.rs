@@ -328,7 +328,8 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
     let pad = t.space.xs;
     let focused = ui.focused(id);
     let (rect, mods) = (ui.rect(id), ui.mods());
-    // Escape also blurs in `begin_frame`, so it is read whether or not the entry still has focus.
+    // Escape also blurs in `begin_frame`, so it is read whether or not the entry still has focus
+    // (and even when an enclosing panel like a modal form pre-claimed Escape on this entry's behalf).
     let escape = ui.keys().iter().any(|k| k.key == Key::Escape);
     let keys = if focused {
         ui.keys().to_vec()
@@ -651,6 +652,9 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
             Vec::new()
         };
         let (el, picked) = context_menu(ui, t, id, menu_pos, &mut menu_open, items);
+        if menu_was_open && !menu_open && escape {
+            morf_kit::behavior::consume_escape(ui);
+        }
         if menu_open {
             menu_el = Some(el);
         }

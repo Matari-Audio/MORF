@@ -362,7 +362,7 @@ fn band_focus_overlay_rail_is_strictly_outside_plot_preventing_edge_knot_occlusi
 }
 
 #[test]
-fn band_focus_overlay_renders_resting_gullfoss_bars_wedges_and_midline_beads() {
+fn band_focus_overlay_renders_resting_inline_grips_and_hot_boundary_rules() {
     let t = Tokens::studio();
     let band = BandFocusOverlay::from_tokens(&t, (0.0, 1.0));
 
@@ -379,36 +379,35 @@ fn band_focus_overlay_renders_resting_gullfoss_bars_wedges_and_midline_beads() {
     let rest_px = b_rest.render(1.0);
     let bg = pixel(&rest_px, 120.0, 60.0);
 
-    // 1. Resting left & right full-length boundary bars are visible at the midpoint (with bead).
+    // 1. Resting full-band overlay renders both inline edge grips near the top inset (`y in 16..28`).
     assert_ne!(
-        pixel(&rest_px, 1.0, 60.0),
+        pixel(&rest_px, 1.0, 22.0),
         bg,
-        "left resting boundary bar + mid-line grip bead must paint visibly over the well"
+        "left resting inline grip must paint visibly over the well"
     );
     assert_ne!(
-        pixel(&rest_px, 238.0, 60.0),
+        pixel(&rest_px, 238.0, 22.0),
         bg,
-        "right resting boundary bar + mid-line grip bead must paint visibly over the well"
+        "right resting inline grip must paint visibly over the well"
     );
-    // 2. Top inward-pointing wedges paint visibly near top-left and top-right corners.
-    assert_ne!(
+    // 2. Full-range rest keeps corner rails and lower interior unobstructed (no resting rules/wedges).
+    assert_eq!(
         pixel(&rest_px, 5.0, 2.0),
         bg,
-        "left top acoustic wedge must paint visibly flush on rail_edge"
+        "resting top-left corner must remain clear without legacy wedge clutter"
     );
-    assert_ne!(
+    assert_eq!(
         pixel(&rest_px, 234.0, 2.0),
         bg,
-        "right top acoustic wedge must paint visibly flush on rail_edge"
+        "resting top-right corner must remain clear without legacy wedge clutter"
     );
-    // 3. Below the sleek 9px wedge (y=14, x=8) stays completely unobstructed (no bulky 20x16 box!).
     assert_eq!(
         pixel(&rest_px, 8.0, 14.0),
         bg,
-        "area beneath the sleek 9px wedge must remain clear of legacy bracket box clutter"
+        "area beside inline grips must remain unobstructed"
     );
 
-    // 4. Hot state brightens the boundary bar, wedge, and mid-line bead into `hot_color`.
+    // 3. Hot state brightens the inline grip into `hot_color` and reveals the boundary rule.
     let mut b_hot = Bench::new((240.0, 120.0));
     b_hot.frame(Input::default(), &mut |_| {
         stack([
@@ -420,14 +419,47 @@ fn band_focus_overlay_renders_resting_gullfoss_bars_wedges_and_midline_beads() {
     });
     let hot_px = b_hot.render(1.0);
     assert_ne!(
-        pixel(&hot_px, 5.0, 2.0),
-        pixel(&rest_px, 5.0, 2.0),
-        "hot acoustic wedge must brighten relative to resting wedge"
+        pixel(&hot_px, 1.0, 22.0),
+        pixel(&rest_px, 1.0, 22.0),
+        "hot inline grip must brighten relative to resting grip"
     );
     assert_ne!(
         pixel(&hot_px, 1.0, 60.0),
-        pixel(&rest_px, 1.0, 60.0),
-        "hot mid-line grip bead must brighten relative to resting bead"
+        bg,
+        "hot boundary must reveal the full-span boundary rule"
+    );
+
+    // 4. Narrowing dims outside-band curtains over a plot surface and reveals both boundary rules.
+    let mut b_narrow = Bench::new((240.0, 120.0));
+    b_narrow.frame(Input::default(), &mut |_| {
+        stack([
+            block(Len::Fill, Len::Fill).fill(t.tone(Tone::Surface)),
+            BandFocusOverlay::from_tokens(&t, (0.2, 0.8)).overlay_visuals(),
+        ])
+        .w(Len::Fill)
+        .h(Len::Fill)
+    });
+    let narrow_px = b_narrow.render(1.0);
+    let surface_bg = pixel(&narrow_px, 120.0, 60.0);
+    assert_ne!(
+        pixel(&narrow_px, 10.0, 60.0),
+        surface_bg,
+        "narrowed left outside-band curtain must dim the plot surface"
+    );
+    assert_ne!(
+        pixel(&narrow_px, 230.0, 60.0),
+        surface_bg,
+        "narrowed right outside-band curtain must dim the plot surface"
+    );
+    assert_ne!(
+        pixel(&narrow_px, 48.0, 60.0),
+        surface_bg,
+        "narrowed low boundary rule must paint visibly"
+    );
+    assert_ne!(
+        pixel(&narrow_px, 192.0, 60.0),
+        surface_bg,
+        "narrowed high boundary rule must paint visibly"
     );
 }
 
