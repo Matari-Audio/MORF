@@ -1509,3 +1509,60 @@ fn canceled_curve_drag_never_emits_spurious_save() {
         );
     }
 }
+
+/// Regression: free-edge curves (`pinned_endpoints = false`) render flat horizontal outer shelves
+/// over `[0, knots[0].x]` and `[knots[last].x, 1]`; `hit_test` must detect both shelves as
+/// `Hit::Segment` so shelf drag and double-click knot insertion work.
+#[test]
+fn free_edge_outer_shelves_hit_test_as_segments() {
+    let constraints = CurveConstraints {
+        pinned_endpoints: false,
+        y_range: [-1.0, 1.0],
+        ..Default::default()
+    };
+    let model = CurveModel::new(
+        vec![
+            Knot::new(0.25, 0.5, SegmentMode::Spline),
+            Knot::new(0.75, -0.3, SegmentMode::Spline),
+        ],
+        constraints,
+    );
+    let state = CurveState::<()>::new();
+    let rect = morf::geometry::Rect::new(0.0, 0.0, 800.0, 300.0);
+    let y_range = model.constraints().y_range;
+
+    let left_pt = state
+        .view
+        .to_px(0.08, 0.5, rect, y_range, state.ruler_height);
+    match state.hit_test(&model, rect, left_pt) {
+        morf_kit_curve::Hit::Segment { index, x, y, .. } => {
+            assert_eq!(index, 0);
+            assert!((x - 0.08).abs() < 1e-3, "expected x≈0.08, got {x}");
+            assert!((y - 0.5).abs() < 1e-3, "expected y≈0.5, got {y}");
+        }
+        other => panic!("left outer shelf must hit Hit::Segment, got {other:?}"),
+    }
+
+    let right_pt = state
+        .view
+        .to_px(0.92, -0.3, rect, y_range, state.ruler_height);
+    match state.hit_test(&model, rect, right_pt) {
+        morf_kit_curve::Hit::Segment { index, x, y, .. } => {
+            assert_eq!(index, 0);
+            assert!((x - 0.92).abs() < 1e-3, "expected x≈0.92, got {x}");
+            assert!((y + 0.3).abs() < 1e-3, "expected y≈-0.3, got {y}");
+        }
+        other => panic!("right outer shelf must hit Hit::Segment, got {other:?}"),
+    }
+
+    let miss_pt = state
+        .view
+        .to_px(0.08, -0.5, rect, y_range, state.ruler_height);
+    assert!(
+        matches!(
+            state.hit_test(&model, rect, miss_pt),
+            morf_kit_curve::Hit::Ground
+        ),
+        "far away from left outer shelf must still hit Ground"
+    );
+}

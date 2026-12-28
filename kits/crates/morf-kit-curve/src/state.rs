@@ -388,6 +388,39 @@ impl<T: Tag> CurveState<T> {
                 best = Some(hit);
             }
         }
+        let mut test_shelf = |seg_idx: usize, x0: f32, x1: f32, y: f32| {
+            if x1 <= x0 {
+                return;
+            }
+            let pa = to_px(x0, y);
+            let pb = to_px(x1, y);
+            let cx = pos.x.clamp(pa.x.min(pb.x), pa.x.max(pb.x));
+            let distance = (cx - pos.x).hypot(pa.y - pos.y);
+            let radius = best.map_or(SEGMENT_HIT_PX, |b| b.distance);
+            if distance <= radius && best.is_none_or(|b| distance < b.distance) {
+                let x = self
+                    .view
+                    .from_px(Point::new(cx, pa.y), rect, y_range, self.ruler_height)[0]
+                    .clamp(x0, x1);
+                best = Some(morf_kit::CurveHit {
+                    segment: seg_idx,
+                    x,
+                    y,
+                    closest: Point::new(cx, pa.y),
+                    distance,
+                });
+            }
+        };
+        let clamp_vx0 = vx0.clamp(0.0, 1.0);
+        let clamp_vx1 = vx1.clamp(0.0, 1.0);
+        test_shelf(0, clamp_vx0, knots[0].x.min(clamp_vx1), knots[0].y);
+        let last = knots.len() - 1;
+        test_shelf(
+            knots.len() - 2,
+            knots[last].x.max(clamp_vx0),
+            clamp_vx1,
+            knots[last].y,
+        );
         if let Some(hit) = best {
             Hit::Segment {
                 index: hit.segment,
