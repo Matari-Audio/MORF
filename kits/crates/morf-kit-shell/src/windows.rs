@@ -56,6 +56,8 @@ pub struct ShellWindows<P> {
     popups: PopupWindowHost<ShellModal>,
     shared: Rc<RefCell<Shared<P>>>,
     about_compact: Option<bool>,
+    #[cfg(test)]
+    hosted_macos_override: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -80,7 +82,22 @@ impl<P: Pages> ShellWindows<P> {
                 acted: false,
             })),
             about_compact: None,
+            #[cfg(test)]
+            hosted_macos_override: None,
         }
+    }
+
+    fn is_hosted_macos(&self) -> bool {
+        #[cfg(test)]
+        if let Some(hosted) = self.hosted_macos_override {
+            return hosted;
+        }
+        self.windows.is_hosted_macos()
+    }
+
+    #[cfg(test)]
+    fn set_hosted_macos_for_test(&mut self, hosted_macos: bool) {
+        self.hosted_macos_override = Some(hosted_macos);
     }
 
     #[must_use]
@@ -113,10 +130,16 @@ impl<P: Pages> ShellWindows<P> {
         if modal != ShellModal::About {
             self.about_compact = None;
         }
-        let mut size = modal
-            .is_open()
-            .then(|| self.shared.borrow().pages.window(modal))
-            .flatten();
+        let mut size = if modal == ShellModal::License && self.is_hosted_macos() {
+            // Keep license activation inline inside hosted macOS plugins where floating child
+            // windows can be obscured or rendered unclickable by host window servers.
+            None
+        } else {
+            modal
+                .is_open()
+                .then(|| self.shared.borrow().pages.window(modal))
+                .flatten()
+        };
         if modal == ShellModal::About && size == Some(ABOUT_WINDOW) {
             let compact = *self.about_compact.get_or_insert_with(|| {
                 let mut shared = self.shared.borrow_mut();
@@ -151,16 +174,29 @@ impl<P: Pages> ShellWindows<P> {
         self.poll() | std::mem::take(&mut self.shared.borrow_mut().acted)
     }
 
-    /// Learns which windows opened or were closed.
+    /// Learns which windows opened, failed, or were closed.
     fn poll(&mut self) -> bool {
         let changed = self.popups.poll(&self.windows);
-        for closed in self.popups.take_closed() {
+        let failed = self.popups.take_failed();
+        let closed = self.popups.take_closed();
+        self.apply_poll_outcomes(changed, &failed, &closed)
+    }
+
+    /// Reconciles drained popup outcomes: intentional closes dismiss `shell`, while native popup
+    /// failures leave `shell.active()` open so the next `show()` renders inline as a fallback.
+    fn apply_poll_outcomes(
+        &mut self,
+        changed: bool,
+        failed: &[ShellModal],
+        closed: &[ShellModal],
+    ) -> bool {
+        for &modal in closed {
             let shell = &mut self.shared.borrow_mut().shell;
-            if shell.active() == closed {
+            if shell.active() == modal {
                 shell.close();
             }
         }
-        changed
+        changed || !failed.is_empty()
     }
 
     fn spec(&self, modal: ShellModal, size: (u32, u32)) -> PopupWindowSpec {
@@ -238,15 +274,29 @@ mod tests {
     use morf::prelude::{Input, col, row};
     use morf_kit_controls::button;
 
-    struct Tone;
+    #[derive(Default)]
+    struct Tone {
+        license_clicks: usize,
+    }
     impl Pages for Tone {
         fn tokens(&mut self, _: &mut Ui) -> Tokens {
             Tokens::default()
         }
-        fn page<'a>(&'a mut self, _: &mut Ui, _: &Tokens, modal: ShellModal) -> ShellPage<'a> {
+        fn page<'a>(&'a mut self, ui: &mut Ui, t: &Tokens, modal: ShellModal) -> ShellPage<'a> {
             match modal {
                 ShellModal::About => matari::about("TEST TONE", "1.0.0", "A tone.").into(),
                 ShellModal::Diagnostics => DiagnosticsModal::new("Diagnostics", None, &[]).into(),
+                ShellModal::License => {
+                    let activate = button(ui, t, "license.activate", "Activate").label("Activate");
+                    if activate.clicked() {
+                        self.license_clicks += 1;
+                    }
+                    ShellPage::Card(
+                        Box::new(col([activate.el()]).id("license.card")),
+                        None,
+                        true,
+                    )
+                }
                 _ => SettingsSpec::compact("settings").links().into(),
             }
         }
@@ -260,7 +310,11 @@ mod tests {
             if open.clicked() {
                 self.0.shell().toggle(ShellModal::Settings);
             }
-            let bar = row([open.el()]);
+            let license = button(ui, &t, "license", "License").label("License");
+            if license.clicked() {
+                self.0.shell().toggle(ShellModal::License);
+            }
+            let bar = row([open.el(), license.el()]);
             col(std::iter::once(bar).chain(self.0.show(ui, &t))).full()
         }
         fn changed(&mut self) -> bool {
@@ -271,7 +325,7 @@ mod tests {
     fn plugin(caps: WindowCaps) -> (Harness<Plugin>, EditorWindows) {
         let windows = EditorWindows::headless(caps);
         let host = ShellHost::default();
-        let shell = ShellWindows::new("TEST TONE", windows.clone(), host, Tone);
+        let shell = ShellWindows::new("TEST TONE", windows.clone(), host, Tone::default());
         (Harness::new(Plugin(shell), (900, 700)), windows)
     }
 
@@ -423,5 +477,166 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn native_caps() -> WindowCaps {
+        WindowCaps {
+            windows: true,
+            transient: true,
+            positioning: true,
+            backdrop: Backdrop::Opaque,
+        }
+    }
+
+    fn headless_owner(caps: WindowCaps) -> NativeWindow {
+        let mut owner =
+            NativeWindow::open(ParentWindow::Headless, 900, 700, "TEST TONE").expect("a window");
+        owner.set_work_area(Some((0, 0, 1920, 1080)));
+        owner.set_window_caps(caps);
+        owner
+    }
+
+    #[test]
+    fn hosted_macos_keeps_license_inline_while_settings_opens_natively() {
+        let caps = native_caps();
+        let owner = headless_owner(caps);
+        let mut manager = PluginWindowManager::new(owner.window_caps());
+        let (mut h, windows) = plugin(caps);
+        h.view.0.set_hosted_macos_for_test(true);
+
+        // License stays inline on hosted macOS and remains clickable inside the plugin view.
+        h.click("license");
+        h.frame(Input::default());
+        let _ = windows.flush_into(&mut manager, &owner);
+        assert_eq!(
+            manager.count(),
+            0,
+            "hosted macOS must not spawn a native License popup"
+        );
+        assert!(h.view.0.covers(), "hosted macOS License must render inline");
+        h.assert_inside(&["license.card", "license.activate"]);
+        h.click("license.activate");
+        assert_eq!(h.view.0.pages().license_clicks, 1);
+
+        // Non-License modals still open natively on hosted macOS.
+        h.view.0.shell().open(ShellModal::Settings);
+        h.frame(Input::default());
+        assert!(windows.flush_into(&mut manager, &owner));
+        assert_eq!(manager.count(), 1);
+        assert!(
+            !h.view.0.covers(),
+            "Settings must still open in a native popup on hosted macOS"
+        );
+        assert!(h.ui.rect("settings").is_none());
+
+        // Switching from a native modal back to License closes the native popup and renders inline.
+        h.view.0.shell().open(ShellModal::License);
+        h.frame(Input::default());
+        assert!(windows.flush_into(&mut manager, &owner));
+        assert_eq!(manager.count(), 0);
+        assert!(h.view.0.covers());
+        h.assert_inside(&["license.card", "license.activate"]);
+    }
+
+    #[test]
+    fn non_hosted_license_opens_natively() {
+        let caps = native_caps();
+        let owner = headless_owner(caps);
+        let mut manager = PluginWindowManager::new(owner.window_caps());
+        let (mut h, windows) = plugin(caps);
+        assert!(!windows.is_hosted_macos());
+
+        h.click("license");
+        h.frame(Input::default());
+        assert!(windows.flush_into(&mut manager, &owner));
+        assert_eq!(
+            manager.count(),
+            1,
+            "non-hosted License must open in a native popup when supported"
+        );
+        assert!(!h.view.0.covers());
+        assert!(h.ui.rect("license.card").is_none());
+    }
+
+    #[test]
+    fn popup_failure_recovers_inline_while_intentional_close_dismisses_shell() {
+        // 1. Intentional OS window close drains `take_closed()` and closes `shell`.
+        let caps = native_caps();
+        let owner = headless_owner(caps);
+        let mut manager = PluginWindowManager::new(owner.window_caps());
+        let (mut h, windows) = plugin(caps);
+
+        h.click("open");
+        h.frame(Input::default());
+        assert!(windows.flush_into(&mut manager, &owner));
+        assert_eq!(manager.count(), 1);
+        assert!(!h.view.0.covers());
+        // Promote Opening -> Open so OS close events are tracked.
+        assert!(h.view.changed());
+        let id = (1u32..=16)
+            .filter_map(moose_morf::WindowId::new)
+            .find(|&id| manager.is_open(id))
+            .expect("open settings window id");
+        manager
+            .window_mut(id)
+            .expect("settings native window")
+            .push_event(moose_morf::NativeEvent::CloseRequested);
+        let _ = manager.tick_all(0.016);
+        assert_eq!(manager.count(), 0);
+        assert!(windows.sync_from(&mut manager));
+        assert!(h.view.changed(), "OS close must wake the main view");
+        assert_eq!(h.view.0.active(), ShellModal::None);
+        assert!(!h.view.0.covers());
+
+        // Native popups remain active after an intentional close.
+        h.click("open");
+        h.frame(Input::default());
+        assert!(windows.flush_into(&mut manager, &owner));
+        assert_eq!(manager.count(), 1);
+
+        // 2. Platform refusal during popup open keeps the modal active and renders inline.
+        let mut refusing_manager = PluginWindowManager::new(WindowCaps::default());
+        let (mut fallback_h, fallback_windows) = plugin(caps);
+        fallback_h.click("license");
+        fallback_h.frame(Input::default());
+        assert!(fallback_windows.flush_into(&mut refusing_manager, &owner));
+        assert_eq!(refusing_manager.count(), 0);
+        assert!(
+            fallback_h.view.changed(),
+            "popup refusal must wake the main view to draw inline fallback"
+        );
+        assert_eq!(fallback_h.view.0.active(), ShellModal::License);
+        assert!(fallback_h.view.0.covers());
+        fallback_h.frame(Input::default());
+        fallback_h.assert_inside(&["license.card", "license.activate"]);
+        fallback_h.click("license.activate");
+        assert_eq!(fallback_h.view.0.pages().license_clicks, 1);
+
+        // 3. Child tick failure (`take_failed()`) wakes the main view without closing `shell`,
+        //    whereas `take_closed()` dismisses `shell`.
+        assert!(
+            fallback_h
+                .view
+                .0
+                .apply_poll_outcomes(false, &[ShellModal::License], &[]),
+            "non-empty `failed` must wake the main view even when `changed` is false"
+        );
+        assert_eq!(
+            fallback_h.view.0.active(),
+            ShellModal::License,
+            "failed popup must keep the modal active for inline fallback"
+        );
+        assert!(fallback_h.view.0.covers());
+
+        let _ = fallback_h
+            .view
+            .0
+            .apply_poll_outcomes(false, &[], &[ShellModal::License]);
+        assert_eq!(
+            fallback_h.view.0.active(),
+            ShellModal::None,
+            "closed popup must dismiss `shell`"
+        );
+        assert!(!fallback_h.view.0.covers());
     }
 }

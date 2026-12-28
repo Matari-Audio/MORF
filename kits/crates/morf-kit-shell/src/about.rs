@@ -1,4 +1,4 @@
-//! About modal surface: product identity, expandable build info + cached O(releases) scrollable changelog,
+//! About modal surface: product identity, expandable build info + cached bounded scrollable changelog,
 //! optional brand attribution, external links, and a unified 1.5s [`CopyFlash`] clipboard latch.
 
 use std::rc::Rc;
@@ -346,7 +346,7 @@ impl AboutModal {
     pub fn has_changelog(&self) -> bool {
         self.changelog_md
             .as_deref()
-            .is_some_and(|md| !parse_changelog_cached(md).is_empty())
+            .is_some_and(|md| !parse_changelog_cached(md).entries.is_empty())
     }
 
     /// Overrides the modal element id (defaults to `"about"`).
@@ -503,6 +503,21 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// keeping very large changelogs bounded well below MORF's text cache cap.
 const RICH_CHANGELOG_RELEASES: usize = 6;
 
+/// Maximum number of newest non-empty published releases rendered in the in-app About changelog.
+///
+/// A non-empty `## Unreleased` section at the top is preserved without counting against this cap;
+/// older published releases beyond this limit are omitted and replaced by a single muted caption.
+const MAX_CHANGELOG_RELEASES: usize = 12;
+
+fn is_unreleased_heading(heading: &str) -> bool {
+    heading
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .eq_ignore_ascii_case("unreleased")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedRelease {
     heading: String,
@@ -510,23 +525,27 @@ struct CachedRelease {
     links: Vec<(String, String)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedChangelog {
+    entries: Rc<[CachedRelease]>,
+    omitted: usize,
+}
+
+impl Default for CachedChangelog {
+    fn default() -> Self {
+        Self {
+            entries: Rc::from([]),
+            omitted: 0,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 struct ChangelogCache {
     source_len: usize,
     source_hash: u64,
     initialized: bool,
-    entries: Rc<[CachedRelease]>,
-}
-
-impl Default for ChangelogCache {
-    fn default() -> Self {
-        Self {
-            source_len: 0,
-            source_hash: 0,
-            initialized: false,
-            entries: Rc::from([]),
-        }
-    }
+    parsed: CachedChangelog,
 }
 
 fn extract_markdown_links(s: &str, out: &mut Vec<(String, String)>) {
@@ -550,38 +569,48 @@ fn extract_markdown_links(s: &str, out: &mut Vec<(String, String)>) {
     }
 }
 
-fn parse_changelog_cached(md: &str) -> Rc<[CachedRelease]> {
-    let mut raw_releases: Vec<(String, Vec<String>)> = Vec::new();
-    for raw in md.lines() {
-        if let Some(h) = raw.strip_prefix("## ") {
-            raw_releases.push((strip_markdown(h), Vec::new()));
-            continue;
-        }
-        let Some((_, lines)) = raw_releases.last_mut() else {
-            continue;
-        };
-        if let Some(item) = raw.strip_prefix("- ").or_else(|| raw.strip_prefix("* ")) {
-            let trimmed = strip_commit_prefix(item.trim());
-            if !trimmed.is_empty() {
-                lines.push(trimmed);
-            }
-        } else if raw.starts_with("  ")
-            && !raw.trim().is_empty()
-            && let Some(last) = lines.last_mut()
-        {
-            last.push(' ');
-            last.push_str(raw.trim());
-        }
+/// Parses and bounds `CHANGELOG.md` for in-app rendering: keeps an optional non-empty top
+/// `## Unreleased` section plus at most [`MAX_CHANGELOG_RELEASES`] newest non-empty published
+/// releases, extracts clickable links only for the first [`RICH_CHANGELOG_RELEASES`] kept
+/// sections, and counts omitted non-empty older releases without allocating their text.
+fn parse_changelog_cached(md: &str) -> CachedChangelog {
+    #[derive(Default)]
+    struct Builder {
+        entries: Vec<CachedRelease>,
+        published_count: usize,
+        omitted: usize,
+        current_heading: Option<String>,
+        current_lines: Vec<String>,
+        current_capped: bool,
+        current_capped_has_bullet: bool,
     }
-    raw_releases
-        .into_iter()
-        .filter(|(_, lines)| !lines.is_empty())
-        .enumerate()
-        .map(|(idx, (heading, lines))| {
+
+    impl Builder {
+        fn flush(&mut self) {
+            if self.current_capped {
+                if self.current_capped_has_bullet {
+                    self.omitted += 1;
+                }
+                self.current_capped_has_bullet = false;
+                return;
+            }
+            let Some(heading) = self.current_heading.take() else {
+                return;
+            };
+            let raw_lines = std::mem::take(&mut self.current_lines);
+            if raw_lines.is_empty() {
+                return;
+            }
+            let is_top_unreleased = self.entries.is_empty() && is_unreleased_heading(&heading);
+            if !is_top_unreleased && self.published_count >= MAX_CHANGELOG_RELEASES {
+                self.omitted += 1;
+                return;
+            }
+            let rich = self.entries.len() < RICH_CHANGELOG_RELEASES;
             let mut links = Vec::new();
-            let mut plain_lines = Vec::with_capacity(lines.len());
-            for line in &lines {
-                if idx < RICH_CHANGELOG_RELEASES {
+            let mut plain_lines = Vec::with_capacity(raw_lines.len());
+            for line in &raw_lines {
+                if rich {
                     extract_markdown_links(line, &mut links);
                 }
                 let clean = strip_commit_prefix(&strip_markdown(line));
@@ -589,28 +618,71 @@ fn parse_changelog_cached(md: &str) -> Rc<[CachedRelease]> {
                     plain_lines.push(format!("•  {clean}"));
                 }
             }
-            CachedRelease {
+            self.entries.push(CachedRelease {
                 heading,
                 body: plain_lines.join("\n"),
                 links,
+            });
+            if !is_top_unreleased {
+                self.published_count += 1;
             }
-        })
-        .collect::<Vec<_>>()
-        .into()
+        }
+    }
+
+    let mut b = Builder::default();
+    for raw in md.lines() {
+        if let Some(h) = raw.strip_prefix("## ") {
+            b.flush();
+            b.current_capped = b.published_count >= MAX_CHANGELOG_RELEASES;
+            b.current_capped_has_bullet = false;
+            b.current_heading = (!b.current_capped).then(|| strip_markdown(h));
+            continue;
+        }
+        if b.current_capped {
+            if !b.current_capped_has_bullet
+                && let Some(item) = raw.strip_prefix("- ").or_else(|| raw.strip_prefix("* "))
+                && !strip_commit_prefix(item.trim()).is_empty()
+            {
+                b.current_capped_has_bullet = true;
+            }
+            continue;
+        }
+        if b.current_heading.is_none() {
+            continue;
+        }
+        if let Some(item) = raw.strip_prefix("- ").or_else(|| raw.strip_prefix("* ")) {
+            let trimmed = strip_commit_prefix(item.trim());
+            if !trimmed.is_empty() {
+                b.current_lines.push(trimmed);
+            }
+        } else if raw.starts_with("  ")
+            && !raw.trim().is_empty()
+            && let Some(last) = b.current_lines.last_mut()
+        {
+            last.push(' ');
+            last.push_str(raw.trim());
+        }
+    }
+    b.flush();
+
+    CachedChangelog {
+        entries: b.entries.into(),
+        omitted: b.omitted,
+    }
 }
 
 impl ChangelogCache {
-    fn get_or_parse(&mut self, md: &str) -> Rc<[CachedRelease]> {
+    fn get_or_parse(&mut self, md: &str) -> CachedChangelog {
         let len = md.len();
         let hash = fnv1a64(md.as_bytes());
         if self.initialized && self.source_len == len && self.source_hash == hash {
-            return Rc::clone(&self.entries);
+            return self.parsed.clone();
         }
         self.source_len = len;
         self.source_hash = hash;
         self.initialized = true;
-        self.entries = parse_changelog_cached(md);
-        Rc::clone(&self.entries)
+        self.parsed = parse_changelog_cached(md);
+        self.parsed.clone()
     }
 }
 
@@ -843,14 +915,14 @@ fn render_about(
             ui.local::<ChangelogCache>(format!("{}.changelog", spec.id))
                 .get_or_parse(md)
         })
-        .filter(|entries| !entries.is_empty());
-    if let Some(entries) = &changelog {
+        .filter(|parsed| !parsed.entries.is_empty());
+    if let Some(parsed) = &changelog {
         body.push(rule(t));
         body.push(changelog_column(
             ui,
             t,
             spec.id,
-            entries,
+            parsed,
             spec.full_changelog_url,
             &mut open_url,
         ));
@@ -895,15 +967,16 @@ fn changelog_column(
     ui: &mut Ui,
     t: &Tokens,
     id: &str,
-    entries: &[CachedRelease],
+    changelog: &CachedChangelog,
     full_url: Option<&str>,
     open_url: &mut Option<String>,
 ) -> El {
+    let full_url = full_url.filter(|s| !s.is_empty());
     let mut head = vec![
         ink_text(t, "What’s new", Type::Label, Face::Head, t.tone(Tone::Ink)).lines(1),
         spacer(),
     ];
-    if let Some(url) = full_url.filter(|s| !s.is_empty()) {
+    if let Some(url) = full_url {
         let full_id = format!("{id}.changelog.full");
         let b = button(ui, t, &full_id, "Full changelog")
             .label("Full changelog")
@@ -917,7 +990,8 @@ fn changelog_column(
         head.push(b.el());
     }
     let mut link_idx = 0usize;
-    let releases: Vec<El> = entries
+    let mut releases: Vec<El> = changelog
+        .entries
         .iter()
         .map(|rel| {
             let mut nodes = vec![
@@ -969,6 +1043,22 @@ fn changelog_column(
             col(nodes).gap(t.space.xxs).align(Align::Stretch)
         })
         .collect();
+    if changelog.omitted > 0 {
+        let note = if full_url.is_some() {
+            format!(
+                "Showing latest {MAX_CHANGELOG_RELEASES} releases — open Full changelog for earlier history"
+            )
+        } else {
+            format!("Showing latest {MAX_CHANGELOG_RELEASES} releases")
+        };
+        releases.push(
+            ink_text(t, note, Type::Caption, Face::Body, t.tone(Tone::Dim))
+                .wrap_text()
+                .w(Len::Pct(100.0))
+                .min_w(0.0)
+                .id(format!("{id}.changelog.truncated")),
+        );
+    }
     let releases = col(releases).gap(t.space.l).align(Align::Stretch);
     col([
         row(head).gap(t.space.s).align(Align::Center).wrap(),
@@ -1319,5 +1409,136 @@ Preamble text
             card.h < 255.0 && bottom_pad < tokens.space.xl + 8.0,
             "compact card must hug its content vertically: card={card:?} copy={copy:?} bottom_pad={bottom_pad}"
         );
+    }
+
+    fn build_numbered_changelog(count: usize, include_unreleased: bool) -> String {
+        use std::fmt::Write as _;
+        let mut md = String::new();
+        if include_unreleased {
+            md.push_str(
+                "## Unreleased\n- Pending [draft note](https://example.org/unreleased)\n\n",
+            );
+        }
+        for n in (1..=count).rev() {
+            let _ = writeln!(
+                md,
+                "## 1.{n}.0\n- Release {n} details in [notes {n}](https://example.org/r/{n})\n"
+            );
+        }
+        md
+    }
+
+    fn scene_has_text(bench: &Bench, needle: &str) -> bool {
+        bench.ui.scene().commands.iter().any(
+            |cmd| matches!(cmd, morf::raw::PaintCmd::Text { text, .. } if text.contains(needle)),
+        )
+    }
+
+    #[test]
+    fn long_changelog_caps_to_latest_12_releases_bounds_links_and_shows_truncation_note() {
+        let md = build_numbered_changelog(30, false);
+        let parsed = parse_changelog_cached(&md);
+        assert_eq!(parsed.entries.len(), MAX_CHANGELOG_RELEASES);
+        assert_eq!(parsed.omitted, 30 - MAX_CHANGELOG_RELEASES);
+        assert_eq!(parsed.entries[0].heading, "1.30.0");
+        assert_eq!(parsed.entries[MAX_CHANGELOG_RELEASES - 1].heading, "1.19.0");
+        for (idx, rel) in parsed.entries.iter().enumerate() {
+            assert_eq!(
+                rel.links.len(),
+                usize::from(idx < RICH_CHANGELOG_RELEASES),
+                "release {idx} link count must respect RICH_CHANGELOG_RELEASES"
+            );
+        }
+
+        // With `full_changelog_url`: 12 releases rendered, links bounded to 6, full-changelog note shown.
+        let t = Tokens::studio();
+        let mut state = AboutState::default();
+        let mut bench = Bench::new((760.0, 520.0));
+        bench.frame(Input::default(), &mut |ui| {
+            AboutModal::new("Example", "1.30.0", "")
+                .changelog(&md)
+                .full_changelog_url("https://example.org/changelog")
+                .show(ui, &t, &mut state)
+                .el
+        });
+        for idx in 0..RICH_CHANGELOG_RELEASES {
+            assert!(
+                bench
+                    .ui
+                    .rect(format!("about.changelog.link.{idx}"))
+                    .is_some(),
+                "expected clickable link {idx} within RICH_CHANGELOG_RELEASES"
+            );
+        }
+        assert!(
+            bench
+                .ui
+                .rect(format!("about.changelog.link.{RICH_CHANGELOG_RELEASES}"))
+                .is_none(),
+            "links beyond RICH_CHANGELOG_RELEASES must not render as buttons"
+        );
+        let note_rect = bench.rect("about.changelog.truncated");
+        assert!(note_rect.w > 0.0 && note_rect.h > 0.0, "{note_rect:?}");
+        assert!(scene_has_text(&bench, "1.30.0"));
+        assert!(scene_has_text(&bench, "1.19.0"));
+        assert!(!scene_has_text(&bench, "1.18.0"));
+        assert!(scene_has_text(
+            &bench,
+            "Showing latest 12 releases — open Full changelog for earlier history"
+        ));
+
+        // Without `full_changelog_url`: concise truncation caption without Full changelog pointer.
+        let mut state_no_url = AboutState::default();
+        let mut bench_no_url = Bench::new((760.0, 520.0));
+        bench_no_url.frame(Input::default(), &mut |ui| {
+            AboutModal::new("Example", "1.30.0", "")
+                .changelog(&md)
+                .show(ui, &t, &mut state_no_url)
+                .el
+        });
+        assert!(bench_no_url.ui.rect("about.changelog.truncated").is_some());
+        assert!(scene_has_text(&bench_no_url, "Showing latest 12 releases"));
+        assert!(!scene_has_text(&bench_no_url, "open Full changelog"));
+
+        // Non-empty `## Unreleased` at the top is preserved without counting against the 12 published cap.
+        let with_unreleased = build_numbered_changelog(13, true);
+        let parsed_unreleased = parse_changelog_cached(&with_unreleased);
+        assert_eq!(parsed_unreleased.entries.len(), MAX_CHANGELOG_RELEASES + 1);
+        assert_eq!(parsed_unreleased.entries[0].heading, "Unreleased");
+        assert_eq!(parsed_unreleased.entries[1].heading, "1.13.0");
+        assert_eq!(
+            parsed_unreleased.entries[MAX_CHANGELOG_RELEASES].heading,
+            "1.2.0"
+        );
+        assert_eq!(parsed_unreleased.omitted, 1);
+    }
+
+    #[test]
+    fn short_changelog_up_to_12_releases_has_no_truncation_note() {
+        let t = Tokens::studio();
+        for include_unreleased in [false, true] {
+            let md = build_numbered_changelog(MAX_CHANGELOG_RELEASES, include_unreleased);
+            let parsed = parse_changelog_cached(&md);
+            assert_eq!(parsed.omitted, 0);
+            assert_eq!(
+                parsed.entries.len(),
+                MAX_CHANGELOG_RELEASES + usize::from(include_unreleased)
+            );
+
+            let mut state = AboutState::default();
+            let mut bench = Bench::new((760.0, 520.0));
+            bench.frame(Input::default(), &mut |ui| {
+                AboutModal::new("Example", "1.12.0", "")
+                    .changelog(&md)
+                    .full_changelog_url("https://example.org/changelog")
+                    .show(ui, &t, &mut state)
+                    .el
+            });
+            assert!(
+                bench.ui.rect("about.changelog.truncated").is_none(),
+                "<= 12 published releases must not display a truncation note"
+            );
+            assert!(!scene_has_text(&bench, "Showing latest"));
+        }
     }
 }
