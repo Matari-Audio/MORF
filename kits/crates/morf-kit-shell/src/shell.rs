@@ -32,15 +32,18 @@ const LINKS: [(&str, &str, ShellModal); 2] = [
 pub struct ShellHost {
     /// Opens a web page.
     pub open_url: fn(&str),
+    /// Opens a local folder in the OS file manager.
+    pub open_folder: fn(&std::path::Path),
     /// Saves whether anonymous diagnostics are on, if given, and tells whether they are.
     pub diagnostics: fn(Option<bool>) -> bool,
 }
 
 impl Default for ShellHost {
-    /// For a preview: opens no page and saves nothing.
+    /// For a preview: opens no page or folder and saves nothing.
     fn default() -> Self {
         Self {
             open_url: |_| {},
+            open_folder: |_| {},
             diagnostics: |on| on.unwrap_or(true),
         }
     }
@@ -290,9 +293,15 @@ impl Parts<'_> {
             ShellPage::Diagnostics(modal) => {
                 let out = modal.close_button().show(ui, t, self.diagnostics);
                 self.share(out.diagnostics_toggled);
-                if let Some(DiagnosticsAction::OpenIssue { url, body }) = out.action {
-                    ui.set_clipboard(body);
-                    (self.host.open_url)(&url);
+                match out.action {
+                    Some(DiagnosticsAction::OpenIssue { url, body }) => {
+                        ui.set_clipboard(body);
+                        (self.host.open_url)(&url);
+                    }
+                    Some(DiagnosticsAction::OpenLogs(path)) => {
+                        (self.host.open_folder)(&path);
+                    }
+                    _ => {}
                 }
                 (out.el, None, out.open)
             }
@@ -335,6 +344,7 @@ mod tests {
                 assert!(url.starts_with("https://"), "{url}");
                 OPENED.fetch_add(1, Ordering::Relaxed);
             },
+            open_folder: |_| {},
             diagnostics: |set| {
                 if let Some(on) = set {
                     SHARED.store(on, Ordering::Relaxed);
@@ -456,6 +466,86 @@ mod tests {
             rail_fill,
             Some(expected_canvas),
             "welded sidebar native sheet must preserve Tone::Canvas for the rail"
+        );
+    }
+
+    #[test]
+    fn shell_routes_open_logs_to_host_open_folder() {
+        use moose_core::diagnostics::LiveDiagnosticsSnapshot;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+
+        static OPENED_FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
+        *OPENED_FOLDER.lock().expect("lock") = None;
+
+        let expected = PathBuf::from("/tmp/morf-shell-diagnostics-logs");
+        let snapshot = LiveDiagnosticsSnapshot {
+            plugin_id: "com.example.shell".into(),
+            plugin_name: "Shell Test".into(),
+            plugin_version: "1.0.0".into(),
+            git_sha: String::new(),
+            monorepo_sha: String::new(),
+            format: "CLAP".into(),
+            host_name: "Host".into(),
+            host_process: "host".into(),
+            os: "linux".into(),
+            os_version: String::new(),
+            cpu_arch: "x86_64".into(),
+            cpu_model: String::new(),
+            cpu_cores: 8,
+            ram_mb: 16384,
+            gpu_backend: "Vulkan".into(),
+            gpu_adapter: "Test GPU".into(),
+            gpu_driver_version: String::new(),
+            gpu_vram_mb: 0,
+            swapchain_mode: "Fifo".into(),
+            display_hz: 60,
+            display_scale_pct: 100,
+            pacer_mode: "Timer".into(),
+            last_milestone: "first_frame_present_ok".into(),
+            gpu_error: None,
+            ui_never_visible: None,
+            blocks_done: 100,
+            set_processing_count: 1,
+            audio_perf: None,
+            auto_upload_enabled: true,
+            endpoint_configured: true,
+            log_dir: expected.clone(),
+            pending_reports: 0,
+            submitted_reports: 0,
+            breadcrumbs: Vec::new(),
+        };
+
+        let host = ShellHost {
+            open_url: |_| {},
+            open_folder: |path| {
+                *OPENED_FOLDER.lock().expect("lock") = Some(path.to_path_buf());
+            },
+            diagnostics: |on| on.unwrap_or(true),
+        };
+        let t = Tokens::default();
+        let mut shell = Shell::new(host);
+        shell.open(ShellModal::Diagnostics);
+        let mut bench = Bench::new((640.0, 480.0));
+
+        let show = |shell: &mut Shell, ui: &mut Ui| {
+            shell
+                .show(ui, &t, |_, _| {
+                    DiagnosticsModal::global("Diagnostics")
+                        .snapshot(snapshot.clone())
+                        .into()
+                })
+                .unwrap_or_else(|| col([]).full())
+        };
+
+        bench.frame(Input::default(), &mut |ui| show(&mut shell, ui));
+        let open_logs_pos = centre(bench.rect("diag.open_logs"));
+        bench.click(open_logs_pos, &mut |ui| show(&mut shell, ui));
+
+        assert_eq!(
+            OPENED_FOLDER.lock().expect("lock").as_ref(),
+            Some(&expected),
+            "Shell must route DiagnosticsAction::OpenLogs to ShellHost::open_folder"
         );
     }
 }
