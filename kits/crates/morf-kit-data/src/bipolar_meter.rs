@@ -154,6 +154,44 @@ impl BipolarMeter {
             .h(Len::Fill)
     }
 
+    /// Signed vertical meter aligned to the plot’s five-percent end margins.
+    #[must_use]
+    pub fn vertical_plot(self) -> El {
+        canvas_keyed(self.key() ^ 0x565254, move |b| {
+            let y = |v: f32| b.y + b.h * (0.50 - 0.45 * v.clamp(-1.0, 1.0));
+            let rect = |x, y, w, h, col| {
+                let mut p = Path::new();
+                p.rect(Rect { x, y, w, h });
+                Draw::fill(p, solid(col))
+            };
+            let v = y(self.value);
+            let z = y(0.0);
+            let color = if self.value < 0.0 {
+                self.below
+            } else {
+                self.above
+            };
+            let mut draws = vec![
+                rect(b.x, b.y, b.w, b.h, self.track),
+                rect(b.x, v.min(z), b.w, (v - z).abs(), color.with_alpha(0.68)),
+            ];
+            for n in [-3_i32, -2, -1, 1, 2, 3] {
+                let w = if n.abs() == 2 { b.w * 0.45 } else { b.w * 0.22 };
+                draws.push(rect(
+                    b.x + (b.w - w) * 0.5,
+                    y(n as f32 * 0.25).round(),
+                    w,
+                    1.0,
+                    self.mark.with_alpha(if n.abs() == 2 { 0.56 } else { 0.30 }),
+                ));
+            }
+            if let Some(held) = self.held {
+                draws.push(rect(b.x, y(held), b.w, 1.0, self.below));
+            }
+            draws
+        })
+        .full()
+    }
     fn draw(&self, r: Rect) -> Vec<Draw> {
         let x = |v: f32| r.x + 0.5 * r.w * (1.0 + v.clamp(-1.0, 1.0));
         let square = |slot: Rect| {

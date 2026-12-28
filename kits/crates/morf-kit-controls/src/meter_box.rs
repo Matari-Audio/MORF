@@ -45,6 +45,7 @@ pub struct MeterBox<'a> {
     polarity: Option<&'a mut dyn Value>,
     mono: Option<&'a mut dyn Value>,
     clip: [bool; 2],
+    readout_label: &'a str,
     readout_reserve: &'a str,
 }
 
@@ -90,6 +91,7 @@ impl<'a> MeterBox<'a> {
             polarity: None,
             mono: None,
             clip: [false, false],
+            readout_label: "",
             readout_reserve: "-60.0 dB",
         }
     }
@@ -182,6 +184,12 @@ impl<'a> MeterBox<'a> {
         self
     }
 
+    /// Optional source name for gain readouts displayed over another component.
+    pub const fn readout_label(mut self, label: &'a str) -> Self {
+        self.readout_label = label;
+        self
+    }
+
     /// Widest readout string sample reserved for the floating hover/drag [`AxisReadout`].
     pub const fn readout_reserve(mut self, sample: &'a str) -> Self {
         self.readout_reserve = sample;
@@ -236,7 +244,7 @@ impl<'a> MeterBox<'a> {
             let used = ui.hovered(meter_id) || ui.active(meter_id);
             if used {
                 readout = Some(
-                    AxisReadout::new(t, gain_v.text(), "")
+                    AxisReadout::new(t, self.readout_label, gain_v.text())
                         .reserve(self.readout_reserve)
                         .anchor(ReadoutAnchor::TopRight)
                         .el(),

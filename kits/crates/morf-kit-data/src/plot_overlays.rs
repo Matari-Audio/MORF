@@ -378,9 +378,7 @@ pub enum BandRailEdge {
     Right,
 }
 
-/// Dimmed outside-band curtains, full-length Gullfoss-style acoustic boundary bars with centered
-/// mid-line grip beads, sleek inward-pointing edge wedges, and interactive boundary hit strips
-/// for horizontal or vertical plots.
+/// Full-length draggable limits with an inline grip and a dimmed outside region.
 ///
 /// # Axis Mapping
 ///
@@ -402,10 +400,7 @@ pub enum BandRailEdge {
 ///    interactive boundary hit strips clamped inside plot bounds.
 /// 3. Interactive curve / knot hit targets — placed **above** the underlay strips so knots
 ///    always win pointer hits.
-/// 4. [`Self::overlay_visuals`] — pass-through dimmed outside-band curtains, inner edge hover
-///    tint, always-visible full-length boundary bars (`1.25 px -> 2.5 px` on hover/drag),
-///    sleek inward-pointing acoustic edge wedges, centered mid-line grip beads, and optional
-///    hover/drag readout pills.
+/// 4. [`Self::overlay_visuals`] — pass-through grips, rules and readout.
 ///
 /// For plots that keep handles strictly outside the plot area, [`Self::wrap`] and
 /// [`Self::handle_rail`] place the wedge handles on a dedicated rail outside `rail_edge`.
@@ -429,6 +424,12 @@ pub struct BandFocusOverlay {
     pub hair_w: f32,
     pub hot_line_w: f32,
     pub hit_strip_width: f32,
+    /// Whether the highlighted boundary is currently captured.
+    pub dragging: bool,
+    /// Reserved scale lane at the plot edge, zero for an inline grip.
+    pub scale_depth: f32,
+    /// Accessible names for each endpoint.
+    pub boundary_names: (&'static str, &'static str),
     pub lo_hot: bool,
     pub hi_hot: bool,
     pub rail_edge: BandRailEdge,
@@ -444,9 +445,7 @@ pub struct BandFocusOverlay {
     pub label_ink_color: Color,
 }
 
-/// Accent mix fraction for a resting boundary bar parked at the plot's outer edge (`0.0` / `1.0`).
-const RESTING_BAR_ACCENT_MIX: f32 = 0.22;
-/// Accent mix fraction for an active narrowed boundary bar, wedge rim, and resting grip bead.
+/// Rim tint for external rail pointers.
 const NARROWED_BAR_ACCENT_MIX: f32 = 0.42;
 
 #[derive(Clone, Copy)]
@@ -459,83 +458,7 @@ struct WedgeStyle {
     line_color: Color,
     hot_color: Color,
     hair_w: f32,
-    along: f32,
     depth: f32,
-}
-
-/// Draws a sleek, minimalist Gullfoss-style inward-pointing chamfered acoustic wedge flush on
-/// `rail_edge` and aligned with the outer face of the boundary line at `anchor_pos`.
-fn draw_acoustic_wedge(draws: &mut Vec<Draw>, r: GeoRect, anchor_pos: f32, st: WedgeStyle) {
-    let (axis_len, cross_len) = match st.orientation {
-        BandOrientation::Horizontal => (r.w, r.h),
-        BandOrientation::Vertical => (r.h, r.w),
-    };
-    if axis_len <= 2.0 || cross_len <= 2.0 {
-        return;
-    }
-    let along = st.along.min(axis_len * 0.45);
-    let depth = st.depth.min(cross_len * 0.45);
-    if along <= 1.0 || depth <= 1.0 {
-        return;
-    }
-
-    let dir = st.inward_sign;
-    let (p0, p1, p2, p3) = match st.orientation {
-        BandOrientation::Horizontal => {
-            let (edge_y, es) = match st.edge {
-                BandRailEdge::Bottom => (r.y + r.h, -1.0),
-                _ => (r.y, 1.0),
-            };
-            let x0 = anchor_pos.clamp(r.x, r.x + r.w);
-            let shoulder_x = (x0 + dir * (along * 0.72)).clamp(r.x, r.x + r.w);
-            let tip_x = (x0 + dir * along).clamp(r.x, r.x + r.w);
-            let tip_y = edge_y + es * (depth * 0.38);
-            let foot_y = edge_y + es * depth;
-            (
-                Point::new(x0, edge_y),
-                Point::new(shoulder_x, edge_y),
-                Point::new(tip_x, tip_y),
-                Point::new(x0, foot_y),
-            )
-        }
-        BandOrientation::Vertical => {
-            let (edge_x, es) = match st.edge {
-                BandRailEdge::Right => (r.x + r.w, -1.0),
-                _ => (r.x, 1.0),
-            };
-            let y0 = anchor_pos.clamp(r.y, r.y + r.h);
-            let shoulder_y = (y0 + dir * (along * 0.72)).clamp(r.y, r.y + r.h);
-            let tip_y = (y0 + dir * along).clamp(r.y, r.y + r.h);
-            let tip_x = edge_x + es * (depth * 0.38);
-            let foot_x = edge_x + es * depth;
-            (
-                Point::new(edge_x, y0),
-                Point::new(edge_x, shoulder_y),
-                Point::new(tip_x, tip_y),
-                Point::new(foot_x, y0),
-            )
-        }
-    };
-
-    let mut path = Path::new();
-    path.move_to(p0);
-    path.line_to(p1);
-    path.line_to(p2);
-    path.line_to(p3);
-    path.close();
-
-    if st.hot {
-        draws.push(Draw::fill(path, solid(st.hot_color)));
-    } else {
-        let fill_col = st.surface.mix(st.line_color, 0.35);
-        let rim_col = st.line_color.mix(st.hot_color, NARROWED_BAR_ACCENT_MIX);
-        draws.push(Draw::fill(path.clone(), solid(fill_col)));
-        draws.push(Draw::stroke(
-            path,
-            solid(rim_col),
-            stroke(st.hair_w.min(1.0), false),
-        ));
-    }
 }
 
 /// Draws a sleek inward-pointing acoustic pointer inside an external [`BandFocusOverlay::handle_rail`]
@@ -611,56 +534,33 @@ fn draw_rail_wedge(draws: &mut Vec<Draw>, rect: GeoRect, st: WedgeStyle) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct BeadStyle {
-    orientation: BandOrientation,
-    hot: bool,
-    line_color: Color,
-    hot_color: Color,
-    length: f32,
-    rest_thick: f32,
-    hot_thick: f32,
-}
-
-/// Draws a subtle capsule grip bead centered along the boundary line midpoint to signal that
-/// the full-length bar is draggable.
-fn draw_midline_grip_bead(draws: &mut Vec<Draw>, r: GeoRect, clamped_pos: f32, st: BeadStyle) {
-    let (axis_len, cross_len) = match st.orientation {
-        BandOrientation::Horizontal => (r.w, r.h),
-        BandOrientation::Vertical => (r.h, r.w),
-    };
-    if axis_len < st.rest_thick || cross_len < st.length * 0.65 {
-        return;
-    }
-    let bead_len = st.length.min(cross_len * 0.4);
-    let bead_thick = if st.hot {
-        st.hot_thick.min(axis_len)
-    } else {
-        st.rest_thick.min(axis_len)
-    };
-    let rect = match st.orientation {
-        BandOrientation::Horizontal => {
-            let bx = (clamped_pos - 0.5 * bead_thick).clamp(r.x, (r.x + r.w - bead_thick).max(r.x));
-            let by = r.y + 0.5 * (r.h - bead_len);
-            GeoRect::new(bx, by, bead_thick, bead_len)
-        }
-        BandOrientation::Vertical => {
-            let bx = r.x + 0.5 * (r.w - bead_len);
-            let by = (clamped_pos - 0.5 * bead_thick).clamp(r.y, (r.y + r.h - bead_thick).max(r.y));
-            GeoRect::new(bx, by, bead_len, bead_thick)
-        }
-    };
-    let col = if st.hot {
-        st.hot_color
-    } else {
-        st.line_color.mix(st.hot_color, NARROWED_BAR_ACCENT_MIX)
-    };
-    let mut bead = Path::new();
-    bead.rounded_rect(rect, 0.5 * bead_thick);
-    draws.push(Draw::fill(bead, solid(col)));
+#[derive(Clone, Copy, PartialEq)]
+enum BandLayer {
+    All,
+    Curtains,
+    Controls,
+    EmptyBand,
 }
 
 impl BandFocusOverlay {
+    /// Underlay for data plots that keep ticks and editable knots above the dimming.
+    #[must_use]
+    pub fn curtains(&self, empty: bool) -> El {
+        self.render_visual_layer(
+            true,
+            if empty {
+                BandLayer::EmptyBand
+            } else {
+                BandLayer::Curtains
+            },
+        )
+    }
+    /// Foreground for a plot that already painted its curtains.
+    #[must_use]
+    pub fn inline_controls(&self) -> El {
+        self.render_visual_layer(true, BandLayer::Controls)
+    }
+
     /// Creates a band-focus overlay themed from `t` for normalized band `(lo, hi)`.
     ///
     /// Defaults to [`BandOrientation::Horizontal`], `flip_axis = false`, and
@@ -669,13 +569,13 @@ impl BandFocusOverlay {
     #[must_use]
     pub fn from_tokens(t: &Tokens, range: (f32, f32)) -> Self {
         let (lo, hi) = Self::sanitize_pair(range);
-        let hair = t.stroke.hairline.clamp(1.25, 1.5);
+        let hair = t.stroke.hairline;
         Self {
             range: (lo, hi),
             orientation: BandOrientation::Horizontal,
             flip_axis: false,
-            curtain_color: t.tone(Tone::Well).with_alpha(0.82),
-            line_color: t.tone(Tone::Dim).with_alpha(0.78),
+            curtain_color: t.tone(Tone::Well).with_alpha(0.60),
+            line_color: t.tone(Tone::Dim),
             hot_color: t.tone(Tone::Accent),
             edge_tint_color: t.tone(Tone::Accent).with_alpha(0.16),
             tab_surface_color: t.tone(Tone::Raised),
@@ -683,8 +583,11 @@ impl BandFocusOverlay {
             tab_hot_ink_color: t.tone(Tone::OnAccent),
             tab_radius: t.radius.control.min(t.space.xs),
             hair_w: hair,
-            hot_line_w: t.stroke.bold.max(hair * 2.0),
+            hot_line_w: t.stroke.regular,
             hit_strip_width: t.space.xl.clamp(14.0, 16.0),
+            dragging: false,
+            scale_depth: 0.0,
+            boundary_names: ("Band low boundary", "Band high boundary"),
             lo_hot: false,
             hi_hot: false,
             rail_edge: BandRailEdge::Top,
@@ -695,8 +598,8 @@ impl BandFocusOverlay {
             lo_label: None,
             hi_label: None,
             label_font: t.fonts.get(Face::Mono).cloned(),
-            label_font_size: t.text.micro,
-            label_backdrop_color: t.tone(Tone::Well).with_alpha(0.88),
+            label_font_size: t.text.label,
+            label_backdrop_color: t.tone(Tone::Raised),
             label_ink_color: t.tone(Tone::Ink),
         }
     }
@@ -886,6 +789,9 @@ impl BandFocusOverlay {
             .f32(self.hair_w)
             .f32(self.hot_line_w)
             .f32(self.grip_width)
+            .bool(self.dragging)
+            .f32(self.scale_depth)
+            .color(self.tab_ink_color)
             .bool(self.lo_hot)
             .bool(self.hi_hot)
             .font(self.label_font.as_ref())
@@ -914,8 +820,10 @@ impl BandFocusOverlay {
         self.key_with_tabs(false)
     }
 
-    fn render_visual_layer(&self, show_tabs: bool) -> El {
-        let key = self.key_with_tabs(show_tabs);
+    fn render_visual_layer(&self, show_tabs: bool, layer: BandLayer) -> El {
+        let key = CanvasKey::new(self.key_with_tabs(show_tabs))
+            .u64(layer as u64)
+            .finish();
         let (lo, hi) = Self::sanitize_pair(self.range);
         let s_lo = self.screen_of(lo);
         let s_hi = self.screen_of(hi);
@@ -928,16 +836,18 @@ impl BandFocusOverlay {
         let line_col = self.line_color;
         let hot_col = self.hot_color;
         let edge_tint = self.edge_tint_color;
-        let tab_surface = self.tab_surface_color;
         let tab_radius = self.tab_radius;
         let hair_w = self.hair_w;
-        let hot_line_w = self.hot_line_w;
-        // Derive wedge & bead proportions from the token-derived `grip_width` and stroke widths.
-        let wedge_along_base = self.grip_width.max(8.0);
-        let wedge_depth_base = (wedge_along_base * 0.75).max(6.0);
-        let bead_len_base = (wedge_along_base * 1.5).max(12.0);
-        let bead_rest_thick = (hair_w * 2.0).max(2.5);
-        let bead_hot_thick = hot_line_w + 1.0;
+        let dragging = self.dragging;
+        let hot_line_w = if dragging { self.hot_line_w } else { hair_w };
+        let grip_ink = self.tab_ink_color;
+        let depth = self.scale_depth;
+        let rail_surface = self.tab_surface_color;
+        let values = depth > 0.0;
+        let valid = rail_surface.0.a > 0.0;
+        let strip = self.hit_strip_width;
+        let grip_len = self.grip_width;
+        let flipped = self.flip_axis;
         let lo_hot = self.lo_hot;
         let hi_hot = self.hi_hot;
         let lo_label = self.lo_label.clone();
@@ -962,7 +872,12 @@ impl BandFocusOverlay {
             let p_hi = axis_start + s_hi * axis_len;
 
             // 1. Dimmed outside-range curtains when narrowed.
-            if s_min > 1e-4 {
+            if layer == BandLayer::EmptyBand {
+                let mut path = Path::new();
+                path.rect(GeoRect::new(r.x, r.y, r.w, r.h));
+                return vec![Draw::fill(path, solid(curtain))];
+            }
+            if layer != BandLayer::Controls && s_min > 1e-4 {
                 let mut lead = Path::new();
                 let rect = match orientation {
                     BandOrientation::Horizontal => GeoRect::new(r.x, r.y, p_min - r.x, r.h),
@@ -971,7 +886,7 @@ impl BandFocusOverlay {
                 lead.rect(rect);
                 draws.push(Draw::fill(lead, solid(curtain)));
             }
-            if s_max < 1.0 - 1e-4 {
+            if layer != BandLayer::Controls && s_max < 1.0 - 1e-4 {
                 let mut trail = Path::new();
                 let rect = match orientation {
                     BandOrientation::Horizontal => {
@@ -985,8 +900,11 @@ impl BandFocusOverlay {
                 draws.push(Draw::fill(trail, solid(curtain)));
             }
 
+            if layer == BandLayer::Curtains {
+                return draws;
+            }
             // 2. Subtle inner passband edge tint while hovering or dragging a boundary.
-            if lo_hot || hi_hot {
+            if !show_tabs && (lo_hot || hi_hot) {
                 let band_px = (p_max - p_min).max(0.0);
                 let tint_w = (axis_len * 0.05).clamp(6.0, 24.0).min(0.5 * band_px);
                 if tint_w > 0.5 {
@@ -1041,12 +959,24 @@ impl BandFocusOverlay {
                 }
             }
 
-            // 3. Full-length Gullfoss-style acoustic boundary bars.
-            //    In in-plot mode (`show_tabs == true`), resting 0.0 / 1.0 bars stay subtly quiet
-            //    (`line_color.mix(hot_color, 0.22)`), active narrowed bars sharpen to match the
-            //    wedge rim and bead (`line_color.mix(hot_color, 0.42)`), and hovered/dragged bars
-            //    thicken to `hot_line_w` in solid `hot_color`.
-            //    External rail mode (`show_tabs == false`) keeps 0.0 / 1.0 silent at rest.
+            let depth = depth.clamp(0.0, cross_len);
+            let far = matches!(edge, BandRailEdge::Bottom | BandRailEdge::Right);
+
+            let center = depth * 0.5;
+            if depth > 0.0 && p_max > p_min && valid {
+                let mut rail = Path::new();
+                let width = depth;
+                let cross = if far { cross_len - center } else { center };
+                rail.rect(match orientation {
+                    BandOrientation::Horizontal => {
+                        GeoRect::new(p_min, r.y + cross - width * 0.5, p_max - p_min, width)
+                    }
+                    BandOrientation::Vertical => {
+                        GeoRect::new(r.x + cross - width * 0.5, p_min, width, p_max - p_min)
+                    }
+                });
+                draws.push(Draw::fill(rail, solid(rail_surface.with_alpha(0.076))));
+            }
             let clamped_pos = |pos: f32, w: f32| -> f32 {
                 let half = 0.5 * w;
                 let min_pos = axis_start + half;
@@ -1054,7 +984,7 @@ impl BandFocusOverlay {
                 pos.clamp(min_pos, max_pos)
             };
             let draw_line = |draws: &mut Vec<Draw>, pos: f32, active: bool, narrowed: bool| {
-                if (!active && !narrowed && !show_tabs) || axis_len < 1e-4 {
+                if (!active && (!narrowed || depth > 0.0)) || axis_len < 1e-4 {
                     return;
                 }
                 let w = if active { hot_line_w } else { hair_w };
@@ -1063,19 +993,19 @@ impl BandFocusOverlay {
                 }
                 let col = if active {
                     hot_col
-                } else if narrowed {
-                    line_col.mix(hot_col, NARROWED_BAR_ACCENT_MIX)
                 } else {
-                    line_col.mix(hot_col, RESTING_BAR_ACCENT_MIX)
+                    line_col.with_alpha(0.43)
                 };
                 let clamped = clamped_pos(pos, w);
                 let (a, b) = match orientation {
-                    BandOrientation::Horizontal => {
-                        (Point::new(clamped, r.y), Point::new(clamped, r.y + r.h))
-                    }
-                    BandOrientation::Vertical => {
-                        (Point::new(r.x, clamped), Point::new(r.x + r.w, clamped))
-                    }
+                    BandOrientation::Horizontal => (
+                        Point::new(clamped, r.y + strip * 0.5),
+                        Point::new(clamped, r.y + r.h - center),
+                    ),
+                    BandOrientation::Vertical => (
+                        Point::new(r.x + center, clamped),
+                        Point::new(r.x + r.w - strip * 0.5, clamped),
+                    ),
                 };
                 draws.push(Draw::stroke(
                     Path::polyline(&[a, b]),
@@ -1086,57 +1016,51 @@ impl BandFocusOverlay {
             draw_line(&mut draws, p_lo, lo_hot, lo > 1e-4);
             draw_line(&mut draws, p_hi, hi_hot, hi < 1.0 - 1e-4);
 
-            // 4. Sleek minimalist inward-pointing acoustic edge wedges + centered mid-line grip
-            //    beads (in-plot mode via `overlay_visuals`).
-            let wedge_along = wedge_along_base.min(axis_len * 0.45);
-            let wedge_depth = wedge_depth_base.min(cross_len * 0.45);
-            let plot_rect = GeoRect::new(r.x, r.y, r.w, r.h);
+            // Clip each square-ended grip to the same interval as its pointer target.
+            let (low, high) = Self::split_handle_intervals(
+                p_lo - axis_start,
+                p_hi - axis_start,
+                strip,
+                axis_len,
+                flipped,
+            );
+            let len = grip_len.min(cross_len * 0.25).min(strip * 0.75);
+            let inset = if depth > 0.0 {
+                center - len * 0.5
+            } else {
+                strip.min(cross_len * 0.25)
+            };
             if show_tabs {
-                for (pos, inward, is_hot) in [(p_lo, lo_inward, lo_hot), (p_hi, hi_inward, hi_hot)]
+                for (pos, (start, room), hot, second) in
+                    [(p_lo, low, lo_hot, false), (p_hi, high, hi_hot, true)]
                 {
-                    let line_w = if is_hot { hot_line_w } else { hair_w };
-                    let clamped = clamped_pos(pos, line_w);
-                    // Anchor the wedge's outer edge flush with the outer face of the boundary stroke
-                    // so resting 0.0 / 1.0 edges leave zero subpixel gap against the plot frame.
-                    let anchor_pos = clamped - inward * (0.5 * line_w);
-                    draw_acoustic_wedge(
-                        &mut draws,
-                        plot_rect,
-                        anchor_pos,
-                        WedgeStyle {
-                            orientation,
-                            edge,
-                            inward_sign: inward,
-                            hot: is_hot,
-                            surface: tab_surface,
-                            line_color: line_col,
-                            hot_color: hot_col,
-                            hair_w,
-                            along: wedge_along_base,
-                            depth: wedge_depth_base,
-                        },
-                    );
-                    draw_midline_grip_bead(
-                        &mut draws,
-                        plot_rect,
-                        clamped,
-                        BeadStyle {
-                            orientation,
-                            hot: is_hot,
-                            line_color: line_col,
-                            hot_color: hot_col,
-                            length: bead_len_base,
-                            rest_thick: bead_rest_thick,
-                            hot_thick: bead_hot_thick,
-                        },
-                    );
+                    let width = (strip * 0.1875).min(room);
+                    let start = axis_start + start;
+                    let a = (pos - width * 0.5).clamp(start, (start + room - width).max(start));
+                    let offset = if depth == 0.0 && second && (p_hi - p_lo).abs() < strip * 0.5 {
+                        inset + len + strip * 0.25
+                    } else {
+                        inset
+                    };
+                    let b = if matches!(edge, BandRailEdge::Bottom | BandRailEdge::Right) {
+                        cross_len - offset - len
+                    } else {
+                        offset
+                    };
+                    let mut grip = Path::new();
+                    grip.rect(match orientation {
+                        BandOrientation::Horizontal => GeoRect::new(a, r.y + b, width, len),
+                        BandOrientation::Vertical => GeoRect::new(r.x + b, a, len, width),
+                    });
+                    draws.push(Draw::fill(
+                        grip,
+                        solid(if hot { hot_col } else { grip_ink }),
+                    ));
                 }
             }
-
-            // 5. Optional subtle hover/drag frequency label pills cleanly beside the active wedge/line.
             let draw_font: Option<DrawFont> = label_font.as_ref().and_then(Font::draw_font);
             let weight = label_font.as_ref().map_or(400, |f| f.weight);
-            let margin = 4.0;
+            let margin = strip * 0.25;
             for (pos, inward, is_hot, text_opt) in [
                 (p_lo, lo_inward, lo_hot, lo_label.as_deref()),
                 (p_hi, hi_inward, hi_hot, hi_label.as_deref()),
@@ -1144,82 +1068,120 @@ impl BandFocusOverlay {
                 let Some(text) = text_opt else {
                     continue;
                 };
-                if !is_hot || text.trim().is_empty() {
+                if (!is_hot && !values) || text.trim().is_empty() {
                     continue;
                 }
                 let text_w = match &draw_font {
                     Some(df) => df.measure_width(text, label_size, &[], weight).max(0.0),
                     None => text.chars().count() as f32 * label_size * 0.56,
                 };
-                let pill_w = (text_w + 8.0).ceil();
-                let pill_h = (label_size + 5.0).ceil();
-                let clamped = clamped_pos(pos, hot_line_w);
-                let anchor_pos = clamped - inward * (0.5 * hot_line_w);
-                let (px, py) = match orientation {
-                    BandOrientation::Horizontal => {
-                        let raw_x = if inward > 0.0 {
-                            if show_tabs {
-                                anchor_pos + wedge_along + margin
-                            } else {
-                                clamped + margin
-                            }
-                        } else if show_tabs {
-                            anchor_pos - wedge_along - pill_w - margin
-                        } else {
-                            clamped - pill_w - margin
-                        };
-                        let x = raw_x.clamp(
-                            r.x + margin,
-                            (r.x + r.w - pill_w - margin).max(r.x + margin),
-                        );
-                        let y = match edge {
-                            BandRailEdge::Bottom => (r.y + r.h - pill_h - margin).max(r.y + margin),
-                            _ => r.y + margin,
-                        };
-                        (x, y)
-                    }
-                    BandOrientation::Vertical => {
-                        let x = match edge {
-                            BandRailEdge::Right => {
-                                let base = if show_tabs {
-                                    r.x + r.w - wedge_depth - pill_w - margin
-                                } else {
-                                    r.x + r.w - pill_w - margin
-                                };
-                                base.clamp(
-                                    r.x + margin,
-                                    (r.x + r.w - pill_w - margin).max(r.x + margin),
-                                )
-                            }
-                            _ => {
-                                let base = if show_tabs {
-                                    r.x + wedge_depth + margin
-                                } else {
-                                    r.x + margin
-                                };
-                                base.clamp(
-                                    r.x + margin,
-                                    (r.x + r.w - pill_w - margin).max(r.x + margin),
-                                )
-                            }
-                        };
-                        let y = (clamped - 0.5 * pill_h).clamp(
-                            r.y + margin,
-                            (r.y + r.h - pill_h - margin).max(r.y + margin),
-                        );
-                        (x, y)
-                    }
+                let pill_w = (text_w + 2.0 * margin).ceil().min(
+                    if depth > 0.0 && orientation == BandOrientation::Vertical {
+                        depth
+                    } else {
+                        r.w
+                    },
+                );
+                let pill_h = if depth > 0.0 && orientation == BandOrientation::Horizontal {
+                    (depth - 2.0 * margin).max(label_size + margin)
+                } else {
+                    strip.max(label_size + margin).ceil()
                 };
+                if pill_w > r.w || pill_h > r.h {
+                    continue;
+                }
+                let near = if depth > 0.0 {
+                    if orientation == BandOrientation::Horizontal {
+                        (depth - pill_h) * 0.5
+                    } else {
+                        (depth - pill_w) * 0.5
+                    }
+                } else if show_tabs {
+                    inset + len + margin
+                } else {
+                    margin
+                };
+                let beside = |p: f32, start: f32, span: f32, size: f32| {
+                    if depth > 0.0 {
+                        let reach = if orientation == BandOrientation::Horizontal {
+                            strip * 3.75
+                        } else {
+                            strip * 1.5
+                        };
+                        let close = p_max - p_min < 2.0 * reach;
+                        let lower = p == p_min;
+                        if close && values && p_min - start < reach {
+                            return p_max + margin + if lower { 0.0 } else { reach };
+                        }
+                        if close && values && start + span - p_max < reach {
+                            return p_min - margin - size - if lower { reach } else { 0.0 };
+                        }
+                        let outward = close
+                            && if lower {
+                                p_min - start >= reach
+                            } else {
+                                start + span - p_max >= reach
+                            };
+                        let forward = lower != outward;
+                        let edge = if forward {
+                            p + margin
+                        } else {
+                            p - margin - size
+                        };
+                        return edge.clamp(start, (start + span - size).max(start));
+                    }
+                    let gap = if show_tabs { grip_len } else { margin };
+                    let forward = if show_tabs {
+                        let other = if p == p_lo { p_hi } else { p_lo };
+                        let fits_before = p - start >= size + gap;
+                        let fits_after = start + span - p >= size + gap;
+                        if other > p && other - p < size + gap + margin && fits_before {
+                            false
+                        } else if other < p && p - other < size + gap + margin && fits_after {
+                            true
+                        } else {
+                            p - start < span * 0.5
+                        }
+                    } else {
+                        inward > 0.0
+                    };
+                    let v = if forward { p + gap } else { p - gap - size };
+                    v.clamp(start, (start + span - size).max(start))
+                };
+                let (px, py) = match orientation {
+                    BandOrientation::Horizontal => (
+                        beside(pos, r.x, r.w, pill_w),
+                        if edge == BandRailEdge::Bottom {
+                            r.y + r.h - near - pill_h
+                        } else {
+                            r.y + near
+                        },
+                    ),
+                    BandOrientation::Vertical => (
+                        if edge == BandRailEdge::Right {
+                            r.x + r.w - near - pill_w
+                        } else {
+                            r.x + near
+                        },
+                        beside(pos, r.y, r.h, pill_h),
+                    ),
+                };
+                let px = px.clamp(r.x, (r.x + r.w - pill_w).max(r.x));
+                let py = py.clamp(r.y, (r.y + r.h - pill_h).max(r.y));
                 let pill_rect = GeoRect::new(px, py, pill_w, pill_h);
                 let mut bg = Path::new();
                 bg.rounded_rect(pill_rect, tab_radius.max(0.0));
-                draws.push(Draw::fill(bg, solid(label_bg)));
+                if is_hot {
+                    draws.push(Draw::fill(bg, solid(label_bg)));
+                }
                 draws.push(Draw::text_styled(
                     DrawText::in_rect(
                         pill_rect,
                         text.to_owned(),
                         label_size,
-                        label_ink.to_linear_rgba().to_array(),
+                        (if is_hot { label_ink } else { grip_ink })
+                            .to_linear_rgba()
+                            .to_array(),
                     )
                     .font_opt(draw_font.clone())
                     .weight(weight)
@@ -1237,20 +1199,16 @@ impl BandFocusOverlay {
     /// [`Self::handle_rail`] or [`Self::wrap`]).
     #[must_use]
     pub fn overlay_el(&self) -> El {
-        self.render_visual_layer(false)
+        self.render_visual_layer(false, BandLayer::All)
     }
 
-    /// Pass-through visual layer for in-plot boundary handles: renders the dimmed outside-range
-    /// curtains, inner hover edge tint, always-visible full-length Gullfoss-style acoustic
-    /// boundary bars (`1.25 px -> 2.5 px` on hover/drag), flush inward-pointing acoustic edge
-    /// wedges along `rail_edge`, centered mid-line grip beads (visible even at `0.0` / `1.0`),
-    /// and optional hover/drag readout pills.
+    /// Inline grips with full-span rules for narrowed or highlighted limits.
     ///
     /// Place this above curve/knot layers and pair it with [`Self::underlay_handles`] placed
     /// underneath curve/knot hit targets so knots always win clicks.
     #[must_use]
     pub fn overlay_visuals(&self) -> El {
-        self.render_visual_layer(true)
+        self.render_visual_layer(true, BandLayer::All)
     }
 
     fn split_handle_intervals(
@@ -1335,7 +1293,16 @@ impl BandFocusOverlay {
                     .nudge(0.0, off),
             }
             .cursor(cursor)
-            .a11y(A11y::new(name, "slider"))
+            .control(
+                A11y::new(name, "slider").value(
+                    if id == lo_id {
+                        self.lo_label.clone()
+                    } else {
+                        self.hi_label.clone()
+                    }
+                    .unwrap_or_default(),
+                ),
+            )
             .id(id);
             if let Some(tip) = tip {
                 el = el.tip(tip);
@@ -1347,14 +1314,14 @@ impl BandFocusOverlay {
             lo_id,
             lo_off,
             lo_w,
-            "Band low boundary",
+            self.boundary_names.0,
             self.lo_tip.as_deref(),
         );
         let hi_strip = make_strip(
             hi_id,
             hi_off,
             hi_w,
-            "Band high boundary",
+            self.boundary_names.1,
             self.hi_tip.as_deref(),
         );
         stack([lo_strip, hi_strip]).full()
@@ -1462,7 +1429,6 @@ impl BandFocusOverlay {
                             line_color,
                             hot_color,
                             hair_w,
-                            along: wedge_along,
                             depth: wedge_depth,
                         },
                     );
@@ -1484,7 +1450,16 @@ impl BandFocusOverlay {
                         .nudge(0.0, off),
                 }
                 .cursor(cursor)
-                .a11y(A11y::new(name, "slider"))
+                .control(
+                    A11y::new(name, "slider").value(
+                        if id == lo_id {
+                            self.lo_label.clone()
+                        } else {
+                            self.hi_label.clone()
+                        }
+                        .unwrap_or_default(),
+                    ),
+                )
                 .id(id);
                 if let Some(tip) = tip {
                     el = el.tip(tip);
@@ -1497,7 +1472,7 @@ impl BandFocusOverlay {
             lo_off,
             lo_inward,
             self.lo_hot,
-            "Band low boundary",
+            self.boundary_names.0,
             self.lo_tip.as_deref(),
         );
         let hi_grip = make_grip(
@@ -1505,7 +1480,7 @@ impl BandFocusOverlay {
             hi_off,
             hi_inward,
             self.hi_hot,
-            "Band high boundary",
+            self.boundary_names.1,
             self.hi_tip.as_deref(),
         );
 
@@ -1555,7 +1530,7 @@ impl BandFocusOverlay {
     ///
     /// Knots inside `knots` sit above the full-length boundary hit strips and always win pointer
     /// clicks/drags, while dragging anywhere else along either boundary line or its flush acoustic
-    /// edge wedge or mid-line grip bead resizes the band seamlessly. The `knots` container passed
+    /// inline grip resizes the band seamlessly. The `knots` container passed
     /// in must not carry an `.id()` (only individual knots inside it should have IDs) so it does
     /// not intercept boundary-line hits.
     #[must_use]
@@ -1929,7 +1904,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_visuals_draws_resting_bars_wedges_beads_hot_thickening_and_optional_labels() {
+    fn inline_grips_keep_full_range_quiet_and_distinguish_hover_from_drag() {
         let t = Tokens::studio();
         let collect_scene = |el: El| {
             let mut b = Bench::new((360.0, 180.0));
@@ -1969,23 +1944,21 @@ mod tests {
             (draw_count, fill_count, stroke_widths, max_stroke_w, texts)
         };
 
-        // 1. At full-band (0.0, 1.0) at rest, `overlay_visuals` draws BOTH full-length boundary
-        //    bars (hair_w >= 1.25px), BOTH flush acoustic edge wedges, and BOTH centered mid-line
-        //    grip beads (>= 4 fills + >= 2 bar strokes), while keeping labels hidden.
+        // At full range only the grips remain.
         let resting = BandFocusOverlay::from_tokens(&t, (0.0, 1.0)).labels("20 Hz", "20 kHz");
         let (rest_draws, rest_fills, rest_strokes, rest_w, rest_texts) =
             collect_scene(resting.overlay_visuals());
         assert!(
-            rest_draws >= 8 && rest_fills >= 4,
-            "full-band resting overlay_visuals must render both bars, wedges, and mid-line beads: draws={rest_draws}, fills={rest_fills}"
+            rest_draws == 2 && rest_fills == 2,
+            "full range should show only two grips: draws={rest_draws}, fills={rest_fills}"
         );
         let bar_strokes = rest_strokes
             .iter()
             .filter(|&&w| (w - resting.hair_w).abs() < 0.01)
             .count();
         assert_eq!(
-            bar_strokes, 2,
-            "resting full-band overlay_visuals must draw 2 full-length hair_w boundary bars: {rest_strokes:?}"
+            bar_strokes, 0,
+            "resting full-band overlay_visuals must omit full-span rules: {rest_strokes:?}"
         );
         assert!(
             rest_texts.is_empty(),
@@ -2009,7 +1982,7 @@ mod tests {
         let (_hot_draws, _hot_fills, _hot_strokes, hot_w, hot_texts) =
             collect_scene(hot.overlay_visuals());
         assert!(
-            hot_w >= hot.hot_line_w - 0.01 && hot_w > rest_w,
+            hot_w >= hot.hair_w - 0.01 && hot_w > rest_w,
             "hovering boundary must thicken stroke: rest_w={rest_w}, hot_w={hot_w}"
         );
         assert_eq!(
@@ -2018,7 +1991,7 @@ mod tests {
             "hovering lo must show only lo_label"
         );
 
-        // 4. Vertical flipped orientation also renders bars, wedges, beads, and hot label cleanly.
+        // 4. Vertical flipped orientation also renders a rule, grips and one label.
         let vert_hot = BandFocusOverlay::from_tokens(&t, (0.0, 1.0))
             .vertical()
             .flip_axis(true)
@@ -2026,13 +1999,12 @@ mod tests {
             .labels("20 Hz", "20 kHz");
         let (v_draws, v_fills, _, v_max_w, v_texts) = collect_scene(vert_hot.overlay_visuals());
         assert!(
-            v_draws >= 8 && v_fills >= 4 && v_max_w >= vert_hot.hot_line_w - 0.01,
-            "vertical resting+hot overlay_visuals must render bars, wedges, and beads: draws={v_draws}, fills={v_fills}, max_w={v_max_w}"
+            v_draws >= 5 && v_fills >= 3 && v_max_w >= vert_hot.hair_w - 0.01,
+            "vertical hover must render both grips, rule and readout: draws={v_draws}, fills={v_fills}, max_w={v_max_w}"
         );
         assert_eq!(v_texts, vec!["20 kHz".to_string()]);
 
-        // 5. Narrowed bars use a crisper accent tint (`NARROWED_BAR_ACCENT_MIX`) than resting
-        //    outer-edge bars (`RESTING_BAR_ACCENT_MIX`).
+        // Narrowing reveals the two rules.
         let collect_bar_colors = |band: &BandFocusOverlay| {
             let mut b = Bench::new((360.0, 180.0));
             b.frame(Input::default(), &mut |_| {
@@ -2067,11 +2039,14 @@ mod tests {
         let rest_bar_cols = collect_bar_colors(&resting);
         let narrowed = BandFocusOverlay::from_tokens(&t, (0.2, 0.8));
         let narrowed_bar_cols = collect_bar_colors(&narrowed);
-        assert_eq!(rest_bar_cols.len(), 2);
+        assert!(rest_bar_cols.is_empty());
         assert_eq!(narrowed_bar_cols.len(), 2);
-        assert_ne!(
-            rest_bar_cols[0], narrowed_bar_cols[0],
-            "active narrowed bars must be tinted crisper than resting edge bars"
+        let mut captured = hot.clone();
+        captured.dragging = true;
+        assert_ne!(hot.key(), captured.key());
+        assert_eq!(
+            collect_scene(captured.overlay_visuals()).3,
+            captured.hot_line_w
         );
     }
 

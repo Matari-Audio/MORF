@@ -581,7 +581,13 @@ fn meter_db_scale_overlay(t: &Tokens, floor: f32) -> El {
             Face::Body,
             t.tone(Tone::Ink),
         );
-        part(col([text]).align(Align::Center), METER_TOP_DB)
+        part(
+            col([row([text])
+                .pad((t.space.xxs, 0.0))
+                .fill(t.tone(Tone::Well).with_alpha(0.72))])
+            .align(Align::Center),
+            METER_TOP_DB,
+        )
     });
     let scale = col(ticks).align(Align::Stretch);
     let has_headroom = (floor - (METER_FLOOR_DB - METER_TOP_DB)).abs() < 0.5;
@@ -1326,7 +1332,17 @@ pub fn ruler(t: &Tokens, ticks: Vec<(f32, String)>) -> El {
 /// wide as its parent and one line high; `upright` it is as high as its parent, as wide as its
 /// longest label, and aligned right, against the plot. Labels that would touch are left out.
 #[must_use]
-pub fn axis(t: &Tokens, mut ticks: Vec<(f32, String)>, upright: bool) -> El {
+pub fn axis(t: &Tokens, ticks: Vec<(f32, String)>, upright: bool) -> El {
+    axis_labels(t, ticks, upright, false)
+}
+
+/// Center text across a frequency ruler or a bipolar scale.
+#[must_use]
+pub fn centered_axis(t: &Tokens, ticks: Vec<(f32, String)>, upright: bool) -> El {
+    axis_labels(t, ticks, upright, true)
+}
+
+fn axis_labels(t: &Tokens, mut ticks: Vec<(f32, String)>, upright: bool, centered: bool) -> El {
     ticks.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (ink, size, gap) = (t.tone(Tone::Dim), t.text.caption, t.space.s);
     let font = t.fonts.get(Face::Mono).cloned();
@@ -1339,6 +1355,7 @@ pub fn axis(t: &Tokens, mut ticks: Vec<(f32, String)>, upright: bool) -> El {
         .iter()
         .fold(
             CanvasKey::new(0x6178_6973)
+                .bool(centered)
                 .font(font.as_ref())
                 .color(ink)
                 .f32(size)
@@ -1362,7 +1379,14 @@ pub fn axis(t: &Tokens, mut ticks: Vec<(f32, String)>, upright: bool) -> El {
             }
             end = start + own;
             let (x, y) = if upright {
-                (r.x + r.w - gap - b.w, start)
+                (
+                    if centered {
+                        r.x + (r.w - b.w) * 0.5
+                    } else {
+                        r.x + r.w - gap - b.w
+                    },
+                    start,
+                )
             } else {
                 (start, r.y + (r.h - b.h) / 2.0)
             };
