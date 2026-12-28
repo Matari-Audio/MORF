@@ -12,7 +12,7 @@ use std::fmt::{self, Debug};
 use std::rc::Rc;
 
 use morf::host::View;
-use morf::{El, HostBounds, Key, Mods, Size, Ui, ViewportState};
+use morf::{El, Ui};
 use morf_os::{
     Backdrop, OpenedWindow, Placement, PluginWindowEvent, UserIntent, WindowId, WindowRefused,
     WindowRequest, clamp_size_to_bounds,
@@ -176,9 +176,17 @@ struct Entry<K> {
     backdrop: Backdrop,
     size: (u32, u32),
     min_size: (u32, u32),
+    content_revision: Option<u64>,
+    revision: Rc<Cell<u64>>,
     closed_by_host: Rc<Cell<bool>>,
     dropped_unexpectedly: Rc<Cell<bool>>,
     state: EntryState,
+}
+
+impl<K> Entry<K> {
+    fn bump_revision(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
+    }
 }
 
 /// Reusable editor-thread controller reconciling keyed floating popup dialogs against
@@ -191,7 +199,7 @@ pub struct PopupWindowHost<K> {
     orphaned: Vec<OpenReply>,
     closed: Vec<K>,
     pending_raise: Vec<K>,
-    revision: Rc<Cell<u64>>,
+    key_revisions: Vec<(K, u64)>,
 }
 
 impl<K: Debug> Debug for PopupWindowHost<K> {
@@ -232,7 +240,7 @@ impl<K> PopupWindowHost<K> {
             orphaned: Vec::new(),
             closed: Vec::new(),
             pending_raise: Vec::new(),
-            revision: Rc::new(Cell::new(1)),
+            key_revisions: Vec::new(),
         }
     }
 
@@ -249,9 +257,11 @@ impl<K> PopupWindowHost<K> {
         self.enabled = enabled;
     }
 
-    /// Bumps the shared revision counter so all open child popup views rebuild on their next tick.
+    /// Bumps the revision counter on every open child popup view so each rebuilds on its next tick.
     pub fn bump_revision(&self) {
-        self.revision.set(self.revision.get().wrapping_add(1));
+        for entry in &self.entries {
+            entry.bump_revision();
+        }
     }
 
     /// Number of currently tracked popup entries (both opening and open).
@@ -262,6 +272,31 @@ impl<K> PopupWindowHost<K> {
 }
 
 impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
+    /// Bumps the revision counter of a single tracked popup view identified by `key`.
+    pub fn bump_key_revision(&self, key: K) {
+        if let Some(entry) = self.entries.iter().find(|e| e.key == key) {
+            entry.bump_revision();
+        }
+    }
+
+    /// Records an explicit content revision for `key`, invalidating only that popup's view when
+    /// `revision` changes while leaving unchanged popups idle.
+    pub fn set_content_revision(&mut self, key: K, revision: u64) {
+        if let Some((_, stored)) = self.key_revisions.iter_mut().find(|(k, _)| *k == key) {
+            if *stored == revision {
+                return;
+            }
+            *stored = revision;
+        } else {
+            self.key_revisions.push((key, revision));
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key)
+            && entry.content_revision != Some(revision)
+        {
+            entry.content_revision = Some(revision);
+            entry.bump_revision();
+        }
+    }
     /// Requests that the open popup window for `key` be raised and focused on the next
     /// [`Self::sync`] without reopening it.
     pub fn raise(&mut self, key: K) {
@@ -358,6 +393,7 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
                             id: opened.id,
                             granted_backdrop,
                         };
+                        entry.bump_revision();
                         if focus_on_open {
                             focus_after_open.push(opened.id);
                         }
@@ -372,7 +408,6 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
         }
 
         if promoted {
-            self.bump_revision();
             changed = true;
         }
 
@@ -418,6 +453,7 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
         });
 
         for key in newly_closed {
+            self.key_revisions.retain(|(k, _)| *k != key);
             self.push_closed(key);
             changed = true;
         }
@@ -474,11 +510,13 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
         for (key, spec) in desired {
             let req = spec.to_window_request();
             if let Some(entry) = self.entries.iter_mut().find(|e| e.key == *key) {
+                let mut entry_changed = false;
                 if entry.title != spec.title {
                     entry.title.clone_from(&spec.title);
                     if let EntryState::Open { id, .. } = entry.state {
                         wins.set_title(id, &entry.title);
                     }
+                    entry_changed = true;
                 }
                 if entry.backdrop != spec.backdrop {
                     entry.backdrop = spec.backdrop;
@@ -490,6 +528,7 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
                         wins.set_backdrop(*id, entry.backdrop);
                         *granted_backdrop = Backdrop::grant(entry.backdrop, wins.caps());
                     }
+                    entry_changed = true;
                 }
                 if entry.size != req.size || entry.min_size != req.min_size {
                     entry.size = req.size;
@@ -497,6 +536,10 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
                     if let EntryState::Open { id, .. } = entry.state {
                         wins.resize(id, entry.size, entry.min_size);
                     }
+                    entry_changed = true;
+                }
+                if entry_changed {
+                    entry.bump_revision();
                 }
                 continue;
             }
@@ -509,13 +552,14 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
 
             let opened_size = req.size;
             let opened_min_size = req.min_size;
+            let revision = Rc::new(Cell::new(1));
             let closed_by_host = Rc::new(Cell::new(false));
             let dropped_unexpectedly = Rc::new(Cell::new(false));
             let diag_session = wins.diag_session_slot();
             let inner = wins.with_diag_session(|| build_view(*key));
             let wrapped = PopupChildView {
                 inner,
-                revision: Rc::clone(&self.revision),
+                revision: Rc::clone(&revision),
                 seen_revision: 0,
                 warmup_frames: 2,
                 closed_by_host: Rc::clone(&closed_by_host),
@@ -523,12 +567,19 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
                 diag_session,
             };
             let reply = wins.queue_open(req, next_intent(), wrapped);
+            let initial_content_revision = self
+                .key_revisions
+                .iter()
+                .find(|(k, _)| *k == *key)
+                .map(|(_, rev)| *rev);
             self.entries.push(Entry {
                 key: *key,
                 title: spec.title.clone(),
                 backdrop: spec.backdrop,
                 size: opened_size,
                 min_size: opened_min_size,
+                content_revision: initial_content_revision,
+                revision,
                 closed_by_host,
                 dropped_unexpectedly,
                 state: EntryState::Opening {
@@ -552,16 +603,13 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
             }
         }
 
-        if !self.entries.is_empty() {
-            self.bump_revision();
-        }
-
         true
     }
 
     /// Closes all tracked popup windows and reaps any resolved orphaned open replies.
     pub fn close_all(&mut self, wins: &EditorWindows) {
         self.pending_raise.clear();
+        self.key_revisions.clear();
         let entries = std::mem::take(&mut self.entries);
         for entry in entries {
             self.close_entry(wins, entry);
@@ -570,6 +618,7 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
     }
 
     fn close_entry(&mut self, wins: &EditorWindows, entry: Entry<K>) {
+        self.key_revisions.retain(|(k, _)| *k != entry.key);
         entry.closed_by_host.set(true);
         match entry.state {
             EntryState::Open { id, .. } => wins.close(id),
@@ -644,55 +693,9 @@ impl View for PopupChildView {
             || with_diag_session_slot(&self.diag_session, || self.inner.wants_frame())
     }
 
-    fn after_frame(&mut self, ui: &mut Ui) {
-        with_diag_session_slot(&self.diag_session, || self.inner.after_frame(ui));
-    }
-
-    fn cancel(&mut self, ui: &mut Ui) {
-        with_diag_session_slot(&self.diag_session, || self.inner.cancel(ui));
-    }
-
-    fn on_close_requested(&mut self) -> bool {
-        with_diag_session_slot(&self.diag_session, || self.inner.on_close_requested())
-    }
-
-    fn host_bounds(&self) -> Option<HostBounds> {
-        with_diag_session_slot(&self.diag_session, || self.inner.host_bounds())
-    }
-
-    fn user_scale_override(&self) -> Option<f32> {
-        with_diag_session_slot(&self.diag_session, || self.inner.user_scale_override())
-    }
-
-    fn request_resize(&mut self, width: u32, height: u32) -> bool {
-        with_diag_session_slot(&self.diag_session, || {
-            self.inner.request_resize(width, height)
-        })
-    }
-
-    fn rescaled(&mut self, scale: f64, logical: (u32, u32)) {
-        with_diag_session_slot(&self.diag_session, || self.inner.rescaled(scale, logical));
-    }
-
-    fn viewport_changed(&mut self, viewport: &ViewportState) {
-        with_diag_session_slot(&self.diag_session, || self.inner.viewport_changed(viewport));
-    }
-
-    fn claims_key(&self, key: &Key, mods: Mods) -> bool {
-        with_diag_session_slot(&self.diag_session, || self.inner.claims_key(key, mods))
-    }
-
-    fn still(&self, ui: &Ui) -> bool {
-        with_diag_session_slot(&self.diag_session, || self.inner.still(ui))
-    }
-
-    fn hover_only_on_target_change(&self, ui: &Ui) -> bool {
-        with_diag_session_slot(&self.diag_session, || {
-            self.inner.hover_only_on_target_change(ui)
-        })
-    }
-
-    fn min_size(&self) -> Size {
-        with_diag_session_slot(&self.diag_session, || self.inner.min_size())
-    }
+    crate::delegate_view_methods!(wrapped inner, with_diag_session_slot, diag_session:
+        after_frame, cancel, on_close_requested, host_bounds, user_scale_override,
+        request_resize, rescaled, viewport_changed, claims_key, still,
+        hover_only_on_target_change, min_size
+    );
 }

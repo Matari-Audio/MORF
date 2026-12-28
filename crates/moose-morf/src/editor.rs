@@ -3,9 +3,10 @@
 
 use moose_core::diagnostics::{GpuErrorDetail, UiNeverVisibleDetail, WatchdogStage};
 use moose_params::ParamIndex;
+use std::collections::VecDeque;
 use std::sync::{
-    Arc, Mutex, MutexGuard, PoisonError, TryLockError,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 use std::{cell::RefCell, panic::AssertUnwindSafe, rc::Rc};
@@ -136,13 +137,6 @@ const UI_NEVER_VISIBLE_THRESHOLD: Duration = Duration::from_secs(5);
 fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
-fn try_lock_unpoison<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-    match m.try_lock() {
-        Ok(g) => Some(g),
-        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
-}
 fn physical_dim(logical: u32, scale: f64) -> u32 {
     ((logical as f64) * scale).round().max(1.0) as u32
 }
@@ -220,7 +214,7 @@ struct BridgeInner {
     params: Box<[AtomicU32]>,
     meters: Box<[AtomicU32]>,
     dirty: AtomicBool,
-    wake: Mutex<Option<WakeHandle>>,
+    wake: crate::plugin::WakeSlot,
 }
 
 /// Lock-free `Arc`-backed audio<->UI parameter and meter bridge.
@@ -240,23 +234,15 @@ impl Bridge {
             params: zeros(param_count),
             meters: zeros(meter_count),
             dirty: AtomicBool::new(false),
-            wake: Mutex::new(None),
+            wake: crate::plugin::WakeSlot::new(),
         }))
     }
 
     /// Attaches an OS event-loop [`WakeHandle`] signaled whenever a parameter or meter changes.
     pub fn attach_wake(&self, handle: WakeHandle) {
-        *lock_unpoison(&self.0.wake) = Some(handle);
+        self.0.wake.set(Some(handle));
         if self.0.dirty.load(Ordering::Acquire) {
-            self.signal_wake();
-        }
-    }
-
-    fn signal_wake(&self) {
-        if let Some(guard) = try_lock_unpoison(&self.0.wake)
-            && let Some(handle) = guard.as_ref()
-        {
-            handle.wake();
+            self.0.wake.wake();
         }
     }
 
@@ -270,7 +256,7 @@ impl Bridge {
             && slot.swap(bits, Ordering::AcqRel) != bits
         {
             self.0.dirty.store(true, Ordering::Release);
-            self.signal_wake();
+            self.0.wake.wake();
             return true;
         }
         false
@@ -315,13 +301,15 @@ pub enum ParamEdit<P> {
 
 #[derive(Debug)]
 struct EditState<P> {
-    queue: Vec<ParamEdit<P>>,
-    active: Vec<P>,
+    queue: VecDeque<ParamEdit<P>>,
+    /// Active `(param, owner_id)` holders; `owner_id == 0` represents direct unscoped
+    /// `TypedBridge::begin_edit`/`end_edit` calls. `ParamEdit::Begin(p)` is emitted on the
+    /// `0 -> 1` holder transition and `ParamEdit::End(p)` only on the `1 -> 0` transition.
+    active: Vec<(P, u64)>,
 }
 
 /// Typed, `Clone` + `Send + Sync` audio<->UI bridge with lock-free atomic parameter/meter
-/// slots and a mutex-guarded DAW automation edit queue (use [`Self::try_drain_edits`] on
-/// real-time audio threads to avoid blocking).
+/// slots and a UI-thread DAW automation edit queue drained via [`Self::drain_edits`].
 #[derive(Debug)]
 pub struct TypedBridge<P: ParamIndex> {
     bridge: Bridge,
@@ -343,7 +331,7 @@ impl<P: ParamIndex> TypedBridge<P> {
         Self {
             bridge: Bridge::new(P::COUNT, meter_count),
             edits: Arc::new(Mutex::new(EditState {
-                queue: Vec::new(),
+                queue: VecDeque::new(),
                 active: Vec::new(),
             })),
         }
@@ -355,13 +343,62 @@ impl<P: ParamIndex> TypedBridge<P> {
         lock_unpoison(&self.edits)
     }
 
+    fn acquire_holder_locked(state: &mut EditState<P>, param: P, owner: u64) -> bool {
+        if state.active.contains(&(param, owner)) {
+            return false;
+        }
+        let was_active = state.active.iter().any(|(p, _)| *p == param);
+        state.active.push((param, owner));
+        !was_active
+    }
+
+    fn release_holder_locked(state: &mut EditState<P>, param: P, owner: u64) -> bool {
+        let Some(pos) = state
+            .active
+            .iter()
+            .position(|&(p, o)| p == param && o == owner)
+        else {
+            return false;
+        };
+        state.active.swap_remove(pos);
+        !state.active.iter().any(|(p, _)| *p == param)
+    }
+
+    /// Registers `owner` as an active gesture holder for `param` without queueing a `ParamEdit`.
+    /// Returns `true` iff this transitioned `param` from `0 -> 1` active holders.
+    pub(crate) fn acquire_edit_holder(&self, param: P, owner: u64) -> bool {
+        let mut state = self.lock_edits();
+        Self::acquire_holder_locked(&mut state, param, owner)
+    }
+
+    /// Releases `owner`'s active gesture hold for `param` without queueing a `ParamEdit`.
+    /// Returns `true` iff this transitioned `param` from `1 -> 0` active holders.
+    pub(crate) fn release_edit_holder(&self, param: P, owner: u64) -> bool {
+        let mut state = self.lock_edits();
+        Self::release_holder_locked(&mut state, param, owner)
+    }
+
+    /// Owner-scoped variant of [`Self::begin_edit`]: emits `ParamEdit::Begin(param)` only when
+    /// `param` transitions from `0 -> 1` active holders.
+    pub(crate) fn begin_edit_owned(&self, param: P, owner: u64) {
+        let mut state = self.lock_edits();
+        if Self::acquire_holder_locked(&mut state, param, owner) {
+            state.queue.push_back(ParamEdit::Begin(param));
+        }
+    }
+
+    /// Owner-scoped variant of [`Self::end_edit`]: emits `ParamEdit::End(param)` only when the
+    /// last active holder of `param` releases it.
+    pub(crate) fn end_edit_owned(&self, param: P, owner: u64) {
+        let mut state = self.lock_edits();
+        if Self::release_holder_locked(&mut state, param, owner) {
+            state.queue.push_back(ParamEdit::End(param));
+        }
+    }
+
     /// Begins a DAW automation gesture bracket for `param` if not already active.
     pub fn begin_edit(&self, param: P) {
-        let mut state = self.lock_edits();
-        if !state.active.contains(&param) {
-            state.active.push(param);
-            state.queue.push(ParamEdit::Begin(param));
-        }
+        self.begin_edit_owned(param, 0);
     }
 
     /// Updates the atomic parameter slot from the UI and emits `ParamEdit::Set(param, val)`
@@ -372,17 +409,15 @@ impl<P: ParamIndex> TypedBridge<P> {
         }
         let canon = if val == 0.0 { 0.0 } else { val };
         if self.bridge.set_param_if_changed(param.index(), canon) {
-            self.lock_edits().queue.push(ParamEdit::Set(param, canon));
+            self.lock_edits()
+                .queue
+                .push_back(ParamEdit::Set(param, canon));
         }
     }
 
     /// Ends an active DAW automation gesture bracket for `param`.
     pub fn end_edit(&self, param: P) {
-        let mut state = self.lock_edits();
-        if let Some(pos) = state.active.iter().position(|p| *p == param) {
-            state.active.swap_remove(pos);
-            state.queue.push(ParamEdit::End(param));
-        }
+        self.end_edit_owned(param, 0);
     }
 
     #[must_use]
@@ -405,26 +440,85 @@ impl<P: ParamIndex> TypedBridge<P> {
     pub fn take_dirty(&self) -> bool {
         self.bridge.take_dirty()
     }
-    /// Drains all pending UI->host automation edits into `out` (blocking if contended).
-    pub fn drain_edits(&self, out: &mut Vec<ParamEdit<P>>) {
-        out.append(&mut self.lock_edits().queue);
+    fn try_lock_edits(&self) -> Option<MutexGuard<'_, EditState<P>>> {
+        match self.edits.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
-    /// Non-blocking variant of [`Self::drain_edits`] for real-time audio thread polling.
-    /// Returns `true` if the queue lock was acquired, or `false` if contended.
+    /// Drains all pending UI->host automation edits into `out` (UI/control thread only).
+    pub fn drain_edits(&self, out: &mut Vec<ParamEdit<P>>) {
+        out.extend(self.lock_edits().queue.drain(..));
+    }
+
+    /// Non-blocking variant of [`Self::drain_edits`].
+    ///
+    /// Returns `true` if the queue lock was acquired and all pending edits were moved into `out`,
+    /// or `false` if contended. For strictly zero-allocation real-time audio polling into a
+    /// pre-sized buffer, prefer [`Self::try_drain_edits_bounded`].
     pub fn try_drain_edits(&self, out: &mut Vec<ParamEdit<P>>) -> bool {
-        try_lock_unpoison(&self.edits).is_some_and(|mut state| {
-            out.append(&mut state.queue);
-            true
-        })
+        let Some(mut state) = self.try_lock_edits() else {
+            return false;
+        };
+        out.extend(state.queue.drain(..));
+        true
+    }
+
+    /// Non-blocking, zero-allocation variant of [`Self::drain_edits`] for real-time audio threads.
+    ///
+    /// Returns `true` if the queue lock was acquired, or `false` if contended.
+    /// Pops at most `out.capacity() - out.len()` edits from the front of the `VecDeque` in `O(k)`
+    /// without reallocating `out` or shifting the remaining backlog.
+    pub fn try_drain_edits_bounded(&self, out: &mut Vec<ParamEdit<P>>) -> bool {
+        let Some(mut state) = self.try_lock_edits() else {
+            return false;
+        };
+        let take = out
+            .capacity()
+            .saturating_sub(out.len())
+            .min(state.queue.len());
+        for _ in 0..take {
+            if let Some(edit) = state.queue.pop_front() {
+                out.push(edit);
+            }
+        }
+        true
     }
 
     /// Emits `ParamEdit::End(p)` for every open `Begin(p)` so DAW automation never hangs on close.
     pub fn cancel_active_edits(&self) {
         let mut state = self.lock_edits();
         let EditState { queue, active } = &mut *state;
-        queue.extend(active.drain(..).map(ParamEdit::End));
+        let mut ended = Vec::new();
+        for (param, _) in active.drain(..) {
+            if !ended.contains(&param) {
+                ended.push(param);
+                queue.push_back(ParamEdit::End(param));
+            }
+        }
     }
+}
+
+/// Upper bound on undrained widget edits retained for [`MorfEditor::drain_frame_edits`] so
+/// editors whose orchestration never polls `drain_frame_edits` cannot leak memory unboundedly.
+const MAX_FRAME_EDITS: usize = 4096;
+
+fn push_bounded_frame_edits(buf: &mut VecDeque<(morf::Id, Edit)>, edits: &[(morf::Id, Edit)]) {
+    if edits.is_empty() {
+        return;
+    }
+    if edits.len() >= MAX_FRAME_EDITS {
+        buf.clear();
+        buf.extend(edits[edits.len() - MAX_FRAME_EDITS..].iter().cloned());
+        return;
+    }
+    let overflow = (buf.len() + edits.len()).saturating_sub(MAX_FRAME_EDITS);
+    for _ in 0..overflow {
+        let _ = buf.pop_front();
+    }
+    buf.extend(edits.iter().cloned());
 }
 
 /// Outcome of GPU presenter initialization in [`MorfEditor`], distinguishing intentional
@@ -743,6 +837,28 @@ impl GpuComputeHandle {
 }
 
 /// Why the editor is currently presenting from the CPU pixmap instead of the GPU.
+/// Explicit CPU selection vs recoverable runtime GPU retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuPolicy {
+    /// Hardware GPU eligible (subject to `gpu_state` and `GpuRetryGate`).
+    Auto,
+    /// Retired to CPU after runtime GPU failures; still eligible for `GpuRetryGate` recovery
+    /// (for example when `DriverFingerprint` changes or retry cooldown expires).
+    RetiredToCpu,
+    /// Explicitly forced to CPU (`MORF_FORCE_CPU=1`, tripped sentinel, WARP degradation, or init failure).
+    ForcedCpu,
+}
+
+impl GpuPolicy {
+    const fn is_cpu_locked(self) -> bool {
+        !matches!(self, Self::Auto)
+    }
+
+    const fn is_explicit_cpu(self) -> bool {
+        matches!(self, Self::ForcedCpu)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FallbackCause {
     Encode(Fallback),
@@ -785,51 +901,126 @@ const fn mix_u64(h: u64, v: u64) -> u64 {
     (h ^ v).wrapping_mul(0x1000_0000_01b3)
 }
 
+fn visit_draw_tree(
+    draw: &morf::geometry::vector::Draw,
+    f: &mut impl FnMut(&morf::geometry::vector::Draw),
+) {
+    use morf::geometry::vector::Draw;
+    f(draw);
+    match draw {
+        Draw::Clip { ops, .. } | Draw::ClipRounded { ops, .. } | Draw::ClipPath { ops, .. } => {
+            for op in ops {
+                visit_draw_tree(op, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visit_scene_draws(
+    scene: &morf::ResolvedScene,
+    f: &mut impl FnMut(&morf::geometry::vector::Draw),
+) {
+    for cmd in &scene.commands {
+        match cmd {
+            morf::PaintCmd::Draw(draw) => visit_draw_tree(draw, f),
+            morf::PaintCmd::Draws { draws, .. } => {
+                for draw in draws.iter() {
+                    visit_draw_tree(draw, f);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn scene_has_unfit_image_beyond_max(scene: &morf::ResolvedScene, max_side: u32) -> bool {
-    fn img_exceeds(image: &morf::Image, must_fit_single_slot: bool, max_side: u32) -> bool {
+    let img_exceeds = |image: &morf::Image, must_fit_single_slot: bool| {
         let t = image.texels();
         let ([w, h], [ox, oy]) = (t.size(), t.origin());
         (must_fit_single_slot || ox != 0 || oy != 0 || t.is_gpu_only())
             && (w > max_side || h > max_side)
-    }
-    fn draw_exceeds(draw: &morf::geometry::vector::Draw, max_side: u32) -> bool {
-        use morf::geometry::vector::Draw;
-        match draw {
-            Draw::Image { image, style, .. } => {
-                img_exceeds(image, style.nine_slice.is_some(), max_side)
-            }
-            Draw::Clip { ops, .. } | Draw::ClipRounded { ops, .. } | Draw::ClipPath { ops, .. } => {
-                ops.iter().any(|op| draw_exceeds(op, max_side))
-            }
-            _ => false,
-        }
-    }
+    };
+    let mut unfit = false;
     for cmd in &scene.commands {
         match cmd {
-            morf::PaintCmd::Image { image, style, .. } => {
-                if img_exceeds(image, style.nine_slice.is_some(), max_side) {
-                    return true;
-                }
+            morf::PaintCmd::Image { image, style, .. }
+                if img_exceeds(image, style.nine_slice.is_some()) =>
+            {
+                return true;
             }
             morf::PaintCmd::Shader {
                 shader,
                 image: Some(image),
                 ..
-            } if shader.extended && img_exceeds(image, true, max_side) => return true,
-            morf::PaintCmd::Draw(draw) if draw_exceeds(draw, max_side) => return true,
-            morf::PaintCmd::Draws { draws, .. }
-                if draws.iter().any(|d| draw_exceeds(d, max_side)) =>
-            {
-                return true;
-            }
+            } if shader.extended && img_exceeds(image, true) => return true,
             _ => {}
         }
     }
-    false
+    visit_scene_draws(scene, &mut |draw| {
+        if let morf::geometry::vector::Draw::Image { image, style, .. } = draw
+            && img_exceeds(image, style.nine_slice.is_some())
+        {
+            unfit = true;
+        }
+    });
+    unfit
+}
+
+fn hash_text_run(
+    mut h: u64,
+    content_hash: u64,
+    weight: u16,
+    axes: &[([u8; 4], f32)],
+    text: &str,
+) -> u64 {
+    h = mix_u64(h, content_hash);
+    h = mix_u64(h, u64::from(weight));
+    for (tag, val) in axes {
+        h = mix_u64(
+            h,
+            (u64::from(u32::from_le_bytes(*tag)) << 32) | u64::from(val.to_bits()),
+        );
+    }
+    for &b in text.as_bytes() {
+        h = mix_u64(h, u64::from(b));
+    }
+    h
 }
 
 fn fallback_fingerprint(scene: &morf::ResolvedScene, why: Fallback) -> u64 {
+    use morf::geometry::vector::{ColorStop, Draw, Gradient, Paint};
     let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (why.index() as u64);
+    let hash_img = |mut h: u64, image: &morf::Image, nine_slice: bool, tag: u64| {
+        let t = image.texels();
+        let [w, h_px] = t.size();
+        h = mix_u64(h, t.id() ^ tag);
+        h = mix_u64(h, (u64::from(w) << 32) | u64::from(h_px));
+        mix_u64(h, u64::from(nine_slice))
+    };
+    let hash_stops = |mut h: u64, stops: &[ColorStop]| {
+        h = mix_u64(h, stops.len() as u64);
+        for s in stops {
+            h = mix_u64(h, u64::from(s.offset.to_bits()));
+            for c in s.rgba {
+                h = mix_u64(h, u64::from(c.to_bits()));
+            }
+        }
+        h
+    };
+    let hash_paint = |h: u64, paint: &Paint| match paint {
+        Paint::Solid(_) => h,
+        Paint::Gradient(
+            Gradient::Linear { stops, .. }
+            | Gradient::Radial { stops, .. }
+            | Gradient::Conic { stops, .. }
+            | Gradient::LinearEx { stops, .. }
+            | Gradient::FocalRadial { stops, .. }
+            | Gradient::ConicEx { stops, .. }
+            | Gradient::BoxLinear { stops, .. }
+            | Gradient::BoxRadial { stops, .. },
+        ) => hash_stops(h, stops),
+    };
     match why {
         Fallback::BlendMode => {
             for cmd in &scene.commands {
@@ -841,30 +1032,6 @@ fn fallback_fingerprint(scene: &morf::ResolvedScene, why: Fallback) -> u64 {
             }
         }
         Fallback::Images => {
-            fn hash_img(mut h: u64, image: &morf::Image, nine_slice: bool, tag: u64) -> u64 {
-                let t = image.texels();
-                let [w, h_px] = t.size();
-                h = mix_u64(h, t.id() ^ tag);
-                h = mix_u64(h, (u64::from(w) << 32) | u64::from(h_px));
-                mix_u64(h, u64::from(nine_slice))
-            }
-            fn hash_draw(mut h: u64, draw: &morf::geometry::vector::Draw) -> u64 {
-                use morf::geometry::vector::Draw;
-                match draw {
-                    Draw::Image { image, style, .. } => {
-                        hash_img(h, image, style.nine_slice.is_some(), 0x9e37_79b9_7f4a_7c15)
-                    }
-                    Draw::Clip { ops, .. }
-                    | Draw::ClipRounded { ops, .. }
-                    | Draw::ClipPath { ops, .. } => {
-                        for op in ops {
-                            h = hash_draw(h, op);
-                        }
-                        h
-                    }
-                    _ => h,
-                }
-            }
             for cmd in &scene.commands {
                 match cmd {
                     morf::PaintCmd::Image { image, style, .. } => {
@@ -877,17 +1044,14 @@ fn fallback_fingerprint(scene: &morf::ResolvedScene, why: Fallback) -> u64 {
                     } if shader.extended => {
                         h = hash_img(h, image, false, 0x517c_c1b7_2722_0a95);
                     }
-                    morf::PaintCmd::Draw(draw) => {
-                        h = hash_draw(h, draw);
-                    }
-                    morf::PaintCmd::Draws { draws, .. } => {
-                        for draw in draws.iter() {
-                            h = hash_draw(h, draw);
-                        }
-                    }
                     _ => {}
                 }
             }
+            visit_scene_draws(scene, &mut |draw| {
+                if let Draw::Image { image, style, .. } = draw {
+                    h = hash_img(h, image, style.nine_slice.is_some(), 0x9e37_79b9_7f4a_7c15);
+                }
+            });
         }
         Fallback::ShaderData => {
             for cmd in &scene.commands {
@@ -899,8 +1063,7 @@ fn fallback_fingerprint(scene: &morf::ResolvedScene, why: Fallback) -> u64 {
                     && shader.extended
                 {
                     let [w, h_px] = d.size();
-                    h = mix_u64(h, d.id());
-                    h = mix_u64(h, (u64::from(w) << 32) | u64::from(h_px));
+                    h = mix_u64(mix_u64(h, d.id()), (u64::from(w) << 32) | u64::from(h_px));
                 }
             }
         }
@@ -921,70 +1084,23 @@ fn fallback_fingerprint(scene: &morf::ResolvedScene, why: Fallback) -> u64 {
                     ..
                 } = cmd
                 {
-                    h = mix_u64(h, face.content_hash());
-                    h = mix_u64(h, u64::from(*weight));
-                    for (tag, val) in axes {
-                        h = mix_u64(
-                            h,
-                            (u64::from(u32::from_le_bytes(*tag)) << 32) | u64::from(val.to_bits()),
-                        );
-                    }
-                    for &b in text.as_bytes() {
-                        h = mix_u64(h, u64::from(b));
-                    }
+                    h = hash_text_run(h, face.content_hash(), *weight, axes, text);
                 }
             }
+            visit_scene_draws(scene, &mut |draw| {
+                if let Draw::Text(dt) = draw {
+                    let face_hash = dt.font.as_ref().map_or(0, |f| f.content_hash());
+                    h = hash_text_run(
+                        h ^ 0x9e37_79b9_7f4a_7c15,
+                        face_hash,
+                        dt.weight,
+                        &dt.axes,
+                        &dt.text,
+                    );
+                }
+            });
         }
         Fallback::ColorRamps => {
-            use morf::geometry::vector::{ColorStop, Draw, Gradient, Paint};
-            fn hash_stops(mut h: u64, stops: &[ColorStop]) -> u64 {
-                h = mix_u64(h, stops.len() as u64);
-                for s in stops {
-                    h = mix_u64(h, u64::from(s.offset.to_bits()));
-                    for c in s.rgba {
-                        h = mix_u64(h, u64::from(c.to_bits()));
-                    }
-                }
-                h
-            }
-            fn hash_paint(h: u64, paint: &Paint) -> u64 {
-                match paint {
-                    Paint::Solid(_) => h,
-                    Paint::Gradient(g) => {
-                        let stops: &[ColorStop] = match g {
-                            Gradient::Linear { stops, .. }
-                            | Gradient::Radial { stops, .. }
-                            | Gradient::Conic { stops, .. }
-                            | Gradient::LinearEx { stops, .. }
-                            | Gradient::FocalRadial { stops, .. }
-                            | Gradient::ConicEx { stops, .. }
-                            | Gradient::BoxLinear { stops, .. }
-                            | Gradient::BoxRadial { stops, .. } => stops,
-                        };
-                        hash_stops(h, stops)
-                    }
-                }
-            }
-            fn hash_draw(mut h: u64, draw: &Draw) -> u64 {
-                match draw {
-                    Draw::Fill { paint, .. }
-                    | Draw::Stroke { paint, .. }
-                    | Draw::Polyline { paint, .. }
-                    | Draw::Wedge { paint, .. } => hash_paint(h, paint),
-                    Draw::Image { image, .. } if !image.ramp().is_empty() => {
-                        hash_stops(h, image.ramp())
-                    }
-                    Draw::Clip { ops, .. }
-                    | Draw::ClipRounded { ops, .. }
-                    | Draw::ClipPath { ops, .. } => {
-                        for op in ops {
-                            h = hash_draw(h, op);
-                        }
-                        h
-                    }
-                    _ => h,
-                }
-            }
             for cmd in &scene.commands {
                 match cmd {
                     morf::PaintCmd::Quad { fill, stroke, .. } => {
@@ -997,31 +1113,27 @@ fn fallback_fingerprint(scene: &morf::ResolvedScene, why: Fallback) -> u64 {
                     }
                     morf::PaintCmd::Weld {
                         stroke: Some(b), ..
-                    } => {
-                        h = hash_paint(h, &b.paint);
-                    }
-                    morf::PaintCmd::Draw(draw) => {
-                        h = hash_draw(h, draw);
-                    }
-                    morf::PaintCmd::Draws { draws, .. } => {
-                        for draw in draws.iter() {
-                            h = hash_draw(h, draw);
-                        }
-                    }
+                    } => h = hash_paint(h, &b.paint),
                     morf::PaintCmd::Image { image, .. } if !image.ramp().is_empty() => {
                         h = hash_stops(h, image.ramp());
                     }
                     morf::PaintCmd::Shader {
                         ramp: Some(stops), ..
-                    } => {
-                        h = hash_stops(h, stops);
-                    }
-                    morf::PaintCmd::PushLayer { mask: Some(p), .. } => {
-                        h = hash_paint(h, p);
-                    }
+                    } => h = hash_stops(h, stops),
+                    morf::PaintCmd::PushLayer { mask: Some(p), .. } => h = hash_paint(h, p),
                     _ => {}
                 }
             }
+            visit_scene_draws(scene, &mut |draw| match draw {
+                Draw::Fill { paint, .. }
+                | Draw::Stroke { paint, .. }
+                | Draw::Polyline { paint, .. }
+                | Draw::Wedge { paint, .. } => h = hash_paint(h, paint),
+                Draw::Image { image, .. } if !image.ramp().is_empty() => {
+                    h = hash_stops(h, image.ramp());
+                }
+                _ => {}
+            });
         }
     }
     h
@@ -1093,9 +1205,8 @@ pub struct MorfEditor<V: View> {
     device_loss_stable_frames: u32,
     /// Wall-clock timestamp of the most recent `DeviceLost` backend rebuild.
     device_loss_recovered_at: Option<Instant>,
-    /// When `true` (`MORF_FORCE_CPU=1`, tripped crash sentinel, or unrecoverable atlas failure),
-    /// presentation stays on CPU without attempting GPU dispatches.
-    gpu_force_cpu: bool,
+    /// Explicit CPU selection (`ForcedCpu`), recoverable runtime retirement (`RetiredToCpu`), or `Auto`.
+    gpu_policy: GpuPolicy,
     /// Outcome of initial GPU presenter selection and atlas setup.
     gpu_init_status: GpuInitStatus,
     /// A present config without a surface: the offscreen present image is the frame, as a swapchain image is.
@@ -1106,6 +1217,8 @@ pub struct MorfEditor<V: View> {
     allow_cpu_fallback: bool,
     #[cfg(test)]
     test_surface_handle: Option<RawSurfaceHandle>,
+    #[cfg(test)]
+    cpu_rasterize_count: usize,
     /// Re-present the whole frame on the GPU (an `Expose` while the swapchain owns the window).
     gpu_force_full: bool,
     /// Whether the last hardware-dispatched GPU frame used effects (layers, backdrops, shaders, or non-SrcOver blend).
@@ -1113,7 +1226,7 @@ pub struct MorfEditor<V: View> {
     last_gpu_had_effects: bool,
     eff_scale: f32,
     events: Vec<NativeEvent>,
-    frame_edits: Vec<(morf::Id, Edit)>,
+    frame_edits: VecDeque<(morf::Id, Edit)>,
     input: morf::InputState,
     keyboard_focused: bool,
     self_releasing_focus: bool,
@@ -1161,6 +1274,7 @@ pub struct MorfEditor<V: View> {
     first_frame_submitted_reported: bool,
     first_frame_present_ok_reported: bool,
     shown_frames: u32,
+    present_counter: Option<Arc<AtomicU64>>,
     busy_frames: u32,
     hidden_frames: u32,
     retry_frames: u32,
@@ -1512,11 +1626,41 @@ fn is_benign_probe_error(err: Option<&FfiError>) -> bool {
 /// Mirrors the `ParallelCpu` exclusion in `tick_with_poll` so software-only sessions never trigger
 /// spurious `try_rebuild_gpu_backend()` faults on remap.
 const fn should_reattach_wayland_on_show(
-    gpu_force_cpu: bool,
+    gpu_policy: GpuPolicy,
     gpu_surface_attached: bool,
     backend: GpuActiveBackend,
 ) -> bool {
-    !gpu_force_cpu && !gpu_surface_attached && !matches!(backend, GpuActiveBackend::ParallelCpu)
+    !gpu_policy.is_cpu_locked()
+        && !gpu_surface_attached
+        && !matches!(backend, GpuActiveBackend::ParallelCpu)
+}
+
+fn record_init_gpu_error(
+    stage: &str,
+    err: &FfiError,
+    atlas_side: u32,
+    staging_capacity: u64,
+    action: &str,
+    detail: &str,
+) {
+    diagnostics::log_event("error", stage, detail);
+    let (api_call, domain, code) = err.structured_parts();
+    moose_core::diagnostics::record_gpu_error(&GpuErrorDetail {
+        stage,
+        api_call,
+        domain,
+        code,
+        pipeline_id: "",
+        pixel_format: "",
+        prims: 0,
+        draws: 0,
+        atlas_size: [atlas_side; 2],
+        upload_bytes: 0,
+        staging_capacity,
+        attempt: 0,
+        action,
+        message: detail,
+    });
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1683,11 +1827,21 @@ fn init_gpu_with_probe<S: SentinelStore>(
     probe: AdapterProbeInfo,
     probe_fn: impl FnOnce() -> GpuPresenter,
 ) -> (GpuPresenter, bool, GpuInitStatus) {
+    let cpu_only = || GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER);
     let AdapterProbeInfo {
         backend,
         has_hw_adapter,
         fingerprint: fp,
     } = probe;
+    let status_for = |gpu: &GpuPresenter| {
+        if gpu.capabilities().backend != GpuActiveBackend::ParallelCpu {
+            GpuInitStatus::Active
+        } else if has_hw_adapter {
+            GpuInitStatus::InitFailed
+        } else {
+            GpuInitStatus::NoHardwareAdapter
+        }
+    };
     moose_core::diagnostics::record_milestone(
         moose_core::diagnostics::Milestone::GpuProbeEnter,
         backend,
@@ -1698,11 +1852,7 @@ fn init_gpu_with_probe<S: SentinelStore>(
             "gpu.probe_skipped",
             &format!("{backend}: UserForcedSoftware"),
         );
-        return (
-            GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
-            true,
-            GpuInitStatus::UserForcedCpu,
-        );
+        return (cpu_only(), true, GpuInitStatus::UserForcedCpu);
     }
     // Serialize BOTH `is_tripped` and `probe` across threads AND across sibling plugin DLLs
     // loaded in the same DAW process so concurrent probes never race on `.inflight`.
@@ -1717,28 +1867,18 @@ fn init_gpu_with_probe<S: SentinelStore>(
     let tripped = sentinel.is_tripped(&fp);
     match PresentationPolicy::select(force_cpu, has_hw_adapter, tripped, backend) {
         PresentationPath::SoftwareCpuFallback(reason) => {
+            use morf_hal_native::resilience::PresentationFallbackReason as R;
             diagnostics::log_event(
                 "info",
                 "gpu.probe_skipped",
                 &format!("{backend}: {reason:?}"),
             );
             let status = match reason {
-                morf_hal_native::resilience::PresentationFallbackReason::UserForcedSoftware => {
-                    GpuInitStatus::UserForcedCpu
-                }
-                morf_hal_native::resilience::PresentationFallbackReason::NoHardwareAdapter
-                | morf_hal_native::resilience::PresentationFallbackReason::LegacyDriverTier1 => {
-                    GpuInitStatus::NoHardwareAdapter
-                }
-                morf_hal_native::resilience::PresentationFallbackReason::SentinelTripped => {
-                    GpuInitStatus::InitFailed
-                }
+                R::UserForcedSoftware => GpuInitStatus::UserForcedCpu,
+                R::NoHardwareAdapter | R::LegacyDriverTier1 => GpuInitStatus::NoHardwareAdapter,
+                R::SentinelTripped => GpuInitStatus::InitFailed,
             };
-            (
-                GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
-                true,
-                status,
-            )
+            (cpu_only(), true, status)
         }
         PresentationPath::Hardware(_) => {
             let mut probe_opt = Some(probe_fn);
@@ -1750,8 +1890,7 @@ fn init_gpu_with_probe<S: SentinelStore>(
                 Ok::<(), ()>(())
             }) {
                 Ok(()) => {
-                    let gpu = probed
-                        .unwrap_or_else(|| GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER));
+                    let gpu = probed.unwrap_or_else(cpu_only);
                     diagnostics::log_event(
                         "info",
                         "gpu.probe_ok",
@@ -1762,61 +1901,31 @@ fn init_gpu_with_probe<S: SentinelStore>(
                             gpu.adapter_name()
                         ),
                     );
-                    let status = if gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
-                        if has_hw_adapter {
-                            GpuInitStatus::InitFailed
-                        } else {
-                            GpuInitStatus::NoHardwareAdapter
-                        }
-                    } else {
-                        GpuInitStatus::Active
-                    };
+                    let status = status_for(&gpu);
                     (gpu, false, status)
                 }
                 Err(ProbeError::AlreadyTripped) => {
                     let detail = format!("{backend}: already tripped");
                     diagnostics::log_event("warn", "gpu.sentinel_tripped", &detail);
                     moose_core::diagnostics::record_gpu_failure("gpu.sentinel_tripped", &detail);
-                    (
-                        GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
-                        true,
-                        GpuInitStatus::InitFailed,
-                    )
+                    (cpu_only(), true, GpuInitStatus::InitFailed)
                 }
                 Err(ProbeError::Panicked(msg)) => {
                     let detail = format!("{backend}: {msg}");
                     diagnostics::log_event("error", "gpu.probe_panicked", &detail);
                     moose_core::diagnostics::record_gpu_failure("gpu.probe_panicked", &detail);
                     eprintln!("morf GPU probe panicked ({backend}): {msg}");
-                    (
-                        GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
-                        true,
-                        GpuInitStatus::InitFailed,
-                    )
+                    (cpu_only(), true, GpuInitStatus::InitFailed)
                 }
                 Err(ProbeError::StoreError(msg)) => {
                     diagnostics::log_event("warn", "gpu.sentinel_store_error", &msg);
-                    let gpu = match (probed, probe_opt) {
-                        (Some(gpu), _) => gpu,
-                        (None, Some(f)) => f(),
-                        (None, None) => GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
-                    };
-                    let status = if gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
-                        if has_hw_adapter {
-                            GpuInitStatus::InitFailed
-                        } else {
-                            GpuInitStatus::NoHardwareAdapter
-                        }
-                    } else {
-                        GpuInitStatus::Active
-                    };
+                    let gpu = probed
+                        .or_else(|| probe_opt.map(|f| f()))
+                        .unwrap_or_else(cpu_only);
+                    let status = status_for(&gpu);
                     (gpu, false, status)
                 }
-                Err(ProbeError::Failed(())) => (
-                    GpuPresenter::probe_with_filter(&FORCE_CPU_FILTER),
-                    true,
-                    GpuInitStatus::InitFailed,
-                ),
+                Err(ProbeError::Failed(())) => (cpu_only(), true, GpuInitStatus::InitFailed),
             }
         }
     }
@@ -2255,24 +2364,14 @@ impl<V: View> MorfEditor<V> {
                             atlas_id,
                             gpu.capabilities().backend
                         );
-                        diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
-                        let (api_call, domain, code) = err.structured_parts();
-                        moose_core::diagnostics::record_gpu_error(&GpuErrorDetail {
-                            stage: "gpu.atlas_register_failed",
-                            api_call,
-                            domain,
-                            code,
-                            pipeline_id: "",
-                            pixel_format: "",
-                            prims: 0,
-                            draws: 0,
-                            atlas_size: [crate::images::IMAGE_TEXTURE_SIDE; 2],
-                            upload_bytes: 0,
-                            staging_capacity: gpu.staging_capacity_bytes(),
-                            attempt: 0,
-                            action: "RetireToCpuFallback",
-                            message: &detail,
-                        });
+                        record_init_gpu_error(
+                            "gpu.atlas_register_failed",
+                            &err,
+                            crate::images::IMAGE_TEXTURE_SIDE,
+                            gpu.staging_capacity_bytes(),
+                            "RetireToCpuFallback",
+                            &detail,
+                        );
                         eprintln!("morf GPU atlas registration failed ({detail})");
                         if morf_hal_native::gpu_required() {
                             return Err(WindowError::PresentFailed);
@@ -2345,28 +2444,14 @@ impl<V: View> MorfEditor<V> {
                                     None,
                                 );
                                 if morf_hal_native::gpu_required() {
-                                    diagnostics::log_event(
-                                        "error",
+                                    record_init_gpu_error(
                                         "gpu.surface_attach_failed",
+                                        &e,
+                                        image_atlas_side,
+                                        gpu.staging_capacity_bytes(),
+                                        "GpuRequired",
                                         &detail,
                                     );
-                                    let (api_call, domain, code) = e.structured_parts();
-                                    moose_core::diagnostics::record_gpu_error(&GpuErrorDetail {
-                                        stage: "gpu.surface_attach_failed",
-                                        api_call,
-                                        domain,
-                                        code,
-                                        pipeline_id: "",
-                                        pixel_format: "",
-                                        prims: 0,
-                                        draws: 0,
-                                        atlas_size: [image_atlas_side; 2],
-                                        upload_bytes: 0,
-                                        staging_capacity: gpu.staging_capacity_bytes(),
-                                        attempt: 0,
-                                        action: "GpuRequired",
-                                        message: &detail,
-                                    });
                                     return Err(WindowError::PresentFailed);
                                 }
                                 if is_deferrable_surface_attach_error(&e) {
@@ -2381,33 +2466,19 @@ impl<V: View> MorfEditor<V> {
                                     (false, true)
                                 } else {
                                     fallbacks.surface_attach_failed += 1;
-                                    diagnostics::log_event(
-                                        "error",
-                                        "gpu.surface_attach_failed",
-                                        &detail,
-                                    );
-                                    let (api_call, domain, code) = e.structured_parts();
                                     let transient = is_transient_initial_surface_attach_error(&e);
-                                    moose_core::diagnostics::record_gpu_error(&GpuErrorDetail {
-                                        stage: "gpu.surface_attach_failed",
-                                        api_call,
-                                        domain,
-                                        code,
-                                        pipeline_id: "",
-                                        pixel_format: "",
-                                        prims: 0,
-                                        draws: 0,
-                                        atlas_size: [image_atlas_side; 2],
-                                        upload_bytes: 0,
-                                        staging_capacity: gpu.staging_capacity_bytes(),
-                                        attempt: 0,
-                                        action: if transient {
+                                    record_init_gpu_error(
+                                        "gpu.surface_attach_failed",
+                                        &e,
+                                        image_atlas_side,
+                                        gpu.staging_capacity_bytes(),
+                                        if transient {
                                             "RecreateSurface"
                                         } else {
                                             "RetireToCpuFallback"
                                         },
-                                        message: &detail,
-                                    });
+                                        &detail,
+                                    );
                                     eprintln!("morf GPU surface attach failed ({detail})");
                                     (false, transient)
                                 }
@@ -2526,7 +2597,11 @@ impl<V: View> MorfEditor<V> {
                 consecutive_device_losses: 0,
                 device_loss_stable_frames: 0,
                 device_loss_recovered_at: None,
-                gpu_force_cpu,
+                gpu_policy: if gpu_force_cpu {
+                    GpuPolicy::ForcedCpu
+                } else {
+                    GpuPolicy::Auto
+                },
                 gpu_init_status,
                 gpu_offscreen: false,
                 gpu_state: if initial_device_retry {
@@ -2544,11 +2619,13 @@ impl<V: View> MorfEditor<V> {
                 allow_cpu_fallback: false,
                 #[cfg(test)]
                 test_surface_handle: None,
+                #[cfg(test)]
+                cpu_rasterize_count: 0,
                 gpu_force_full: false,
                 last_gpu_had_effects: false,
                 eff_scale: scale as f32,
                 events: Vec::new(),
-                frame_edits: Vec::new(),
+                frame_edits: VecDeque::new(),
                 input: morf::InputState::default(),
                 keyboard_focused: false,
                 self_releasing_focus: false,
@@ -2585,6 +2662,7 @@ impl<V: View> MorfEditor<V> {
                 first_frame_submitted_reported: false,
                 first_frame_present_ok_reported: false,
                 shown_frames: 0,
+                present_counter: None,
                 busy_frames: 0,
                 hidden_frames: 0,
                 retry_frames: 0,
@@ -3150,37 +3228,9 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn handle_host_key_inner(&mut self, event: moose_core::HostKeyEvent) -> bool {
-        use moose_core::HostVirtualKey as V;
         let mods = host_key_mods(event.modifiers);
         let mapped_key = match event.virtual_key {
-            Some(V::Backspace) => Some(Key::Backspace),
-            Some(V::Tab) => Some(Key::Tab),
-            Some(V::Return | V::Enter) => Some(Key::Enter),
-            Some(V::Escape) => Some(Key::Escape),
-            Some(V::Space) => Some(Key::Space),
-            Some(V::End) => Some(Key::End),
-            Some(V::Home) => Some(Key::Home),
-            Some(V::Left) => Some(Key::Left),
-            Some(V::Up) => Some(Key::Up),
-            Some(V::Right) => Some(Key::Right),
-            Some(V::Down) => Some(Key::Down),
-            Some(V::PageUp) => Some(Key::PageUp),
-            Some(V::PageDown) => Some(Key::PageDown),
-            Some(V::Insert) => Some(Key::Insert),
-            Some(V::Delete) => Some(Key::Delete),
-            Some(V::F1) => Some(Key::F(1)),
-            Some(V::F2) => Some(Key::F(2)),
-            Some(V::F3) => Some(Key::F(3)),
-            Some(V::F4) => Some(Key::F(4)),
-            Some(V::F5) => Some(Key::F(5)),
-            Some(V::F6) => Some(Key::F(6)),
-            Some(V::F7) => Some(Key::F(7)),
-            Some(V::F8) => Some(Key::F(8)),
-            Some(V::F9) => Some(Key::F(9)),
-            Some(V::F10) => Some(Key::F(10)),
-            Some(V::F11) => Some(Key::F(11)),
-            Some(V::F12) => Some(Key::F(12)),
-            Some(_) => None,
+            Some(vk) => map_host_virtual_key(vk),
             None => match event.character {
                 Some(' ') => Some(Key::Space),
                 Some(ch) if (mods.ctrl || mods.meta) && ('\u{0001}'..='\u{001A}').contains(&ch) => {
@@ -3190,47 +3240,34 @@ impl<V: View> MorfEditor<V> {
                 _ => None,
             },
         };
+        let printable_mods = event.pressed && !(mods.ctrl && !mods.alt) && !mods.meta;
         let text = match event.character {
-            Some(ch)
-                if event.pressed && !ch.is_control() && !(mods.ctrl && !mods.alt) && !mods.meta =>
-            {
-                ch.to_string()
-            }
-            None if event.pressed
-                && mapped_key == Some(Key::Space)
-                && !(mods.ctrl && !mods.alt)
-                && !mods.meta =>
-            {
-                String::from(" ")
-            }
+            Some(ch) if printable_mods && !ch.is_control() => ch.to_string(),
+            None if printable_mods && mapped_key == Some(Key::Space) => String::from(" "),
             _ => String::new(),
         };
+        let claimed = if event.pressed {
+            mapped_key.is_some_and(|k| self.driver.claims_key(&k, mods))
+                || (mapped_key.is_none() && self.driver.ui().focus_is_text() && !text.is_empty())
+        } else {
+            mapped_key
+                .is_some_and(|k| self.driver.ui().key_held(k) || self.driver.claims_key(&k, mods))
+        };
+        if !claimed {
+            self.sync_mods(mods);
+            return false;
+        }
         if event.pressed {
-            let claimed = mapped_key.is_some_and(|k| self.driver.claims_key(&k, mods))
-                || (mapped_key.is_none() && self.driver.ui().focus_is_text() && !text.is_empty());
-            if !claimed {
-                self.sync_mods(mods);
-                return false;
-            }
             self.record_intent();
-            let paste_clip = if is_paste_shortcut(mapped_key, mods) {
-                self.window.clipboard_get()
-            } else {
-                None
-            };
+            let paste_clip = is_paste_shortcut(mapped_key, mods)
+                .then(|| self.window.clipboard_get())
+                .flatten();
             self.driver
                 .push_input(self.input.key(mapped_key, text, mods, paste_clip));
-            true
         } else {
-            let claimed = mapped_key
-                .is_some_and(|k| self.driver.ui().key_held(k) || self.driver.claims_key(&k, mods));
-            if !claimed {
-                self.sync_mods(mods);
-                return false;
-            }
             self.driver.push_input(self.input.key_up(mapped_key, mods));
-            true
         }
+        true
     }
 
     /// Handles every queued window event in exact causal arrival order without rendering;
@@ -3272,7 +3309,13 @@ impl<V: View> MorfEditor<V> {
         dt: f64,
         poll: impl FnOnce(&mut NativeWindow, &mut Vec<NativeEvent>),
     ) -> Result<bool, WindowError> {
-        self.with_diag_session_mut(|this| this.tick_with_poll_inner(dt, poll))
+        self.with_diag_session_mut(|this| {
+            let res = this.tick_with_poll_inner(dt, poll);
+            if res.is_ok() {
+                this.maybe_report_ui_never_visible(Instant::now());
+            }
+            res
+        })
     }
 
     fn tick_with_poll_inner(
@@ -3293,7 +3336,7 @@ impl<V: View> MorfEditor<V> {
         if newly_ready {
             self.deferred_present_until_ready = false;
             self.gpu_force_full = true;
-            if !self.gpu_force_cpu
+            if !self.gpu_policy.is_cpu_locked()
                 && !self.gpu_target()
                 && self.window.raw_surface_handle().is_some()
                 && self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu
@@ -3308,7 +3351,6 @@ impl<V: View> MorfEditor<V> {
             self.pace.deferred_dt += dt;
             self.pace.deferred_expose |=
                 needs_expose || newly_ready || self.has_async_gpu_error_pending();
-            self.maybe_report_ui_never_visible(Instant::now());
             return Ok(false);
         }
         self.pace.answered(interval);
@@ -3336,7 +3378,8 @@ impl<V: View> MorfEditor<V> {
             || std::mem::take(&mut self.pace.deferred_expose);
         // With a swapchain the GPU draws and the CPU pass only diffs for damage. After a CPU-presented frame the
         // pixmap stays current with incremental renders, so a scene that keeps falling back never repaints in full.
-        let gpu_draws = !self.gpu_force_cpu && self.gpu_target() && self.gpu_state.is_active();
+        let gpu_draws =
+            !self.gpu_policy.is_cpu_locked() && self.gpu_target() && self.gpu_state.is_active();
         if !gpu_draws {
             self.ensure_pixmap();
         }
@@ -3347,6 +3390,8 @@ impl<V: View> MorfEditor<V> {
             &mut self.pixmap,
             &mut self.frame_edits,
         );
+        #[cfg(test)]
+        let cpu_rasterize_count = &mut self.cpu_rasterize_count;
         #[cfg(feature = "hot-reload")]
         let hot_reload = &mut self.hot_reload;
         #[cfg(feature = "hot-reload")]
@@ -3361,9 +3406,7 @@ impl<V: View> MorfEditor<V> {
                 let frame = driver.advance(dt)?;
                 drop(layout_stage);
                 let _stage = probe.enter_static_stage(WatchdogStage::UiRender);
-                if !frame.edits.is_empty() {
-                    frame_edits.extend(frame.edits.iter().cloned());
-                }
+                push_bounded_frame_edits(frame_edits, frame.edits);
                 #[allow(unused_mut)]
                 let (mut animating, clipboard, request_clipboard, ime) = (
                     frame.animating,
@@ -3388,6 +3431,10 @@ impl<V: View> MorfEditor<V> {
                     renderer.prepare_scaled(driver.ui().scene(), eff_f32, pw, ph);
                 } else {
                     renderer.render_scene_scaled(driver.ui().scene(), eff_f32, pixmap);
+                    #[cfg(test)]
+                    {
+                        *cpu_rasterize_count += 1;
+                    }
                 }
                 Some((animating, clipboard, request_clipboard, ime, eff_f32))
             }),
@@ -3398,6 +3445,7 @@ impl<V: View> MorfEditor<V> {
             self.gpu_force_full = true;
         }
         if let Some((animating, clipboard, request_clipboard, ime, eff_scale)) = advanced {
+            let mut cpu_rasterized = !gpu_draws;
             self.sync_window_min_size(self.scale);
             // Only one side may size a window. Once the host does, the view asks it to grow instead.
             let (min_w, min_h) = self.bounded_min_size();
@@ -3406,6 +3454,7 @@ impl<V: View> MorfEditor<V> {
                     self.clamp_logical_size((self.width.max(min_w), self.height.max(min_h)));
                 if (w, h) != (self.width, self.height) {
                     self.resize(w, h, self.scale);
+                    cpu_rasterized = false;
                 }
             }
             self.last_animating = animating;
@@ -3422,73 +3471,19 @@ impl<V: View> MorfEditor<V> {
             self.eff_scale = eff_scale;
             self.sync_access();
             if !surface_ready {
-                // Surface has not completed its compositor configure handshake yet (e.g. Wayland
-                // initial xdg/layer configure or post-unmap remap): never attach a Vulkan
-                // swapchain or commit any CPU/GPU buffer until `surface_ready()` becomes `true`.
                 self.deferred_present_until_ready = true;
                 self.gpu_force_full = true;
-                self.maybe_report_ui_never_visible(Instant::now());
                 return Ok(false);
             }
             if self.unseen_retry.is_some() || self.busy_backoff.is_some() {
                 self.retry_frames = self.retry_frames.saturating_add(1);
                 self.gpu_force_full = true;
-                self.maybe_report_ui_never_visible(Instant::now());
                 return Ok(false);
             }
-            // Once truly retired on CPU, stay on CPU without polling `probe_driver_fingerprint()`
-            // on the UI thread (avoids periodic 10-100 ms `vkCreateInstance` hitches on Linux).
-            // No swapchain and no offscreen present image: nothing would show a GPU frame, so none is drawn, and
-            // the first GPU frame after a target appears is a full one.
-            let want_gpu = !self.gpu_force_cpu
-                && (self.gpu_target() || self.window.raw_surface_handle().is_some());
-            let gpu_presented = if !self.gpu_force_cpu
-                && (self.gpu_target() || self.gpu_surface_needs_reattach)
-            {
-                if self.should_try_gpu() {
-                    let attach_stage = probe.enter_static_stage(WatchdogStage::GpuAttach);
-                    if self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
-                        self.try_rebuild_gpu_backend();
-                    }
-                    if !self.gpu_target() && self.gpu_surface_needs_reattach {
-                        self.try_reattach_gpu_surface();
-                    }
-                    drop(attach_stage);
-                    let _stage = probe.enter_static_stage(WatchdogStage::GpuFrame);
-                    self.gpu_target() && self.sync_gpu_frame(eff_scale)
-                } else {
-                    false
-                }
-            } else {
-                if !self.gpu_force_cpu && !matches!(self.gpu_state, GpuState::CpuFallback { .. }) {
-                    self.gpu_state = GpuState::NeedsFull;
-                }
-                if want_gpu {
-                    self.fallbacks.not_dispatched += 1;
-                }
-                false
-            };
-            if !gpu_presented {
-                if self.phys_width == 0 || self.phys_height == 0 {
-                    self.gpu_force_full = true;
-                    self.maybe_report_ui_never_visible(Instant::now());
-                    return Ok(false);
-                }
-                #[cfg(test)]
-                let require_gpu = morf_hal_native::gpu_required()
-                    && !self.gpu_force_cpu
-                    && !self.allow_cpu_fallback;
-                #[cfg(not(test))]
-                let require_gpu = morf_hal_native::gpu_required() && !self.gpu_force_cpu;
-                if want_gpu && require_gpu {
-                    return Err(WindowError::PresentFailed);
-                }
-                self.present_cpu_after_detach()?;
+            if !self.present_frame_with_policy(eff_scale, false, cpu_rasterized, true)? {
+                return Ok(false);
             }
-            let present_outcome = gpu_presented.then(|| self.gpu.last_present_outcome());
-            self.record_frame_present_milestones(gpu_presented, present_outcome);
             probe.record_frame_duration(frame_start.elapsed());
-            self.maybe_report_ui_never_visible(Instant::now());
             return Ok(true);
         }
         self.last_animating = false;
@@ -3496,41 +3491,127 @@ impl<V: View> MorfEditor<V> {
         if needs_expose {
             if !surface_ready {
                 self.deferred_present_until_ready = true;
-                self.maybe_report_ui_never_visible(Instant::now());
                 return Ok(false);
             }
             self.present_expose()?;
             probe.record_frame_duration(frame_start.elapsed());
-            self.maybe_report_ui_never_visible(Instant::now());
             return Ok(true);
         }
-        self.maybe_report_ui_never_visible(Instant::now());
         Ok(false)
+    }
+
+    /// Unified GPU/CPU presentation policy shared by normal ticks and `Expose` redraws.
+    ///
+    /// Returns `Ok(true)` if a frame was presented (or attempted), or `Ok(false)` if presentation
+    /// was deferred because the surface is not ready or has zero physical dimensions.
+    fn present_frame_with_policy(
+        &mut self,
+        eff_scale: f32,
+        force_full: bool,
+        cpu_already_rasterized: bool,
+        enforce_gpu_required: bool,
+    ) -> Result<bool, WindowError> {
+        if !self.window.surface_ready() {
+            self.deferred_present_until_ready = true;
+            return Ok(false);
+        }
+        if self.phys_width == 0 || self.phys_height == 0 {
+            self.gpu_force_full = true;
+            return Ok(false);
+        }
+        let probe = self.ui_probe.clone();
+        let want_gpu = !self.gpu_policy.is_explicit_cpu()
+            && (self.gpu_target() || self.window.raw_surface_handle().is_some());
+        let gpu_candidate = !self.gpu_policy.is_explicit_cpu()
+            && (!force_full
+                || (!self.gpu_policy.is_cpu_locked()
+                    && !matches!(self.gpu_state, GpuState::CpuFallback { .. })))
+            && (self.gpu_target()
+                || self.gpu_surface_needs_reattach
+                || self.gpu_policy == GpuPolicy::RetiredToCpu);
+        let gpu_presented = if gpu_candidate {
+            if self.should_try_gpu() {
+                let attach_stage = probe.enter_static_stage(WatchdogStage::GpuAttach);
+                if self.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
+                    self.try_rebuild_gpu_backend();
+                }
+                if !self.gpu_target() && self.gpu_surface_needs_reattach {
+                    self.try_reattach_gpu_surface();
+                }
+                drop(attach_stage);
+                let _stage = probe.enter_static_stage(WatchdogStage::GpuFrame);
+                if force_full {
+                    self.gpu_force_full = true;
+                }
+                self.gpu_target() && self.sync_gpu_frame(eff_scale)
+            } else {
+                false
+            }
+        } else {
+            if !self.gpu_policy.is_cpu_locked()
+                && !matches!(self.gpu_state, GpuState::CpuFallback { .. })
+            {
+                self.gpu_state = GpuState::NeedsFull;
+            }
+            if want_gpu && !force_full {
+                self.fallbacks.not_dispatched += 1;
+            }
+            false
+        };
+        if !gpu_presented {
+            #[cfg(test)]
+            let require_gpu = enforce_gpu_required
+                && morf_hal_native::gpu_required()
+                && !self.gpu_policy.is_explicit_cpu()
+                && !self.allow_cpu_fallback;
+            #[cfg(not(test))]
+            let require_gpu = enforce_gpu_required
+                && morf_hal_native::gpu_required()
+                && !self.gpu_policy.is_explicit_cpu();
+            if want_gpu && require_gpu {
+                return Err(WindowError::PresentFailed);
+            }
+            self.present_cpu_after_detach_inner(cpu_already_rasterized)?;
+        }
+        let present_outcome = gpu_presented.then(|| self.gpu.last_present_outcome());
+        self.record_frame_present_milestones(gpu_presented, present_outcome);
+        Ok(true)
     }
 
     /// Detaches any live Win32/Metal/Wayland GPU surface before CPU presentation so GDI,
     /// `CALayer`, or `wl_shm` never collides with an attached swapchain.
-    fn present_cpu_after_detach(&mut self) -> Result<(), WindowError> {
+    fn present_cpu_after_detach_inner(
+        &mut self,
+        already_rasterized: bool,
+    ) -> Result<(), WindowError> {
         let probe = self.ui_probe.clone();
         let _stage = probe.enter_static_stage(WatchdogStage::UiPresent);
         self.detach_gpu_surface_for_cpu_fallback(None);
         debug_assert!(!self.has_live_wayland_gpu_surface());
-        self.present_cpu()
+        self.present_cpu_inner(already_rasterized)
     }
 
-    /// Rasterizes the scene on the CPU if the last pass only diffed it, enforces the
-    /// premultiplied-alpha sRGB tight-pitch pixel contract, and blits the pixmap.
-    fn present_cpu(&mut self) -> Result<(), WindowError> {
+    /// Rasterizes the scene on the CPU if the last pass did not already rasterize it into
+    /// `self.pixmap`, enforces the premultiplied-alpha sRGB tight-pitch pixel contract, and blits.
+    fn present_cpu_inner(&mut self, already_rasterized: bool) -> Result<(), WindowError> {
         if !self.window.surface_ready() {
             self.deferred_present_until_ready = true;
             return Ok(());
         }
+        let resized =
+            (self.pixmap.width(), self.pixmap.height()) != (self.phys_width, self.phys_height);
         self.ensure_pixmap();
-        self.renderer.render_scene_scaled(
-            self.driver.ui().scene(),
-            self.eff_scale,
-            &mut self.pixmap,
-        );
+        if !already_rasterized || resized {
+            self.renderer.render_scene_scaled(
+                self.driver.ui().scene(),
+                self.eff_scale,
+                &mut self.pixmap,
+            );
+            #[cfg(test)]
+            {
+                self.cpu_rasterize_count += 1;
+            }
+        }
         let contract_ok = self.pixmap.width() == self.phys_width
             && self.pixmap.height() == self.phys_height
             && GpuPresenter::validate_cpu_fallback_buffer(
@@ -3554,6 +3635,10 @@ impl<V: View> MorfEditor<V> {
                 self.eff_scale,
                 &mut self.pixmap,
             );
+            #[cfg(test)]
+            {
+                self.cpu_rasterize_count += 1;
+            }
             if GpuPresenter::validate_cpu_fallback_buffer(
                 self.phys_width,
                 self.phys_height,
@@ -3594,10 +3679,9 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn record_milestone(&self, milestone: moose_core::diagnostics::Milestone, detail: &str) {
-        if let Some(session) = &self.diag_session {
-            session.record_milestone(milestone, detail);
-        } else {
-            moose_core::diagnostics::record_milestone(milestone, detail);
+        match &self.diag_session {
+            Some(s) => s.record_milestone(milestone, detail),
+            None => moose_core::diagnostics::record_milestone(milestone, detail),
         }
     }
 
@@ -3606,9 +3690,8 @@ impl<V: View> MorfEditor<V> {
         self.async_gpu_error_pending.load(Ordering::Acquire) || self.gpu.has_pending_async_error()
     }
 
-    fn reported_surface_occluded(&self) -> bool {
-        const VISIBLE_BIT: u64 = 1 << 1;
-        let snap = self.gpu.surface_visibility_snapshot().or_else(|| {
+    fn reported_surface_visibility(&self) -> Option<SurfaceVisibilitySnapshot> {
+        self.gpu.surface_visibility_snapshot().or_else(|| {
             self.window
                 .surface_visibility_snapshot()
                 .map(|win| SurfaceVisibilitySnapshot {
@@ -3622,10 +3705,18 @@ impl<V: View> MorfEditor<V> {
                     drawable_w: win.drawable_w,
                     drawable_h: win.drawable_h,
                 })
-        });
-        snap.is_some_and(|vis| {
+        })
+    }
+
+    fn reported_surface_occluded(&self) -> bool {
+        const VISIBLE_BIT: u64 = 1 << 1;
+        self.reported_surface_visibility().is_some_and(|vis| {
             vis.view_hidden || !vis.has_window || (vis.occlusion_bits & VISIBLE_BIT) == 0
         })
+    }
+
+    pub(crate) fn set_present_counter(&mut self, counter: Option<Arc<AtomicU64>>) {
+        self.present_counter = counter;
     }
 
     fn mark_visible_frame_shown(&mut self, gpu_presented: bool, count: u32) {
@@ -3633,6 +3724,9 @@ impl<V: View> MorfEditor<V> {
             return;
         }
         self.shown_frames = self.shown_frames.saturating_add(count);
+        if let Some(counter) = &self.present_counter {
+            counter.fetch_add(u64::from(count), Ordering::Release);
+        }
         if !self.first_frame_present_ok_reported {
             self.first_frame_present_ok_reported = true;
             self.window.mark_first_frame_shown();
@@ -3728,33 +3822,18 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn current_surface_visibility(&self) -> SurfaceVisibilitySnapshot {
-        if let Some(snap) = self.gpu.surface_visibility_snapshot() {
-            return snap;
-        }
-        if let Some(win) = self.window.surface_visibility_snapshot() {
-            return SurfaceVisibilitySnapshot {
-                view_hidden: win.view_hidden,
-                has_window: win.has_window,
-                occlusion_bits: win.occlusion_bits,
-                view_w: win.view_w,
-                view_h: win.view_h,
-                layer_w: win.layer_w,
-                layer_h: win.layer_h,
-                drawable_w: win.drawable_w,
-                drawable_h: win.drawable_h,
-            };
-        }
-        SurfaceVisibilitySnapshot {
-            view_hidden: false,
-            has_window: self.raw_surface_handle().is_some(),
-            occlusion_bits: 0,
-            view_w: self.width,
-            view_h: self.height,
-            layer_w: self.width,
-            layer_h: self.height,
-            drawable_w: self.phys_width,
-            drawable_h: self.phys_height,
-        }
+        self.reported_surface_visibility()
+            .unwrap_or(SurfaceVisibilitySnapshot {
+                view_hidden: false,
+                has_window: self.raw_surface_handle().is_some(),
+                occlusion_bits: 0,
+                view_w: self.width,
+                view_h: self.height,
+                layer_w: self.width,
+                layer_h: self.height,
+                drawable_w: self.phys_width,
+                drawable_h: self.phys_height,
+            })
     }
 
     fn never_visible_reason(&self) -> &'static str {
@@ -3812,11 +3891,22 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn record_error(&self, stage: &str, detail: &str) {
-        if let Some(session) = &self.diag_session {
-            session.record_error(stage, detail);
-        } else {
-            moose_core::diagnostics::record_error(stage, detail);
+        match &self.diag_session {
+            Some(s) => s.record_error(stage, detail),
+            None => moose_core::diagnostics::record_error(stage, detail),
         }
+    }
+
+    fn record_ffi_gpu_error(
+        &self,
+        stage: &str,
+        err: &FfiError,
+        attempt: u32,
+        action: &str,
+        detail: &str,
+    ) {
+        let (api_call, domain, code) = err.structured_parts();
+        self.record_gpu_error_detail(stage, api_call, domain, code, "", attempt, action, detail);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3856,26 +3946,29 @@ impl<V: View> MorfEditor<V> {
             action,
             message,
         };
-        if let Some(session) = &self.diag_session {
-            session.record_gpu_error(&detail);
-        } else {
-            moose_core::diagnostics::record_gpu_error(&detail);
+        match &self.diag_session {
+            Some(s) => s.record_gpu_error(&detail),
+            None => moose_core::diagnostics::record_gpu_error(&detail),
         }
     }
 
     fn record_gpu_failure(&self, stage: &str, detail: &str) {
-        if let Some(session) = &self.diag_session {
-            session.record_gpu_failure(stage, detail);
-        } else {
-            moose_core::diagnostics::record_gpu_failure(stage, detail);
+        match &self.diag_session {
+            Some(s) => s.record_gpu_failure(stage, detail),
+            None => moose_core::diagnostics::record_gpu_failure(stage, detail),
         }
     }
 
     fn record_software_render(&self, reason: &str, detail: &str) {
-        if let Some(session) = &self.diag_session {
-            session.record_software_render(reason, detail);
-        } else {
-            moose_core::diagnostics::record_software_render(reason, detail);
+        match &self.diag_session {
+            Some(s) => s.record_software_render(reason, detail),
+            None => moose_core::diagnostics::record_software_render(reason, detail),
+        }
+    }
+
+    fn simulate_device_loss_if_hw(&mut self) {
+        if self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu {
+            self.gpu.simulate_device_loss();
         }
     }
 
@@ -3900,7 +3993,9 @@ impl<V: View> MorfEditor<V> {
             if record_failure {
                 self.record_gpu_failure("gpu.surface_detached", reason);
             }
-            if (record_failure || self.gpu_force_cpu) && self.raw_surface_handle().is_some() {
+            if (record_failure || self.gpu_policy.is_cpu_locked())
+                && self.raw_surface_handle().is_some()
+            {
                 self.record_display_info("Software");
                 self.record_software_render("runtime.surface_detached", reason);
             }
@@ -3965,9 +4060,20 @@ impl<V: View> MorfEditor<V> {
 
     fn retire_gpu_to_cpu(&mut self, detach_reason: Option<&str>) {
         self.gpu_surface_needs_reattach = false;
-        self.gpu_force_cpu = true;
+        if !self.gpu_policy.is_explicit_cpu() {
+            self.gpu_policy = GpuPolicy::RetiredToCpu;
+        }
         if let Some(reason) = detach_reason {
             self.detach_gpu_surface(reason);
+        }
+        if !matches!(self.gpu_state, GpuState::CpuFallback { .. }) {
+            let backoff = GpuState::next_backoff(0);
+            self.gpu_state = GpuState::CpuFallback {
+                cause: FallbackCause::SubmitFailed,
+                fingerprint: 0,
+                retry_in: backoff,
+                backoff,
+            };
         }
     }
 
@@ -3997,7 +4103,7 @@ impl<V: View> MorfEditor<V> {
     /// Failed rebuilds consume from the bounded `GpuRetryGate` budget and retire permanently to
     /// CPU only once that budget is exhausted.
     fn try_rebuild_gpu_backend(&mut self) -> bool {
-        if self.gpu_force_cpu {
+        if self.gpu_policy.is_cpu_locked() {
             return false;
         }
         if self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu {
@@ -4042,13 +4148,9 @@ impl<V: View> MorfEditor<V> {
                 Err((atlas_id, err)) => {
                     let detail = format!("rebuild atlas {:?}: {err}", atlas_id);
                     diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
-                    let (api_call, domain, code) = err.structured_parts();
-                    self.record_gpu_error_detail(
+                    self.record_ffi_gpu_error(
                         "gpu.atlas_register_failed",
-                        api_call,
-                        domain,
-                        code,
-                        "",
+                        &err,
                         self.consecutive_device_losses,
                         "RebuildDevice",
                         &detail,
@@ -4070,13 +4172,9 @@ impl<V: View> MorfEditor<V> {
             Err(e) => {
                 let detail = format!("gpu backend rebuild failed: {e}");
                 diagnostics::log_event("error", "gpu.rebuild_failed", &detail);
-                let (api_call, domain, code) = e.structured_parts();
-                self.record_gpu_error_detail(
+                self.record_ffi_gpu_error(
                     "gpu.rebuild_failed",
-                    api_call,
-                    domain,
-                    code,
-                    "",
+                    &e,
                     self.consecutive_device_losses,
                     "RebuildDevice",
                     &detail,
@@ -4091,7 +4189,7 @@ impl<V: View> MorfEditor<V> {
     /// non-fatal CPU fallback or visibility restore. Only FAILED re-attach attempts count against
     /// `MAX_GPU_REATTACH_ATTEMPTS`; a successful attach resets the counter to `0`.
     fn try_reattach_gpu_surface(&mut self) {
-        if self.gpu_surface_attached || self.gpu_force_cpu {
+        if self.gpu_surface_attached || self.gpu_policy.is_cpu_locked() {
             self.gpu_surface_needs_reattach = false;
             return;
         }
@@ -4172,13 +4270,9 @@ impl<V: View> MorfEditor<V> {
         }
         self.fallbacks.surface_attach_failed += 1;
         diagnostics::log_event("error", "gpu.surface_attach_failed", &detail);
-        let (api_call, domain, code) = e.structured_parts();
-        self.record_gpu_error_detail(
+        self.record_ffi_gpu_error(
             "gpu.surface_attach_failed",
-            api_call,
-            domain,
-            code,
-            "",
+            e,
             u32::from(self.gpu_reattach_attempts),
             if exhausted {
                 "RetireToCpuFallback"
@@ -4207,7 +4301,7 @@ impl<V: View> MorfEditor<V> {
         if !visible {
             if is_wayland && self.gpu_surface_attached {
                 self.detach_surface_inner("wayland_set_visible_false", false);
-                if !self.gpu_force_cpu {
+                if !self.gpu_policy.is_cpu_locked() {
                     self.gpu_surface_needs_reattach = true;
                 }
                 self.gpu_force_full = true;
@@ -4218,7 +4312,7 @@ impl<V: View> MorfEditor<V> {
             self.window.set_visible(true);
             if is_wayland {
                 if should_reattach_wayland_on_show(
-                    self.gpu_force_cpu,
+                    self.gpu_policy,
                     self.gpu_surface_attached,
                     self.gpu.capabilities().backend,
                 ) {
@@ -4232,40 +4326,11 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
-    /// Redraws a window region the system lost: a full GPU frame when the swapchain owns the window, else the pixmap.
+    /// Redraws a window region the system lost using the same GPU/CPU presentation policy as normal ticks.
     fn present_expose(&mut self) -> Result<(), WindowError> {
-        if !self.window.surface_ready() {
-            self.deferred_present_until_ready = true;
-            return Ok(());
-        }
-        if self.phys_width == 0 || self.phys_height == 0 {
-            self.gpu_force_full = true;
-            return Ok(());
-        }
         let probe = self.ui_probe.clone();
         probe.register_current_thread();
-        if !self.gpu_force_cpu
-            && !self.gpu_target()
-            && self.gpu_surface_needs_reattach
-            && matches!(self.gpu_state, GpuState::Active | GpuState::NeedsFull)
-        {
-            let _stage = probe.enter_static_stage(WatchdogStage::GpuAttach);
-            self.try_reattach_gpu_surface();
-        }
-        if !self.gpu_force_cpu
-            && self.gpu_target()
-            && matches!(self.gpu_state, GpuState::Active | GpuState::NeedsFull)
-        {
-            let _stage = probe.enter_static_stage(WatchdogStage::GpuFrame);
-            self.gpu_force_full = true;
-            if self.sync_gpu_frame(self.eff_scale) {
-                let outcome = self.gpu.last_present_outcome();
-                self.record_frame_present_milestones(true, Some(outcome));
-                return Ok(());
-            }
-        }
-        self.present_cpu_after_detach()?;
-        self.record_frame_present_milestones(false, None);
+        let _ = self.present_frame_with_policy(self.eff_scale, true, false, false)?;
         Ok(())
     }
 
@@ -4488,75 +4553,85 @@ impl<V: View> MorfEditor<V> {
                 // Coalesce high-polling-rate pointer moves to one frame per display refresh while preserving
                 // 0 ms wake latency on discrete clicks/keys and true 0 Hz OS sleep once input settles.
                 if let Some(frame_at) = last_frame_at {
-                    let deadline = frame_at + period;
                     let mut woke = false;
-                    while let Some(left) = deadline
-                        .checked_duration_since(Instant::now())
-                        .filter(|d| !d.is_zero())
-                    {
-                        if stop.load(Ordering::Acquire) || self.close_requested {
-                            break;
-                        }
-                        let wake = self.window.wait_many_timeout_detailed(
-                            &fds,
-                            Some(left.as_micros().div_ceil(1000) as u32),
-                        );
-                        // The wake-up is used up here, so whatever raised it (a size from the host,
-                        // for example) must be read by another step before the thread sleeps.
-                        woke |= wake.woke() || wake.extra_ready();
-                        let needs_expose = self.pump()?;
-                        let resize_pending = self.handle_wait_expose(needs_expose)?;
-                        if wake.extra_ready() {
-                            break;
-                        }
-                        if self.driver.has_discrete_input() || resize_pending || !wake.woke() {
-                            break;
-                        }
-                    }
+                    self.wait_until_deadline(
+                        stop,
+                        &fds,
+                        frame_at + period,
+                        |ed, did_wake, extra_ready, _needs_expose, resize_pending| {
+                            // The wake-up is used up here, so whatever raised it (a size from the host,
+                            // for example) must be read by another step before the thread sleeps.
+                            woke |= did_wake || extra_ready;
+                            extra_ready
+                                || ed.driver.has_discrete_input()
+                                || resize_pending
+                                || !did_wake
+                        },
+                    )?;
                     if woke
                         || self.with_diag_session(|this| this.driver.wants_frame())
                         || self.pace.owed
                         || self.pace.deferred_expose
                         || self.has_async_gpu_error_pending()
                     {
-                        // One step per wake-up: without a new frame the next pass goes to sleep.
                         last_frame_at = None;
                         continue;
                     }
                 }
                 last_frame_at = None;
-                let blink = self
-                    .driver
-                    .blink_wait_s()
-                    .map(|s| (s * 1000.0).ceil().clamp(1.0, 1000.0) as u32);
-                let extra_wake = idle_wake_delay(self, ctx)
-                    .map(|d| d.as_micros().div_ceil(1000).clamp(1, u128::from(u32::MAX)) as u32);
-                let wait_ms = match (blink, extra_wake) {
+                let now_idle = Instant::now();
+                let own_wake = self.autonomous_wake_delay(now_idle, period);
+                let extra_wake = idle_wake_delay(self, ctx);
+                let wait_ms = match (own_wake, extra_wake) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
-                };
+                }
+                .map(|d| d.as_micros().div_ceil(1000).clamp(1, u128::from(u32::MAX)) as u32);
                 self.window.wait_many_timeout(&fds, wait_ms);
                 continue;
             }
-            let deadline = now + period;
-            while let Some(left) = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-            {
-                if stop.load(Ordering::Acquire) || self.close_requested {
-                    break;
-                }
-                let wake = self
-                    .window
-                    .wait_many_timeout_detailed(&fds, Some(left.as_micros().div_ceil(1000) as u32));
-                let needs_expose = self.pump()?;
-                let resize_pending = self.handle_wait_expose(needs_expose)?;
-                let pace_ready = resize_pending
-                    && self.window.surface_ready()
-                    && !self.pace.too_soon(self.refresh_interval());
-                if wake.extra_ready() || (needs_expose && pace_ready) {
-                    break;
-                }
+            self.wait_until_deadline(
+                stop,
+                &fds,
+                now + period,
+                |ed, _did_wake, extra_ready, needs_expose, resize_pending| {
+                    let pace_ready = resize_pending
+                        && ed.window.surface_ready()
+                        && !ed.pace.too_soon(ed.refresh_interval());
+                    extra_ready || (needs_expose && pace_ready)
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn wait_until_deadline(
+        &mut self,
+        stop: &AtomicBool,
+        fds: &[i32],
+        deadline: Instant,
+        mut should_break: impl FnMut(&Self, bool, bool, bool, bool) -> bool,
+    ) -> Result<(), WindowError> {
+        while let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        {
+            if stop.load(Ordering::Acquire) || self.close_requested {
+                break;
+            }
+            let wake = self
+                .window
+                .wait_many_timeout_detailed(fds, Some(left.as_micros().div_ceil(1000) as u32));
+            let needs_expose = self.pump()?;
+            let resize_pending = self.handle_wait_expose(needs_expose)?;
+            if should_break(
+                self,
+                wake.woke(),
+                wake.extra_ready(),
+                needs_expose,
+                resize_pending,
+            ) {
+                break;
             }
         }
         Ok(())
@@ -4789,16 +4864,12 @@ impl<V: View> MorfEditor<V> {
             let action = self.record_device_loss(now);
             match action {
                 GpuRecoveryAction::RebuildDevice => {
-                    if self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu {
-                        self.gpu.simulate_device_loss();
-                    }
+                    self.simulate_device_loss_if_hw();
                     self.gpu_surface_needs_reattach =
                         had_attached_surface || self.raw_surface_handle().is_some();
                 }
                 GpuRecoveryAction::RetireToCpuFallback => {
-                    if self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu {
-                        self.gpu.simulate_device_loss();
-                    }
+                    self.simulate_device_loss_if_hw();
                     self.retire_gpu_to_cpu(None);
                 }
                 _ => {
@@ -4827,9 +4898,13 @@ impl<V: View> MorfEditor<V> {
         self.pending_intent = cell;
     }
 
+    /// Drains widget edits recorded since the previous call (bounded to the most recent 4096
+    /// edits when undrained so callers that rely solely on [`View`] callbacks never accumulate
+    /// unbounded memory).
     pub fn drain_frame_edits(&mut self) -> Vec<(morf::Id, Edit)> {
-        std::mem::take(&mut self.frame_edits)
+        self.frame_edits.drain(..).collect()
     }
+
     #[must_use]
     pub fn min_size(&self) -> Size {
         self.with_diag_session(|this| this.driver.min_size())
@@ -4892,9 +4967,25 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
+    fn retry_gate_armed(&self) -> bool {
+        self.gpu.retry_gate().attempts() > 0 || self.gpu.retry_gate().is_retired()
+    }
+
+    fn evaluate_retry_gate_now(&mut self) -> bool {
+        let current_fp = self.gpu.recovery_fingerprint();
+        matches!(
+            self.evaluate_gpu_retry_after_fallback(Instant::now(), &current_fp),
+            HardwareRetryDecision::RetryHardware { .. }
+        )
+    }
+
     fn should_try_gpu(&mut self) -> bool {
-        if self.gpu_force_cpu {
+        if self.gpu_policy.is_explicit_cpu() {
             return false;
+        }
+        let retry_armed = self.retry_gate_armed();
+        if self.gpu_policy == GpuPolicy::RetiredToCpu {
+            return retry_armed && self.evaluate_retry_gate_now();
         }
         match &mut self.gpu_state {
             GpuState::Active | GpuState::NeedsFull => true,
@@ -4908,14 +4999,8 @@ impl<V: View> MorfEditor<V> {
                 retry_in,
                 ..
             } => {
-                // When a real HAL failure armed `GpuRetryGate`, govern retries by wall-clock
-                // exponential cooldown (500 ms..8000 ms) + DriverFingerprint via PresentationPolicy.
-                if self.gpu.retry_gate().attempts() > 0 || self.gpu.retry_gate().is_retired() {
-                    let current_fp = self.gpu.recovery_fingerprint();
-                    return matches!(
-                        self.evaluate_gpu_retry_after_fallback(Instant::now(), &current_fp),
-                        HardwareRetryDecision::RetryHardware { .. }
-                    );
+                if retry_armed {
+                    return self.evaluate_retry_gate_now();
                 }
                 if *retry_in > 0 {
                     *retry_in -= 1;
@@ -4992,7 +5077,7 @@ impl<V: View> MorfEditor<V> {
         self.gpu_encoder
             .encode(self.driver.ui().scene(), eff_scale, vp, prepend_clear);
         if self.gpu_encoder.fallback() == Some(Fallback::Images)
-            && !self.gpu_force_cpu
+            && !self.gpu_policy.is_cpu_locked()
             && self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu
             && !scene_has_unfit_image_beyond_max(
                 self.driver.ui().scene(),
@@ -5088,6 +5173,34 @@ impl<V: View> MorfEditor<V> {
         })
     }
 
+    fn try_encode_gpu_frame(
+        &mut self,
+        eff_scale: f32,
+        vp: [u32; 2],
+        cull: Option<&[[f32; 4]]>,
+        prepend_clear: Option<[f32; 4]>,
+    ) -> bool {
+        match cull {
+            Some(rects) => self.gpu_encoder.set_cull_rects(rects),
+            None => self.gpu_encoder.set_cull(None),
+        }
+        if !self.encode_gpu(eff_scale, vp, prepend_clear) {
+            self.gpu_encoder.images_mut().clear_pending_gpu_pins();
+            return false;
+        }
+        true
+    }
+
+    fn record_compute_failure(&mut self, msg: String, mark_needs_full: bool) {
+        self.gpu.clear_queued_compute();
+        self.fallbacks.compute_failed += 1;
+        self.compute.record_failure(msg);
+        if mark_needs_full {
+            self.gpu_state = GpuState::NeedsFull;
+            self.sync_compute_handle();
+        }
+    }
+
     fn draw_gpu_frame_with<F>(&mut self, eff_scale: f32, mut submit: F) -> bool
     where
         F: FnMut(
@@ -5128,10 +5241,8 @@ impl<V: View> MorfEditor<V> {
                     Err(err) => {
                         let msg = format!("IMAGES storage atlas upgrade failed: {err}");
                         diagnostics::log_event("warn", "gpu.atlas_storage_upgrade_failed", &msg);
-                        self.fallbacks.compute_failed += 1;
-                        self.compute.record_failure(msg);
-                        self.gpu.clear_queued_compute();
                         self.gpu_encoder.images_mut().clear_pending_gpu_pins();
+                        self.record_compute_failure(msg, false);
                         self.sync_compute_handle();
                         return false;
                     }
@@ -5151,44 +5262,24 @@ impl<V: View> MorfEditor<V> {
             FrameDamage::Full
         } else if dmg_rects.is_empty() {
             FrameDamage::None
-        } else if (self.backdrop >= Backdrop::Translucent
-            && matches!(
-                self.gpu.capabilities().backend,
-                GpuActiveBackend::Metal | GpuActiveBackend::D3d11
-            ))
-            || (dmg_rects.len() == 1
-                && dmg_rects[0].x <= 0.0
-                && dmg_rects[0].y <= 0.0
-                && dmg_rects[0].w >= pw as f32
-                && dmg_rects[0].h >= ph as f32)
+        } else if dmg_rects.len() == 1
+            && dmg_rects[0].x <= 0.0
+            && dmg_rects[0].y <= 0.0
+            && dmg_rects[0].w >= pw as f32
+            && dmg_rects[0].h >= ph as f32
         {
             FrameDamage::Full
         } else if dmg_rects.len() <= FrameDamage::MAX_TILES {
-            let (mut tiles, mut len) = ([[0u32; 4]; FrameDamage::MAX_TILES], 0usize);
-            for (t, r) in tiles.iter_mut().zip(self.renderer.damage_px(pw, ph)) {
-                (*t, len) = (r, len + 1);
-            }
-            if len == 0 {
-                FrameDamage::None
-            } else {
-                FrameDamage::Tiles { rects: tiles, len }
-            }
+            damage_tiles_from_iter(self.renderer.damage_px(pw, ph))
         } else if let Some(coalesced) =
             coalesce_damage_tiles(dmg_rects, FrameDamage::MAX_TILES, (pw as f32) * (ph as f32))
         {
-            let (mut tiles, mut len) = ([[0u32; 4]; FrameDamage::MAX_TILES], 0usize);
-            for r in coalesced {
-                let px = rect_to_px_clamped(r, pw, ph);
-                if px[2] > 0 && px[3] > 0 && len < FrameDamage::MAX_TILES {
-                    tiles[len] = px;
-                    len += 1;
-                }
-            }
-            if len == 0 {
-                FrameDamage::None
-            } else {
-                FrameDamage::Tiles { rects: tiles, len }
-            }
+            damage_tiles_from_iter(
+                coalesced
+                    .into_iter()
+                    .map(|r| rect_to_px_clamped(r, pw, ph))
+                    .filter(|px| px[2] > 0 && px[3] > 0),
+            )
         } else {
             FrameDamage::Full
         };
@@ -5215,6 +5306,10 @@ impl<V: View> MorfEditor<V> {
         } else {
             damage
         };
+        // Apply translucent Metal/D3D11 full-frame promotion AFTER compute-target damage union and
+        // size-owed promotion so compute frames that upgrade `None` -> `Tiles` cannot alpha-ghost.
+        let damage =
+            promote_translucent_gpu_damage(&damage, self.backdrop, self.gpu.capabilities().backend);
         let prepend_clear =
             matches!(damage, FrameDamage::Tiles { .. }).then_some(self.renderer.clear_color());
         if !matches!(damage, FrameDamage::None) {
@@ -5223,12 +5318,15 @@ impl<V: View> MorfEditor<V> {
                 for (dst, src) in cull.iter_mut().zip(&rects[..*len]) {
                     *dst = src.map(|v| v as f32);
                 }
-                self.gpu_encoder.set_cull_rects(&cull[..*len]);
-            } else {
-                self.gpu_encoder.set_cull(None);
-            }
-            if !self.encode_gpu(eff_scale, [pw, ph], prepend_clear) {
-                self.gpu_encoder.images_mut().clear_pending_gpu_pins();
+                if !self.try_encode_gpu_frame(
+                    eff_scale,
+                    [pw, ph],
+                    Some(&cull[..*len]),
+                    prepend_clear,
+                ) {
+                    return false;
+                }
+            } else if !self.try_encode_gpu_frame(eff_scale, [pw, ph], None, prepend_clear) {
                 return false;
             }
         }
@@ -5242,9 +5340,8 @@ impl<V: View> MorfEditor<V> {
         let damage = if let Some(merged) = damage.merged_bbox()
             && self.gpu_encoder.effects().merges_tiles()
         {
-            self.gpu_encoder.set_cull(Some(merged.map(|v| v as f32)));
-            if !self.encode_gpu(eff_scale, [pw, ph], prepend_clear) {
-                self.gpu_encoder.images_mut().clear_pending_gpu_pins();
+            let rect = [merged.map(|v| v as f32)];
+            if !self.try_encode_gpu_frame(eff_scale, [pw, ph], Some(&rect), prepend_clear) {
                 return false;
             }
             if self.gpu_encoder.atlas_reset() || self.gpu_atlas_grew_this_frame {
@@ -5257,7 +5354,7 @@ impl<V: View> MorfEditor<V> {
         };
         let effects_toggled = !matches!(damage, FrameDamage::None)
             && self.encoder_has_effects() != self.last_gpu_had_effects;
-        let damage = if let FrameDamage::Tiles { .. } = damage
+        let promote_tiles_full = matches!(damage, FrameDamage::Tiles { .. })
             && (effects_toggled
                 || self.gpu.needs_full_frame_effects(
                     &GpuFrame {
@@ -5270,26 +5367,14 @@ impl<V: View> MorfEditor<V> {
                         shaders: self.gpu_encoder.shaders(),
                     },
                     &self.gpu_encoder.effects(),
-                )) {
-            self.gpu_encoder.set_cull(None);
-            if !self.encode_gpu(eff_scale, [pw, ph], None) {
-                self.gpu_encoder.images_mut().clear_pending_gpu_pins();
-                return false;
-            }
-            FrameDamage::Full
-        } else {
-            damage
-        };
-        let damage = if has_target_compute
-            && matches!(damage, FrameDamage::Tiles { .. })
-            && compute_ops
-                .iter()
-                .filter_map(PendingComputeOp::target_image)
-                .any(|(id, sz)| self.gpu_encoder.images().slot_origin(id, sz).is_none())
-        {
-            self.gpu_encoder.set_cull(None);
-            if !self.encode_gpu(eff_scale, [pw, ph], None) {
-                self.gpu_encoder.images_mut().clear_pending_gpu_pins();
+                )
+                || (has_target_compute
+                    && compute_ops
+                        .iter()
+                        .filter_map(PendingComputeOp::target_image)
+                        .any(|(id, sz)| self.gpu_encoder.images().slot_origin(id, sz).is_none())));
+        let damage = if promote_tiles_full {
+            if !self.try_encode_gpu_frame(eff_scale, [pw, ph], None, None) {
                 return false;
             }
             FrameDamage::Full
@@ -5302,11 +5387,7 @@ impl<V: View> MorfEditor<V> {
         let mut pending_uploads: Vec<(ComputeBufferId, u64)> = Vec::new();
         let fail_compute = |ed: &mut Self, msg: String| {
             eprintln!("morf GPU compute failed: {msg}");
-            ed.fallbacks.compute_failed += 1;
-            ed.compute.record_failure(msg);
-            ed.gpu.clear_queued_compute();
-            ed.gpu_state = GpuState::NeedsFull;
-            ed.sync_compute_handle();
+            ed.record_compute_failure(msg, true);
         };
         for pending in compute_ops {
             let (op, receipt, upload) = match pending {
@@ -5461,12 +5542,13 @@ impl<V: View> MorfEditor<V> {
             {
                 self.gpu_encoder.set_cull(None);
                 if !self.encode_gpu(eff_scale, [pw, ph], None) {
-                    self.gpu.clear_queued_compute();
                     if has_queued_compute {
-                        self.fallbacks.compute_failed += 1;
-                        self.compute.record_failure(
+                        self.record_compute_failure(
                             "full-frame retry encode failed with queued compute".to_owned(),
+                            false,
                         );
+                    } else {
+                        self.gpu.clear_queued_compute();
                     }
                     return false;
                 }
@@ -5510,10 +5592,9 @@ impl<V: View> MorfEditor<V> {
                     }
                 } else {
                     if has_queued_compute {
-                        self.gpu.clear_queued_compute();
-                        self.fallbacks.compute_failed += 1;
-                        self.compute.record_failure(
+                        self.record_compute_failure(
                             "frame fell back from hardware GPU before compute ran".to_owned(),
+                            false,
                         );
                     }
                     self.fallbacks.not_dispatched += 1;
@@ -5536,11 +5617,13 @@ impl<V: View> MorfEditor<V> {
                 receipt.hardware_dispatched
             }
             Err(e) => {
-                self.gpu.clear_queued_compute();
                 if has_queued_compute {
-                    self.fallbacks.compute_failed += 1;
-                    self.compute
-                        .record_failure(format!("submit_frame failed with queued compute: {e}"));
+                    self.record_compute_failure(
+                        format!("submit_frame failed with queued compute: {e}"),
+                        false,
+                    );
+                } else {
+                    self.gpu.clear_queued_compute();
                 }
                 let _ = self.handle_gpu_submit_error(&e, Instant::now());
                 false
@@ -5636,9 +5719,7 @@ impl<V: View> MorfEditor<V> {
             }
             GpuRecoveryAction::RebuildDevice => {
                 self.detach_gpu_surface(&format!("device lost (bounded rebuild scheduled): {e}"));
-                if self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu {
-                    self.gpu.simulate_device_loss();
-                }
+                self.simulate_device_loss_if_hw();
                 self.gpu_surface_needs_reattach = self.raw_surface_handle().is_some();
             }
             GpuRecoveryAction::RetireToCpuFallback => {
@@ -5685,7 +5766,9 @@ impl<V: View> MorfEditor<V> {
                 self.device_loss_stable_frames = 0;
                 self.device_loss_recovered_at = None;
             }
-            self.gpu_force_cpu = false;
+            if !self.gpu_policy.is_explicit_cpu() {
+                self.gpu_policy = GpuPolicy::Auto;
+            }
             if force_full_target_rebuild {
                 self.gpu_force_full = true;
                 self.gpu_state = GpuState::NeedsFull;
@@ -5716,10 +5799,10 @@ impl<V: View> MorfEditor<V> {
     pub const fn gpu_surface_attached(&self) -> bool {
         self.gpu_surface_attached
     }
-    /// Whether CPU presentation was forced (`MORF_FORCE_CPU=1`, tripped crash sentinel, or atlas registration failure).
+    /// Whether CPU presentation is locked (`MORF_FORCE_CPU=1`, tripped crash sentinel, atlas failure, or runtime GPU retirement).
     #[must_use]
     pub const fn gpu_forced_cpu_mode(&self) -> bool {
-        self.gpu_force_cpu
+        self.gpu_policy.is_cpu_locked()
     }
     /// Outcome of initial GPU presenter selection and atlas registration.
     #[must_use]
@@ -5734,7 +5817,8 @@ impl<V: View> MorfEditor<V> {
     /// Sets the HDR present pass. Without a surface, a config makes the offscreen present image the frame: the
     /// CPU then only diffs for damage, exactly as with a swapchain (benchmarks, GPU screenshots).
     pub fn set_present_config(&mut self, config: Option<PresentConfig>) {
-        self.gpu_offscreen = config.is_some() && !self.gpu_surface_attached && !self.gpu_force_cpu;
+        self.gpu_offscreen =
+            config.is_some() && !self.gpu_surface_attached && !self.gpu_policy.is_cpu_locked();
         // The offscreen image has never shown a frame of this scene: the next tick draws a full GPU frame, even
         // when nothing in the scene changed.
         if self.gpu_offscreen {
@@ -5747,7 +5831,7 @@ impl<V: View> MorfEditor<V> {
     }
     fn sync_compute_handle(&mut self) {
         let cap = self.gpu.compute_capability();
-        let avail = !self.gpu_force_cpu && cap.supported && self.gpu_target();
+        let avail = !self.gpu_policy.is_cpu_locked() && cap.supported && self.gpu_target();
         self.compute.sync_status(
             cap,
             avail,
@@ -5779,13 +5863,9 @@ impl<V: View> MorfEditor<V> {
         if let Err(err) = &res {
             let detail = format!("atlas {id:?}: {err}");
             diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
-            let (api_call, domain, code) = err.structured_parts();
-            self.record_gpu_error_detail(
+            self.record_ffi_gpu_error(
                 "gpu.atlas_register_failed",
-                api_call,
-                domain,
-                code,
-                "",
+                err,
                 0,
                 "RegisterAtlas",
                 &detail,
@@ -5877,6 +5957,40 @@ const fn is_paste_shortcut(key: Option<Key>, mods: Mods) -> bool {
     }
 }
 
+const fn map_host_virtual_key(vk: moose_core::HostVirtualKey) -> Option<Key> {
+    use moose_core::HostVirtualKey as V;
+    Some(match vk {
+        V::Backspace => Key::Backspace,
+        V::Tab => Key::Tab,
+        V::Return | V::Enter => Key::Enter,
+        V::Escape => Key::Escape,
+        V::Space => Key::Space,
+        V::End => Key::End,
+        V::Home => Key::Home,
+        V::Left => Key::Left,
+        V::Up => Key::Up,
+        V::Right => Key::Right,
+        V::Down => Key::Down,
+        V::PageUp => Key::PageUp,
+        V::PageDown => Key::PageDown,
+        V::Insert => Key::Insert,
+        V::Delete => Key::Delete,
+        V::F1 => Key::F(1),
+        V::F2 => Key::F(2),
+        V::F3 => Key::F(3),
+        V::F4 => Key::F(4),
+        V::F5 => Key::F(5),
+        V::F6 => Key::F(6),
+        V::F7 => Key::F(7),
+        V::F8 => Key::F(8),
+        V::F9 => Key::F(9),
+        V::F10 => Key::F(10),
+        V::F11 => Key::F(11),
+        V::F12 => Key::F(12),
+        _ => return None,
+    })
+}
+
 const fn map_key(key: NativeKey) -> Option<Key> {
     Some(match key {
         NativeKey::Char(c) => Key::Char(c),
@@ -5900,100 +6014,40 @@ const fn map_key(key: NativeKey) -> Option<Key> {
     })
 }
 
+macro_rules! map_same_variants {
+    ($val:expr, $src:ident => $dst:ident : $($v:ident),* $(,)?) => {
+        match $val {
+            $($src::$v => $dst::$v,)*
+        }
+    };
+}
+
 const fn map_physical_key(code: morf_os::PhysicalKey) -> morf::PhysicalKey {
     use morf::PhysicalKey as D;
     use morf_os::PhysicalKey as S;
-    match code {
-        S::KeyA => D::KeyA,
-        S::KeyB => D::KeyB,
-        S::KeyC => D::KeyC,
-        S::KeyD => D::KeyD,
-        S::KeyE => D::KeyE,
-        S::KeyF => D::KeyF,
-        S::KeyG => D::KeyG,
-        S::KeyH => D::KeyH,
-        S::KeyI => D::KeyI,
-        S::KeyJ => D::KeyJ,
-        S::KeyK => D::KeyK,
-        S::KeyL => D::KeyL,
-        S::KeyM => D::KeyM,
-        S::KeyN => D::KeyN,
-        S::KeyO => D::KeyO,
-        S::KeyP => D::KeyP,
-        S::KeyQ => D::KeyQ,
-        S::KeyR => D::KeyR,
-        S::KeyS => D::KeyS,
-        S::KeyT => D::KeyT,
-        S::KeyU => D::KeyU,
-        S::KeyV => D::KeyV,
-        S::KeyW => D::KeyW,
-        S::KeyX => D::KeyX,
-        S::KeyY => D::KeyY,
-        S::KeyZ => D::KeyZ,
-        S::Digit0 => D::Digit0,
-        S::Digit1 => D::Digit1,
-        S::Digit2 => D::Digit2,
-        S::Digit3 => D::Digit3,
-        S::Digit4 => D::Digit4,
-        S::Digit5 => D::Digit5,
-        S::Digit6 => D::Digit6,
-        S::Digit7 => D::Digit7,
-        S::Digit8 => D::Digit8,
-        S::Digit9 => D::Digit9,
-        S::Space => D::Space,
-        S::Enter => D::Enter,
-        S::Escape => D::Escape,
-        S::Backspace => D::Backspace,
-        S::Tab => D::Tab,
-        S::Insert => D::Insert,
-        S::Delete => D::Delete,
-        S::Minus => D::Minus,
-        S::Equal => D::Equal,
-        S::BracketLeft => D::BracketLeft,
-        S::BracketRight => D::BracketRight,
-        S::Backslash => D::Backslash,
-        S::Semicolon => D::Semicolon,
-        S::Quote => D::Quote,
-        S::Backquote => D::Backquote,
-        S::Comma => D::Comma,
-        S::Period => D::Period,
-        S::Slash => D::Slash,
-        S::ArrowLeft => D::ArrowLeft,
-        S::ArrowRight => D::ArrowRight,
-        S::ArrowUp => D::ArrowUp,
-        S::ArrowDown => D::ArrowDown,
-        S::Home => D::Home,
-        S::End => D::End,
-        S::PageUp => D::PageUp,
-        S::PageDown => D::PageDown,
-        S::F1 => D::F1,
-        S::F2 => D::F2,
-        S::F3 => D::F3,
-        S::F4 => D::F4,
-        S::F5 => D::F5,
-        S::F6 => D::F6,
-        S::F7 => D::F7,
-        S::F8 => D::F8,
-        S::F9 => D::F9,
-        S::F10 => D::F10,
-        S::F11 => D::F11,
-        S::F12 => D::F12,
-        S::Numpad0 => D::Numpad0,
-        S::Numpad1 => D::Numpad1,
-        S::Numpad2 => D::Numpad2,
-        S::Numpad3 => D::Numpad3,
-        S::Numpad4 => D::Numpad4,
-        S::Numpad5 => D::Numpad5,
-        S::Numpad6 => D::Numpad6,
-        S::Numpad7 => D::Numpad7,
-        S::Numpad8 => D::Numpad8,
-        S::Numpad9 => D::Numpad9,
-        S::NumpadDecimal => D::NumpadDecimal,
-        S::NumpadAdd => D::NumpadAdd,
-        S::NumpadSubtract => D::NumpadSubtract,
-        S::NumpadMultiply => D::NumpadMultiply,
-        S::NumpadDivide => D::NumpadDivide,
-        S::NumpadEnter => D::NumpadEnter,
+    map_same_variants!(code, S => D :
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM,
+        KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+        Space, Enter, Escape, Backspace, Tab, Insert, Delete,
+        Minus, Equal, BracketLeft, BracketRight, Backslash, Semicolon, Quote, Backquote,
+        Comma, Period, Slash,
+        ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home, End, PageUp, PageDown,
+        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+        Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9,
+        NumpadDecimal, NumpadAdd, NumpadSubtract, NumpadMultiply, NumpadDivide, NumpadEnter
+    )
+}
+
+fn damage_tiles_from_iter(iter: impl IntoIterator<Item = [u32; 4]>) -> FrameDamage {
+    let (mut tiles, mut len) = ([[0u32; 4]; FrameDamage::MAX_TILES], 0usize);
+    for (t, r) in tiles.iter_mut().zip(iter) {
+        (*t, len) = (r, len + 1);
+    }
+    if len == 0 {
+        FrameDamage::None
+    } else {
+        FrameDamage::Tiles { rects: tiles, len }
     }
 }
 
@@ -6111,6 +6165,24 @@ fn coalesce_damage_tiles(
             })
             .collect(),
     )
+}
+
+/// Applies translucent Metal/D3D11 full-frame promotion AFTER compute-target damage union and
+/// size-owed promotion so compute frames that upgrade `FrameDamage::None` to `FrameDamage::Tiles`
+/// cannot leave alpha ghosting on translucent surfaces.
+const fn promote_translucent_gpu_damage(
+    damage: &FrameDamage,
+    backdrop: Backdrop,
+    backend: GpuActiveBackend,
+) -> FrameDamage {
+    if !matches!(*damage, FrameDamage::None)
+        && matches!(backdrop, Backdrop::Translucent | Backdrop::Frosted)
+        && matches!(backend, GpuActiveBackend::Metal | GpuActiveBackend::D3d11)
+    {
+        FrameDamage::Full
+    } else {
+        *damage
+    }
 }
 
 /// Unions every compute `target_image` screen rect into `damage`, merging overlapping tiles into
@@ -6473,7 +6545,7 @@ mod tests {
         );
         edits.clear();
         {
-            let _guard = bridge.edits.lock().expect("lock");
+            let _guard = bridge.lock_edits();
             assert!(!bridge.try_drain_edits(&mut edits));
         }
         bridge.set_from_host(TestParam::Mix, 0.5);
@@ -6496,6 +6568,32 @@ mod tests {
         ui.cancel_active_edits();
         bridge.drain_edits(&mut edits);
         assert!(edits.is_empty());
+
+        // L4A-08 bounded RT drain: pops at most existing spare capacity from the VecDeque in O(k)
+        // with zero reallocation, leaves overflow queued, and reports false under contention.
+        ui.begin_edit(TestParam::Gain);
+        ui.set_param(TestParam::Gain, 0.25);
+        ui.end_edit(TestParam::Gain);
+        let mut bounded = Vec::with_capacity(2);
+        let initial_cap = bounded.capacity();
+        assert!(bridge.try_drain_edits_bounded(&mut bounded));
+        assert_eq!(bounded.capacity(), initial_cap);
+        assert_eq!(
+            bounded,
+            vec![
+                ParamEdit::Begin(TestParam::Gain),
+                ParamEdit::Set(TestParam::Gain, 0.25),
+            ]
+        );
+        bounded.clear();
+        assert!(bridge.try_drain_edits_bounded(&mut bounded));
+        assert_eq!(bounded.capacity(), initial_cap);
+        assert_eq!(bounded, vec![ParamEdit::End(TestParam::Gain)]);
+
+        {
+            let _held = bridge.lock_edits();
+            assert!(!bridge.try_drain_edits_bounded(&mut bounded));
+        }
     }
 
     #[test]
@@ -6556,6 +6654,59 @@ mod tests {
             .expect("close req");
         assert!(ed.close_requested());
         ed.close();
+    }
+
+    #[test]
+    fn l4a04_undrained_frame_edits_stays_strictly_bounded_at_cap() {
+        let mut buf = VecDeque::new();
+        let total = MAX_FRAME_EDITS + 250;
+        for i in 0..total {
+            let id = morf::Id::from(format!("drive-{i}").as_str());
+            let edit = if i % 2 == 0 { Edit::Begin } else { Edit::End };
+            push_bounded_frame_edits(&mut buf, &[(id, edit)]);
+        }
+        assert_eq!(
+            buf.len(),
+            MAX_FRAME_EDITS,
+            "undrained frame_edits must remain strictly bounded at MAX_FRAME_EDITS"
+        );
+        assert_eq!(
+            buf.front(),
+            Some(&(morf::Id::from("drive-250"), Edit::Begin)),
+            "oldest edits beyond cap must be evicted FIFO"
+        );
+        let last_edit = if (total - 1) % 2 == 0 {
+            Edit::Begin
+        } else {
+            Edit::End
+        };
+        assert_eq!(
+            buf.back(),
+            Some(&(
+                morf::Id::from(format!("drive-{}", total - 1).as_str()),
+                last_edit
+            )),
+            "newest edits must be preserved"
+        );
+
+        // A single oversized batch also caps cleanly to the trailing MAX_FRAME_EDITS items.
+        let oversized: Vec<(morf::Id, Edit)> = (0..(MAX_FRAME_EDITS + 17))
+            .map(|i| {
+                let id = morf::Id::from(format!("mix-{i}").as_str());
+                let edit = if i % 2 == 0 { Edit::Begin } else { Edit::End };
+                (id, edit)
+            })
+            .collect();
+        push_bounded_frame_edits(&mut buf, &oversized);
+        assert_eq!(buf.len(), MAX_FRAME_EDITS);
+        assert_eq!(buf.front(), Some(&(morf::Id::from("mix-17"), Edit::End)));
+        assert_eq!(
+            buf.back(),
+            Some(&(
+                morf::Id::from(format!("mix-{}", MAX_FRAME_EDITS + 16).as_str()),
+                Edit::Begin
+            ))
+        );
     }
 
     #[test]
@@ -7499,22 +7650,22 @@ mod tests {
         // Wayland set_visible(true) must NOT arm gpu_surface_needs_reattach on ParallelCpu,
         // while real hardware backends (Vulkan) still re-attach on remap.
         assert!(!should_reattach_wayland_on_show(
-            false,
+            GpuPolicy::Auto,
             false,
             GpuActiveBackend::ParallelCpu
         ));
         assert!(should_reattach_wayland_on_show(
-            false,
-            false,
-            GpuActiveBackend::Vulkan
-        ));
-        assert!(!should_reattach_wayland_on_show(
-            true,
+            GpuPolicy::Auto,
             false,
             GpuActiveBackend::Vulkan
         ));
         assert!(!should_reattach_wayland_on_show(
+            GpuPolicy::ForcedCpu,
             false,
+            GpuActiveBackend::Vulkan
+        ));
+        assert!(!should_reattach_wayland_on_show(
+            GpuPolicy::Auto,
             true,
             GpuActiveBackend::Vulkan
         ));
@@ -7962,7 +8113,7 @@ mod tests {
 
         // Reset via successful frame, then verify OOM recovers within budget and wall-clock
         // backoff is enforced by production `should_try_gpu()`.
-        ed.gpu_force_cpu = false;
+        ed.gpu_policy = GpuPolicy::Auto;
         ed.gpu.record_submit_success();
         let t_fail = Instant::now();
         assert_eq!(
@@ -7993,7 +8144,7 @@ mod tests {
 
         // Production present_cpu() enforces CpuFallbackPixelContract even if pixmap was mismatched.
         ed.pixmap = Pixmap::new(1, 1);
-        ed.present_cpu()
+        ed.present_cpu_inner(false)
             .expect("present_cpu must rebuild mismatched pixmap to match contract");
         assert_eq!(
             (ed.pixmap.width(), ed.pixmap.height()),
@@ -8015,7 +8166,7 @@ mod tests {
 
         // 4. DeviceLost -> bounded RebuildDevice recovery with backoff cooldown on the same
         //    DriverFingerprint before retiring permanently once the retry budget is exhausted.
-        ed.gpu_force_cpu = false;
+        ed.gpu_policy = GpuPolicy::Auto;
         ed.gpu.record_submit_success();
         let device_lost = GpuSubmitError::Ffi(FfiError::Vulkan {
             call: "vkQueueSubmit",
@@ -9262,7 +9413,7 @@ mod tests {
         let mut benign_ed = open_ed(120, 80, 1.0, EmptyView);
         benign_ed.bind_diagnostics_session(benign_handle.clone());
         benign_ed.allow_cpu_fallback = true;
-        benign_ed.gpu_force_cpu = false;
+        benign_ed.gpu_policy = GpuPolicy::Auto;
         benign_ed.test_surface_handle = win32_handle;
         benign_ed.gpu_surface_attached = true;
         benign_ed.enter_cpu_fallback(FallbackCause::Encode(Fallback::Images), 1, "encode: Images");
@@ -9779,7 +9930,7 @@ mod tests {
         benign_ed.bind_diagnostics_session(benign_handle.clone());
         benign_ed.test_surface_handle = win32_handle;
         benign_ed.gpu_surface_attached = true;
-        benign_ed.gpu_force_cpu = false;
+        benign_ed.gpu_policy = GpuPolicy::Auto;
         benign_ed.enter_cpu_fallback(FallbackCause::Encode(Fallback::Images), 1, "encode: Images");
         benign_ed
             .present_expose()
@@ -9822,7 +9973,7 @@ mod tests {
         forced_ed.bind_diagnostics_session(forced_handle.clone());
         forced_ed.test_surface_handle = win32_handle;
         forced_ed.gpu_surface_attached = true;
-        forced_ed.gpu_force_cpu = true;
+        forced_ed.gpu_policy = GpuPolicy::ForcedCpu;
         forced_ed.detach_gpu_surface_for_cpu_fallback(None);
 
         assert!(!forced_ed.gpu_surface_attached());
@@ -9853,7 +10004,7 @@ mod tests {
         fail_ed.bind_diagnostics_session(fail_handle.clone());
         fail_ed.test_surface_handle = win32_handle;
         fail_ed.gpu_surface_attached = true;
-        fail_ed.gpu_force_cpu = false;
+        fail_ed.gpu_policy = GpuPolicy::Auto;
         fail_ed.detach_gpu_surface_for_cpu_fallback(Some("swapchain present failed"));
 
         assert!(!fail_ed.gpu_surface_attached());
@@ -9897,7 +10048,7 @@ mod tests {
             hwnd: 2,
         });
         ed.gpu_surface_attached = true;
-        ed.gpu_force_cpu = false;
+        ed.gpu_policy = GpuPolicy::Auto;
         ed.gpu_force_full = false;
         ed.phys_width = 0;
         ed.phys_height = 0;
@@ -10192,7 +10343,7 @@ mod tests {
             ed.allow_cpu_fallback = true;
             ed.test_surface_handle = Some(handle);
             ed.gpu_surface_attached = true;
-            ed.gpu_force_cpu = false;
+            ed.gpu_policy = GpuPolicy::Auto;
             ed.enter_cpu_fallback(FallbackCause::Encode(Fallback::Images), 1, "encode: Images");
             ed.present_expose()
                 .expect("CPU fallback expose must detach and present");
@@ -10483,7 +10634,7 @@ mod tests {
             surface: 22,
         });
         ed.gpu_surface_attached = true;
-        ed.gpu_force_cpu = false;
+        ed.gpu_policy = GpuPolicy::Auto;
         ed.gpu_surface_needs_reattach = false;
 
         ed.set_visible(false);
@@ -11095,12 +11246,12 @@ mod tests {
             ed.allow_cpu_fallback = true;
             ed.test_surface_handle = Some(handle);
             ed.gpu_surface_attached = true;
-            ed.gpu_force_cpu = false;
+            ed.gpu_policy = GpuPolicy::Auto;
             ed.renderer = SoftwareRenderer::new(120, 80);
             ed.pixmap = Pixmap::new(120, 80);
             assert!(ed.gpu_surface_attached());
             assert!(ed.pixmap().data().iter().all(|&b| b == 0));
-            ed.present_cpu_after_detach()
+            ed.present_cpu_after_detach_inner(false)
                 .expect("present_cpu_after_detach must detach and present CPU pixels");
             assert!(!ed.gpu_surface_attached());
             assert!(!ed.has_live_wayland_gpu_surface());
@@ -11164,7 +11315,7 @@ mod tests {
         )
         .expect("open");
         ed.allow_cpu_fallback = true;
-        ed.gpu_force_cpu = false;
+        ed.gpu_policy = GpuPolicy::Auto;
         ed.gpu_surface_attached = true;
         ed.gpu_state = GpuState::Active;
         ed.set_present_config(Some(PresentConfig::default()));
@@ -11989,5 +12140,156 @@ mod tests {
             current_session().map(|s| s.plugin_identity().0),
             Some(id_b.to_owned())
         );
+    }
+
+    #[test]
+    fn m1_translucent_compute_target_damage_from_none_promotes_to_full_on_metal_and_d3d11() {
+        let base_damage = FrameDamage::None;
+        let with_compute = union_compute_target_damage(&base_damage, [42u64], |id| {
+            (id == 42).then_some([16, 24, 128, 64])
+        });
+        assert!(
+            matches!(with_compute, FrameDamage::Tiles { len: 1, .. }),
+            "compute target union upgrades None -> Tiles first"
+        );
+        for backend in [GpuActiveBackend::Metal, GpuActiveBackend::D3d11] {
+            for backdrop in [Backdrop::Translucent, Backdrop::Frosted] {
+                assert_eq!(
+                    promote_translucent_gpu_damage(&with_compute, backdrop, backend),
+                    FrameDamage::Full,
+                    "M-1: translucent {backdrop:?} compute frame on {backend:?} must promote to Full"
+                );
+                assert_eq!(
+                    promote_translucent_gpu_damage(&FrameDamage::None, backdrop, backend),
+                    FrameDamage::None,
+                    "empty non-compute frame stays None"
+                );
+            }
+            assert_eq!(
+                promote_translucent_gpu_damage(&with_compute, Backdrop::Opaque, backend),
+                with_compute,
+                "opaque {backend:?} preserves partial compute tiles"
+            );
+        }
+        assert_eq!(
+            promote_translucent_gpu_damage(
+                &with_compute,
+                Backdrop::Translucent,
+                GpuActiveBackend::Vulkan
+            ),
+            with_compute,
+            "Vulkan preserves partial tiles on translucent surfaces"
+        );
+    }
+
+    #[test]
+    fn l4a05_glyph_fallback_fingerprint_walks_nested_draw_text() {
+        use morf::geometry::vector::{Draw, DrawText};
+        use morf::geometry::{Point, Rect as GeoRect};
+
+        let make_scene = |label: &str| {
+            let mut scene = morf::ResolvedScene::default();
+            scene.commands.push(morf::PaintCmd::Draws {
+                draws: std::sync::Arc::from([Draw::Clip {
+                    rect: GeoRect::new(0.0, 0.0, 200.0, 80.0),
+                    ops: vec![Draw::Text(Box::new(DrawText::new(
+                        Point::new(8.0, 16.0),
+                        label,
+                        14.0,
+                        [1.0, 1.0, 1.0, 1.0],
+                    )))],
+                }]),
+                offset: [0.0, 0.0],
+            });
+            scene
+        };
+        let fp_a = fallback_fingerprint(&make_scene("Alpha"), Fallback::GlyphCurves);
+        let fp_b = fallback_fingerprint(&make_scene("Beta"), Fallback::GlyphCurves);
+        assert_ne!(
+            fp_a, fp_b,
+            "L4A-05: nested Draw::Text inside Draw::Clip must affect GlyphCurves fingerprint"
+        );
+    }
+
+    #[test]
+    fn l4a06_explicit_cpu_stays_locked_while_retired_gpu_reaches_retry_gate() {
+        struct SolidView;
+        impl View for SolidView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(100.0, 60.0).fill(Color::from_rgb8(40, 80, 120))
+            }
+        }
+        let mut ed = open_ed(100, 60, 1.0, SolidView);
+        ed.allow_cpu_fallback = true;
+        ed.gpu_policy = GpuPolicy::Auto;
+        // Exhaust retry gate and retire to CPU via runtime failure.
+        let now = Instant::now();
+        for _ in 0..=ed.gpu.retry_gate().max_attempts() {
+            let _ = ed.gpu.record_submit_failure(GpuErrorClass::DeviceLost, now);
+        }
+        ed.retire_gpu_to_cpu(None);
+        assert_eq!(ed.gpu_policy, GpuPolicy::RetiredToCpu);
+        assert!(ed.gpu_forced_cpu_mode());
+        // Same driver fingerprint while retired stays on CPU.
+        assert!(
+            !ed.should_try_gpu(),
+            "retired GPU must not retry while fingerprint is unchanged"
+        );
+        // Simulate a driver fingerprint change: RetiredToCpu must be recoverable via retry gate.
+        let new_fp = DriverFingerprint {
+            backend: "test-rebound".into(),
+            vendor_id: 0x9999,
+            device_id: 0x1234,
+            driver_version: "2.0.0".into(),
+        };
+        let decision = ed.evaluate_gpu_retry_after_fallback(now, &new_fp);
+        assert!(
+            matches!(decision, HardwareRetryDecision::RetryHardware { .. }),
+            "changed driver fingerprint must re-enable retired GPU"
+        );
+        assert_eq!(ed.gpu_policy, GpuPolicy::Auto);
+
+        // Explicit ForcedCpu must NEVER recover even on driver fingerprint change.
+        ed.gpu_policy = GpuPolicy::ForcedCpu;
+        assert!(!ed.should_try_gpu());
+        let _ = ed.evaluate_gpu_retry_after_fallback(now, &new_fp);
+        assert_eq!(
+            ed.gpu_policy,
+            GpuPolicy::ForcedCpu,
+            "explicit ForcedCpu must never transition back to Auto"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn l4a12_ordinary_cpu_frame_rasterizes_once_per_tick() {
+        struct CountingView(u32);
+        impl View for CountingView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                self.0 += 1;
+                block(120.0, 80.0).fill(Color::from_rgb8(
+                    (self.0.wrapping_mul(37) & 0xff) as u8,
+                    90,
+                    140,
+                ))
+            }
+            fn changed(&mut self) -> bool {
+                true
+            }
+        }
+        let mut ed = open_ed(120, 80, 1.0, CountingView(0));
+        ed.gpu_policy = GpuPolicy::ForcedCpu;
+        ed.cpu_rasterize_count = 0;
+        assert!(ed.tick(1.0 / 60.0).expect("cpu tick 1"));
+        assert_eq!(
+            ed.cpu_rasterize_count, 1,
+            "L4A-12: ordinary CPU frame must rasterize once, not twice"
+        );
+        assert!(ed.tick(1.0 / 60.0).expect("cpu tick 2"));
+        assert_eq!(
+            ed.cpu_rasterize_count, 2,
+            "second ordinary CPU frame must rasterize once more"
+        );
+        ed.close();
     }
 }

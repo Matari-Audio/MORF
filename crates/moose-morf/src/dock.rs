@@ -22,7 +22,9 @@ use morf_os::{Backdrop, DockEdge, DockOptions, ParentWindow, WakeHandle};
 #[cfg(target_os = "macos")]
 use morf_os::{MainThreadPump, MainThreadStep, MainThreadWaker, NativeWindow, WindowOpenOptions};
 
-use crate::plugin::{DetachedSpec, PluginEditor, lock_unpoison};
+use crate::plugin::{DetachedSpec, PluginEditor, WakeSlot, lock_unpoison};
+#[cfg(target_os = "macos")]
+use crate::plugin::{WakeToken, backdrop_from_u8, backdrop_to_u8};
 
 /// Default Wayland layer-shell / OS dock namespace used when none is configured.
 pub const DEFAULT_DOCK_NAMESPACE: &str = "morf-dock";
@@ -158,8 +160,9 @@ pub struct DockPersistState {
     pub thickness_pt: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostDisplayBackend {
+    #[default]
     DefaultOs,
     X11,
     Wayland,
@@ -178,8 +181,9 @@ impl HostDisplayBackend {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Default, Clone, Copy)]
 enum BackendPolicy {
+    #[default]
     OsNative,
     Headless {
         work_area: Option<(i32, i32, u32, u32)>,
@@ -193,6 +197,7 @@ enum WorkerCmd {
     Reconcile { seq: u64 },
     SetThickness(u32),
     SetBackdrop(Backdrop),
+    RebindDiagSession(moose_core::diagnostics::SessionHandle),
     NativeClosed { epoch: u64, seq: u64 },
     SimulateNativeClose { seq: u64 },
     Shutdown,
@@ -204,6 +209,7 @@ struct WorkerHandle {
     join: Option<JoinHandle<()>>,
 }
 
+#[derive(Default)]
 struct ColdDockState {
     initialized: bool,
     output: Option<String>,
@@ -221,27 +227,17 @@ struct ColdDockState {
     worker: Option<WorkerHandle>,
     #[cfg(target_os = "macos")]
     mac_pump: Option<(u64, EditorMode, Option<String>, MainThreadPump)>,
+    #[cfg(target_os = "macos")]
+    mac_pending_diag_session: Option<moose_core::diagnostics::SessionHandle>,
 }
 
-impl Default for ColdDockState {
-    fn default() -> Self {
+impl ColdDockState {
+    fn new() -> Self {
         Self {
-            initialized: false,
-            output: None,
-            outputs_cache: None,
             namespace: DEFAULT_DOCK_NAMESPACE.to_owned(),
             bounds_pt: (MIN_DOCK_THICKNESS_PX, MAX_DOCK_THICKNESS_PX),
             floating_size: (800, 500),
-            backdrop: None,
-            backend_policy: BackendPolicy::OsNative,
-            host_backend: HostDisplayBackend::DefaultOs,
-            host_context: None,
-            spec: None,
-            on_persist: None,
-            on_any_open_changed: None,
-            worker: None,
-            #[cfg(target_os = "macos")]
-            mac_pump: None,
+            ..Self::default()
         }
     }
 }
@@ -256,7 +252,6 @@ pub(crate) struct DockShared {
     detached_open: AtomicBool,
     any_open: AtomicBool,
     shut_down: AtomicBool,
-    wake_deferred: AtomicBool,
     /// Last known native display backing scale factor (bitcast `f64`), supplied as `open_scale`
     /// to [`crate::plugin::build_editor_state`] when opening detached macOS utility panels.
     display_scale_bits: AtomicU64,
@@ -268,8 +263,12 @@ pub(crate) struct DockShared {
     mac_pending_backdrop: AtomicU8,
     #[cfg(target_os = "macos")]
     mac_simulate_close: AtomicBool,
-    embedded_wake: Mutex<Option<WakeHandle>>,
-    detached_wake: Mutex<Option<WakeHandle>>,
+    #[cfg(target_os = "macos")]
+    mac_has_pending_diag: AtomicBool,
+    #[cfg(target_os = "macos")]
+    mac_wake_deferred: AtomicBool,
+    embedded_wake: WakeSlot,
+    detached_wake: WakeSlot,
     #[cfg(target_os = "macos")]
     mac_pump_waker: Mutex<Option<MainThreadWaker>>,
     queued_seq: AtomicU64,
@@ -289,7 +288,6 @@ impl Default for DockShared {
             detached_open: AtomicBool::new(false),
             any_open: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
-            wake_deferred: AtomicBool::new(false),
             display_scale_bits: AtomicU64::new(1.0f64.to_bits()),
             #[cfg(target_os = "macos")]
             mac_epoch: AtomicU64::new(0),
@@ -299,13 +297,17 @@ impl Default for DockShared {
             mac_pending_backdrop: AtomicU8::new(u8::MAX),
             #[cfg(target_os = "macos")]
             mac_simulate_close: AtomicBool::new(false),
-            embedded_wake: Mutex::new(None),
-            detached_wake: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            mac_has_pending_diag: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            mac_wake_deferred: AtomicBool::new(false),
+            embedded_wake: WakeSlot::new(),
+            detached_wake: WakeSlot::new(),
             #[cfg(target_os = "macos")]
             mac_pump_waker: Mutex::new(None),
             queued_seq: AtomicU64::new(0),
             applied_seq: (Mutex::new(0), Condvar::new()),
-            cold: Mutex::new(ColdDockState::default()),
+            cold: Mutex::new(ColdDockState::new()),
         }
     }
 }
@@ -372,55 +374,32 @@ impl DockShared {
     }
 
     /// Real-time audio-safe composite wakeup: zero heap allocations, atomic fast-path when closed,
-    /// `try_lock()` on wake slots with an atomic deferred-wake fallback if a UI swap is in flight.
+    /// delegating to [`WakeSlot`] lock-free deferred delivery.
     pub(crate) fn wake_realtime(&self) {
         if !self.any_open.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(g) = self.embedded_wake.try_lock() {
-            if let Some(w) = g.as_ref() {
-                w.wake();
-            }
-        } else {
-            self.wake_deferred.store(true, Ordering::Release);
-        }
-        if let Ok(g) = self.detached_wake.try_lock() {
-            if let Some(w) = g.as_ref() {
-                w.wake();
-            }
-        } else {
-            self.wake_deferred.store(true, Ordering::Release);
-        }
+        self.embedded_wake.wake();
+        self.detached_wake.wake();
         #[cfg(target_os = "macos")]
         if let Ok(g) = self.mac_pump_waker.try_lock() {
             if let Some(w) = g.as_ref() {
                 w.wake();
             }
         } else {
-            self.wake_deferred.store(true, Ordering::Release);
+            self.mac_wake_deferred.store(true, Ordering::Release);
         }
     }
 
     fn wake_embedded_blocking(&self) {
-        if let Some(w) = lock_unpoison(&self.embedded_wake).as_ref() {
-            w.wake();
-        }
+        self.embedded_wake.wake();
     }
 
     fn wake_detached_blocking(&self) {
-        if let Some(w) = lock_unpoison(&self.detached_wake).as_ref() {
-            w.wake();
-        }
+        self.detached_wake.wake();
         #[cfg(target_os = "macos")]
         if let Some(w) = lock_unpoison(&self.mac_pump_waker).as_ref() {
             w.wake();
-        }
-    }
-
-    fn flush_deferred_wake(&self) {
-        if self.wake_deferred.swap(false, Ordering::AcqRel) {
-            self.wake_embedded_blocking();
-            self.wake_detached_blocking();
         }
     }
 
@@ -438,15 +417,35 @@ impl DockShared {
 
     fn set_embedded_wake(&self, wake: Option<WakeHandle>) {
         let is_open = wake.is_some();
-        *lock_unpoison(&self.embedded_wake) = wake;
+        self.embedded_wake.set(wake);
         self.embedded_open.store(is_open, Ordering::Release);
         self.sync_any_open();
-        self.flush_deferred_wake();
     }
 
     fn set_detached_wake(&self, wake: Option<WakeHandle>) {
-        *lock_unpoison(&self.detached_wake) = wake;
-        self.flush_deferred_wake();
+        self.detached_wake.set(wake);
+        #[cfg(target_os = "macos")]
+        if self.mac_wake_deferred.swap(false, Ordering::AcqRel) {
+            self.wake_detached_blocking();
+        }
+    }
+
+    fn clear_detached_state(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            *lock_unpoison(&self.mac_pump_waker) = None;
+        }
+        self.set_detached_wake(None);
+        self.reserved.store(false, Ordering::Release);
+        self.detached_open.store(false, Ordering::Release);
+        self.sync_any_open();
+    }
+
+    fn revert_detached_to_embedded(&self) {
+        self.mode.store(MODE_EMBEDDED, Ordering::Release);
+        self.reserved.store(false, Ordering::Release);
+        self.fire_persist();
+        self.wake_embedded_blocking();
     }
 
     fn mark_applied(&self, seq: u64) {
@@ -538,9 +537,29 @@ impl DockShared {
     }
 
     pub(crate) fn update_spec(&self, spec: DetachedSpec) {
-        let mut c = lock_unpoison(&self.cold);
-        c.backdrop = Some(spec.backdrop);
-        c.spec = Some(spec);
+        let diag = spec.diag_session.clone();
+        let worker_tx = {
+            let mut c = lock_unpoison(&self.cold);
+            c.backdrop = Some(spec.backdrop);
+            c.spec = Some(spec);
+            #[cfg(target_os = "macos")]
+            if let Some(session) = diag.clone()
+                && c.mac_pump.is_some()
+            {
+                c.mac_pending_diag_session = Some(session);
+                self.mac_has_pending_diag.store(true, Ordering::Release);
+            }
+            c.worker.as_ref().map(|w| w.tx.clone())
+        };
+        if let Some(session) = diag {
+            if let Some(tx) = worker_tx {
+                let _ = tx.send(WorkerCmd::RebindDiagSession(session));
+            }
+            #[cfg(target_os = "macos")]
+            if self.mac_has_pending_diag.load(Ordering::Acquire) {
+                self.wake_detached_blocking();
+            }
+        }
     }
 
     pub(crate) fn note_host_logical_size(&self, size: (u32, u32)) {
@@ -734,13 +753,7 @@ impl DockShared {
                     self.wake_detached_blocking();
                 }
             } else {
-                let tx = lock_unpoison(&self.cold)
-                    .worker
-                    .as_ref()
-                    .map(|w| w.tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(WorkerCmd::SetThickness(clamped));
-                }
+                let _ = self.send_worker_cmd(WorkerCmd::SetThickness(clamped));
             }
         }
         if commit {
@@ -754,24 +767,22 @@ impl DockShared {
             if self.uses_macos_pump() {
                 #[cfg(target_os = "macos")]
                 {
-                    let code = match backdrop {
-                        Backdrop::Opaque => 0,
-                        Backdrop::Translucent => 1,
-                        Backdrop::Frosted => 2,
-                    };
-                    self.mac_pending_backdrop.store(code, Ordering::Release);
+                    self.mac_pending_backdrop
+                        .store(backdrop_to_u8(backdrop), Ordering::Release);
                     self.wake_detached_blocking();
                 }
             } else {
-                let tx = lock_unpoison(&self.cold)
-                    .worker
-                    .as_ref()
-                    .map(|w| w.tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(WorkerCmd::SetBackdrop(backdrop));
-                }
+                let _ = self.send_worker_cmd(WorkerCmd::SetBackdrop(backdrop));
             }
         }
+    }
+
+    fn send_worker_cmd(&self, cmd: WorkerCmd) -> bool {
+        let tx = lock_unpoison(&self.cold)
+            .worker
+            .as_ref()
+            .map(|w| w.tx.clone());
+        tx.is_some_and(|tx| tx.send(cmd).is_ok())
     }
 
     pub(crate) fn outputs(&self) -> Arc<[String]> {
@@ -807,13 +818,7 @@ impl DockShared {
             }
         }
         let seq = self.queued_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let tx = lock_unpoison(&self.cold)
-            .worker
-            .as_ref()
-            .map(|w| w.tx.clone());
-        if let Some(tx) = tx
-            && tx.send(WorkerCmd::SimulateNativeClose { seq }).is_ok()
-        {
+        if self.send_worker_cmd(WorkerCmd::SimulateNativeClose { seq }) {
             self.wake_detached_blocking();
             return true;
         }
@@ -1265,91 +1270,23 @@ impl View for EmbeddedDockStubView {
         }
     }
 
-    fn wants_frame(&self) -> bool {
-        if self.dock.mode() == EditorMode::Embedded {
-            self.inner.wants_frame()
-        } else {
-            false
-        }
-    }
-
     fn after_frame(&mut self, ui: &mut Ui) {
         if self.last_mode == EditorMode::Embedded {
             self.inner.after_frame(ui);
         }
     }
 
-    fn cancel(&mut self, ui: &mut Ui) {
-        self.inner.cancel(ui);
-    }
-
-    fn host_bounds(&self) -> Option<morf::HostBounds> {
-        self.inner.host_bounds()
-    }
-
-    fn user_scale_override(&self) -> Option<f32> {
-        if self.dock.mode() == EditorMode::Embedded {
-            self.inner.user_scale_override()
-        } else {
-            None
-        }
-    }
-
-    fn request_resize(&mut self, width: u32, height: u32) -> bool {
-        if self.dock.mode() == EditorMode::Embedded {
-            self.inner.request_resize(width, height)
-        } else {
-            false
-        }
-    }
-
-    fn rescaled(&mut self, scale: f64, logical: (u32, u32)) {
-        self.inner.rescaled(scale, logical);
-    }
-
-    fn viewport_changed(&mut self, viewport: &morf::ViewportState) {
-        self.inner.viewport_changed(viewport);
-    }
-
-    fn claims_key(&self, key: &morf::Key, mods: morf::Mods) -> bool {
-        if self.dock.mode() == EditorMode::Embedded {
-            self.inner.claims_key(key, mods)
-        } else {
-            false
-        }
-    }
-
-    fn still(&self, ui: &Ui) -> bool {
-        if self.dock.mode() == EditorMode::Embedded {
-            self.inner.still(ui)
-        } else {
-            false
-        }
-    }
-
-    fn hover_only_on_target_change(&self, ui: &Ui) -> bool {
-        if self.dock.mode() == EditorMode::Embedded {
-            self.inner.hover_only_on_target_change(ui)
-        } else {
-            true
-        }
-    }
-
-    fn min_size(&self) -> morf::Size {
-        if self.dock.mode() == EditorMode::Embedded {
-            self.inner.min_size()
-        } else {
-            morf::Size::new(0.0, 0.0)
-        }
-    }
-
-    fn on_close_requested(&mut self) -> bool {
-        if self.dock.mode() == EditorMode::Embedded {
-            self.inner.on_close_requested()
-        } else {
-            true
-        }
-    }
+    crate::delegate_view_methods!(direct inner: cancel, host_bounds, rescaled, viewport_changed);
+    crate::delegate_view_methods!(gated inner, |this: &Self| this.dock.mode() == EditorMode::Embedded =>
+        wants_frame: false,
+        user_scale_override: None,
+        request_resize: false,
+        claims_key: false,
+        still: false,
+        hover_only_on_target_change: true,
+        min_size: morf::Size::new(0.0, 0.0),
+        on_close_requested: true,
+    );
 }
 
 pub(crate) fn wrap_embedded_view(inner: Box<dyn View>, dock: EditorDock) -> Box<dyn View> {
@@ -1469,10 +1406,7 @@ fn run_dock_worker(
         if let Some(mut cur) = active.take() {
             cur.editor.close();
         }
-        shared.reserved.store(false, Ordering::Release);
-        shared.set_detached_wake(None);
-        shared.detached_open.store(false, Ordering::Release);
-        shared.sync_any_open();
+        shared.clear_detached_state();
     };
 
     while let Ok(cmd) = rx.recv() {
@@ -1489,6 +1423,11 @@ fn run_dock_worker(
                     cur.editor.set_backdrop(backdrop);
                 }
             }
+            WorkerCmd::RebindDiagSession(session) => {
+                if let Some(cur) = &mut active {
+                    cur.editor.bind_diagnostics_session(session);
+                }
+            }
             WorkerCmd::SimulateNativeClose { seq } => {
                 if let Some(cur) = &active {
                     cur.editor.request_active_close();
@@ -1501,9 +1440,7 @@ fn run_dock_worker(
             } => {
                 if active.as_ref().is_some_and(|a| a.epoch == closed_epoch) {
                     close_active(&mut active, &shared);
-                    shared.mode.store(MODE_EMBEDDED, Ordering::Release);
-                    shared.fire_persist();
-                    shared.wake_embedded_blocking();
+                    shared.revert_detached_to_embedded();
                 }
                 shared.mark_applied(seq);
             }
@@ -1533,11 +1470,14 @@ fn run_dock_worker(
                         c.backdrop,
                     )
                 };
-                if let Some(cur) = &active
+                if let Some(cur) = &mut active
                     && cur.mode == target
                     && (!target.is_docked() || cur.output == output)
                     && cur.editor.is_open()
                 {
+                    if let Some(session) = spec.as_ref().and_then(|s| s.diag_session.clone()) {
+                        cur.editor.bind_diagnostics_session(session);
+                    }
                     shared.mark_applied(seq);
                     continue;
                 }
@@ -1638,11 +1578,7 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
             if let Some((_, _, _, pump)) = old {
                 pump.close();
             }
-            *lock_unpoison(&shared.mac_pump_waker) = None;
-            shared.set_detached_wake(None);
-            shared.reserved.store(false, Ordering::Release);
-            shared.detached_open.store(false, Ordering::Release);
-            shared.sync_any_open();
+            shared.clear_detached_state();
             shared.wake_embedded_blocking();
             return;
         }
@@ -1651,6 +1587,12 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
             && (!target.is_docked() || *cur_out == output_from(&c))
             && pump.is_active()
         {
+            if let Some(session) = c.spec.as_ref().and_then(|s| s.diag_session.clone()) {
+                c.mac_pending_diag_session = Some(session);
+                shared.mac_has_pending_diag.store(true, Ordering::Release);
+                drop(c);
+                shared.wake_detached_blocking();
+            }
             return;
         }
         let out = c.output.clone();
@@ -1694,6 +1636,7 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
         mgr: crate::PluginWindowManager,
         win_handle: crate::EditorWindows,
         mailbox: crate::plugin::EditorMailbox,
+        _wake_token: WakeToken,
         last: Instant,
     }
 
@@ -1740,6 +1683,7 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
                         host_bounds: (!target.is_docked()).then_some(spec.host_bounds).flatten(),
                         bounds_handle: spec.bounds_handle.clone(),
                         dock: Some(dock_ctrl),
+                        present_counter: spec.present_counter.clone(),
                         is_top_level: true,
                         embedded_dock_stub: false,
                     };
@@ -1748,8 +1692,10 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
             });
             match built {
                 Ok((ed, mgr, win_handle, actual_sz)) => {
+                    let wake_handle = ed.wake_handle();
+                    let wake_token = spec.wake_slot.register(wake_handle.clone());
                     *lock_unpoison(&shared_init.mac_pump_waker) = Some(waker);
-                    shared_init.set_detached_wake(Some(ed.wake_handle()));
+                    shared_init.set_detached_wake(Some(wake_handle));
                     shared_init.detached_open.store(true, Ordering::Release);
                     shared_init.sync_any_open();
                     shared_init.wake_embedded_blocking();
@@ -1761,15 +1707,13 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
                             mgr,
                             win_handle,
                             mailbox,
+                            _wake_token: wake_token,
                             last: Instant::now(),
                         }),
                     }
                 }
                 Err(_) => {
-                    shared_init.mode.store(MODE_EMBEDDED, Ordering::Release);
-                    shared_init.reserved.store(false, Ordering::Release);
-                    shared_init.fire_persist();
-                    shared_init.wake_embedded_blocking();
+                    shared_init.revert_detached_to_embedded();
                     MacPumpState {
                         epoch: my_epoch,
                         state: None,
@@ -1795,12 +1739,16 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
                 .mac_pending_backdrop
                 .swap(u8::MAX, Ordering::AcqRel);
             if pending_bd != u8::MAX {
-                let b = match pending_bd {
-                    1 => Backdrop::Translucent,
-                    2 => Backdrop::Frosted,
-                    _ => Backdrop::Opaque,
-                };
-                let _ = active.ed.set_backdrop(b);
+                let _ = active.ed.set_backdrop(backdrop_from_u8(pending_bd));
+            }
+            if shared_step
+                .mac_has_pending_diag
+                .swap(false, Ordering::AcqRel)
+                && let Some(session) = lock_unpoison(&shared_step.cold)
+                    .mac_pending_diag_session
+                    .take()
+            {
+                active.ed.set_diag_session(Some(session));
             }
             if shared_step.mac_simulate_close.swap(false, Ordering::AcqRel) {
                 let _ = active.ed.handle_event(morf_os::NativeEvent::CloseRequested);
@@ -1827,25 +1775,20 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
                 active.mgr.close_all();
                 st.state = None;
                 if shared_step.mac_epoch.load(Ordering::Acquire) == st.epoch {
-                    *lock_unpoison(&shared_step.mac_pump_waker) = None;
-                    shared_step.set_detached_wake(None);
-                    shared_step.reserved.store(false, Ordering::Release);
-                    shared_step.detached_open.store(false, Ordering::Release);
-                    shared_step.sync_any_open();
-                    shared_step.mode.store(MODE_EMBEDDED, Ordering::Release);
-                    shared_step.fire_persist();
-                    shared_step.wake_embedded_blocking();
+                    shared_step.clear_detached_state();
+                    shared_step.revert_detached_to_embedded();
                 }
                 return MainThreadStep::Close;
             }
-            if child_active || active.ed.wants_frame() {
-                let hz = active.ed.window().refresh_hz();
-                let interval_s = 1.0 / if hz.is_finite() && hz > 0.0 { hz } else { 60.0 };
-                MainThreadStep::After(Duration::from_secs_f64(interval_s))
-            } else if let Some(blink_s) = active.ed.driver().blink_wait_s() {
-                MainThreadStep::After(Duration::from_secs_f64(blink_s.clamp(0.001, 1.0)))
-            } else {
-                MainThreadStep::Idle
+            match crate::plugin::family_wake_delay(
+                &active.ed,
+                &active.mgr,
+                &active.mailbox,
+                child_active,
+                Instant::now(),
+            ) {
+                Some(wait) => MainThreadStep::After(wait),
+                None => MainThreadStep::Idle,
             }
         },
     );
@@ -1853,10 +1796,7 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
     if let Ok(pump) = pump_res {
         lock_unpoison(&shared.cold).mac_pump = Some((my_epoch, target, output, pump));
     } else {
-        shared.mode.store(MODE_EMBEDDED, Ordering::Release);
-        shared.reserved.store(false, Ordering::Release);
-        shared.fire_persist();
-        shared.wake_embedded_blocking();
+        shared.revert_detached_to_embedded();
     }
 }
 
@@ -2013,28 +1953,17 @@ pub fn dock_resize_edge(
     lin.a = (lin.a * alpha).clamp(0.0, 1.0);
     let tint = Color::from_linear_rgba(lin);
 
-    let strip = match edge {
-        DockEdge::Left => block(et, vis.h.max(0.0))
-            .fill(tint)
-            .id(id)
-            .cursor(cursor)
-            .overlay_at((vis.w - et).max(0.0), 0.0),
-        DockEdge::Right => block(et, vis.h.max(0.0))
-            .fill(tint)
-            .id(id)
-            .cursor(cursor)
-            .overlay_at(0.0, 0.0),
-        DockEdge::Top => block(vis.w.max(0.0), et)
-            .fill(tint)
-            .id(id)
-            .cursor(cursor)
-            .overlay_at(0.0, (vis.h - et).max(0.0)),
-        DockEdge::Bottom => block(vis.w.max(0.0), et)
-            .fill(tint)
-            .id(id)
-            .cursor(cursor)
-            .overlay_at(0.0, 0.0),
+    let (bw, bh, ox, oy) = match edge {
+        DockEdge::Left => (et, vis.h.max(0.0), (vis.w - et).max(0.0), 0.0),
+        DockEdge::Right => (et, vis.h.max(0.0), 0.0, 0.0),
+        DockEdge::Top => (vis.w.max(0.0), et, 0.0, (vis.h - et).max(0.0)),
+        DockEdge::Bottom => (vis.w.max(0.0), et, 0.0, 0.0),
     };
+    let strip = block(bw, bh)
+        .fill(tint)
+        .id(id)
+        .cursor(cursor)
+        .overlay_at(ox, oy);
     (strip, update)
 }
 

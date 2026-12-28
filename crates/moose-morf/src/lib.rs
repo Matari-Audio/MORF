@@ -12,6 +12,36 @@ compile_error!(
     "moose-morf requires panic=unwind for DAW host callback safety; enable allow-panic-abort to opt out"
 );
 
+/// Internal helper for forwarding standard [`morf::View`] methods across thin view wrappers.
+macro_rules! delegate_view_methods {
+    (direct $field:ident: $($m:ident),* $(,)?) => {
+        $(crate::delegate_view_methods!(@emit $m direct () $field);)*
+    };
+    (wrapped $field:ident, $wrap:path, $slot:ident: $($m:ident),* $(,)?) => {
+        $(crate::delegate_view_methods!(@emit $m wrapped ($wrap, $slot) $field);)*
+    };
+    (gated $field:ident, $cond:expr => $($m:ident : $fb:expr),* $(,)?) => {
+        $(crate::delegate_view_methods!(@emit $m gated ($cond, $fb) $field);)*
+    };
+    (@apply direct () $this:ident $f:ident $m:ident ($($a:ident),*)) => { $this.$f.$m($($a),*) };
+    (@apply wrapped ($w:path, $s:ident) $this:ident $f:ident $m:ident ($($a:ident),*)) => { $w(&$this.$s, || $this.$f.$m($($a),*)) };
+    (@apply gated ($c:expr, $fb:expr) $this:ident $f:ident $m:ident ($($a:ident),*)) => { if ($c)($this) { $this.$f.$m($($a),*) } else { $fb } };
+    (@emit wants_frame $m:ident $e:tt $f:ident) => { fn wants_frame(&self) -> bool { crate::delegate_view_methods!(@apply $m $e self $f wants_frame ()) } };
+    (@emit after_frame $m:ident $e:tt $f:ident) => { fn after_frame(&mut self, ui: &mut morf::Ui) { crate::delegate_view_methods!(@apply $m $e self $f after_frame (ui)) } };
+    (@emit cancel $m:ident $e:tt $f:ident) => { fn cancel(&mut self, ui: &mut morf::Ui) { crate::delegate_view_methods!(@apply $m $e self $f cancel (ui)) } };
+    (@emit on_close_requested $m:ident $e:tt $f:ident) => { fn on_close_requested(&mut self) -> bool { crate::delegate_view_methods!(@apply $m $e self $f on_close_requested ()) } };
+    (@emit host_bounds $m:ident $e:tt $f:ident) => { fn host_bounds(&self) -> Option<morf::HostBounds> { crate::delegate_view_methods!(@apply $m $e self $f host_bounds ()) } };
+    (@emit user_scale_override $m:ident $e:tt $f:ident) => { fn user_scale_override(&self) -> Option<f32> { crate::delegate_view_methods!(@apply $m $e self $f user_scale_override ()) } };
+    (@emit request_resize $m:ident $e:tt $f:ident) => { fn request_resize(&mut self, w: u32, h: u32) -> bool { crate::delegate_view_methods!(@apply $m $e self $f request_resize (w, h)) } };
+    (@emit rescaled $m:ident $e:tt $f:ident) => { fn rescaled(&mut self, s: f64, l: (u32, u32)) { crate::delegate_view_methods!(@apply $m $e self $f rescaled (s, l)) } };
+    (@emit viewport_changed $m:ident $e:tt $f:ident) => { fn viewport_changed(&mut self, vp: &morf::ViewportState) { crate::delegate_view_methods!(@apply $m $e self $f viewport_changed (vp)) } };
+    (@emit claims_key $m:ident $e:tt $f:ident) => { fn claims_key(&self, k: &morf::Key, m: morf::Mods) -> bool { crate::delegate_view_methods!(@apply $m $e self $f claims_key (k, m)) } };
+    (@emit still $m:ident $e:tt $f:ident) => { fn still(&self, ui: &morf::Ui) -> bool { crate::delegate_view_methods!(@apply $m $e self $f still (ui)) } };
+    (@emit hover_only_on_target_change $m:ident $e:tt $f:ident) => { fn hover_only_on_target_change(&self, ui: &morf::Ui) -> bool { crate::delegate_view_methods!(@apply $m $e self $f hover_only_on_target_change (ui)) } };
+    (@emit min_size $m:ident $e:tt $f:ident) => { fn min_size(&self) -> morf::Size { crate::delegate_view_methods!(@apply $m $e self $f min_size ()) } };
+}
+pub(crate) use delegate_view_methods;
+
 pub mod diagnostics;
 pub mod dock;
 pub mod editor;
@@ -55,7 +85,7 @@ pub use morf_os::{
 };
 pub use plugin::{
     EditorBoundsHandle, EditorWindows, Param, Params, PluginEditor, PluginWindowManager,
-    Transaction, WakeSlot,
+    Transaction, WakeSlot, WakeToken,
 };
 pub use popup_window::{PopupWindowHost, PopupWindowSpec, supports_native_popups};
 pub use standalone::{MorfStandaloneWindowHost, standalone_window_host};
