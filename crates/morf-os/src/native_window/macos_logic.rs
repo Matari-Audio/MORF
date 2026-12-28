@@ -615,6 +615,50 @@ pub(super) fn macos_scroll_event(
     }
 }
 
+#[inline]
+#[must_use]
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Returns `true` when an embedded macOS plugin view is hosted inside an out-of-process XPC /
+/// ViewBridge Audio Unit host (such as Logic Pro Apple Silicon's `AUHostingServiceXPC_arrow` or
+/// an AUv3 extension), where spawning a real top-level child `NSPanel` breaks click activation
+/// and key-window routing.
+///
+/// Standalone windows (`hosted == false`) and normal in-process `Regular` / `Accessory` hosts
+/// always return `false`.
+#[must_use]
+pub(super) fn is_out_of_process_macos_host(
+    hosted: bool,
+    activation_policy_prohibited: bool,
+    parent_window_class: Option<&str>,
+    process_name: Option<&str>,
+) -> bool {
+    if !hosted {
+        return false;
+    }
+    if activation_policy_prohibited {
+        return true;
+    }
+    if parent_window_class.is_some_and(|cls| {
+        contains_ascii_case_insensitive(cls, "viewservice")
+            || contains_ascii_case_insensitive(cls, "remoteview")
+            || contains_ascii_case_insensitive(cls, "auhosting")
+            || contains_ascii_case_insensitive(cls, "tuinswindow")
+    }) {
+        return true;
+    }
+    process_name.is_some_and(|name| contains_ascii_case_insensitive(name, "auhostingservice"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,5 +1223,88 @@ mod tests {
         assert!(moved_occluded.emit_expose);
         assert!(moved_occluded.wake_event_loop);
         assert!(moved_occluded.sync_pump_occlusion);
+    }
+
+    #[test]
+    fn out_of_process_macos_host_rejects_standalone_even_with_host_signals() {
+        assert!(!is_out_of_process_macos_host(
+            false,
+            true,
+            Some("_NSViewServiceWindow"),
+            Some("AUHostingServiceXPC_arrow"),
+        ));
+        assert!(!is_out_of_process_macos_host(
+            false,
+            false,
+            Some("NSRemoteView"),
+            Some("AUHostingService"),
+        ));
+        assert!(!is_out_of_process_macos_host(false, false, None, None));
+    }
+
+    #[test]
+    fn out_of_process_macos_host_rejects_in_process_daws_and_tests() {
+        for (window_class, process_name) in [
+            (Some("NSWindow"), Some("Live")),
+            (Some("REAPERWindow"), Some("REAPER")),
+            (Some("NSWindow"), Some("Cubase 14")),
+            (Some("NSWindow"), Some("Bitwig Studio")),
+            (Some("NSWindow"), Some("Studio One")),
+            (Some("NSPanel"), Some("os_host_interaction")),
+            (None, None),
+        ] {
+            assert!(
+                !is_out_of_process_macos_host(true, false, window_class, process_name),
+                "in-process host ({window_class:?}, {process_name:?}) must keep native top-level windows enabled"
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_process_macos_host_detects_logic_pro_apple_silicon_and_individual_signals() {
+        // Full Logic Pro Apple Silicon AUHostingService signature.
+        assert!(is_out_of_process_macos_host(
+            true,
+            true,
+            Some("_NSViewServiceWindow"),
+            Some("AUHostingServiceXPC_arrow"),
+        ));
+
+        // Activation policy Prohibited alone.
+        assert!(is_out_of_process_macos_host(
+            true,
+            true,
+            Some("NSWindow"),
+            Some("Logic Pro"),
+        ));
+        assert!(is_out_of_process_macos_host(true, true, None, None));
+
+        // Parent window class signals independently (case-insensitive).
+        for cls in [
+            "NSViewServiceWindow",
+            "_NSViewServiceWindow",
+            "NSRemoteView",
+            "NSRemoteViewWindow",
+            "AUHostingWindow",
+            "TUINSWindow",
+            "Custom_ViewService_Bridge",
+        ] {
+            assert!(
+                is_out_of_process_macos_host(true, false, Some(cls), Some("Host")),
+                "parent window class {cls:?} must trigger out-of-process fallback"
+            );
+        }
+
+        // Process name signal independently (case-insensitive).
+        for proc_name in [
+            "AUHostingService",
+            "AUHostingServiceXPC_arrow",
+            "auhostingservice-arm64",
+        ] {
+            assert!(
+                is_out_of_process_macos_host(true, false, Some("NSWindow"), Some(proc_name)),
+                "process name {proc_name:?} must trigger out-of-process fallback"
+            );
+        }
     }
 }

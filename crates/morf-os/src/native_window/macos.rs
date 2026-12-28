@@ -2,8 +2,8 @@
 
 use super::macos_logic::{
     KeyEquivDedup, MacImeShadowBuffer, OcclusionState, OcclusionTransition, PerformKeyEquivPlan,
-    ime_consumed_keydown_after_handle_event, macos_scroll_event, plan_insert_text,
-    plan_perform_key_equivalent, plan_view_did_move_to_window,
+    ime_consumed_keydown_after_handle_event, is_out_of_process_macos_host, macos_scroll_event,
+    plan_insert_text, plan_perform_key_equivalent, plan_view_did_move_to_window,
     should_pause_pump_for_occlusion_gated, should_sync_drawable_size,
 };
 use super::{
@@ -28,7 +28,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSDate, NSDefaultRunLoopMode, NSNotFound,
-    NSNumber, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSURL,
+    NSNumber, NSPoint, NSProcessInfo, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSURL,
 };
 use objc2_quartz_core::{CALayer, CATransaction};
 use std::cell::RefCell;
@@ -3908,6 +3908,37 @@ impl AppKitWindow {
     }
 
     pub(super) fn window_caps(&self) -> crate::WindowCaps {
+        let hosted = self.parent.is_some();
+        if hosted {
+            let out_of_process = autoreleasepool(|_| {
+                let mtm = MainThreadMarker::new();
+                let activation_policy_prohibited = mtm.is_some_and(|mtm| {
+                    NSApplication::sharedApplication(mtm).activationPolicy()
+                        == NSApplicationActivationPolicy::Prohibited
+                });
+                let parent_window = mtm
+                    .and_then(|_| self.view.as_deref())
+                    .and_then(|view| view.window());
+                let parent_window_class = parent_window
+                    .as_deref()
+                    .and_then(|win| win.class().name().to_str().ok());
+                let process_name = NSProcessInfo::processInfo().processName().to_string();
+                is_out_of_process_macos_host(
+                    hosted,
+                    activation_policy_prohibited,
+                    parent_window_class,
+                    Some(process_name.as_str()),
+                )
+            });
+            if out_of_process {
+                return crate::WindowCaps {
+                    windows: false,
+                    transient: false,
+                    positioning: false,
+                    backdrop: crate::Backdrop::Opaque,
+                };
+            }
+        }
         crate::WindowCaps {
             windows: true,
             transient: true,
@@ -3928,6 +3959,9 @@ impl AppKitWindow {
         };
         autoreleasepool(|_| {
             let caps = self.window_caps();
+            if !caps.windows {
+                return Err(WindowError::WindowCreateFailed);
+            }
             let granted = crate::Backdrop::grant(req.backdrop, caps);
             let sh = primary_screen_height(mtm);
             let wa = self.work_area().unwrap_or((
@@ -3970,6 +4004,7 @@ impl AppKitWindow {
                 false,
             );
             panel.setHidesOnDeactivate(false);
+            panel.setWorksWhenModal(true);
             let panel: Retained<NSWindow> = Retained::into_super(panel);
             panel.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenAuxiliary);
             let scale = query_scale(self_view);
