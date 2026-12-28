@@ -57,17 +57,18 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             AdjustWindowRectEx, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-            DispatchMessageW, GetAncestor, GetClientRect, GetMenu, GetMessageTime, GetQueueStatus,
-            GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST,
-            ICON_BIG, ICON_SMALL, IMAGE_ICON, IsWindow, KillTimer, LR_DEFAULTSIZE, LR_SHARED,
-            LoadCursorW, LoadImageW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
-            MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, QS_ALLINPUT, QS_KEY,
-            QS_MOUSEBUTTON, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SendMessageW, SetCursor,
-            SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-            ShowWindow, TranslateMessage, UnregisterClassW, WINDOWPOS, WM_SETICON, WNDCLASSW,
-            WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-            WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+            DispatchMessageW, GA_ROOT, GetAncestor, GetClientRect, GetMenu, GetMessageTime,
+            GetQueueStatus, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM,
+            HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow, KillTimer,
+            LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW, MINMAXINFO, MSG,
+            MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+            QS_ALLINPUT, QS_KEY, QS_MOUSEBUTTON, RegisterClassW, RegisterWindowMessageW,
+            SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+            SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+            SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW,
+            WINDOWPOS, WM_SETICON, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+            WS_THICKFRAME, WS_VISIBLE,
         },
     },
 };
@@ -3452,6 +3453,25 @@ impl Win32Window {
             hinstance: self.hinstance as usize,
             hwnd: self.hwnd as usize,
         })
+    }
+    pub(super) fn surface_ready(&self) -> bool {
+        let alive = unsafe { (*self.state).alive };
+        if !alive {
+            return false;
+        }
+        // SAFETY: `IsWindow`, `GetAncestor`, and `IsIconic` are read-only Win32 queries
+        // safe to call on any HWND owned by the UI thread.
+        let (is_window, root_is_iconic) = unsafe {
+            let valid = IsWindow(self.hwnd) != 0;
+            if !valid {
+                (false, false)
+            } else {
+                let root = GetAncestor(self.hwnd, GA_ROOT);
+                let target = if root.is_null() { self.hwnd } else { root };
+                (true, IsIconic(target) != 0)
+            }
+        };
+        super::win32_surface_ready(alive, is_window, root_is_iconic)
     }
     pub(super) fn initial_size(&self) -> (u32, u32) {
         client_size(self.hwnd, unsafe { (*self.state).configured_size })

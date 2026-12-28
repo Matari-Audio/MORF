@@ -4406,8 +4406,8 @@ impl NativeWindow {
     }
 
     /// True when the native surface has completed any required compositor configuration handshake
-    /// (such as Wayland `xdg_surface::configure` / `zwlr_layer_surface_v1::configure`) and can
-    /// legally receive CPU (`wl_shm`) or GPU (Vulkan/Metal/D3D11) buffer commits.
+    /// (such as Wayland `xdg_surface::configure` / `zwlr_layer_surface_v1::configure`) or Win32
+    /// window validity / non-minimized readiness, and can legally receive CPU or GPU buffer commits.
     #[must_use]
     pub fn surface_ready(&self) -> bool {
         match &self.backend {
@@ -4417,7 +4417,7 @@ impl NativeWindow {
             #[cfg(target_os = "linux")]
             Backend::X11(_) => true,
             #[cfg(target_os = "windows")]
-            Backend::Win32(_) => true,
+            Backend::Win32(w) => w.surface_ready(),
             #[cfg(target_os = "macos")]
             Backend::AppKit(_) => true,
         }
@@ -4511,6 +4511,26 @@ impl NativeWindow {
     pub fn close(self) {}
 }
 
+/// Pure Win32 surface readiness predicate shared with `Win32Window::surface_ready`:
+/// a Win32 HWND can receive GPU swapchain attachment or CPU commits only while alive,
+/// still a valid window (`IsWindow`), and not minimized (`!IsIconic(root)`).
+#[inline]
+#[must_use]
+#[cfg_attr(
+    not(target_os = "windows"),
+    allow(
+        dead_code,
+        reason = "exercised on Windows and cross-platform unit tests"
+    )
+)]
+pub(crate) const fn win32_surface_ready(
+    alive: bool,
+    is_window: bool,
+    root_is_iconic: bool,
+) -> bool {
+    alive && is_window && !root_is_iconic
+}
+
 impl Drop for NativeWindow {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -4522,6 +4542,14 @@ impl Drop for NativeWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win32_surface_ready_blocks_minimized_or_invalid_hwnd() {
+        assert!(win32_surface_ready(true, true, false));
+        assert!(!win32_surface_ready(true, true, true));
+        assert!(!win32_surface_ready(true, false, false));
+        assert!(!win32_surface_ready(false, true, false));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

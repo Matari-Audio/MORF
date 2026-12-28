@@ -626,6 +626,12 @@ impl D3d11Device {
         if width == 0 || height == 0 {
             return Err(FfiError::InvalidDimensions { width, height });
         }
+        if should_defer_attach_minimized(Self::is_root_window_iconic(hwnd)) {
+            return Err(FfiError::D3d11 {
+                call: "attach_surface(minimized)",
+                hresult: 0x887A_0022u32.cast_signed(),
+            });
+        }
         self.detach_surface();
         let is_child = Self::is_child_hwnd(hwnd);
         // Create swapchain strictly outside `SharedD3d11::state` so DXGI window/HWND calls

@@ -663,6 +663,17 @@ pub enum DxgiPresentAction {
     Error,
 }
 
+/// Returns `true` when initial D3D11 swapchain attachment should be deferred because the root
+/// window is currently minimized (`IsIconic`).
+///
+/// Prevents DXGI `CreateSwapChain(BitBlt)` from failing with `DXGI_ERROR_INVALID_CALL`
+/// (`0x887A0001`) and burning through re-attach retries into permanent CPU fallback.
+#[inline]
+#[must_use]
+pub const fn should_defer_attach_minimized(root_is_iconic: bool) -> bool {
+    root_is_iconic
+}
+
 /// Returns `true` when rendering and presenting should be skipped because the root window is
 /// minimized (`IsIconic`).
 ///
@@ -2092,5 +2103,19 @@ mod tests {
 
         let black = encode_flip_background_rgba([-0.5, 0.0, 0.0, 0.0]);
         assert_eq!(black, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn minimized_attach_guard_defers_as_swapchain_out_of_date() {
+        assert!(!should_defer_attach_minimized(false));
+        assert!(should_defer_attach_minimized(true));
+        let err = morf_hal_core::FfiError::D3d11 {
+            call: "attach_surface(minimized)",
+            hresult: 0x887A_0022u32.cast_signed(),
+        };
+        assert_eq!(
+            err.classify(),
+            morf_hal_core::resilience::GpuErrorClass::SwapchainOutOfDate
+        );
     }
 }
