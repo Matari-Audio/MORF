@@ -444,6 +444,9 @@ pub struct Input {
     pub wheel_momentum: bool,
     /// True when the OS inverts scroll direction ("Natural scrolling" on macOS).
     pub wheel_inverted: bool,
+    /// Ordered pointer-cancellation barrier: cancels active capture/drag/focus at this exact point
+    /// in the input stream without fabricating a click release or discarding unrelated events.
+    pub pointer_cancel: bool,
 }
 
 impl Input {
@@ -636,7 +639,6 @@ impl InputState {
                 })
                 .unwrap_or_default(),
             text,
-            clipboard: paste.clone(),
             paste,
             ..Input::default()
         }
@@ -705,13 +707,16 @@ impl InputState {
     /// Cancels active pointer capture/held buttons without fabricating a click release.
     pub fn cancel_pointer(&mut self) -> Input {
         self.buttons = Buttons::default();
-        self.pointer().into()
+        Input {
+            pointer: self.pointer(),
+            pointer_cancel: true,
+            ..Input::default()
+        }
     }
     #[must_use]
     pub fn paste(&self, text: String) -> Input {
         Input {
             pointer: self.pointer(),
-            clipboard: Some(text.clone()),
             paste: Some(text),
             ..Input::default()
         }
@@ -1076,12 +1081,45 @@ mod tests {
 
         let cancelled = st.cancel_pointer();
         assert!(cancelled.pointer.down.is_empty());
+        assert!(
+            cancelled.pointer_cancel,
+            "cancel_pointer must mark an ordered cancel barrier"
+        );
         assert_eq!(
             cancelled.pointer.released, None,
             "cancel must not fabricate a click release"
         );
         assert_eq!(cancelled.pointer.pos, Some(Vec2::new(42.0, 17.0)));
         assert!(st.buttons.is_empty());
+    }
+
+    #[test]
+    fn paste_and_clipboard_channels_stay_disjoint() {
+        let mut st = InputState::default();
+        let paste_in = st.paste("hello".into());
+        assert_eq!(paste_in.paste.as_deref(), Some("hello"));
+        assert_eq!(paste_in.clipboard, None);
+        assert!(!paste_in.clipboard_ready);
+
+        let key_paste = st.key_event(
+            Some(Key::Char('v')),
+            None,
+            String::new(),
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            false,
+            Some("sync-paste".into()),
+        );
+        assert_eq!(key_paste.paste.as_deref(), Some("sync-paste"));
+        assert_eq!(key_paste.clipboard, None);
+        assert!(!key_paste.clipboard_ready);
+
+        let clip_in = st.clipboard(Some("clip-read".into()));
+        assert_eq!(clip_in.clipboard.as_deref(), Some("clip-read"));
+        assert!(clip_in.clipboard_ready);
+        assert_eq!(clip_in.paste, None);
     }
 
     #[test]

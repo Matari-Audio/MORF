@@ -2390,6 +2390,12 @@ impl Ui {
     pub fn focus_key(&self) -> Option<&'static str> {
         self.focused.map(Id::as_str)
     }
+    /// The [`Id`] currently holding keyboard focus, if any.
+    #[inline]
+    #[must_use]
+    pub const fn focused_id(&self) -> Option<Id> {
+        self.focused
+    }
     /// Whether `id` holds the focus and got it from the keyboard or [`Ui::focus`], not a click: whether to draw its ring.
     #[inline]
     pub fn focus_visible(&self, id: impl Into<Id>) -> bool {
@@ -2636,6 +2642,9 @@ impl Ui {
             self.viewport_state.host_logical = (viewport.w, viewport.h);
         }
         self.edits.clear();
+        if input.pointer_cancel {
+            self.cancel();
+        }
         self.drag_deltas_px.clear();
         self.clicked_ids.clear();
         self.double_clicked_ids.clear();
@@ -5164,6 +5173,7 @@ impl Ui {
         self.last_click = None;
         self.press_pos = None;
         self.active_button = None;
+        self.last_buttons = Buttons::default();
         (self.grip_drag, self.pending_host_resize) = (None, None);
         let act_sb = self.active_scrollbar.take();
         let hov_sb = self.hovered_scrollbar.take();

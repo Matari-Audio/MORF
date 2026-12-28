@@ -1,13 +1,14 @@
 //! Native Windows Win32 window backend (`windows-sys`, dynamic `dwmapi`/`ole32`/`imm32`/`ntdll`).
 
 use super::{
-    MA_ACTIVATE, NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent,
-    NativeInputQueue, NativeKey, NativeMods, RawSurfaceHandle, ResetReason, ScaleState,
-    ScopeRestore, Win32UniChar, WindowError, apply_pointer_reset, decode_win32_unicode_clipboard,
-    is_win_modifier_vk, rgba_to_bgra, win32_apply_char_queue, win32_backdrop_cap, win32_button,
-    win32_dark_mode_attr, win32_decode_unichar, win32_decode_utf16_char, win32_dlg_code,
-    win32_embedded_window_styles, win32_forwarded_key_lparam, win32_is_embedded_child_flags,
-    win32_scale_for_dpi, win32_supports_system_backdrop,
+    CpuSurfaceAlpha, MA_ACTIVATE, NativeButton, NativeButtons, NativeCursor, NativeEvent,
+    NativeImeEvent, NativeInputQueue, NativeKey, NativeMods, RawSurfaceHandle, ResetReason,
+    ScaleState, ScopeRestore, Win32UniChar, WindowError, apply_pointer_reset,
+    decode_win32_unicode_clipboard, is_win_modifier_vk, rgba8_to_bgra8_for_surface,
+    win32_apply_char_queue, win32_backdrop_cap, win32_button, win32_dark_mode_attr,
+    win32_decode_unichar, win32_decode_utf16_char, win32_dlg_code, win32_embedded_window_styles,
+    win32_forwarded_key_lparam, win32_is_embedded_child_flags, win32_scale_for_dpi,
+    win32_supports_system_backdrop,
 };
 use crate::dnd::{DropData, InboundDropEvent};
 use std::ffi::c_void;
@@ -3944,14 +3945,27 @@ impl Win32Window {
             }
         }
     }
+    #[allow(dead_code)]
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
+        self.present_rgba8_with_alpha(w, h, rgba, super::CpuAlphaMode::Straight)
+    }
+
+    pub(super) fn present_rgba8_with_alpha(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        alpha: super::CpuAlphaMode,
+    ) -> Result<(), WindowError> {
         if !unsafe { (*self.state).alive } {
             return Err(WindowError::PresentFailed);
         }
         unsafe {
             (*self.state).gpu_owned = false;
         }
-        rgba_to_bgra(rgba, &mut self.bgra);
+        // `StretchDIBits` with `SRCCOPY` ignores the alpha channel, so preserve straight RGB
+        // without darkening translucent pixels against black.
+        rgba8_to_bgra8_for_surface(rgba, alpha, CpuSurfaceAlpha::Opaque, &mut self.bgra);
         let dc = WindowDc::acquire(self.hwnd).ok_or(WindowError::PresentFailed)?;
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {

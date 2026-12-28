@@ -11,7 +11,7 @@ use super::wayland_input::{
 use super::{
     NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeInputQueue, NativeKey,
     NativeMods, RawSurfaceHandle, ResetReason, ScaleState, WindowError, apply_pointer_reset,
-    rgba_to_bgra, wayland_button,
+    rgba8_to_premul_bgra8, wayland_button,
 };
 use rustix::event::epoll;
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
@@ -4736,7 +4736,18 @@ impl WaylandWindow {
             self.sync_configured_size(w, h);
         }
     }
+    #[allow(dead_code)]
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
+        self.present_rgba8_with_alpha(w, h, rgba, super::CpuAlphaMode::Straight)
+    }
+
+    pub(super) fn present_rgba8_with_alpha(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        alpha: super::CpuAlphaMode,
+    ) -> Result<(), WindowError> {
         if !self.readiness.can_commit_buffer() {
             if !self.disconnected {
                 let _ = self.dispatch_with_timeout(Some(0));
@@ -4789,7 +4800,7 @@ impl WaylandWindow {
             self.alloc_slot(idx, w, h)
                 .map_err(|_| WindowError::PresentFailed)?;
         }
-        rgba_to_bgra(rgba, &mut self.bgra);
+        rgba8_to_premul_bgra8(rgba, alpha, &mut self.bgra);
         if self.bgra.len() > self.slots[idx].size {
             return Err(WindowError::PresentFailed);
         }

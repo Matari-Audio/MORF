@@ -259,18 +259,25 @@ fn presentation_policy_recovery_actions_bounded_retry_and_cpu_fallback_contract(
         }
     );
 
-    // Explicit premultiplied-alpha / sRGB / tight row-pitch invariants for CPU fallback buffers.
-    let ok = CpuFallbackPixelContract::rgba8_premul_srgb(320, 200);
-    assert!(ok.premultiplied_alpha && ok.srgb_color_space && ok.row_pitch_bytes == 320 * 4);
-    assert_eq!(ok.validate_buffer(320 * 200 * 4), Ok(()));
-    assert!(ok.validate_buffer(320 * 200 * 4 - 4).is_err());
-    let mut non_premul = ok;
-    non_premul.premultiplied_alpha = false;
-    assert!(non_premul.validate_buffer(320 * 200 * 4).is_err());
-    let mut non_srgb = ok;
+    // Explicit straight/premultiplied-alpha, sRGB, and tight row-pitch invariants for CPU fallback buffers.
+    let straight = CpuFallbackPixelContract::rgba8_straight_srgb(320, 200);
+    assert_eq!(
+        straight.alpha_mode,
+        morf_hal_native::resilience::CpuAlphaMode::Straight
+    );
+    assert!(straight.srgb_color_space && straight.row_pitch_bytes == 320 * 4);
+    assert_eq!(straight.validate_buffer(320 * 200 * 4), Ok(()));
+    assert!(straight.validate_buffer(320 * 200 * 4 - 4).is_err());
+    let premul = CpuFallbackPixelContract::rgba8_premul_srgb(320, 200);
+    assert_eq!(
+        premul.alpha_mode,
+        morf_hal_native::resilience::CpuAlphaMode::Premultiplied
+    );
+    assert_eq!(premul.validate_buffer(320 * 200 * 4), Ok(()));
+    let mut non_srgb = straight;
     non_srgb.srgb_color_space = false;
     assert!(non_srgb.validate_buffer(320 * 200 * 4).is_err());
-    let mut bad_pitch = ok;
+    let mut bad_pitch = straight;
     bad_pitch.row_pitch_bytes = 320 * 3;
     assert!(bad_pitch.validate_buffer(320 * 200 * 3).is_err());
 }

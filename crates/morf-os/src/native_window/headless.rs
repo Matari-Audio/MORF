@@ -7,8 +7,11 @@ use std::sync::atomic::AtomicBool;
 #[derive(Debug)]
 pub(super) struct HeadlessState {
     pub(super) pixels: Vec<u8>,
+    pub(super) last_alpha_mode: super::CpuAlphaMode,
     pub(super) wake: Arc<AtomicBool>,
     pub(super) clipboard: Option<String>,
+    pub(super) pending_clipboard_rx:
+        std::sync::Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<Option<String>>>>,
     pub(super) queue: NativeInputQueue,
     pub(super) ime_cursor_rect: Option<crate::LogicalRect>,
     pub(super) outbound_drags: Vec<(Vec<std::path::PathBuf>, Option<crate::dnd::DragPreview>)>,
@@ -17,6 +20,8 @@ pub(super) struct HeadlessState {
     pub(super) title: String,
     pub(super) visible: bool,
     pub(super) focused: bool,
+    pub(super) focus_request_override: Option<bool>,
+    pub(super) focus_request_count: usize,
     pub(super) backdrop: crate::Backdrop,
     pub(super) last_stamp: (u32, u32),
     pub(super) scale: super::ScaleState,
@@ -48,8 +53,10 @@ impl HeadlessState {
     ) -> Self {
         Self {
             pixels: vec![0; (w as usize).saturating_mul(h as usize).saturating_mul(4)],
+            last_alpha_mode: super::CpuAlphaMode::Straight,
             wake: Arc::new(AtomicBool::new(false)),
             clipboard: None,
+            pending_clipboard_rx: std::sync::Mutex::new(std::collections::VecDeque::new()),
             queue: NativeInputQueue::new(),
             ime_cursor_rect: None,
             outbound_drags: Vec::new(),
@@ -58,6 +65,8 @@ impl HeadlessState {
             title: title.to_owned(),
             visible: true,
             focused: focus,
+            focus_request_override: None,
+            focus_request_count: 0,
             backdrop,
             last_stamp: (0, 0),
             scale: super::ScaleState::new(1.0),

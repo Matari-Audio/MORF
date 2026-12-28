@@ -1173,6 +1173,31 @@ impl WindowRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardPurpose {
+    PasteShortcut,
+    ClipboardRead,
+}
+
+#[derive(Debug)]
+struct ActiveClipboardSlot {
+    token: u64,
+    focus_epoch: u64,
+    target_focus: Option<morf::Id>,
+    job: morf_os::native_window::ClipboardJob,
+}
+
+const fn map_cpu_alpha_mode(
+    mode: morf_hal_native::resilience::CpuAlphaMode,
+) -> morf_os::CpuAlphaMode {
+    match mode {
+        morf_hal_native::resilience::CpuAlphaMode::Straight => morf_os::CpuAlphaMode::Straight,
+        morf_hal_native::resilience::CpuAlphaMode::Premultiplied => {
+            morf_os::CpuAlphaMode::Premultiplied
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct MorfEditor<V: View> {
     /// Boxed: `Ui` is ~11 KB, and editors move through `Result`s and thread closures by value.
@@ -1244,10 +1269,14 @@ pub struct MorfEditor<V: View> {
     events: Vec<NativeEvent>,
     frame_edits: VecDeque<(morf::Id, Edit)>,
     input: morf::InputState,
-    clipboard_job: Option<morf_os::native_window::ClipboardJob>,
-    pending_paste: bool,
-    pending_clipboard: bool,
+    pending_paste_slot: Option<ActiveClipboardSlot>,
+    pending_read_slot: Option<ActiveClipboardSlot>,
+    stale_clipboard_jobs: Vec<morf_os::native_window::ClipboardJob>,
+    next_clipboard_token: u64,
+    focus_epoch: u64,
+    last_logical_focus: Option<morf::Id>,
     focus_requested: bool,
+    focus_retry_used_epoch: Option<u64>,
     keyboard_focused: bool,
     self_releasing_focus: bool,
     ime_composing: bool,
@@ -1571,6 +1600,7 @@ impl<V: View> Drop for MorfEditor<V> {
                     u64::try_from(this.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                 session.record_editor_visit(open_ms, this.pointer_events);
             }
+            this.invalidate_pending_clipboard();
             this.gpu.detach_surface();
             this.driver.cancel();
         });
@@ -2652,10 +2682,14 @@ impl<V: View> MorfEditor<V> {
                 events: Vec::new(),
                 frame_edits: VecDeque::new(),
                 input: morf::InputState::default(),
-                clipboard_job: None,
-                pending_paste: false,
-                pending_clipboard: false,
+                pending_paste_slot: None,
+                pending_read_slot: None,
+                stale_clipboard_jobs: Vec::new(),
+                next_clipboard_token: 0,
+                focus_epoch: 0,
+                last_logical_focus: None,
                 focus_requested: false,
+                focus_retry_used_epoch: None,
                 keyboard_focused: false,
                 self_releasing_focus: false,
                 ime_composing: false,
@@ -2946,6 +2980,7 @@ impl<V: View> MorfEditor<V> {
             self.self_releasing_focus = true;
         }
         self.focus_requested = false;
+        self.bump_focus_epoch();
         self.window.set_keyboard_focus(false);
         self.keyboard_focused = false;
     }
@@ -2985,6 +3020,35 @@ impl<V: View> MorfEditor<V> {
         self.release_focus_to_parent();
     }
 
+    fn invalidate_pending_clipboard(&mut self) {
+        for slot in [
+            self.pending_paste_slot.take(),
+            self.pending_read_slot.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if slot.job.try_result().is_none() {
+                self.stale_clipboard_jobs.push(slot.job);
+            }
+        }
+    }
+
+    fn bump_focus_epoch(&mut self) {
+        self.focus_epoch = self.focus_epoch.wrapping_add(1);
+        self.invalidate_pending_clipboard();
+    }
+
+    fn sync_logical_focus_epoch(&mut self) {
+        let current = self.driver.ui().focused_id();
+        if current != self.last_logical_focus {
+            self.last_logical_focus = current;
+            self.focus_epoch = self.focus_epoch.wrapping_add(1);
+            self.focus_requested = false;
+            self.invalidate_pending_clipboard();
+        }
+    }
+
     fn request_keyboard_focus(&mut self) {
         self.self_releasing_focus = false;
         if !self.focus_requested {
@@ -2993,7 +3057,26 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
+    /// Re-attempts `request_focus(true)` at most once per logical focus epoch on a positive
+    /// automatic attach/expose/visibility edge when a logically focused control still wants
+    /// keyboard input. Explicit user clicks (`PointerDown`) may still re-request at most once
+    /// per click without re-arming automatic retries in the same focus epoch.
+    fn maybe_retry_keyboard_focus(&mut self) {
+        self.sync_logical_focus_epoch();
+        let wants_kb = self.driver.ui().focus_is_text() || self.driver.ui().has_visible_focus();
+        if wants_kb
+            && !self.keyboard_focused
+            && self.focus_requested
+            && self.focus_retry_used_epoch != Some(self.focus_epoch)
+        {
+            self.focus_retry_used_epoch = Some(self.focus_epoch);
+            self.focus_requested = false;
+            self.request_keyboard_focus();
+        }
+    }
+
     fn sync_keyboard_focus(&mut self, cached_view_claims: Option<bool>) {
+        self.sync_logical_focus_epoch();
         let must_kb = self.driver.ui().focus_is_text() || self.driver.ui().has_visible_focus();
         let keep_kb = must_kb
             || (self.keyboard_focused
@@ -3014,18 +3097,94 @@ impl<V: View> MorfEditor<V> {
         self.driver.mark_dirty();
     }
 
-    fn request_clipboard(&mut self, paste: bool) -> Option<Option<String>> {
-        if self.clipboard_job.is_none() {
-            match self.window.request_clipboard() {
-                morf_os::native_window::ClipboardResponse::Ready(text) => return Some(text),
-                morf_os::native_window::ClipboardResponse::Pending(job) => {
-                    self.clipboard_job = Some(job)
+    /// Starts or deduplicates an OS clipboard read for a single [`ClipboardPurpose`].
+    ///
+    /// `PasteShortcut` and `ClipboardRead` own independent slots so an in-flight read never
+    /// swallows a user's `Ctrl/Cmd+V` (or vice versa), while each completed job emits only its
+    /// own single channel (`InputState::paste` OR `InputState::clipboard`, never both).
+    fn request_clipboard(&mut self, purpose: ClipboardPurpose) -> Option<Option<String>> {
+        self.sync_logical_focus_epoch();
+        let target_focus = self.driver.ui().focused_id();
+        let focus_epoch = self.focus_epoch;
+        let slot_ref = match purpose {
+            ClipboardPurpose::PasteShortcut => &mut self.pending_paste_slot,
+            ClipboardPurpose::ClipboardRead => &mut self.pending_read_slot,
+        };
+        if let Some(existing) = slot_ref.as_ref()
+            && existing.focus_epoch == focus_epoch
+            && existing.target_focus == target_focus
+        {
+            return None;
+        }
+        if let Some(old) = slot_ref.take()
+            && old.job.try_result().is_none()
+        {
+            self.stale_clipboard_jobs.push(old.job);
+        }
+        match self.window.request_clipboard() {
+            morf_os::native_window::ClipboardResponse::Ready(text) => Some(text),
+            morf_os::native_window::ClipboardResponse::Pending(job) => {
+                self.next_clipboard_token = self.next_clipboard_token.wrapping_add(1);
+                let token = self.next_clipboard_token;
+                let active = ActiveClipboardSlot {
+                    token,
+                    focus_epoch,
+                    target_focus,
+                    job,
+                };
+                match purpose {
+                    ClipboardPurpose::PasteShortcut => self.pending_paste_slot = Some(active),
+                    ClipboardPurpose::ClipboardRead => self.pending_read_slot = Some(active),
                 }
+                None
             }
         }
-        self.pending_paste |= paste;
-        self.pending_clipboard |= !paste;
-        None
+    }
+
+    /// Delivers completed asynchronous clipboard jobs only when no unexecuted driver inputs are
+    /// pending (preventing a queued `Tab`/click/`Enter` in the same drain from shifting focus
+    /// before delivery) and only when the monotonic token's `(focus_epoch, target_focus)` still match.
+    fn deliver_ready_clipboard_jobs(&mut self) -> bool {
+        self.stale_clipboard_jobs
+            .retain(|job| job.try_result().is_none());
+        if self.driver.has_pending_inputs() {
+            return false;
+        }
+        self.sync_logical_focus_epoch();
+        let current_focus = self.driver.ui().focused_id();
+        let mut delivered = false;
+        if let Some(text) = self
+            .pending_paste_slot
+            .as_ref()
+            .and_then(|slot| slot.job.try_result())
+        {
+            let slot = self.pending_paste_slot.take().expect("checked is_some");
+            if slot.token > 0
+                && slot.focus_epoch == self.focus_epoch
+                && slot.target_focus == current_focus
+                && !self.close_requested
+                && let Some(value) = text
+            {
+                self.driver.push_input(self.input.paste(value));
+                delivered = true;
+            }
+        }
+        if let Some(text) = self
+            .pending_read_slot
+            .as_ref()
+            .and_then(|slot| slot.job.try_result())
+        {
+            let slot = self.pending_read_slot.take().expect("checked is_some");
+            if slot.token > 0
+                && slot.focus_epoch == self.focus_epoch
+                && slot.target_focus == current_focus
+                && !self.close_requested
+            {
+                self.driver.push_input(self.input.clipboard(text));
+                delivered = true;
+            }
+        }
+        delivered
     }
 
     fn record_intent(&mut self) {
@@ -3058,11 +3217,10 @@ impl<V: View> MorfEditor<V> {
         if matches!(ev, NativeEvent::FocusChanged(_)) {
             self.focus_requested = false;
         }
-        if matches!(
-            ev,
-            NativeEvent::FocusChanged(false) | NativeEvent::PointerDown(..)
-        ) {
-            self.pending_paste = false;
+        if matches!(ev, NativeEvent::FocusChanged(false)) {
+            self.bump_focus_epoch();
+        } else if matches!(ev, NativeEvent::PointerDown(..)) {
+            self.invalidate_pending_clipboard();
         }
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
@@ -3114,7 +3272,8 @@ impl<V: View> MorfEditor<V> {
                 };
                 let down = matches!(ev, NativeEvent::PointerDown(..));
                 if down && !self.keyboard_focused {
-                    // A host can ignore a request without sending a focus event.
+                    // Explicit user click permits at most one deliberate user-initiated focus
+                    // attempt per click (without resetting the automatic-retry epoch cap).
                     self.focus_requested = false;
                     if self.driver.view_claims_any_key() {
                         self.request_keyboard_focus();
@@ -3136,7 +3295,6 @@ impl<V: View> MorfEditor<V> {
                 self.driver.push_input(self.input.cancel_pointer());
                 self.clear_inbound_drag_if_active();
                 self.clear_ime_if_active();
-                self.driver.cancel();
             }
             NativeEvent::Wheel(dx, dy, mods) => self.driver.push_input(
                 self.input
@@ -3174,12 +3332,27 @@ impl<V: View> MorfEditor<V> {
                     }
                     self.key_passed();
                 } else {
+                    if mapped_key == Some(Key::Tab) {
+                        self.invalidate_pending_clipboard();
+                    }
+                    let mut async_paste_pending = false;
                     let paste_clip = if is_paste_shortcut(mapped_key, m) {
-                        self.request_clipboard(true).flatten()
+                        match self.request_clipboard(ClipboardPurpose::PasteShortcut) {
+                            Some(text) => text,
+                            None => {
+                                async_paste_pending = true;
+                                None
+                            }
+                        }
                     } else {
                         None
                     };
-                    if mapped_key.is_none() && text.is_empty() && paste_clip.is_none() {
+                    if async_paste_pending && self.driver.ui().focus_is_text() {
+                        // Suppress synchronous Ctrl/Cmd+V / Shift+Insert when async paste is in
+                        // flight for a text field so widgets (e.g. `morf-kit-entry`) do not latch
+                        // a stuck `pending_paste` flag or issue a redundant `request_clipboard()`.
+                        self.sync_mods(m);
+                    } else if mapped_key.is_none() && text.is_empty() && paste_clip.is_none() {
                         self.sync_mods(m);
                     } else {
                         self.driver.push_input(self.input.key_event(
@@ -3271,11 +3444,16 @@ impl<V: View> MorfEditor<V> {
                 self.sync_mods(Mods::default());
             }
             NativeEvent::FocusChanged(false) => {
-                (self.keyboard_focused, self.input.buttons) = (false, Buttons::default());
+                (self.keyboard_focused, self.input.buttons, self.input.mods) =
+                    (false, Buttons::default(), Mods::default());
                 self.clear_ime_if_active();
                 self.clear_inbound_drag_if_active();
-                self.driver.cancel();
-                self.sync_mods(Mods::default());
+                if self.driver.has_pending_inputs() {
+                    self.driver.push_input(self.input.cancel_pointer());
+                } else {
+                    self.driver.cancel();
+                    self.sync_mods(Mods::default());
+                }
             }
             NativeEvent::FocusControl(id) => {
                 let ui = self.driver.ui_mut();
@@ -3286,16 +3464,19 @@ impl<V: View> MorfEditor<V> {
                     .find(|&n| access_id(n) == id);
                 if let Some(target) = target {
                     ui.focus(target);
+                    self.sync_logical_focus_epoch();
                     self.driver.mark_dirty();
                 }
             }
             NativeEvent::Expose => {
+                self.maybe_retry_keyboard_focus();
                 self.present_expose()?;
                 return Ok(true);
             }
             NativeEvent::CloseRequested => {
                 if self.driver.request_close() {
                     self.close_requested = true;
+                    self.invalidate_pending_clipboard();
                 }
             }
         }
@@ -3341,11 +3522,27 @@ impl<V: View> MorfEditor<V> {
         }
         if event.pressed {
             self.record_intent();
-            let paste_clip = is_paste_shortcut(mapped_key, mods)
-                .then(|| self.request_clipboard(true).flatten())
-                .flatten();
-            self.driver
-                .push_input(self.input.key(mapped_key, text, mods, paste_clip));
+            if mapped_key == Some(Key::Tab) {
+                self.invalidate_pending_clipboard();
+            }
+            let mut async_paste_pending = false;
+            let paste_clip = if is_paste_shortcut(mapped_key, mods) {
+                match self.request_clipboard(ClipboardPurpose::PasteShortcut) {
+                    Some(text) => text,
+                    None => {
+                        async_paste_pending = true;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if async_paste_pending && self.driver.ui().focus_is_text() {
+                self.sync_mods(mods);
+            } else {
+                self.driver
+                    .push_input(self.input.key(mapped_key, text, mods, paste_clip));
+            }
         } else {
             self.driver.push_input(self.input.key_up(mapped_key, mods));
         }
@@ -3379,17 +3576,7 @@ impl<V: View> MorfEditor<V> {
                 let _ = self.handle_event(ev)?;
             }
         }
-        if let Some(text) = self.clipboard_job.as_ref().and_then(|job| job.try_result()) {
-            self.clipboard_job = None;
-            if std::mem::take(&mut self.pending_paste)
-                && let Some(value) = &text
-            {
-                self.driver.push_input(self.input.paste(value.clone()));
-            }
-            if std::mem::take(&mut self.pending_clipboard) {
-                self.driver.push_input(self.input.clipboard(text));
-            }
-        }
+        let _ = self.deliver_ready_clipboard_jobs();
         Ok(needs_expose)
     }
 
@@ -3437,6 +3624,9 @@ impl<V: View> MorfEditor<V> {
             {
                 self.gpu_surface_needs_reattach = true;
             }
+        }
+        if needs_expose || newly_ready {
+            self.maybe_retry_keyboard_focus();
         }
         self.sync_confirmed_gpu_presents();
         self.pace.clock += if dt.is_finite() { dt.max(0.0) } else { 0.0 };
@@ -3565,10 +3755,14 @@ impl<V: View> MorfEditor<V> {
                 }
             }
             self.last_animating = animating;
+            self.sync_logical_focus_epoch();
+            let _ = self.deliver_ready_clipboard_jobs();
             if let Some(clip) = &clipboard {
                 self.write_clipboard(clip, NativeWindow::clipboard_set);
             }
-            if request_clipboard && let Some(clip) = self.request_clipboard(false) {
+            if request_clipboard
+                && let Some(clip) = self.request_clipboard(ClipboardPurpose::ClipboardRead)
+            {
                 self.driver.push_input(self.input.clipboard(clip));
             }
             self.sync_key_claims();
@@ -3703,7 +3897,7 @@ impl<V: View> MorfEditor<V> {
     }
 
     /// Rasterizes the scene on the CPU if the last pass did not already rasterize it into
-    /// `self.pixmap`, enforces the premultiplied-alpha sRGB tight-pitch pixel contract, and blits.
+    /// `self.pixmap`, enforces the straight-alpha sRGB tight-pitch pixel contract, and blits.
     fn present_cpu_inner(&mut self, already_rasterized: bool) -> Result<(), WindowError> {
         if !self.window.surface_ready() {
             self.deferred_present_until_ready = true;
@@ -3723,48 +3917,55 @@ impl<V: View> MorfEditor<V> {
                 self.cpu_rasterize_count += 1;
             }
         }
-        let contract_ok = self.pixmap.width() == self.phys_width
-            && self.pixmap.height() == self.phys_height
-            && GpuPresenter::validate_cpu_fallback_buffer(
-                self.phys_width,
-                self.phys_height,
-                self.pixmap.data().len(),
-            )
-            .is_ok();
-        if !contract_ok {
-            diagnostics::log_event(
-                "warn",
-                "gpu.cpu_fallback_pixmap_rebuilt",
-                "pixmap violated premultiplied sRGB tight-pitch contract before present_cpu",
-            );
-            if self.phys_width == 0 || self.phys_height == 0 {
-                return Err(WindowError::PresentFailed);
+        let contract =
+            if self.pixmap.width() == self.phys_width && self.pixmap.height() == self.phys_height {
+                GpuPresenter::validate_cpu_fallback_buffer(
+                    self.phys_width,
+                    self.phys_height,
+                    self.pixmap.data().len(),
+                )
+                .ok()
+            } else {
+                None
+            };
+        let contract = match contract {
+            Some(c) => c,
+            None => {
+                diagnostics::log_event(
+                    "warn",
+                    "gpu.cpu_fallback_pixmap_rebuilt",
+                    "pixmap violated straight sRGB tight-pitch contract before present_cpu",
+                );
+                if self.phys_width == 0 || self.phys_height == 0 {
+                    return Err(WindowError::PresentFailed);
+                }
+                self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
+                self.renderer.render_scene_scaled(
+                    self.driver.ui().scene(),
+                    self.eff_scale,
+                    &mut self.pixmap,
+                );
+                #[cfg(test)]
+                {
+                    self.cpu_rasterize_count += 1;
+                }
+                GpuPresenter::validate_cpu_fallback_buffer(
+                    self.phys_width,
+                    self.phys_height,
+                    self.pixmap.data().len(),
+                )
+                .map_err(|_| WindowError::PresentFailed)?
             }
-            self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
-            self.renderer.render_scene_scaled(
-                self.driver.ui().scene(),
-                self.eff_scale,
-                &mut self.pixmap,
-            );
-            #[cfg(test)]
-            {
-                self.cpu_rasterize_count += 1;
-            }
-            if GpuPresenter::validate_cpu_fallback_buffer(
-                self.phys_width,
-                self.phys_height,
-                self.pixmap.data().len(),
-            )
-            .is_err()
-            {
-                return Err(WindowError::PresentFailed);
-            }
-        }
+        };
         if self.backdrop == Backdrop::Opaque {
             self.sync_window_background_color(self.renderer.clear_color());
         }
-        self.window
-            .present_rgba8(self.phys_width, self.phys_height, self.pixmap.data())?;
+        self.window.present_rgba8_with_alpha(
+            self.phys_width,
+            self.phys_height,
+            self.pixmap.data(),
+            map_cpu_alpha_mode(contract.alpha_mode),
+        )?;
         if !self.window.cpu_present_deferred() {
             self.presented_phys_size = Some((self.phys_width, self.phys_height));
         }
@@ -4492,6 +4693,7 @@ impl<V: View> MorfEditor<V> {
             self.window.set_visible(false);
         } else {
             self.window.set_visible(true);
+            self.maybe_retry_keyboard_focus();
             if is_wayland {
                 if should_reattach_wayland_on_show(
                     self.gpu_policy,
@@ -5927,7 +6129,7 @@ impl<V: View> MorfEditor<V> {
                 self.pixmap.data().len(),
             )
         {
-            // Reconstruct pixmap to uphold premultiplied-alpha sRGB tight-pitch invariants.
+            // Reconstruct pixmap to uphold straight-alpha sRGB tight-pitch invariants.
             self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
             diagnostics::log_event("warn", "gpu.cpu_fallback_pixmap_rebuilt", reason);
         }
@@ -8391,11 +8593,15 @@ mod tests {
                 ed.pixmap.data().len()
             ),
             Ok(
-                morf_hal_native::resilience::CpuFallbackPixelContract::rgba8_premul_srgb(
+                morf_hal_native::resilience::CpuFallbackPixelContract::rgba8_straight_srgb(
                     ed.phys_width,
                     ed.phys_height
                 )
             )
+        );
+        assert_eq!(
+            ed.window().headless_last_alpha_mode(),
+            Some(morf_os::CpuAlphaMode::Straight)
         );
 
         // 4. DeviceLost -> bounded RebuildDevice recovery with backoff cooldown on the same
@@ -12672,6 +12878,634 @@ mod tests {
         assert_eq!(
             ed.cpu_rasterize_count, 2,
             "second ordinary CPU frame must rasterize once more"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn ordered_cancel_barrier_prevents_revived_capture_and_preserves_unrelated_keys() {
+        #[derive(Default)]
+        struct CancelView {
+            clicks: usize,
+            cancels: usize,
+            typed: String,
+        }
+        impl View for CancelView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if ui.clicked("btn") {
+                    self.clicks += 1;
+                }
+                if let Some(t) = ui.take_text("field") {
+                    self.typed.push_str(&t);
+                }
+                col([
+                    block(120.0, 50.0).id("btn"),
+                    block(120.0, 50.0)
+                        .control(morf::A11y::new("field", "textbox"))
+                        .id("field"),
+                ])
+                .gap(4.0)
+            }
+            fn cancel(&mut self, _ui: &mut Ui) {
+                self.cancels += 1;
+            }
+            fn claims_key(&self, key: &Key, _mods: Mods) -> bool {
+                matches!(key, Key::Char('x' | 'y'))
+            }
+        }
+
+        let mut ed = open_ed(200, 140, 1.0, CancelView::default());
+        let btn = ed.driver().ui().rect("btn").expect("btn rect");
+        let (bx, by) = (btn.x + btn.w * 0.5, btn.y + btn.h * 0.5);
+        let m0 = NativeMods::default();
+
+        // 1. Down + Cancel in one native drain: zero revived capture, balanced Begin/End, zero clicks.
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, bx, by, m0));
+        ed.window_mut().push_event(NativeEvent::PointerCancel);
+        assert!(ed.tick(1.0 / 60.0).expect("down+cancel tick"));
+        let edits = ed.drain_frame_edits();
+        assert_eq!(
+            edits,
+            vec![
+                (morf::Id::of("btn"), Edit::Begin),
+                (morf::Id::of("btn"), Edit::End)
+            ],
+            "Down + Cancel must balance Begin and End with zero ghost edit"
+        );
+        assert!(
+            !ed.driver().ui().active("btn")
+                && !ed.driver().ui().active("field")
+                && ed.driver().ui().last_buttons().is_empty(),
+            "Down + Cancel must not revive capture or leave held buttons"
+        );
+        assert!(ed.input.buttons.is_empty());
+        assert_eq!(ed.driver().view().clicks, 0);
+        assert_eq!(ed.driver().view().cancels, 1);
+
+        // 2. Down + Move + Cancel + Up in one native drain: zero revived capture, zero click, balanced edits.
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, bx, by, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(bx + 15.0, by, m0));
+        ed.window_mut().push_event(NativeEvent::PointerCancel);
+        ed.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, bx, by, m0));
+        assert!(ed.tick(1.0 / 60.0).expect("down+move+cancel+up tick"));
+        let edits = ed.drain_frame_edits();
+        assert_eq!(
+            edits,
+            vec![
+                (morf::Id::of("btn"), Edit::Begin),
+                (morf::Id::of("btn"), Edit::End)
+            ],
+            "Down + Move + Cancel + Up must emit one balanced Begin/End pair without duplicate End"
+        );
+        assert!(!ed.driver().ui().active("btn") && !ed.driver().ui().active("field"));
+        assert!(ed.driver().ui().last_buttons().is_empty() && ed.input.buttons.is_empty());
+        assert_eq!(ed.driver().view().clicks, 0);
+        assert_eq!(ed.driver().view().cancels, 2);
+
+        // 3. Down + Up + Resign (FocusChanged(false)) in one native drain: click runs before resign,
+        //    then resign clears focus/capture cleanly so focus is never revived after resign.
+        let field = ed.driver().ui().rect("field").expect("field rect");
+        let (fx, fy) = (field.x + field.w * 0.5, field.y + field.h * 0.5);
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, fx, fy, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, fx, fy, m0));
+        ed.window_mut().push_event(NativeEvent::FocusChanged(false));
+        assert!(ed.tick(1.0 / 60.0).expect("down+up+resign tick"));
+        let edits = ed.drain_frame_edits();
+        assert_eq!(
+            edits,
+            vec![
+                (morf::Id::of("field"), Edit::Begin),
+                (morf::Id::of("field"), Edit::End),
+            ]
+        );
+        assert!(
+            ed.driver().ui().focused_id().is_none()
+                && !ed.driver().ui().active("field")
+                && !ed.driver().ui().active("btn"),
+            "Down + Up + Resign must clear focus and capture after Up"
+        );
+        assert!(ed.driver().ui().last_buttons().is_empty() && ed.input.buttons.is_empty());
+
+        // 4. Unrelated queued keyboard events before and after Cancel are NOT discarded.
+        ed.driver.ui_mut().focus("field");
+        let _ = ed.tick(1.0 / 60.0).expect("focus tick");
+        ed.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Char('x'),
+            code: None,
+            text: "x".into(),
+            mods: m0,
+            repeat: false,
+        });
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, bx, by, m0));
+        ed.window_mut().push_event(NativeEvent::PointerCancel);
+        assert!(ed.tick(1.0 / 60.0).expect("key+down+cancel tick"));
+        assert_eq!(
+            ed.driver().view().typed,
+            "x",
+            "keyboard input before PointerCancel must execute in order and not be discarded"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn coalesced_out_and_back_drag_never_clicks_while_small_jitter_still_clicks() {
+        #[derive(Default)]
+        struct ClickView {
+            clicks: usize,
+        }
+        impl View for ClickView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if ui.clicked("pad") {
+                    self.clicks += 1;
+                }
+                block(200.0, 120.0).id("pad")
+            }
+        }
+        let mut ed = open_ed(200, 120, 1.0, ClickView::default());
+        let m0 = NativeMods::default();
+
+        // 1. High-rate out-and-back drag (10,10) -> (50,10) -> (10,10) coalesced into one tick/drain.
+        ed.window_mut().push_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(30.0, 10.0, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(50.0, 10.0, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(25.0, 10.0, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(10.0, 10.0, m0));
+        ed.window_mut().push_event(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        assert!(ed.tick(1.0 / 60.0).expect("out-and-back drag tick"));
+        assert_eq!(
+            ed.driver().view().clicks,
+            0,
+            "out-and-back >4px drag coalesced in one drain must NOT trigger clicked()"
+        );
+
+        // 2. Small jitter <= 4px (10,10) -> (12,11) -> (10,10) still clicks normally.
+        ed.window_mut().push_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(12.0, 11.0, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(10.0, 10.0, m0));
+        ed.window_mut().push_event(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        assert!(ed.tick(1.0 / 60.0).expect("jitter click tick"));
+        assert_eq!(
+            ed.driver().view().clicks,
+            1,
+            "small <=4px jitter must still trigger clicked()"
+        );
+
+        // 3. Multi-button re-anchor (R9b): hold Secondary at (0,10), press Primary at (100,10),
+        //    coalesce moves (90,10) -> (100,10), release Primary at (100,10). Even though
+        //    dist((90,10),(0,10)) < dist((100,10),(0,10)), re-anchoring on Primary press preserves
+        //    the 10px excursion from (100,10) so Primary does NOT click.
+        ed.window_mut().push_event(NativeEvent::PointerDown(
+            NativeButton::Secondary,
+            0.0,
+            10.0,
+            m0,
+        ));
+        ed.window_mut().push_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            100.0,
+            10.0,
+            m0,
+        ));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(90.0, 10.0, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(100.0, 10.0, m0));
+        ed.window_mut().push_event(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            100.0,
+            10.0,
+            m0,
+        ));
+        ed.window_mut().push_event(NativeEvent::PointerUp(
+            NativeButton::Secondary,
+            100.0,
+            10.0,
+            m0,
+        ));
+        assert!(ed.tick(1.0 / 60.0).expect("multi-button drag tick"));
+        assert_eq!(
+            ed.driver().view().clicks,
+            1,
+            "re-anchored primary out-and-back drag while secondary is held must NOT click"
+        );
+
+        // 4. Reverse multi-button order (R9b): press Primary at (10,10), then Secondary at (13,10),
+        //    coalesce moves (15,10) -> (10,10), release Primary at (10,10). Even though Secondary's
+        //    anchor (13,10) is closer to (15,10) than to (10,10), per-button anchoring preserves
+        //    Primary's 5px excursion (15,10) so Primary does NOT click.
+        ed.window_mut().push_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        ed.window_mut().push_event(NativeEvent::PointerDown(
+            NativeButton::Secondary,
+            13.0,
+            10.0,
+            m0,
+        ));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(15.0, 10.0, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(10.0, 10.0, m0));
+        ed.window_mut().push_event(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        ed.window_mut().push_event(NativeEvent::PointerUp(
+            NativeButton::Secondary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        assert!(ed.tick(1.0 / 60.0).expect("reverse multi-button drag tick"));
+        assert_eq!(
+            ed.driver().view().clicks,
+            1,
+            "primary 5px out-and-back drag with secondary pressed mid-drag must NOT click"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn async_clipboard_single_token_separates_paste_from_read_and_drops_stale_target() {
+        #[derive(Default)]
+        struct AsyncPasteView {
+            request_read_once: bool,
+            request_on_ctrl_v: bool,
+            focus_b_on_enter: bool,
+            ctrl_v_keys_seen: usize,
+            same_frame_dual_delivery: usize,
+            pastes: Vec<String>,
+            clip_reads: Vec<Option<String>>,
+            clipboard_ins: Vec<String>,
+        }
+        impl View for AsyncPasteView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                let p = ui.take_paste();
+                let c = ui.clipboard_in();
+                let resp = ui.take_clipboard_response();
+                if p.is_some() && (c.is_some() || resp.is_some()) {
+                    self.same_frame_dual_delivery += 1;
+                }
+                if let Some(p) = p {
+                    self.pastes.push(p);
+                }
+                if let Some(c) = c {
+                    self.clipboard_ins.push(c);
+                }
+                if let Some(resp) = resp {
+                    self.clip_reads.push(resp);
+                }
+                if ui
+                    .keys()
+                    .iter()
+                    .any(|k| k.key == Key::Char('v') && k.mods.command())
+                {
+                    self.ctrl_v_keys_seen += 1;
+                    if self.request_on_ctrl_v {
+                        // Mimics `morf-kit-entry` requesting clipboard when sync paste wasn't ready.
+                        ui.request_clipboard();
+                    }
+                }
+                if self.focus_b_on_enter && ui.keys().iter().any(|k| k.key == Key::Enter) {
+                    ui.focus("field_b");
+                }
+                if std::mem::take(&mut self.request_read_once) {
+                    ui.request_clipboard();
+                }
+                col([
+                    block(120.0, 40.0)
+                        .control(morf::A11y::new("field_a", "textbox"))
+                        .id("field_a"),
+                    block(120.0, 40.0)
+                        .control(morf::A11y::new("field_b", "textbox"))
+                        .id("field_b"),
+                ])
+                .gap(4.0)
+            }
+        }
+
+        let mut ed = open_ed(200, 120, 1.0, AsyncPasteView::default());
+        let m0 = NativeMods::default();
+        let cmd = NativeMods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..NativeMods::default()
+        };
+
+        // (a) Async PasteShortcut suppresses synchronous Ctrl+V on focused text fields (so
+        //     `morf-kit-entry` does not latch stuck `pending_paste`), emits `paste` ONCE, and does
+        //     NOT populate `clipboard` or `clipboard_ready`.
+        ed.driver.ui_mut().focus("field_a");
+        ed.driver.view_mut().request_on_ctrl_v = true;
+        let _ = ed.tick(1.0 / 60.0).expect("focus field_a");
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        ed.window_mut().set_headless_pending_clipboard(Some(rx1));
+        ed.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Char('v'),
+            code: None,
+            text: "v".into(),
+            mods: cmd,
+            repeat: false,
+        });
+        let _ = ed.tick(1.0 / 60.0).expect("ctrl+v pending tick");
+        assert_eq!(
+            ed.driver().view().ctrl_v_keys_seen,
+            0,
+            "synchronous Ctrl+V must be suppressed while async paste is in flight on a text field"
+        );
+        tx1.send(Some("REMOTE_PASTE".into())).expect("send paste");
+        assert!(ed.tick(1.0 / 60.0).expect("paste delivery tick"));
+        assert_eq!(ed.driver().view().pastes, vec!["REMOTE_PASTE"]);
+        assert!(
+            ed.driver().view().clip_reads.is_empty() && ed.driver().view().clipboard_ins.is_empty(),
+            "async PasteShortcut must NOT duplicate into clipboard or clipboard_ready"
+        );
+
+        // (b) Async ClipboardRead emits `clipboard` ONCE and does NOT populate `paste`.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        ed.window_mut().set_headless_pending_clipboard(Some(rx2));
+        ed.driver.view_mut().request_read_once = true;
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("request clipboard tick");
+        tx2.send(Some("CLIP_ONLY".into())).expect("send clip");
+        assert!(ed.tick(1.0 / 60.0).expect("clip delivery tick"));
+        assert_eq!(
+            ed.driver().view().clip_reads,
+            vec![Some("CLIP_ONLY".into())]
+        );
+        assert_eq!(
+            ed.driver().view().pastes,
+            vec!["REMOTE_PASTE"],
+            "async ClipboardRead must NOT populate paste"
+        );
+
+        // (c) Overlapping ClipboardRead followed by PasteShortcut in the SAME focus epoch:
+        //     neither swallows the other, and each delivers on its own separate Input/frame.
+        let (tx_read, rx_read) = std::sync::mpsc::channel();
+        let (tx_paste, rx_paste) = std::sync::mpsc::channel();
+        ed.window_mut()
+            .set_headless_pending_clipboard(Some(rx_read));
+        ed.window_mut()
+            .set_headless_pending_clipboard(Some(rx_paste));
+        ed.driver.view_mut().request_read_once = true;
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("start overlapping read");
+        ed.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Char('v'),
+            code: None,
+            text: "v".into(),
+            mods: cmd,
+            repeat: false,
+        });
+        let _ = ed.tick(1.0 / 60.0).expect("start overlapping paste");
+        tx_read
+            .send(Some("OVERLAP_READ".into()))
+            .expect("send overlap read");
+        tx_paste
+            .send(Some("OVERLAP_PASTE".into()))
+            .expect("send overlap paste");
+        assert!(ed.tick(1.0 / 60.0).expect("deliver overlapping jobs"));
+        assert_eq!(
+            ed.driver().view().pastes,
+            vec!["REMOTE_PASTE", "OVERLAP_PASTE"],
+            "pending ClipboardRead must NOT swallow a subsequent PasteShortcut"
+        );
+        assert_eq!(
+            ed.driver().view().clip_reads,
+            vec![Some("CLIP_ONLY".into()), Some("OVERLAP_READ".into())],
+            "overlapping ClipboardRead must still deliver its own response"
+        );
+        assert_eq!(
+            ed.driver().view().same_frame_dual_delivery,
+            0,
+            "a single Input/frame must NEVER carry both paste and clipboard"
+        );
+
+        // (d) Queued Tab + async paste completing in the SAME tick drops the stale reply
+        //     so field_b NEVER receives field_a's paste (R10-B).
+        let (tx_tab, rx_tab) = std::sync::mpsc::channel();
+        ed.window_mut().set_headless_pending_clipboard(Some(rx_tab));
+        ed.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Char('v'),
+            code: None,
+            text: "v".into(),
+            mods: cmd,
+            repeat: false,
+        });
+        let _ = ed.tick(1.0 / 60.0).expect("start paste before queued Tab");
+        ed.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Tab,
+            code: None,
+            text: String::new(),
+            mods: m0,
+            repeat: false,
+        });
+        tx_tab
+            .send(Some("STALE_TAB_PASTE".into()))
+            .expect("send stale tab paste");
+        let _ = ed.tick(1.0 / 60.0).expect("same-tick Tab + paste reply");
+        let _ = ed.tick(1.0 / 60.0).expect("follow-up tick after Tab");
+        assert_eq!(
+            ed.driver().ui().focused_id(),
+            Some(morf::Id::of("field_b")),
+            "Tab must advance focus to field_b"
+        );
+        assert_eq!(
+            ed.driver().view().pastes,
+            vec!["REMOTE_PASTE", "OVERLAP_PASTE"],
+            "same-tick queued Tab must drop stale async paste before delivery to field_b"
+        );
+
+        // (e) Queued view-driven focus shift (Enter -> ui.focus("field_b")) + async paste
+        //     completing in the SAME tick also defers delivery past advance() and drops stale text.
+        ed.driver.ui_mut().focus("field_a");
+        ed.driver.view_mut().focus_b_on_enter = true;
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("refocus field_a");
+        let (tx_enter, rx_enter) = std::sync::mpsc::channel();
+        ed.window_mut()
+            .set_headless_pending_clipboard(Some(rx_enter));
+        ed.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Char('v'),
+            code: None,
+            text: "v".into(),
+            mods: cmd,
+            repeat: false,
+        });
+        let _ = ed
+            .tick(1.0 / 60.0)
+            .expect("start paste before queued Enter");
+        ed.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Enter,
+            code: None,
+            text: String::new(),
+            mods: m0,
+            repeat: false,
+        });
+        tx_enter
+            .send(Some("STALE_ENTER_PASTE".into()))
+            .expect("send stale enter paste");
+        let _ = ed.tick(1.0 / 60.0).expect("same-tick Enter + paste reply");
+        let _ = ed.tick(1.0 / 60.0).expect("follow-up tick after Enter");
+        assert_eq!(
+            ed.driver().ui().focused_id(),
+            Some(morf::Id::of("field_b")),
+            "view-driven Enter must move focus to field_b"
+        );
+        assert_eq!(
+            ed.driver().view().pastes,
+            vec!["REMOTE_PASTE", "OVERLAP_PASTE"],
+            "queued view-driven focus change must invalidate ready async paste before delivery"
+        );
+
+        // (f) Programmatic focus change before async completion also drops the stale reply.
+        ed.driver.ui_mut().focus("field_a");
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("refocus field_a 2");
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        ed.window_mut().set_headless_pending_clipboard(Some(rx3));
+        ed.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Char('v'),
+            code: None,
+            text: "v".into(),
+            mods: cmd,
+            repeat: false,
+        });
+        let _ = ed.tick(1.0 / 60.0).expect("ctrl+v pending 3");
+        ed.driver.ui_mut().focus("field_b");
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("focus switch tick");
+        tx3.send(Some("STALE_TEXT".into())).expect("send stale");
+        let _ = ed.tick(1.0 / 60.0).expect("post-stale tick");
+        assert_eq!(
+            ed.driver().view().pastes,
+            vec!["REMOTE_PASTE", "OVERLAP_PASTE"],
+            "stale async paste after programmatic focus transfer must be dropped"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn rejected_focus_request_retries_once_on_attach_or_expose_and_stays_bounded() {
+        let mut ed = open_ed(240, 100, 1.0, TextEditView::default());
+        let m0 = NativeMods::default();
+
+        // 1. Transient rejection during initial attach -> succeeds on Expose without an extra click.
+        ed.window_mut()
+            .set_headless_focus_request_result(Some(false));
+        ed.driver.ui_mut().focus("preset_name");
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("initial focus attempt");
+        assert!(!ed.keyboard_focused && ed.focus_requested);
+        assert_eq!(ed.window().headless_focus_request_count(), 1);
+
+        // Ordinary tick without attach/expose must NOT busy-loop or re-request focus.
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("idle tick");
+        assert_eq!(
+            ed.window().headless_focus_request_count(),
+            1,
+            "rejected focus request must not retry on ordinary ticks"
+        );
+
+        // Window becomes active/exposed -> single bounded retry succeeds without another click.
+        ed.window_mut().set_headless_focus_request_result(None);
+        ed.window_mut().push_event(NativeEvent::Expose);
+        let _ = ed.tick(1.0 / 60.0).expect("expose retry tick");
+        assert!(
+            ed.keyboard_focused && !ed.focus_requested,
+            "positive Expose edge must retry focus once and acquire keyboard focus"
+        );
+        assert_eq!(ed.window().headless_focus_request_count(), 2);
+
+        // 2. Repeated automatic non-user edges remain strictly capped at 1 retry per logical focus epoch.
+        ed.release_focus_to_parent();
+        ed.driver.ui_mut().blur();
+        let _ = ed.tick(1.0 / 60.0).expect("blur tick");
+        ed.window_mut()
+            .set_headless_focus_request_result(Some(false));
+        let count_before = ed.window().headless_focus_request_count();
+        ed.driver.ui_mut().focus("preset_name");
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("initial attempt epoch 2");
+        assert_eq!(ed.window().headless_focus_request_count(), count_before + 1);
+
+        for _ in 0..5 {
+            ed.window_mut().push_event(NativeEvent::Expose);
+            let _ = ed.tick(1.0 / 60.0).expect("repeated expose");
+            ed.set_visible(true);
+        }
+        assert_eq!(
+            ed.window().headless_focus_request_count(),
+            count_before + 2,
+            "automatic non-user focus retries must be strictly capped at 1 per logical focus epoch"
+        );
+
+        // 3. Explicit fresh user PointerDown performs at most 1 deliberate request per click and
+        //    never re-arms automatic Expose/visibility retries within the same logical focus epoch.
+        let r = ed
+            .driver()
+            .ui()
+            .rect("preset_name")
+            .expect("preset_name rect");
+        let (px, py) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, px, py, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, px, py, m0));
+        let _ = ed.tick(1.0 / 60.0).expect("explicit click focus request");
+        assert_eq!(
+            ed.window().headless_focus_request_count(),
+            count_before + 3,
+            "an explicit user click may re-request focus at most once"
+        );
+        for _ in 0..3 {
+            ed.window_mut().push_event(NativeEvent::Expose);
+            let _ = ed.tick(1.0 / 60.0).expect("post-click expose");
+            ed.set_visible(true);
+        }
+        assert_eq!(
+            ed.window().headless_focus_request_count(),
+            count_before + 3,
+            "an explicit user click must NOT re-arm automatic retries in the same focus epoch"
         );
         ed.close();
     }

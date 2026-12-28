@@ -278,6 +278,12 @@ impl<V: View> Driver<V> {
             || !self.pending.is_empty()
             || self.view.wants_frame()
     }
+    /// Whether any queued input is waiting to run on the next [`Self::advance`].
+    #[inline]
+    #[must_use]
+    pub fn has_pending_inputs(&self) -> bool {
+        !self.pending.is_empty()
+    }
     /// Whether any queued input is a discrete event (click, release, key, files) rather than a continuous hover, drag, or wheel stream.
     #[inline]
     #[must_use]
@@ -569,6 +575,7 @@ impl<V: View> Driver<V> {
                             if let Some(p) = input.pointer.pos {
                                 input.trail.push(p);
                             }
+                            input.trail.extend(next.trail);
                             input.pointer = next.pointer;
                         }
                     }
@@ -579,6 +586,13 @@ impl<V: View> Driver<V> {
                         for p in &mut input.trail {
                             *p = crate::Vec2::new(p.x / z, p.y / z);
                         }
+                    }
+                    if input.pointer_cancel {
+                        if let Some(old) = self.last_root.take() {
+                            crate::dsl::recycle_el(old);
+                        }
+                        self.ui.clear_sized_cache();
+                        self.view.cancel(&mut self.ui);
                     }
                     let is_last = self.pending.is_empty();
                     let step_dt = if is_last { dt } else { 0.0 };
@@ -754,6 +768,7 @@ fn is_pure_hover(i: &crate::Input) -> bool {
         && i.ime.is_empty()
         && i.files.is_none()
         && i.outbound_drags.is_empty()
+        && !i.pointer_cancel
 }
 
 #[inline]
@@ -773,6 +788,7 @@ fn is_pure_drag(i: &crate::Input) -> bool {
         && i.ime.is_empty()
         && i.files.is_none()
         && i.outbound_drags.is_empty()
+        && !i.pointer_cancel
 }
 
 #[inline]
@@ -791,6 +807,7 @@ fn is_pure_wheel(i: &crate::Input) -> bool {
         && i.ime.is_empty()
         && i.files.is_none()
         && i.outbound_drags.is_empty()
+        && !i.pointer_cancel
 }
 
 const NAMED_KEYS: [crate::Key; 27] = [

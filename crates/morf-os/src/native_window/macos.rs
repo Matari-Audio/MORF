@@ -3849,11 +3849,22 @@ impl AppKitWindow {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn present_rgba8(
         &mut self,
         width: u32,
         height: u32,
         rgba: &[u8],
+    ) -> Result<(), WindowError> {
+        self.present_rgba8_with_alpha(width, height, rgba, super::CpuAlphaMode::Straight)
+    }
+
+    pub(super) fn present_rgba8_with_alpha(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        alpha: super::CpuAlphaMode,
     ) -> Result<(), WindowError> {
         if require_main_thread("present_rgba8").is_none() {
             return Err(WindowError::PresentFailed);
@@ -3873,7 +3884,7 @@ impl AppKitWindow {
             if cs.is_null() {
                 return Err(WindowError::PresentFailed);
             }
-            let owned = rgba.to_vec().into_boxed_slice();
+            let owned = super::rgba8_to_premul_rgba8(rgba, alpha).into_boxed_slice();
             let (len, raw) = (owned.len(), Box::into_raw(owned) as *mut u8);
             // SAFETY: `raw` is a leaked `Box<[u8]>` of length `len`, reclaimed by `release_rgba_box` on provider release.
             let provider = unsafe {
@@ -3887,7 +3898,8 @@ impl AppKitWindow {
                 }
                 return Err(WindowError::PresentFailed);
             }
-            // SAFETY: `cs` and `provider` are valid CoreGraphics objects matching RGBA8 PremultipliedLast (`bitmap_info = 3`).
+            // SAFETY: `cs` and `provider` are valid CoreGraphics objects matching RGBA8
+            // `kCGImageAlphaPremultipliedLast` (`CG_IMAGE_ALPHA_PREMULTIPLIED_LAST == 1`).
             let cg_image = unsafe {
                 CGImageCreate(
                     width as usize,
@@ -3896,7 +3908,7 @@ impl AppKitWindow {
                     32,
                     (width as usize) * 4,
                     cs,
-                    3,
+                    super::CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
                     provider,
                     null(),
                     false,

@@ -863,14 +863,14 @@ impl GpuPresenter {
         &self.retry_gate
     }
 
-    /// Validates premultiplied-alpha, sRGB color-space, and tight row-pitch invariants before
-    /// presenting a CPU fallback buffer over a native surface.
+    /// Validates straight-alpha, sRGB color-space, and tight row-pitch invariants for MORF's
+    /// software `Pixmap` before presenting a CPU fallback buffer over a native surface.
     pub const fn validate_cpu_fallback_buffer(
         width: u32,
         height: u32,
         byte_len: usize,
     ) -> Result<CpuFallbackPixelContract, &'static str> {
-        let contract = CpuFallbackPixelContract::rgba8_premul_srgb(width, height);
+        let contract = CpuFallbackPixelContract::rgba8_straight_srgb(width, height);
         match contract.validate_buffer(byte_len) {
             Ok(()) => Ok(contract),
             Err(e) => Err(e),
