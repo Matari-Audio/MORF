@@ -203,7 +203,9 @@ pub enum ParentWindow {
         display: usize,
         surface: usize,
     },
-    /// CLAP nested Wayland: a compositor `socket` the window owns, and a NUL-terminated embedding `token` address.
+    /// CLAP nested Wayland. Opening consumes the descriptor even on error.
+    /// Copies do not duplicate ownership. Open once with a live C string or use
+    /// the Linux owned-socket constructor to avoid raw transfers.
     WaylandNested {
         socket: i32,
         token: usize,
@@ -3061,6 +3063,8 @@ pub struct NativeWindow {
     first_frame_shown: bool,
     cursor: NativeCursor,
     backend: Backend,
+    #[cfg(target_os = "linux")]
+    at_spi: Option<(Box<dyn crate::AtSpiTransport>, crate::AccessTree)>,
     #[cfg(not(target_arch = "wasm32"))]
     dnd_ctrl: matari_audio_drag_and_drop::Controller,
     dnd_pending: Vec<NativeEvent>,
@@ -3092,6 +3096,42 @@ macro_rules! dispatch {
     };
 }
 
+enum ClipboardRead {
+    Ready(Option<String>),
+    #[cfg(target_os = "linux")]
+    Remote(Box<dyn FnOnce() -> Option<String> + Send>),
+}
+/// Local text is ready immediately. A pending job wakes the owning window.
+#[derive(Debug)]
+pub enum ClipboardResponse {
+    Ready(Option<String>),
+    Pending(ClipboardJob),
+}
+
+/// A clipboard response. Poll after wake. Dropping joins any outstanding
+/// worker so no thread can run plugin code after unload.
+#[derive(Debug)]
+pub struct ClipboardJob {
+    result: std::sync::mpsc::Receiver<Option<String>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl ClipboardJob {
+    pub fn try_result(&self) -> Option<Option<String>> {
+        match self.result.try_recv() {
+            Ok(text) => Some(text),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+        }
+    }
+}
+impl Drop for ClipboardJob {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl NativeWindow {
     fn wrap(width: u32, height: u32, backend: Backend) -> Self {
         Self {
@@ -3103,6 +3143,8 @@ impl NativeWindow {
             first_frame_shown: false,
             cursor: NativeCursor::Default,
             backend,
+            #[cfg(target_os = "linux")]
+            at_spi: None,
             #[cfg(not(target_arch = "wasm32"))]
             dnd_ctrl: matari_audio_drag_and_drop::Controller::new(),
             dnd_pending: Vec::new(),
@@ -3256,6 +3298,18 @@ impl NativeWindow {
             }
             Err(WindowError::LibraryUnavailable("wayland_nested"))
         }
+    }
+
+    /// Consume the socket exactly once, including on validation failure.
+    #[cfg(target_os = "linux")]
+    pub fn open_wayland_owned(
+        socket: std::os::fd::OwnedFd,
+        token: &str,
+        width: u32,
+        height: u32,
+        title: &str,
+    ) -> Result<Self, WindowError> {
+        Self::open_wayland_nested_fd(Some(socket), token, width, height, title)
     }
 
     #[cfg(target_os = "linux")]
@@ -3669,36 +3723,28 @@ impl NativeWindow {
     }
 
     #[allow(unreachable_patterns)]
+    fn headless(&self) -> Option<&HeadlessState> {
+        match &self.backend {
+            Backend::Headless(h) => Some(h),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn headless_title(&self) -> Option<&str> {
-        match &self.backend {
-            Backend::Headless(h) => Some(&h.title),
-            _ => None,
-        }
+        Some(&self.headless()?.title)
     }
-    #[allow(unreachable_patterns)]
     #[must_use]
     pub fn headless_visible(&self) -> Option<bool> {
-        match &self.backend {
-            Backend::Headless(h) => Some(h.visible),
-            _ => None,
-        }
+        Some(self.headless()?.visible)
     }
-    #[allow(unreachable_patterns)]
     #[must_use]
     pub fn headless_backdrop(&self) -> Option<crate::Backdrop> {
-        match &self.backend {
-            Backend::Headless(h) => Some(h.backdrop),
-            _ => None,
-        }
+        Some(self.headless()?.backdrop)
     }
-    #[allow(unreachable_patterns)]
     #[must_use]
     pub fn headless_focused(&self) -> Option<bool> {
-        match &self.backend {
-            Backend::Headless(h) => Some(h.focused),
-            _ => None,
-        }
+        Some(self.headless()?.focused)
     }
 
     pub fn wake_handle(&self) -> WakeHandle {
@@ -3798,19 +3844,13 @@ impl NativeWindow {
     /// Returns whether a headless window currently has an armed embedded wake timer.
     #[must_use]
     pub fn headless_embedded_wake_active(&self) -> Option<bool> {
-        match &self.backend {
-            Backend::Headless(h) => Some(h.embedded_wake_active),
-            _ => None,
-        }
+        Some(self.headless()?.embedded_wake_active)
     }
 
     /// Returns a headless window's currently armed embedded wake delay (`None` on native backends).
     #[must_use]
     pub fn headless_embedded_wake_delay(&self) -> Option<Option<std::time::Duration>> {
-        match &self.backend {
-            Backend::Headless(h) => Some(h.embedded_wake_delay),
-            _ => None,
-        }
+        Some(self.headless()?.embedded_wake_delay)
     }
 
     /// True when the last CPU `present_rgba8` call deferred committing a buffer (for example due
@@ -3894,10 +3934,7 @@ impl NativeWindow {
     /// Returns the headless test window's cached background color (`None` on native backends).
     #[must_use]
     pub fn headless_background_color(&self) -> Option<[u8; 4]> {
-        match &self.backend {
-            Backend::Headless(h) => h.bg_color,
-            _ => None,
-        }
+        self.headless()?.bg_color
     }
 
     /// Notifies the native window backend that the editor has presented at least one visible
@@ -3935,10 +3972,7 @@ impl NativeWindow {
     /// Returns whether [`Self::mark_first_frame_shown`] has been called on a headless test window.
     #[must_use]
     pub fn headless_first_frame_shown(&self) -> Option<bool> {
-        match &self.backend {
-            Backend::Headless(h) => Some(h.first_frame_shown),
-            _ => None,
-        }
+        Some(self.headless()?.first_frame_shown)
     }
 
     /// Overrides the visibility snapshot returned by [`Self::surface_visibility_snapshot`] on a
@@ -3981,10 +4015,7 @@ impl NativeWindow {
     /// Returns the last physical size passed to [`Self::prepare_gpu_present`] on a headless window.
     #[must_use]
     pub fn headless_last_gpu_prepare_size(&self) -> Option<(u32, u32)> {
-        match &self.backend {
-            Backend::Headless(h) => h.last_gpu_prepare_size,
-            _ => None,
-        }
+        self.headless()?.last_gpu_prepare_size
     }
 
     pub fn scale_factor(&self) -> f64 {
@@ -4016,23 +4047,55 @@ impl NativeWindow {
             .filter(|s| s.is_finite() && *s > 0.0)
             .map(|s| s.clamp(0.25, 8.0));
         self.host_scale_override = clamped;
-        match &mut self.backend {
+        dispatch!(&mut self.backend, h => { h.scale.set_host_override(clamped); }, w => w.set_host_scale_override(clamped));
+    }
+
+    fn clipboard_read(&self) -> ClipboardRead {
+        match &self.backend {
+            Backend::Headless(h) => ClipboardRead::Ready(h.clipboard.clone()),
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.clipboard_read(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.clipboard_read(),
             #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.set_host_scale_override(clamped),
-            #[cfg(target_os = "linux")]
-            Backend::X11(w) => w.set_host_scale_override(clamped),
-            #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => w.set_host_scale_override(clamped),
+            Backend::Win32(w) => ClipboardRead::Ready(w.clipboard_get()),
             #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.set_host_scale_override(clamped),
-            Backend::Headless(h) => {
-                h.scale.set_host_override(clamped);
+            Backend::AppKit(w) => ClipboardRead::Ready(w.clipboard_get()),
+        }
+    }
+
+    /// Start a read without waiting for remote selection owners.
+    pub fn request_clipboard(&self) -> ClipboardResponse {
+        match self.clipboard_read() {
+            ClipboardRead::Ready(text) => ClipboardResponse::Ready(text),
+            #[cfg(target_os = "linux")]
+            ClipboardRead::Remote(read) => {
+                let wake = self.wake_handle();
+                let (tx, result) = std::sync::mpsc::channel();
+                let Ok(worker) = std::thread::Builder::new()
+                    .name("morf-clipboard".into())
+                    .spawn(move || {
+                        let _ = tx.send(read());
+                        wake.wake();
+                    })
+                else {
+                    return ClipboardResponse::Ready(None);
+                };
+                ClipboardResponse::Pending(ClipboardJob {
+                    result,
+                    worker: Some(worker),
+                })
             }
         }
     }
 
+    /// Blocking compatibility API. Use [`Self::request_clipboard`] in event handlers.
     pub fn clipboard_get(&self) -> Option<String> {
-        dispatch!(&self.backend, h => h.clipboard.clone(), w => w.clipboard_get())
+        match self.clipboard_read() {
+            ClipboardRead::Ready(text) => text,
+            #[cfg(target_os = "linux")]
+            ClipboardRead::Remote(read) => read(),
+        }
     }
 
     pub fn clipboard_set(&mut self, text: &str) -> bool {
@@ -4070,13 +4133,13 @@ impl NativeWindow {
     /// Whether something, such as a screen reader, has asked what is in this window. Then the
     /// editor hands over its controls with [`Self::set_access_nodes`] after each frame.
     ///
-    /// Linux windows are not connected to AT-SPI and always answer `false`.
+    /// Linux windows participate once an AT-SPI transport is installed.
     #[must_use]
     pub fn access_requested(&self) -> bool {
         match &self.backend {
             Backend::Headless(_) => false,
             #[cfg(target_os = "linux")]
-            Backend::X11(_) | Backend::Wayland(_) => false,
+            Backend::X11(_) | Backend::Wayland(_) => self.at_spi.is_some(),
             #[cfg(target_os = "windows")]
             Backend::Win32(w) => w.access_requested(),
             #[cfg(target_os = "macos")]
@@ -4084,22 +4147,54 @@ impl NativeWindow {
         }
     }
 
-    /// The controls of the last frame, parents before children.
+    /// Install or disconnect the Linux accessibility transport.
+    #[cfg(target_os = "linux")]
+    pub fn set_at_spi_transport(&mut self, transport: Option<Box<dyn crate::AtSpiTransport>>) {
+        self.at_spi = transport.map(|t| (t, crate::AccessTree::default()));
+    }
+
+    /// Publish a complete frame. Invalid input clears stale action targets.
     pub fn set_access_nodes(&mut self, nodes: Vec<crate::AccessNode>) {
+        self.set_access_tree(crate::AccessTree::new(nodes).unwrap_or_default());
+    }
+
+    pub fn set_access_tree(&mut self, tree: crate::AccessTree) {
         match &mut self.backend {
-            Backend::Headless(_) => drop(nodes),
+            Backend::Headless(_) => (),
             #[cfg(target_os = "linux")]
-            Backend::X11(_) | Backend::Wayland(_) => drop(nodes),
+            Backend::X11(_) | Backend::Wayland(_) => {
+                if let Some((transport, current)) = &mut self.at_spi {
+                    transport.publish(&tree);
+                    *current = tree;
+                }
+            }
             #[cfg(target_os = "windows")]
-            Backend::Win32(w) => w.set_access_nodes(nodes),
+            Backend::Win32(w) => w.set_access_nodes(tree.into_nodes()),
             #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => w.set_access_nodes(nodes),
+            Backend::AppKit(w) => w.set_access_nodes(tree.into_nodes()),
+        }
+    }
+
+    /// Request focus without treating submission as an acknowledgement.
+    /// Returns the observed focus when available. Subsequent changes arrive via [`NativeEvent::FocusChanged`].
+    pub fn request_focus(&mut self, focused: bool) -> Option<bool> {
+        let state = self.set_keyboard_focus(focused);
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.observed_focus(),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.observed_focus(),
+            Backend::Headless(_) => Some(state),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(_) => Some(state),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(_) => Some(state),
         }
     }
 
     /// Requests or releases OS keyboard focus for this window.
     ///
-    /// Returns `true` when keyboard focus is active on this window after the request.
+    /// Legacy return value can reflect intent. Use [`Self::request_focus`] for observed state.
     #[allow(unused_variables)]
     pub fn set_keyboard_focus(&mut self, focused: bool) -> bool {
         match &mut self.backend {
@@ -4161,6 +4256,17 @@ impl NativeWindow {
 
     pub fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
         dispatch!(&mut self.backend, h => h.queue.drain_into(out), w => w.poll_events(out));
+        #[cfg(target_os = "linux")]
+        if let Some((transport, tree)) = &mut self.at_spi {
+            let mut queue = NativeInputQueue::default();
+            for _ in 0..64 {
+                let Some((id, action)) = transport.next_action() else {
+                    break;
+                };
+                tree.dispatch(id, action, &mut queue);
+            }
+            queue.drain_into(out);
+        }
         out.append(&mut self.dnd_pending);
         #[cfg(not(target_arch = "wasm32"))]
         crate::dnd::map_dnd_events(self.dnd_ctrl.update(), out);
@@ -4183,19 +4289,13 @@ impl NativeWindow {
     /// Queues a synthetic [`NativeImeEvent`] on headless windows for tests.
     #[allow(irrefutable_let_patterns)]
     pub fn push_ime_event(&mut self, ev: NativeImeEvent) {
-        if let Backend::Headless(h) = &mut self.backend {
-            h.queue.push_ime(ev);
-            h.wake.store(true, Ordering::Release);
-        }
+        self.push_event(NativeEvent::Ime(ev));
     }
 
     /// Queues a synthetic inbound OS file-drop event on headless windows.
     #[allow(irrefutable_let_patterns)]
     pub fn push_file_drop(&mut self, ev: crate::dnd::InboundDropEvent) {
-        if let Backend::Headless(h) = &mut self.backend {
-            h.queue.push_file_drop(ev);
-            h.wake.store(true, Ordering::Release);
-        }
+        self.push_event(NativeEvent::FileDrop(ev));
     }
 
     /// Overrides surface readiness on headless windows (simulating delayed Wayland `ack_configure`).
@@ -4379,12 +4479,8 @@ impl NativeWindow {
         }
     }
 
-    #[allow(unreachable_patterns)]
     pub fn headless_pixels(&self) -> Option<&[u8]> {
-        match &self.backend {
-            Backend::Headless(h) => Some(&h.pixels),
-            _ => None,
-        }
+        Some(&self.headless()?.pixels)
     }
     pub fn pixels(&self) -> Option<&[u8]> {
         self.headless_pixels()

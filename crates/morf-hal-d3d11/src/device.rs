@@ -1606,11 +1606,7 @@ impl D3d11Device {
         let (has_clip, has_stroke_grad) = resolve_frame_spec(Some(frame_spec));
         Self::ensure_dynamic_buf(self.shared.device(), &mut self.prims_buf, ssbo[0].1, 32)?;
         Self::ensure_dynamic_buf(self.shared.device(), &mut self.styles_buf, ssbo[1].1, 16)?;
-        let max_records = record_copies
-            .iter()
-            .map(|&(_, d, l)| d + l)
-            .max()
-            .unwrap_or(0);
+        let (_, max_records) = frame.upload_bounds()?;
 
         // Compile custom shaders and resize/recreate swapchains BEFORE acquiring the draw-recording
         // `SharedState` lock so `cb_ring` and immediate-context draw state remain 100% atomic.
@@ -2205,7 +2201,7 @@ impl D3d11Device {
 }
 
 impl morf_hal_core::GpuDevice for D3d11Device {
-    morf_hal_core::forward_device_methods!();
+    morf_hal_core::forward_device_methods!(hlsl);
 
     fn limits(&self) -> morf_hal_core::GpuLimits {
         morf_hal_core::GpuLimits {
@@ -2215,15 +2211,6 @@ impl morf_hal_core::GpuDevice for D3d11Device {
 
     fn set_stage_hook(&mut self, hook: Option<Arc<dyn morf_hal_core::HalStageHook>>) {
         self.stage_hook = DebugStageHook(hook);
-    }
-
-    fn warm_shaders(&mut self, shaders: &[GpuShader<'_>]) -> Result<(), FfiError> {
-        let pairs: Vec<(u64, &str)> = shaders
-            .iter()
-            .filter(|s| !s.hlsl.is_empty())
-            .map(|s| (s.id, s.hlsl))
-            .collect();
-        Self::warm_shaders(self, &pairs)
     }
 
     fn ring_slot_mut(

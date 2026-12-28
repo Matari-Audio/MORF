@@ -2780,6 +2780,8 @@ linux_symbols! {
         optional get_wm_normal_hints:
             unsafe extern "C" fn(Ptr, c_ulong, *mut XSizeHints, *mut c_long) -> c_int =
             "XGetWMNormalHints";
+        optional get_input_focus:
+            unsafe extern "C" fn(Ptr, *mut c_ulong, *mut c_int) -> c_int = "XGetInputFocus";
         optional set_input_focus:
             unsafe extern "C" fn(Ptr, c_ulong, c_int, c_ulong) -> c_int = "XSetInputFocus";
         optional set_error_handler:
@@ -2809,8 +2811,6 @@ linux_symbols! {
         optional xfree: unsafe extern "C" fn(Ptr) -> c_int = "XFree";
         optional send_event:
             unsafe extern "C" fn(Ptr, c_ulong, c_int, c_long, Ptr) -> c_int = "XSendEvent";
-        optional check_typed_win_event:
-            unsafe extern "C" fn(Ptr, c_ulong, c_int, Ptr) -> c_int = "XCheckTypedWindowEvent";
         optional keysym_to_keycode:
             unsafe extern "C" fn(Ptr, c_ulong) -> u8 = "XKeysymToKeycode";
         optional translate_coords: unsafe extern "C" fn(
@@ -2873,6 +2873,112 @@ struct XdndAtoms {
     selection: c_ulong,
     copy: c_ulong,
     uri_list: c_ulong,
+}
+
+// The worker owns a separate connection and requestor. It cannot consume UI events,
+// stale replies, or the property of a concurrent drag.
+fn read_selection(selection: u32, prop: u32, atoms: X11ClipboardAtoms) -> Option<String> {
+    use std::time::{Duration, Instant};
+    use x11rb::{
+        connection::Connection,
+        protocol::{Event, xproto::*},
+    };
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let win = conn.generate_id().ok()?;
+    conn.create_window(
+        0,
+        win,
+        conn.setup().roots[screen].root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .ok()?;
+    let mut fd = PollFd {
+        fd: conn.stream().as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+    for target in [atoms.utf8_string, XA_STRING]
+        .into_iter()
+        .filter(|t| *t != 0)
+    {
+        conn.convert_selection(win, selection, target as u32, prop, 0u32)
+            .ok()?;
+        conn.flush().ok()?;
+        let mut deadline = Instant::now() + Duration::from_millis(100);
+        let mut incr: Option<IncrAssembler> = None;
+        loop {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            match conn.poll_for_event().ok()? {
+                Some(Event::SelectionNotify(e))
+                    if incr.is_none()
+                        && e.requestor == win
+                        && e.selection == selection
+                        && e.target == target as u32 =>
+                {
+                    if e.property == 0 {
+                        break;
+                    }
+                    if e.property != prop {
+                        return None;
+                    }
+                }
+                Some(Event::PropertyNotify(e))
+                    if incr.is_some()
+                        && e.window == win
+                        && e.atom == prop
+                        && e.state == Property::NEW_VALUE => {}
+                Some(_) => continue,
+                None => {
+                    // SAFETY: one poll descriptor borrows the worker connection.
+                    let rc = unsafe { poll(&mut fd, 1, remaining.as_millis().max(1) as c_int) };
+                    if rc < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    if rc <= 0 {
+                        return None;
+                    }
+                    continue;
+                }
+            }
+            let reply = conn
+                .get_property(true, win, prop, AtomEnum::ANY, 0, 262144)
+                .ok()?
+                .reply()
+                .ok()?;
+            if reply.bytes_after != 0 {
+                return None;
+            }
+            let (ty, fmt) = (u64::from(reply.type_), i32::from(reply.format));
+            if let Some(mut chunks) = incr.take() {
+                if !chunks.push_chunk(ty, fmt, &reply.value).ok()? {
+                    return chunks.finish();
+                }
+                incr = Some(chunks);
+            } else if ty != 0 && ty == atoms.incr {
+                deadline = Instant::now() + Duration::from_millis(500);
+                incr = Some(IncrAssembler::new(atoms));
+            } else {
+                return decode_x11_clipboard_bytes(ty, fmt, &reply.value, atoms);
+            }
+        }
+    }
+    None
+}
+
+struct PendingDrop {
+    source: c_ulong,
+    reply: c_ulong,
+    deadline: std::time::Instant,
+    retries: u8,
 }
 
 pub(super) struct X11Window {
@@ -2954,8 +3060,10 @@ pub(super) struct X11Window {
     xdnd_src: c_ulong,
     xdnd_offer_atom: c_ulong,
     xdnd_entered: bool,
+    pending_drop: Option<PendingDrop>,
     xdnd_cached_paths: Vec<String>,
     xdnd_peeked: bool,
+    xdnd_hover: Option<(f32, f32)>,
     queued: NativeInputQueue,
     pub(super) cur_cursor: c_ulong,
     last_cursor: Option<NativeCursor>,
@@ -4011,8 +4119,10 @@ impl X11Window {
             xdnd_src: 0,
             xdnd_offer_atom: 0,
             xdnd_entered: false,
+            pending_drop: None,
             xdnd_cached_paths: Vec::new(),
             xdnd_peeked: false,
+            xdnd_hover: None,
             queued: NativeInputQueue::new(),
             cur_cursor: 0,
             last_cursor: None,
@@ -4699,14 +4809,6 @@ impl X11Window {
             })
         }
     }
-    fn delete_clip_prop(&self) {
-        if let Some(dp) = self.fns.delete_prop {
-            unsafe {
-                dp(self.dpy, self.win, self.atom_prop);
-                (self.fns.flush)(self.dpy);
-            }
-        }
-    }
     fn clipboard_atoms(&self) -> X11ClipboardAtoms {
         X11ClipboardAtoms {
             utf8_string: self.atom_utf8,
@@ -4872,194 +4974,24 @@ impl X11Window {
         let _ = xcb.send_event_checked(false, req.requestor as u32, 0, &wire);
     }
 
-    pub(super) fn clipboard_get(&self) -> Option<String> {
+    pub(super) fn clipboard_read(&self) -> super::ClipboardRead {
         if self.destroyed || self.disconnected || self.atom_clipboard == 0 {
-            return self.clipboard.clone();
+            return super::ClipboardRead::Ready(self.clipboard.clone());
         }
-        if let Some(gso) = self.fns.get_sel_owner {
-            let owner = unsafe { gso(self.dpy, self.atom_clipboard) };
-            if owner == self.win {
-                return self.clipboard.clone();
-            }
-            if owner == 0 {
-                return None;
-            }
-        }
-        let (Some(cs), Some(ctwe), Some(gwp), Some(xf)) = (
-            self.fns.convert_sel,
-            self.fns.check_typed_win_event,
-            self.fns.get_win_prop,
-            self.fns.xfree,
-        ) else {
-            return self.clipboard.clone();
-        };
-        if self.atom_prop == 0 {
-            return self.clipboard.clone();
-        }
-        let mut targets = [0 as c_ulong; 2];
-        let mut target_count = 0usize;
-        if self.atom_utf8 != 0 {
-            targets[target_count] = self.atom_utf8;
-            target_count += 1;
-        }
-        targets[target_count] = XA_STRING;
-        target_count += 1;
-        let mut ev = XEventBuf([0; 48]);
-        let fd = unsafe { (self.fns.connection_number)(self.dpy) };
-        let atoms = self.clipboard_atoms();
-        for &target in &targets[..target_count] {
-            unsafe {
-                cs(
-                    self.dpy,
-                    self.atom_clipboard,
-                    target,
-                    self.atom_prop,
-                    self.win,
-                    0,
-                );
-                (self.fns.flush)(self.dpy);
-            }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-            let rejected = loop {
-                if std::time::Instant::now() >= deadline {
-                    return None;
-                }
-                if unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0
-                {
-                    let sel = ev.selection();
-                    if sel.selection != self.atom_clipboard {
-                        continue;
-                    }
-                    if sel.property == 0 {
-                        break true;
-                    }
-                    let (mut actual_type, mut actual_fmt, mut nitems, mut bytes_after) =
-                        (0, 0, 0, 0);
-                    let mut prop: *mut u8 = null_mut();
-                    let rc = unsafe {
-                        gwp(
-                            self.dpy,
-                            self.win,
-                            self.atom_prop,
-                            0,
-                            262_144,
-                            1,
-                            0,
-                            &mut actual_type,
-                            &mut actual_fmt,
-                            &mut nitems,
-                            &mut bytes_after,
-                            &mut prop,
-                        )
-                    };
-                    if rc != 0 || prop.is_null() {
-                        if !prop.is_null() {
-                            unsafe { xf(prop.cast()) };
-                        }
-                        return None;
-                    }
-                    let is_incr = atoms.incr != 0 && actual_type == atoms.incr;
-                    if !is_incr {
-                        if bytes_after > 0 {
-                            unsafe { xf(prop.cast()) };
-                            self.delete_clip_prop();
-                            return None;
-                        }
-                        let bytes = unsafe { std::slice::from_raw_parts(prop, nitems as usize) };
-                        let out = decode_x11_clipboard_bytes(actual_type, actual_fmt, bytes, atoms);
-                        unsafe { xf(prop.cast()) };
-                        return out;
-                    }
-                    unsafe {
-                        xf(prop.cast());
-                        (self.fns.flush)(self.dpy);
-                    }
-                    let mut incr = IncrAssembler::new(atoms);
-                    let incr_deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(500);
-                    loop {
-                        if std::time::Instant::now() >= incr_deadline {
-                            return None;
-                        }
-                        if unsafe {
-                            ctwe(self.dpy, self.win, 28, (&mut ev as *mut XEventBuf).cast())
-                        } != 0
-                        {
-                            let pev = ev.property();
-                            if pev.atom == self.atom_prop && pev.state == 0 {
-                                let (mut c_ty, mut c_fmt, mut c_n, mut c_after) = (0, 0, 0, 0);
-                                let mut c_prop: *mut u8 = null_mut();
-                                let crc = unsafe {
-                                    gwp(
-                                        self.dpy,
-                                        self.win,
-                                        self.atom_prop,
-                                        0,
-                                        262_144,
-                                        1,
-                                        0,
-                                        &mut c_ty,
-                                        &mut c_fmt,
-                                        &mut c_n,
-                                        &mut c_after,
-                                        &mut c_prop,
-                                    )
-                                };
-                                if crc != 0 || c_prop.is_null() {
-                                    if !c_prop.is_null() {
-                                        unsafe { xf(c_prop.cast()) };
-                                    }
-                                    return None;
-                                }
-                                if c_after > 0 {
-                                    unsafe { xf(c_prop.cast()) };
-                                    self.delete_clip_prop();
-                                    return None;
-                                }
-                                let chunk =
-                                    unsafe { std::slice::from_raw_parts(c_prop, c_n as usize) };
-                                let step = incr.push_chunk(c_ty, c_fmt, chunk);
-                                unsafe {
-                                    xf(c_prop.cast());
-                                    (self.fns.flush)(self.dpy);
-                                }
-                                match step {
-                                    Ok(true) => continue,
-                                    Ok(false) => return incr.finish(),
-                                    Err(()) => return None,
-                                }
-                            }
-                            continue;
-                        }
-                        let rem =
-                            incr_deadline.saturating_duration_since(std::time::Instant::now());
-                        if rem.is_zero() || fd < 0 {
-                            return None;
-                        }
-                        let mut pfd = PollFd {
-                            fd,
-                            events: POLLIN,
-                            revents: 0,
-                        };
-                        let _ = unsafe { poll(&mut pfd, 1, rem.as_millis().min(20) as c_int) };
-                    }
-                }
-                let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                if rem.is_zero() || fd < 0 {
-                    return None;
-                }
-                let mut pfd = PollFd {
-                    fd,
-                    events: POLLIN,
-                    revents: 0,
-                };
-                let _ = unsafe { poll(&mut pfd, 1, rem.as_millis().min(20) as c_int) };
-            };
-            if !rejected {
-                return None;
+        if let Some(owner) = self.fns.get_sel_owner {
+            // SAFETY: the display is live and used on its owning thread.
+            match unsafe { owner(self.dpy, self.atom_clipboard) } {
+                0 => return super::ClipboardRead::Ready(None),
+                id if id == self.win => return super::ClipboardRead::Ready(self.clipboard.clone()),
+                _ => {}
             }
         }
-        None
+        let (selection, prop, atoms) = (
+            self.atom_clipboard as u32,
+            self.atom_prop as u32,
+            self.clipboard_atoms(),
+        );
+        super::ClipboardRead::Remote(Box::new(move || read_selection(selection, prop, atoms)))
     }
 
     pub(super) fn clipboard_set(&mut self, text: &str) -> bool {
@@ -5304,6 +5236,16 @@ impl X11Window {
         let _ = apply_pointer_reset(reason, &mut self.buttons_down, false, &mut self.queued);
     }
 
+    pub(super) fn observed_focus(&self) -> Option<bool> {
+        if self.destroyed || self.disconnected {
+            return None;
+        }
+        let (mut window, mut revert) = (0, 0);
+        // SAFETY: the display is live and both output pointers are valid for the call.
+        let ok = unsafe { (self.fns.get_input_focus?)(self.dpy, &mut window, &mut revert) };
+        (ok != 0).then_some(window == self.win)
+    }
+
     pub(super) fn set_keyboard_focus(&mut self, focused: bool) {
         if self.destroyed || self.disconnected {
             return;
@@ -5438,6 +5380,16 @@ impl X11Window {
         self.wake.wake();
     }
     fn resize_timeout(&self, now: std::time::Instant) -> Option<u32> {
+        let transfer = self.pending_drop.as_ref().map(|d| {
+            d.deadline
+                .saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000) as u32
+        });
+        super::PumpDeadline::wait_ms(transfer, self.parent_resize_timeout(now))
+    }
+
+    fn parent_resize_timeout(&self, now: std::time::Instant) -> Option<u32> {
         let deferred = self.deferred_parent_resize?;
         if self.pending_host_resize {
             return None;
@@ -5661,103 +5613,128 @@ impl X11Window {
         0
     }
 
-    fn fetch_xdnd_uris(
-        &mut self,
-        offer_atom: c_ulong,
-        time: c_ulong,
-        is_peek: bool,
-    ) -> Vec<String> {
-        let (Some(cs), Some(ctwe), Some(gwp), Some(xf)) = (
-            self.fns.convert_sel,
-            self.fns.check_typed_win_event,
-            self.fns.get_win_prop,
-            self.fns.xfree,
-        ) else {
-            return Vec::new();
+    fn request_uris(&self, time: c_ulong) -> bool {
+        let Some(convert) = self.fns.convert_sel else {
+            return false;
         };
-        let (sel, prop_atom) = (self.xdnd.selection, self.atom_prop);
-        if sel == 0 || offer_atom == 0 || prop_atom == 0 {
-            return Vec::new();
+        if self.xdnd.selection == 0 || self.xdnd_offer_atom == 0 || self.atom_prop == 0 {
+            return false;
         }
-        // During hover peek (`is_peek`), do a single fast non-blocking attempt (80 ms cap) so we
-        // capture eager Wayland drag offers *before* compositors like Hyprland's XWM overwrite
-        // `m_dndDataOffers[0]` with the Wayland clipboard on `dropDrag -> onKeyboardFocus`.
-        // On drop (`!is_peek`), retry briefly if the source rejects with `property == 0` while
-        // focus/selection settles.
-        let delays: &[u64] = if is_peek { &[0] } else { &[0, 15, 30, 50] };
-        let timeout_ms = if is_peek { 80 } else { 400 };
-        let fd = unsafe { (self.fns.connection_number)(self.dpy) };
-        let mut ev = XEventBuf([0; 48]);
-        for (attempt, &delay_ms) in delays.iter().enumerate() {
-            if delay_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
-            // Drain any stale queued `SelectionNotify` before issuing a fresh request so a late
-            // reply from a timed-out hover peek cannot masquerade as the answer to this request.
-            while unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0 {
-            }
-            let req_time = if attempt == 0 { time } else { 0 };
-            unsafe {
-                cs(self.dpy, sel, offer_atom, prop_atom, self.win, req_time);
-                (self.fns.flush)(self.dpy);
-            }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-            let mut rejected = false;
-            while std::time::Instant::now() < deadline {
-                if unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0
-                {
-                    let s = ev.selection();
-                    if s.selection != sel {
-                        continue;
-                    }
-                    if s.property == 0 {
-                        rejected = true;
-                        break;
-                    }
-                    let (mut ty, mut fmt, mut n, mut after, mut ptr) = (0, 0, 0, 0, null_mut());
-                    let ok = unsafe {
-                        gwp(
-                            self.dpy, self.win, s.property, 0, 65536, 1, 0, &mut ty, &mut fmt,
-                            &mut n, &mut after, &mut ptr,
-                        )
-                    } == 0
-                        && !ptr.is_null();
-                    let paths = if ok && fmt == 8 && n > 0 {
-                        let raw = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
-                        let mut parsed = crate::dnd::parse_uri_list(raw);
-                        if parsed.is_empty()
-                            && let Ok(text) = std::str::from_utf8(raw)
-                        {
-                            for line in text.lines().map(str::trim) {
-                                if line.starts_with('/') && !line.contains('\0') {
-                                    parsed.push(line.to_owned());
-                                }
-                            }
-                        }
-                        parsed
-                    } else {
-                        Vec::new()
-                    };
-                    if !ptr.is_null() {
-                        unsafe { xf(ptr.cast()) };
-                    }
-                    return paths;
-                }
-                if fd >= 0 {
-                    let mut pfd = PollFd {
-                        fd,
-                        events: POLLIN,
-                        revents: 0,
-                    };
-                    let _ = unsafe { poll(&mut pfd, 1, 10) };
-                }
-            }
-            if !rejected {
-                break;
-            }
+        // SAFETY: all Xlib calls stay on the display thread. SelectionNotify
+        // arrives through the normal pump, including rejection (property None).
+        unsafe {
+            convert(
+                self.dpy,
+                self.xdnd.selection,
+                self.xdnd_offer_atom,
+                self.atom_prop,
+                self.win,
+                time,
+            );
         }
-        Vec::new()
+        self.flush();
+        true
     }
+
+    fn selection_notify(&mut self, e: &XSelectionEvent) {
+        if e.requestor != self.win
+            || e.selection != self.xdnd.selection
+            || e.target != self.xdnd_offer_atom
+        {
+            return;
+        }
+        let mut paths = Vec::new();
+        if e.property == self.atom_prop
+            && e.property != 0
+            && let (Some(get), Some(free)) = (self.fns.get_win_prop, self.fns.xfree)
+        {
+            let (mut ty, mut fmt, mut n, mut after, mut ptr) = (0, 0, 0, 0, null_mut());
+            // SAFETY: Xlib fills the outputs and allocates the returned property.
+            let rc = unsafe {
+                get(
+                    self.dpy, self.win, e.property, 0, 65536, 1, 0, &mut ty, &mut fmt, &mut n,
+                    &mut after, &mut ptr,
+                )
+            };
+            if !ptr.is_null() {
+                if rc == 0 && fmt == 8 && after == 0 && n <= 262144 {
+                    // SAFETY: format 8 gives exactly n bytes before XFree.
+                    let raw = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
+                    paths = crate::dnd::parse_uri_list(raw);
+                    if paths.is_empty()
+                        && let Ok(text) = std::str::from_utf8(raw)
+                    {
+                        paths.extend(
+                            text.lines()
+                                .map(str::trim)
+                                .filter(|s| s.starts_with('/') && !s.contains('\0'))
+                                .map(str::to_owned),
+                        );
+                    }
+                }
+                // SAFETY: release this XGetWindowProperty allocation once.
+                unsafe {
+                    free(ptr.cast());
+                }
+            }
+        }
+        if let Some(mut drop) = self.pending_drop.take() {
+            if e.property == 0
+                && drop.retries > 0
+                && std::time::Instant::now() < drop.deadline
+                && self.request_uris(0)
+            {
+                drop.retries -= 1;
+                self.pending_drop = Some(drop);
+            } else {
+                self.finish_drop(drop, paths);
+            }
+        } else if self.xdnd_src != 0 && !paths.is_empty() {
+            self.xdnd_cached_paths = paths;
+            if self.xdnd_entered {
+                self.enter_files();
+                if let Some((x, y)) = self.xdnd_hover {
+                    self.queued
+                        .push_file_drop(crate::dnd::InboundDropEvent::Hover { x, y });
+                }
+            }
+        }
+    }
+
+    fn enter_files(&mut self) {
+        self.xdnd_entered = true;
+        self.queued
+            .push_file_drop(crate::dnd::InboundDropEvent::Enter(
+                crate::dnd::DropData::Files(self.xdnd_cached_paths.clone()),
+            ));
+    }
+
+    fn finish_drop(&mut self, drop: PendingDrop, paths: Vec<String>) {
+        use crate::dnd::{DropData, InboundDropEvent};
+        let accepted = !paths.is_empty();
+        self.send_xdnd_msg(
+            drop.source,
+            self.xdnd.finished,
+            [
+                drop.reply as c_long,
+                c_long::from(accepted),
+                if accepted {
+                    self.xdnd.copy as c_long
+                } else {
+                    0
+                },
+                0,
+                0,
+            ],
+        );
+        (self.xdnd_src, self.xdnd_offer_atom, self.xdnd_entered) = (0, 0, false);
+        self.queued.push(NativeEvent::FileDrop(if accepted {
+            InboundDropEvent::Drop(DropData::Files(paths))
+        } else {
+            InboundDropEvent::Leave
+        }));
+    }
+
     fn handle_xdnd(&mut self, cm: &XClientMessageEvent) -> bool {
         let XdndAtoms {
             enter,
@@ -5791,6 +5768,11 @@ impl X11Window {
             }
             self.outbound_drag_lmb_released = false;
         }
+        if (cm.message_type == enter || cm.message_type == leave || cm.message_type == drop_ev)
+            && let Some(drop) = self.pending_drop.take()
+        {
+            self.finish_drop(drop, Vec::new());
+        }
         let is_self_drag = |src: c_ulong| {
             self.outbound_drag.is_some()
                 || src == self.win
@@ -5809,6 +5791,7 @@ impl X11Window {
             self.xdnd_src = src;
             self.xdnd_cached_paths.clear();
             self.xdnd_peeked = false;
+            self.xdnd_hover = None;
             self.xdnd_offer_atom =
                 self.xdnd_pick_file_offer_from_src(src, Some(&cm.data[2..]), cm.data[1] & 1 != 0);
             // Direct drops targeting `self.win` are already inside our bounds: peek the URI list
@@ -5818,12 +5801,8 @@ impl X11Window {
             // and `Enter` until `XdndPosition` confirms the pointer is inside `self.win`.
             if !via_proxy && self.xdnd_offer_atom != 0 {
                 self.xdnd_peeked = true;
-                self.xdnd_cached_paths = self.fetch_xdnd_uris(self.xdnd_offer_atom, 0, true);
-                self.xdnd_entered = true;
-                self.queued
-                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Enter(
-                        crate::dnd::DropData::Files(self.xdnd_cached_paths.clone()),
-                    )));
+                self.request_uris(0);
+                self.enter_files();
             }
             return true;
         }
@@ -5844,6 +5823,7 @@ impl X11Window {
                 self.xdnd_src = src;
                 self.xdnd_cached_paths.clear();
                 self.xdnd_peeked = false;
+                self.xdnd_hover = None;
                 self.xdnd_offer_atom = self.xdnd_pick_file_offer_from_src(src, None, true);
             }
             let (rx, ry) = (
@@ -5871,17 +5851,13 @@ impl X11Window {
                     && (wx as u32) < self.cur_w.max(1)
                     && (wy as u32) < self.cur_h.max(1));
             let accepted = self.xdnd_offer_atom != 0 && inside;
+            self.xdnd_hover = accepted.then_some((wx as f32, wy as f32));
             if accepted && !self.xdnd_peeked && self.xdnd_cached_paths.is_empty() {
                 self.xdnd_peeked = true;
-                self.xdnd_cached_paths =
-                    self.fetch_xdnd_uris(self.xdnd_offer_atom, cm.data[3] as c_ulong, true);
+                self.request_uris(cm.data[3] as c_ulong);
             }
             if accepted && !self.xdnd_entered {
-                self.xdnd_entered = true;
-                self.queued
-                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Enter(
-                        crate::dnd::DropData::Files(self.xdnd_cached_paths.clone()),
-                    )));
+                self.enter_files();
             } else if !accepted && self.xdnd_entered {
                 self.xdnd_entered = false;
                 self.queued
@@ -5897,12 +5873,9 @@ impl X11Window {
                 (0, 0)
             };
             self.send_xdnd_msg(self.xdnd_src, status, [reply_win as c_long, acc, 0, 0, act]);
-            if accepted {
+            if let Some((x, y)) = self.xdnd_hover {
                 self.queued
-                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Hover {
-                        x: wx as f32,
-                        y: wy as f32,
-                    }));
+                    .push_file_drop(crate::dnd::InboundDropEvent::Hover { x, y });
             }
             return true;
         }
@@ -5910,6 +5883,7 @@ impl X11Window {
             (self.xdnd_src, self.xdnd_offer_atom) = (0, 0);
             self.xdnd_cached_paths.clear();
             self.xdnd_peeked = false;
+            self.xdnd_hover = None;
             if self.xdnd_entered {
                 self.xdnd_entered = false;
                 self.queued
@@ -5932,6 +5906,7 @@ impl X11Window {
                 (self.xdnd_src, self.xdnd_offer_atom) = (0, 0);
                 self.xdnd_cached_paths.clear();
                 self.xdnd_peeked = false;
+                self.xdnd_hover = None;
                 return true;
             }
             let offer = if self.xdnd_offer_atom != 0 {
@@ -5946,33 +5921,18 @@ impl X11Window {
                 Vec::new()
             };
             self.xdnd_peeked = false;
-            let paths = if !cached.is_empty() {
-                cached
-            } else if offer != 0 {
-                self.fetch_xdnd_uris(offer, cm.data[2] as c_ulong, false)
-            } else {
-                Vec::new()
+            self.xdnd_hover = None;
+            let drop = PendingDrop {
+                source: src,
+                reply: reply_win,
+                deadline: std::time::Instant::now() + std::time::Duration::from_millis(400),
+                retries: 3,
             };
-            self.send_xdnd_msg(
-                src,
-                finished,
-                [
-                    reply_win as c_long,
-                    c_long::from(!paths.is_empty()),
-                    if paths.is_empty() { 0 } else { copy as c_long },
-                    0,
-                    0,
-                ],
-            );
-            (self.xdnd_src, self.xdnd_offer_atom, self.xdnd_entered) = (0, 0, false);
-            if !paths.is_empty() {
-                self.queued
-                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Drop(
-                        crate::dnd::DropData::Files(paths),
-                    )));
+            self.xdnd_offer_atom = offer;
+            if cached.is_empty() && self.request_uris(cm.data[2] as c_ulong) {
+                self.pending_drop = Some(drop);
             } else {
-                self.queued
-                    .push(NativeEvent::FileDrop(crate::dnd::InboundDropEvent::Leave));
+                self.finish_drop(drop, cached);
             }
             return true;
         }
@@ -6496,6 +6456,7 @@ impl X11Window {
                     child_configure = Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32));
                 }
                 30 => self.serve_selection_request(ev.selection_request()),
+                31 => self.selection_notify(ev.selection()),
                 33 => {
                     let cm = ev.client_message();
                     if !self.handle_xdnd(cm) {
@@ -6596,6 +6557,12 @@ impl X11Window {
 
     pub(super) fn poll_events(&mut self, out: &mut Vec<NativeEvent>) {
         self.pump_x11_events();
+        if let Some(drop) = self
+            .pending_drop
+            .take_if(|d| std::time::Instant::now() >= d.deadline)
+        {
+            self.finish_drop(drop, Vec::new());
+        }
         self.queued.drain_into(out);
     }
 
@@ -8496,13 +8463,27 @@ mod tests {
             let _ = owner_conn.flush();
         });
 
-        let mut win =
-            X11Window::open_with_options(0, 64, 64, &super::super::WindowOpenOptions::default())
-                .expect("open X11Window");
-        let got = win.clipboard_get();
+        let mut win = crate::NativeWindow::open(crate::ParentWindow::X11(0), 64, 64, "selection")
+            .expect("X11 window");
+        let super::super::ClipboardResponse::Pending(job) = win.request_clipboard() else {
+            panic!("external selection must run off the pump");
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut events = Vec::new();
+        let got = loop {
+            win.poll_events(&mut events);
+            if let Some(text) = job.try_result() {
+                break text;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "selection did not wake window"
+            );
+            win.wait_events_timeout(Some(200));
+        };
+        assert_eq!(win.clipboard_get(), got);
         done.store(true, Ordering::Release);
-        let _ = handle.join();
-        win.destroy();
+        handle.join().expect("clipboard owner");
 
         assert!(
             saw_utf8_reject.load(Ordering::Acquire),

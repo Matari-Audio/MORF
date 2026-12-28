@@ -10,7 +10,7 @@ pub mod keys;
 #[allow(unsafe_code)]
 pub mod native_window;
 mod prefs;
-pub use access::AccessNode;
+pub use access::{AccessAction, AccessError, AccessNode, AccessTree, AtSpiTransport};
 pub use keys::{FieldClaim, KeyClaims, PhysicalKey};
 pub use prefs::{prefers_high_contrast, prefers_reduced_motion, under_wine};
 

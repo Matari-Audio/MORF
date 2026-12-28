@@ -80,6 +80,49 @@ pub struct FrameExecDesc<'a, 'b> {
     pub fx: &'a GpuFrameEffects<'a>,
 }
 
+/// Byte envelope of the actual reads submitted to a staging buffer. Slot
+/// numbers alone cannot identify overlaps after a change in ring stride.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StagingReads {
+    start: usize,
+    end: usize,
+}
+impl StagingReads {
+    pub fn overlaps(self, write: &core::ops::Range<usize>) -> bool {
+        self.end > write.start && self.start < write.end
+    }
+    pub fn end(self) -> usize {
+        self.end
+    }
+}
+
+impl FrameExecDesc<'_, '_> {
+    /// Check both source and destination arithmetic before recording GPU copies.
+    pub fn upload_bounds(&self) -> Result<(StagingReads, usize), FfiError> {
+        let overflow = FfiError::Backend("frame upload offset overflow");
+        let mut reads = StagingReads {
+            start: usize::MAX,
+            end: 0,
+        };
+        let mut records = 0;
+        for (src, len) in self
+            .ssbo
+            .into_iter()
+            .chain(self.record_copies.iter().map(|&(src, _, len)| (src, len)))
+        {
+            if len == 0 {
+                continue;
+            }
+            reads.start = reads.start.min(src);
+            reads.end = reads.end.max(src.checked_add(len).ok_or(overflow)?);
+        }
+        for &(_, dst, len) in self.record_copies {
+            records = records.max(dst.checked_add(len).ok_or(overflow)?);
+        }
+        Ok((reads, records))
+    }
+}
+
 /// Retained per-device scratch for per-frame pipeline resolution. The default pipeline
 /// lives on the stack, while blend and effect lists reuse their allocations.
 #[derive(Debug)]
@@ -344,6 +387,19 @@ pub trait GpuDevice {
         atlas_bytes: usize,
     ) -> Result<&mut [u8], FfiError>;
 
+    /// Lease only the fenced slot. Offsets in GPU commands remain ring-relative.
+    fn lease_slot(
+        &mut self,
+        len: usize,
+        slot: usize,
+        atlas_bytes: usize,
+    ) -> Result<&mut [u8], FfiError> {
+        let range = slot_range(len, slot)?;
+        self.ring_slot_mut(len, slot, atlas_bytes)?
+            .get_mut(range)
+            .ok_or(FfiError::Backend("short staging ring"))
+    }
+
     /// Executes one encoded frame with optional persistent record copies, atlas uploads, shaders, and effects.
     fn execute_frame(&mut self, frame: &FrameExecDesc<'_, '_>) -> Result<DispatchStats, FfiError>;
 
@@ -408,163 +464,86 @@ pub trait GpuDevice {
 /// Generates the mechanically identical [`GpuDevice`] trait forwarding methods that delegate
 /// directly to identically named inherent methods on `Self`.
 ///
-/// Backends keep platform-specific methods (`limits`, `warm_shaders`,
-/// `ring_slot_mut`, `execute_frame`, `read_target_linear`, `register_compute_pipeline`,
+/// Backends keep platform-specific methods (`limits`,
+/// `execute_frame`, `read_target_linear`, `register_compute_pipeline`,
 /// `queue_compute_op`, `execute_compute_ops`, and any custom `is_fatal_error`) explicit in
 /// their `impl GpuDevice` block.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! forward_device_methods {
+    (@delegate $($name:ident(&$($receiver:ident)+ $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?; )*) => {
+        $(fn $name(&$($receiver)+ $(,$arg:$ty)*) $(-> $ret)? {
+            Self::$name($crate::forward_device_methods!(@receiver $($receiver)+) $(,$arg)*)
+        })*
+    };
+    (@receiver mut $this:ident) => {$this};
+    (@receiver $this:ident) => {$this};
+    ($source:ident) => {
+        $crate::forward_device_methods!();
+        fn warm_shaders(
+            &mut self,
+            shaders: &[$crate::ffi::GpuShader<'_>],
+        ) -> Result<(), $crate::ffi::FfiError> {
+            let pairs: Vec<_> = shaders
+                .iter()
+                .filter(|s| !s.$source.is_empty())
+                .map(|s| (s.id, s.$source))
+                .collect();
+            Self::warm_shaders(self, &pairs)
+        }
+    };
+    (mapped, $source:ident) => {
+        $crate::forward_device_methods!($source);
+        fn lease_slot(
+            &mut self,
+            len: usize,
+            slot: usize,
+            atlas_bytes: usize,
+        ) -> Result<&mut [u8], $crate::ffi::FfiError> {
+            Self::lease_slot(self, len, slot, atlas_bytes)
+        }
+        fn ring_slot_mut(
+            &mut self,
+            len: usize,
+            slot: usize,
+            atlas_bytes: usize,
+        ) -> Result<&mut [u8], $crate::ffi::FfiError> {
+            Self::ring_slot_mut_with_atlas(self, len, slot, atlas_bytes)
+        }
+    };
     () => {
-        fn tier_label(&self) -> &'static str {
-            Self::tier_label(self)
-        }
-
-        fn adapter_name(&self) -> &str {
-            Self::adapter_name(self)
-        }
-
-        fn adapter_driver_version(&self) -> &str {
-            Self::adapter_driver_version(self)
-        }
-
-        fn adapter_memory_mb(&self) -> (u64, u64) {
-            Self::adapter_memory_mb(self)
-        }
-
-        fn local_budget_remaining(&self) -> Option<u64> {
-            Self::local_budget_remaining(self)
-        }
-
-        fn adapter_pci_ids(&self) -> (u32, u32) {
-            Self::adapter_pci_ids(self)
-        }
-
-        fn swapchain_mode_name(&self) -> &'static str {
-            Self::swapchain_mode_name(self)
-        }
-
-        fn last_gpu_ns(&self) -> Option<u64> {
-            Self::last_gpu_ns(self)
-        }
-
-        fn direct(&self) -> bool {
-            Self::direct(self)
-        }
-
-        fn is_device_lost(&self) -> bool {
-            Self::is_device_lost(self)
-        }
-
-        fn invalidate_swapchain(&mut self) {
-            Self::invalidate_swapchain(self);
-        }
-
-        fn shrink_caches_for_oom(&mut self) {
-            Self::shrink_caches_for_oom(self);
-        }
-
-        fn set_present_config(&mut self, config: Option<$crate::ffi::PresentConfig>) {
-            Self::set_present_config(self, config);
-        }
-
-        fn attach_surface_with_alpha(
-            &mut self,
-            surface: $crate::ffi::NativeSurface,
-            width: u32,
-            height: u32,
-            transparent: bool,
-        ) -> Result<(), $crate::ffi::FfiError> {
-            Self::attach_surface_with_alpha(self, surface, width, height, transparent)
-        }
-
-        fn set_surface_transparent(
-            &mut self,
-            transparent: bool,
-        ) -> Result<(), $crate::ffi::FfiError> {
-            Self::set_surface_transparent(self, transparent)
-        }
-
-        fn detach_surface(&mut self) {
-            Self::detach_surface(self);
-        }
-
-        fn register_atlas(
-            &mut self,
-            desc: $crate::atlas::AtlasTextureDesc,
-        ) -> Result<(), $crate::ffi::FfiError> {
-            Self::register_atlas(self, desc)
-        }
-
-        fn keeps_target(&self, viewport: [u32; 2]) -> bool {
-            Self::keeps_target(self, viewport)
-        }
-
-        fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
-            Self::switches_target(self, hdr_peak, effects, damage)
-        }
-
-        fn has_pending_compute(&self) -> bool {
-            Self::has_pending_compute(self)
-        }
-
-        fn finish(&mut self) -> Result<(), $crate::ffi::FfiError> {
-            Self::finish(self)
-        }
-
-        fn read_present_rgba8(&mut self) -> Result<Vec<u8>, $crate::ffi::FfiError> {
-            Self::read_present_rgba8(self)
-        }
-
-        fn compute_capability(&self) -> $crate::compute::ComputeCapability {
-            Self::compute_capability(self)
-        }
-
-        fn destroy_compute_pipeline(
-            &mut self,
-            id: $crate::compute::ComputePipelineId,
-        ) -> Result<(), $crate::ffi::FfiError> {
-            Self::destroy_compute_pipeline(self, id)
-        }
-
-        fn create_compute_buffer(
-            &mut self,
-            desc: $crate::compute::ComputeBufferDesc,
-        ) -> Result<(), $crate::ffi::FfiError> {
-            Self::create_compute_buffer(self, desc)
-        }
-
-        fn destroy_compute_buffer(
-            &mut self,
-            id: $crate::compute::ComputeBufferId,
-        ) -> Result<(), $crate::ffi::FfiError> {
-            Self::destroy_compute_buffer(self, id)
-        }
-
-        fn clear_queued_compute(&mut self) {
-            Self::clear_queued_compute(self);
-        }
-
-        fn compute_buffer_bytes(&self) -> (usize, usize) {
-            Self::compute_buffer_bytes(self)
-        }
-
-        fn read_compute_buffer(
-            &mut self,
-            id: $crate::compute::ComputeBufferId,
-            offset: u64,
-            size: usize,
-        ) -> Result<Vec<u8>, $crate::ffi::FfiError> {
-            Self::read_compute_buffer(self, id, offset, size)
-        }
-
-        fn read_atlas_rgba8(
-            &mut self,
-            id: $crate::atlas::AtlasTextureId,
-        ) -> Result<Vec<u8>, $crate::ffi::FfiError> {
-            Self::read_atlas_rgba8(self, id)
-        }
-
+        $crate::forward_device_methods!(@delegate
+            tier_label(&self) -> &'static str;
+            adapter_name(&self) -> &str;
+            adapter_driver_version(&self) -> &str;
+            adapter_memory_mb(&self) -> (u64, u64);
+            local_budget_remaining(&self) -> Option<u64>;
+            adapter_pci_ids(&self) -> (u32, u32);
+            swapchain_mode_name(&self) -> &'static str;
+            last_gpu_ns(&self) -> Option<u64>;
+            direct(&self) -> bool;
+            is_device_lost(&self) -> bool;
+            invalidate_swapchain(&mut self);
+            shrink_caches_for_oom(&mut self);
+            set_present_config(&mut self, config: Option<$crate::ffi::PresentConfig>);
+            attach_surface_with_alpha(&mut self, surface: $crate::ffi::NativeSurface, width: u32, height: u32, transparent: bool) -> Result<(), $crate::ffi::FfiError>;
+            set_surface_transparent(&mut self, transparent: bool) -> Result<(), $crate::ffi::FfiError>;
+            detach_surface(&mut self);
+            register_atlas(&mut self, desc: $crate::atlas::AtlasTextureDesc) -> Result<(), $crate::ffi::FfiError>;
+            keeps_target(&self, viewport: [u32; 2]) -> bool;
+            switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool;
+            has_pending_compute(&self) -> bool;
+            finish(&mut self) -> Result<(), $crate::ffi::FfiError>;
+            read_present_rgba8(&mut self) -> Result<Vec<u8>, $crate::ffi::FfiError>;
+            compute_capability(&self) -> $crate::compute::ComputeCapability;
+            destroy_compute_pipeline(&mut self, id: $crate::compute::ComputePipelineId) -> Result<(), $crate::ffi::FfiError>;
+            create_compute_buffer(&mut self, desc: $crate::compute::ComputeBufferDesc) -> Result<(), $crate::ffi::FfiError>;
+            destroy_compute_buffer(&mut self, id: $crate::compute::ComputeBufferId) -> Result<(), $crate::ffi::FfiError>;
+            clear_queued_compute(&mut self);
+            compute_buffer_bytes(&self) -> (usize, usize);
+            read_compute_buffer(&mut self, id: $crate::compute::ComputeBufferId, offset: u64, size: usize) -> Result<Vec<u8>, $crate::ffi::FfiError>;
+            read_atlas_rgba8(&mut self, id: $crate::atlas::AtlasTextureId) -> Result<Vec<u8>, $crate::ffi::FfiError>;
+        );
         #[cfg(feature = "scene3d")]
         fn as_scene3d(&self) -> &dyn $crate::scene3d::Scene3dExecutor {
             self
@@ -575,6 +554,57 @@ macro_rules! forward_device_methods {
             self
         }
     };
+}
+
+/// Disjoint byte ranges for a fixed-size frame ring.
+pub fn slot_range(len: usize, slot: usize) -> Result<core::ops::Range<usize>, FfiError> {
+    let size = len / crate::FRAMES_IN_FLIGHT;
+    if slot >= crate::FRAMES_IN_FLIGHT || size == 0 || !len.is_multiple_of(crate::FRAMES_IN_FLIGHT)
+    {
+        return Err(FfiError::Backend("invalid staging slot"));
+    }
+    Ok(slot * size..(slot + 1) * size)
+}
+
+#[test]
+fn staging_ranges_are_disjoint_and_reject_invalid_layouts() {
+    assert_eq!(slot_range(768, 0).expect("valid slot"), 0..256);
+    assert_eq!(slot_range(768, 1).expect("valid slot"), 256..512);
+    assert_eq!(slot_range(768, 2).expect("valid slot"), 512..768);
+    let reads = StagingReads {
+        start: 256,
+        end: 512,
+    };
+    assert!(!reads.overlaps(&(0..256)));
+    assert!(!reads.overlaps(&(512..768)));
+    assert!(reads.overlaps(&slot_range(1536, 0).expect("grown ring")));
+    assert!(slot_range(768, 3).is_err());
+    assert!(slot_range(769, 0).is_err());
+    assert!(slot_range(0, 0).is_err());
+    assert!(
+        NativeSurface::Xlib {
+            display: 1,
+            window: u64::MAX
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        NativeSurface::Wayland {
+            display: 1,
+            surface: 0
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        NativeSurface::Win32 {
+            hinstance: 0,
+            hwnd: 1
+        }
+        .validate()
+        .is_ok()
+    );
 }
 
 #[cfg(test)]

@@ -29,6 +29,65 @@ pub struct AccessNode {
     pub disabled: bool,
 }
 
+/// Ordered forest of controls. Parent indices point strictly backwards.
+#[derive(Debug, Default)]
+pub struct AccessTree(Vec<AccessNode>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessError {
+    InvalidId(usize),
+    Parent(usize),
+    Bounds(usize),
+    MultipleFocus,
+}
+
+impl AccessTree {
+    pub fn new(nodes: Vec<AccessNode>) -> Result<Self, AccessError> {
+        let mut ids = std::collections::HashSet::with_capacity(nodes.len());
+        let mut focused = false;
+        for (i, node) in nodes.iter().enumerate() {
+            if node.id == 0 || !ids.insert(node.id) {
+                return Err(AccessError::InvalidId(i));
+            }
+            if node.parent.is_some_and(|parent| parent >= i) {
+                return Err(AccessError::Parent(i));
+            }
+            let [x, y, w, h] = node.rect;
+            if w < 0. || h < 0. || ![x, y, w, h, x + w, y + h].into_iter().all(f32::is_finite) {
+                return Err(AccessError::Bounds(i));
+            }
+            if node.focused && std::mem::replace(&mut focused, true) {
+                return Err(AccessError::MultipleFocus);
+            }
+        }
+        Ok(Self(nodes))
+    }
+    pub fn nodes(&self) -> &[AccessNode] {
+        &self.0
+    }
+    pub fn into_nodes(self) -> Vec<AccessNode> {
+        self.0
+    }
+    /// Translate only actions supported by a live, enabled control.
+    pub fn dispatch(&self, id: u64, action: AccessAction, queue: &mut NativeInputQueue) -> bool {
+        let Some(node) = self.0.iter().find(|n| n.id == id) else {
+            return false;
+        };
+        if !supported_actions(node.role, node.focusable, node.disabled).contains(&action) {
+            return false;
+        }
+        action.push_events(node, queue);
+        true
+    }
+}
+
+/// AT-SPI adapters publish snapshots and wake the window for queued actions.
+/// Neither method may block on D-Bus.
+pub trait AtSpiTransport {
+    fn publish(&mut self, tree: &AccessTree);
+    fn next_action(&mut self) -> Option<(u64, AccessAction)>;
+}
+
 impl AccessNode {
     /// On or off, for controls that have two states.
     pub(crate) fn toggled(&self) -> Option<bool> {
@@ -52,7 +111,7 @@ impl AccessNode {
 
 /// What a screen reader asked a control to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AccessAction {
+pub enum AccessAction {
     Press,
     Focus,
     Increment,
@@ -149,8 +208,27 @@ mod tests {
             disabled: false,
         };
         assert_eq!(node.toggled(), Some(false));
+        assert!(matches!(
+            AccessTree::new(vec![node.clone(), node.clone()]),
+            Err(AccessError::InvalidId(1))
+        ));
+        let mut child = node.clone();
+        child.id = 8;
+        child.parent = Some(0);
+        assert!(matches!(
+            AccessTree::new(vec![child.clone()]),
+            Err(AccessError::Parent(0))
+        ));
+        let tree = AccessTree::new(vec![node.clone(), child.clone()]).expect("valid tree");
+        child.rect[0] = f32::NAN;
+        assert!(matches!(
+            AccessTree::new(vec![node.clone(), child]),
+            Err(AccessError::Bounds(1))
+        ));
         let (mut queue, mut events) = (NativeInputQueue::new(), Vec::new());
-        AccessAction::Press.push_events(&node, &mut queue);
+        assert!(!tree.dispatch(9, AccessAction::Press, &mut queue));
+        assert!(!tree.dispatch(7, AccessAction::Increment, &mut queue));
+        assert!(tree.dispatch(7, AccessAction::Press, &mut queue));
         queue.drain_into(&mut events);
         let inside = |x: f32, y: f32| {
             let [l, t, w, h] = node.rect;

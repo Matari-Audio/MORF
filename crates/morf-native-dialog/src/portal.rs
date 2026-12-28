@@ -22,7 +22,7 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
-use crate::{DialogKind, DialogRequest, DialogResult, Parent};
+use crate::{DialogError, DialogKind, DialogRequest, DialogResult, Parent};
 
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -79,6 +79,14 @@ struct Registry {
 impl DialogService {
     pub fn spawn(&self, request: DialogRequest) -> Result<DialogJob, String> {
         self.spawn_at(request, None)
+    }
+
+    /// Validate parenting before handing the request to the worker.
+    pub fn spawn_checked(&self, request: DialogRequest) -> Result<DialogJob, DialogError> {
+        if let Some(parent) = &request.parent {
+            parent.identifier()?;
+        }
+        self.spawn(request).map_err(DialogError::Backend)
     }
 
     fn spawn_at(
@@ -259,18 +267,6 @@ async fn bounded<T>(
     .await
 }
 
-fn parent_identifier(parent: Option<&Parent>) -> Result<String, String> {
-    match parent {
-        None => Ok(String::new()),
-        Some(Parent::X11(0)) => Err("File picker parent has no X11 window".into()),
-        Some(Parent::X11(window)) => Ok(format!("x11:{window:x}")),
-        Some(Parent::Wayland(handle)) if !handle.is_empty() && !handle.contains('\0') => {
-            Ok(format!("wayland:{handle}"))
-        }
-        Some(Parent::Wayland(_)) => Err("File picker parent has no exported Wayland handle".into()),
-    }
-}
-
 fn options(
     request: &DialogRequest,
     token: String,
@@ -353,7 +349,13 @@ async fn close(connection: &Connection, path: &OwnedObjectPath) {
 }
 
 async fn run(request: DialogRequest, address: Option<&str>, cancel: Receiver<()>) -> DialogResult {
-    let parent = parent_identifier(request.parent.as_ref())?;
+    let parent = request
+        .parent
+        .as_ref()
+        .map(Parent::identifier)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
     let mut random = [0_u8; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut random))

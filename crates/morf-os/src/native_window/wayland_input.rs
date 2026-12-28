@@ -378,7 +378,7 @@ pub(super) fn sweep_clipboard_sources(
 
 /// Reads UTF-8 / plain text from a nonblocking clipboard transfer pipe with bounded deadline.
 pub(super) fn read_clipboard_pipe(mut rx: UnixStream, timeout: Duration) -> Option<String> {
-    let _ = rx.set_nonblocking(true);
+    rx.set_nonblocking(true).ok()?;
     let fd = rx.as_raw_fd();
     let deadline = Instant::now() + timeout;
     let mut buf = Vec::new();

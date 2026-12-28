@@ -1197,13 +1197,33 @@ impl Default for PresentConfig {
 }
 
 /// Native window handles as plain integers, so safe-code callers can pass them through.
-/// The caller keeps every handle alive until `GpuPresenter::detach_surface`.
+/// These descriptors borrow native objects. Attach on their owning UI thread and keep
+/// them alive through detach, including pending presentation. Xlib and Wayland
+/// objects must belong to the supplied display. Metal expects a live NSView.
+/// Integer checks cannot establish pointer provenance or extend native lifetimes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeSurface {
     Xlib { display: usize, window: u64 },
     Wayland { display: usize, surface: usize },
     Metal { ns_view: usize },
     Win32 { hinstance: usize, hwnd: usize },
+}
+
+impl NativeSurface {
+    /// Check the representation before passing borrowed objects to a driver.
+    /// A Win32 instance may be absent when the backend only needs the HWND.
+    pub fn validate(self) -> Result<(), FfiError> {
+        match self {
+            Self::Xlib { display, window } => {
+                display != 0 && (1..=u64::from(u32::MAX)).contains(&window)
+            }
+            Self::Wayland { display, surface } => display != 0 && surface != 0,
+            Self::Metal { ns_view } => ns_view != 0,
+            Self::Win32 { hwnd, .. } => hwnd != 0,
+        }
+        .then_some(())
+        .ok_or(FfiError::Backend("invalid native surface"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
