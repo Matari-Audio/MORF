@@ -4,6 +4,17 @@ All notable changes to MORF 2 (`v2` branch of `Matari-Audio/MORF`) are documente
 
 ## Unreleased
 
+## 2.3.1 (2026-12-28)
+
+- improvement: Bind the owning plugin instance's active diagnostics session across main editor and native popup window view builds, event dispatch, and late session rebinding.
+- improvement: Automatically enrich the Diagnostics modal with live runtime audio, graphics, display, and diagnostic upload status, merged lifecycle activity, combined Copy Diagnostics export, and a one-click Open Logs button.
+- improvement: Upgraded BandFocusOverlay handles to sleek Gullfoss-style full-length acoustic boundary bars with flush inward wedges and mid-line grip beads, refined Guided Tour typography with native inline keycap chips and semantic term highlights, and offloaded first-run tour persistence off the UI thread.
+- fix: Fix inline link button underlines stretching across parent width and refine About modal spacing and footer layout.
+- fix: Fix macOS 15 Metal glyph-atlas recovery, AppKit layer hosting, occlusion wake, and wire Diagnostics v2 visibility and GPU error reporting.
+- fix: Restored S2Icon::Settings to the plain Spectrum 2 cog glyph (U+E000) framework-wide and strengthened BandFocusOverlay outside-range curtain dimming.
+- fix: Fix Linux Vulkan swapchain resize and fence-timeout teardown stability, cap software-adapter acquire timeouts, fix macOS Metal async error recovery, drawable exhaustion backoff, and duplicate error reporting, propagate Windows D3D11 live backdrop errors, fix idle caret/tooltip clock stalls and popup wake scheduling, and preserve GPU backend error attribution in diagnostics.
+- fix: Fix Win32 popup wakeup preservation and non-client frame clamping, X11 XSETTINGS numeric byte-order DPI detection, Wayland multi-output tracking and hotplug, macOS wake retargeting on pump reopen, and macOS command-key tests.
+
 ## 2.3.0 (2026-12-27)
 
 - feat: Added `morf_kit_data::poly_fill` keyed closed-polygon primitive for vertical spectrometers and filled data regions.
