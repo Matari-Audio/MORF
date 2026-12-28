@@ -3,7 +3,7 @@
 //! Automatable parameters, lock-free audio telemetry, and persisted UI state for `morf-metaplugin`.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use moose::prelude::*;
 
@@ -33,6 +33,7 @@ pub struct WaveformRing {
     write_idx: AtomicU32,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
+    peak_gen: AtomicU64,
 }
 
 impl Default for WaveformRing {
@@ -42,6 +43,7 @@ impl Default for WaveformRing {
             write_idx: AtomicU32::new(0),
             peak_l: AtomicU32::new(0.0f32.to_bits()),
             peak_r: AtomicU32::new(0.0f32.to_bits()),
+            peak_gen: AtomicU64::new(0),
         }
     }
 }
@@ -80,6 +82,32 @@ impl WaveformRing {
         };
         self.peak_l.store(l.to_bits(), Ordering::Relaxed);
         self.peak_r.store(r.to_bits(), Ordering::Relaxed);
+        self.peak_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Monotonic generation bumped on every wait-free audio-thread [`Self::store_peaks`] call.
+    #[inline]
+    #[must_use]
+    pub fn peak_generation(&self) -> u64 {
+        self.peak_gen.load(Ordering::Acquire)
+    }
+
+    /// Consume newly published stereo peaks if a newer generation arrived since `last_gen`.
+    ///
+    /// Returns `None` once audio processing stops so UI meters decay to silence (0 Hz idle)
+    /// instead of re-reading stale peaks indefinitely.
+    #[inline]
+    #[must_use]
+    pub fn take_peaks_if_updated(&self, last_gen: &mut u64) -> Option<(f32, f32)> {
+        let generation = self.peak_gen.load(Ordering::Acquire);
+        if generation == *last_gen {
+            return None;
+        }
+        *last_gen = generation;
+        Some((
+            f32::from_bits(self.peak_l.load(Ordering::Relaxed)),
+            f32::from_bits(self.peak_r.load(Ordering::Relaxed)),
+        ))
     }
 
     /// Read latest stereo peaks on the UI thread.

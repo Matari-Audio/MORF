@@ -654,3 +654,75 @@ fn popup_window_host_propagates_and_rebinds_diag_session() {
         "rebound EditorWindows session must update already-open popups immediately"
     );
 }
+
+#[test]
+fn l4a14_unchanged_sync_does_not_rebuild_untouched_sibling_popups() {
+    let (owner, mut mgr, wins) = headless_owner(full_caps());
+    let mut host: PopupWindowHost<DialogKey> = PopupWindowHost::new(true);
+    let builds_settings = Rc::new(Cell::new(0usize));
+    let builds_about = Rc::new(Cell::new(0usize));
+
+    // Explicit 8-field struct literal proves 2.x source compatibility for external callers.
+    let spec_settings = PopupWindowSpec {
+        title: String::from("Settings"),
+        size: (400, 300),
+        min_size: (400, 300),
+        max_size: None,
+        resizable: true,
+        placement: Placement::Centered,
+        backdrop: Backdrop::Opaque,
+        focus: true,
+    };
+    let spec_about = PopupWindowSpec::new("About", (320, 220));
+    host.set_content_revision(DialogKey::Settings, 1);
+    host.set_content_revision(DialogKey::About, 1);
+    let desired = [
+        (DialogKey::Settings, spec_settings.clone()),
+        (DialogKey::About, spec_about.clone()),
+    ];
+
+    assert!(host.sync(&wins, &desired, |key| match key {
+        DialogKey::Settings => Box::new(StubDialogView {
+            label: "Settings",
+            builds: Rc::clone(&builds_settings),
+        }),
+        DialogKey::About => Box::new(StubDialogView {
+            label: "About",
+            builds: Rc::clone(&builds_about),
+        }),
+        DialogKey::Diagnostics => unreachable!(),
+    }));
+    assert!(wins.flush_into(&mut mgr, &owner));
+    // Drain warmup frames + promotion frame.
+    for _ in 0..4 {
+        let _ = host.poll(&wins);
+        let _ = mgr.tick_all(1.0 / 60.0);
+    }
+    let settled_settings = builds_settings.get();
+    let settled_about = builds_about.get();
+    assert!(settled_settings >= 1 && settled_about >= 1);
+
+    // Repeated unchanged syncs & unchanged content revisions must NOT trigger rebuilds.
+    for _ in 0..5 {
+        host.set_content_revision(DialogKey::Settings, 1);
+        host.set_content_revision(DialogKey::About, 1);
+        assert!(host.sync(&wins, &desired, |_| panic!("must not respawn")));
+        assert!(
+            !mgr.tick_all(1.0 / 60.0),
+            "unchanged sync must leave static child popups idle"
+        );
+    }
+    assert_eq!(builds_settings.get(), settled_settings);
+    assert_eq!(builds_about.get(), settled_about);
+
+    // Mutating only Settings' content_revision must rebuild ONLY Settings, leaving About idle.
+    host.set_content_revision(DialogKey::Settings, 2);
+    assert!(host.sync(&wins, &desired, |_| panic!("must not respawn")));
+    assert!(mgr.tick_all(1.0 / 60.0));
+    assert_eq!(builds_settings.get(), settled_settings + 1);
+    assert_eq!(
+        builds_about.get(),
+        settled_about,
+        "untouched sibling popup must not rebuild when only Settings changed"
+    );
+}

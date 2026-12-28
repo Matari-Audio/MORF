@@ -260,7 +260,8 @@ struct ParsedSnapshot {
     note_text: String,
     viewport_w: f32,
     viewport_h: f32,
-    frames_rendered: u64,
+    frames_built: u64,
+    frames_presented: u64,
     scroll_y: f32,
     gain_db: f32,
     note_cx: f32,
@@ -381,10 +382,15 @@ fn parse_snapshot_json(json: &str) -> Result<ParsedSnapshot, String> {
                     .parse::<f32>()
                     .map_err(|e| format!("bad viewport_h: {e}"))?;
             }
-            "frames_rendered" => {
-                snap.frames_rendered = read_token(&mut i)
+            "frames_built" => {
+                snap.frames_built = read_token(&mut i)
                     .parse::<u64>()
-                    .map_err(|e| format!("bad frames_rendered: {e}"))?;
+                    .map_err(|e| format!("bad frames_built: {e}"))?;
+            }
+            "frames_presented" => {
+                snap.frames_presented = read_token(&mut i)
+                    .parse::<u64>()
+                    .map_err(|e| format!("bad frames_presented: {e}"))?;
             }
             "scroll_y" => {
                 snap.scroll_y = read_token(&mut i)
@@ -480,6 +486,7 @@ fn run_manifest_and_parser_self_tests() -> Vec<ContractCase> {
     // Verify JSON encoder/decoder round-trip including escaped quotes and backslashes.
     let mut sample = morf_metaplugin::ContractSnapshot {
         frames_built: 42,
+        frames_presented: 39,
         focused_id: Some("note_input".to_owned()),
         focus_is_text: true,
         note_text: "hello \"vst3\" \\ live10".to_owned(),
@@ -512,7 +519,29 @@ fn run_manifest_and_parser_self_tests() -> Vec<ContractCase> {
     assert_eq!(decoded.focused, "note_input");
     assert!(decoded.focus_is_text);
     assert_eq!(decoded.note_text, "hello \"vst3\" \\ live10");
-    assert_eq!(decoded.frames_rendered, 42);
+    assert_eq!(decoded.frames_built, 42);
+    assert_eq!(decoded.frames_presented, 39);
+
+    // L4B-02 self-test: run-loop timer traffic must never mask missing X11 host heartbeats.
+    let t0 = Instant::now();
+    let timer_only: Vec<Instant> = (1..=30)
+        .map(|i| t0 + Duration::from_millis(i * 16))
+        .collect();
+    let t_end = t0 + Duration::from_millis(500);
+    let starved = summarize_host_heartbeats(t0, t_end, &[], &timer_only);
+    assert_eq!(
+        starved.0, 0,
+        "run-loop timer timestamps must never count as X11 host heartbeat ticks"
+    );
+    assert_eq!(
+        starved.2, 30,
+        "run-loop timer timestamps must be tracked independently from host heartbeats"
+    );
+    assert!(
+        starved.1 >= 500,
+        "zero host heartbeats across 500 ms must report full 500 ms starvation gap (got {} ms)",
+        starved.1
+    );
     assert!((decoded.viewport_w - 960.0).abs() < 0.01);
     assert!((decoded.viewport_h - 640.0).abs() < 0.01);
     assert!((decoded.scroll_y - 12.5).abs() < 0.01);
@@ -1490,13 +1519,41 @@ fn sample_pixels(
     }
 }
 
+/// Computes `(host_heartbeat_ticks, max_gap_ms, run_loop_timer_ticks)` strictly from
+/// `host_heartbeat_times`, never allowing `run_loop_timer_times` to mask host UI starvation.
+fn summarize_host_heartbeats(
+    start: Instant,
+    end: Instant,
+    host_heartbeat_times: &[Instant],
+    run_loop_timer_times: &[Instant],
+) -> (usize, u64, usize) {
+    let max_gap_ms = if host_heartbeat_times.is_empty() {
+        end.saturating_duration_since(start).as_millis() as u64
+    } else {
+        let mut gap = 0u64;
+        let mut prev = start;
+        for t in host_heartbeat_times {
+            gap = gap.max(t.saturating_duration_since(prev).as_millis() as u64);
+            prev = *t;
+        }
+        gap.max(end.saturating_duration_since(prev).as_millis() as u64)
+    };
+    (
+        host_heartbeat_times.len(),
+        max_gap_ms,
+        run_loop_timer_times.len(),
+    )
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 struct LivenessReport {
     ticks: usize,
     max_gap_ms: u64,
     paint_count: Option<usize>,
     run_loop_timers: usize,
-    frames_delta: u64,
+    run_loop_timer_ticks: usize,
+    frames_built_delta: u64,
+    frames_presented_delta: u64,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1614,13 +1671,14 @@ fn focus_note_input<H: NativeVst3Host>(host: &mut H) -> ParsedSnapshot {
     let latest = host.read_snapshot().unwrap_or_default();
     assert!(
         ok,
-        "[{}] clicking note_input at ({:.1}, {:.1}) did not acquire text focus (focused={:?}, focus_is_text={}, frames={})",
+        "[{}] clicking note_input at ({:.1}, {:.1}) did not acquire text focus (focused={:?}, focus_is_text={}, built={}, presented={})",
         host.platform_tag(),
         snap.note_cx,
         snap.note_cy,
         latest.focused,
         latest.focus_is_text,
-        latest.frames_rendered
+        latest.frames_built,
+        latest.frames_presented
     );
     latest
 }
@@ -1636,8 +1694,9 @@ fn execute_all_contracts<H: NativeVst3Host>(
 
     // Wait for initial compiled-bundle frame and laid-out contract widget centers.
     let initial_ready = host.wait_until(Duration::from_secs(20), |h| {
-        h.read_snapshot()
-            .is_some_and(|s| s.frames_rendered >= 1 && s.note_cx > 0.0 && s.knob_cx > 0.0)
+        h.read_snapshot().is_some_and(|s| {
+            s.frames_built >= 1 && s.frames_presented >= 1 && s.note_cx > 0.0 && s.knob_cx > 0.0
+        })
     });
     let initial = host.read_snapshot().unwrap_or_default();
     assert!(
@@ -1645,8 +1704,9 @@ fn execute_all_contracts<H: NativeVst3Host>(
         "[{plat}] compiled VST3 bundle did not publish initial layout snapshot within 20 s ({initial:?})"
     );
     println!(
-        "[host_contract] [{plat}] compiled VST3 ready: frames={}, viewport={}x{}, note=({:.1},{:.1}), knob=({:.1},{:.1})",
-        initial.frames_rendered,
+        "[host_contract] [{plat}] compiled VST3 ready: built={}, presented={}, viewport={}x{}, note=({:.1},{:.1}), knob=({:.1},{:.1})",
+        initial.frames_built,
+        initial.frames_presented,
         initial.viewport_w,
         initial.viewport_h,
         initial.note_cx,
@@ -1803,12 +1863,14 @@ fn execute_all_contracts<H: NativeVst3Host>(
         let report = host.measure_host_liveness(Duration::from_millis(1600), &watchdog);
         drop(watchdog);
         println!(
-            "[host_contract] [{plat}] LIVE-001 telemetry: ticks={}, max_gap_ms={}, paint_count={:?}, run_loop_timers={}, frames_delta={}",
+            "[host_contract] [{plat}] LIVE-001 telemetry: host_ticks={}, max_gap_ms={}, paint_count={:?}, run_loop_timers={} ({} ticks), built_delta={}, presented_delta={}",
             report.ticks,
             report.max_gap_ms,
             report.paint_count,
             report.run_loop_timers,
-            report.frames_delta
+            report.run_loop_timer_ticks,
+            report.frames_built_delta,
+            report.frames_presented_delta
         );
         assert!(
             report.ticks >= 10,
@@ -1821,9 +1883,10 @@ fn execute_all_contracts<H: NativeVst3Host>(
             report.max_gap_ms
         );
         assert!(
-            report.frames_delta >= 5,
-            "[{plat}] LIVE-001: compiled VST3 editor rendered only {} frames (< 5) during 1.6 s continuous animation window",
-            report.frames_delta
+            report.frames_presented_delta >= 5,
+            "[{plat}] LIVE-001: compiled VST3 editor presented only {} frames (< 5; built={}) during 1.6 s continuous animation window",
+            report.frames_presented_delta,
+            report.frames_built_delta
         );
         if plat == "windows" {
             let paints = report.paint_count.unwrap_or(0);
@@ -1842,20 +1905,24 @@ fn execute_all_contracts<H: NativeVst3Host>(
     {
         let steps: [(u32, u32); 4] = [(880, 600), (960, 660), (640, 440), (800, 560)];
         for (target_w, target_h) in steps {
-            let before_frames = host.read_snapshot().map_or(0, |s| s.frames_rendered);
+            let before_presented = host.read_snapshot().map_or(0, |s| s.frames_presented);
             let (cw, ch) = host.resize_and_check(target_w, target_h);
             let updated = host.wait_until(Duration::from_secs(10), |h| {
                 h.read_snapshot().is_some_and(|s| {
                     (s.viewport_w - cw as f32).abs() <= 2.0
                         && (s.viewport_h - ch as f32).abs() <= 2.0
-                        && s.frames_rendered > before_frames
+                        && s.frames_presented > before_presented
                 })
             });
             let after = host.read_snapshot().unwrap_or_default();
             assert!(
                 updated,
-                "[{plat}] RESIZE-001: resize to {cw}x{ch} did not settle (viewport={:.1}x{:.1}, frames {} -> {})",
-                after.viewport_w, after.viewport_h, before_frames, after.frames_rendered
+                "[{plat}] RESIZE-001: resize to {cw}x{ch} did not present a resized frame (viewport={:.1}x{:.1}, presented {} -> {}, built={})",
+                after.viewport_w,
+                after.viewport_h,
+                before_presented,
+                after.frames_presented,
+                after.frames_built
             );
             // Pump briefly so the presented swapchain/surface reflects the newly sized frame.
             for _ in 0..4 {
@@ -2729,11 +2796,14 @@ mod linux_host {
             duration: Duration,
             watchdog: &WatchdogGuard,
         ) -> LivenessReport {
-            let frames_before = self.read_snapshot().map_or(0, |s| s.frames_rendered);
+            let (built_before, presented_before) = self
+                .read_snapshot()
+                .map_or((0, 0), |s| (s.frames_built, s.frames_presented));
             let start = Instant::now();
             let mut next_ping = start;
             let mut ping_seq: c_long = 0;
-            let mut heartbeat_times: Vec<Instant> = Vec::new();
+            let mut x11_heartbeat_times: Vec<Instant> = Vec::new();
+            let mut run_loop_timer_times: Vec<Instant> = Vec::new();
             let mut run_loop_timers = 0usize;
 
             while start.elapsed() < duration {
@@ -2762,7 +2832,7 @@ mod linux_host {
                 let timers_fired = unsafe { HostPlugFrame::pump_run_loop(self.plug_frame) };
                 if timers_fired > 0 {
                     run_loop_timers = run_loop_timers.saturating_add(timers_fired);
-                    heartbeat_times.push(Instant::now());
+                    run_loop_timer_times.push(Instant::now());
                 }
 
                 unsafe {
@@ -2773,7 +2843,7 @@ mod linux_host {
                         if ev.ev_type == CLIENT_MESSAGE
                             && ev.client_message.message_type == self.atom_heartbeat
                         {
-                            heartbeat_times.push(Instant::now());
+                            x11_heartbeat_times.push(Instant::now());
                         }
                     }
                 }
@@ -2782,22 +2852,23 @@ mod linux_host {
             }
 
             let end = Instant::now();
-            let frames_after = self.read_snapshot().map_or(0, |s| s.frames_rendered);
-            let mut max_gap_ms = 0u64;
-            let mut prev = start;
-            for t in &heartbeat_times {
-                max_gap_ms = max_gap_ms.max(t.saturating_duration_since(prev).as_millis() as u64);
-                prev = *t;
-            }
-            if !heartbeat_times.is_empty() {
-                max_gap_ms = max_gap_ms.max(end.saturating_duration_since(prev).as_millis() as u64);
-            }
+            let (built_after, presented_after) = self
+                .read_snapshot()
+                .map_or((0, 0), |s| (s.frames_built, s.frames_presented));
+            let (ticks, max_gap_ms, run_loop_timer_ticks) = super::summarize_host_heartbeats(
+                start,
+                end,
+                &x11_heartbeat_times,
+                &run_loop_timer_times,
+            );
             LivenessReport {
-                ticks: heartbeat_times.len(),
+                ticks,
                 max_gap_ms,
                 paint_count: None,
                 run_loop_timers,
-                frames_delta: frames_after.saturating_sub(frames_before),
+                run_loop_timer_ticks,
+                frames_built_delta: built_after.saturating_sub(built_before),
+                frames_presented_delta: presented_after.saturating_sub(presented_before),
             }
         }
 
@@ -3514,7 +3585,9 @@ mod windows_host {
                 "SetTimer(16 ms) on Windows host parent failed"
             );
 
-            let frames_before = self.read_snapshot().map_or(0, |s| s.frames_rendered);
+            let (built_before, presented_before) = self
+                .read_snapshot()
+                .map_or((0, 0), |s| (s.frames_built, s.frames_presented));
             let start = Instant::now();
             while start.elapsed() < duration {
                 self.pump_once();
@@ -3526,26 +3599,23 @@ mod windows_host {
             unsafe {
                 let _ = KillTimer(self.parent, HOST_TIMER_ID);
             }
-            let frames_after = self.read_snapshot().map_or(0, |s| s.frames_rendered);
+            let (built_after, presented_after) = self
+                .read_snapshot()
+                .map_or((0, 0), |s| (s.frames_built, s.frames_presented));
             let ticks = TIMER_TICKS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let mut max_gap_ms = 0u64;
-            let mut prev = start;
-            for t in &ticks {
-                max_gap_ms = max_gap_ms.max(t.saturating_duration_since(prev).as_millis() as u64);
-                prev = *t;
-            }
-            if !ticks.is_empty() {
-                max_gap_ms = max_gap_ms.max(end.saturating_duration_since(prev).as_millis() as u64);
-            }
+            let (tick_count, max_gap_ms, _) =
+                super::summarize_host_heartbeats(start, end, &ticks, &[]);
             LivenessReport {
-                ticks: ticks.len(),
+                ticks: tick_count,
                 max_gap_ms,
                 paint_count: Some(PAINT_COUNT.load(Ordering::Acquire)),
                 run_loop_timers: 0,
-                frames_delta: frames_after.saturating_sub(frames_before),
+                run_loop_timer_ticks: 0,
+                frames_built_delta: built_after.saturating_sub(built_before),
+                frames_presented_delta: presented_after.saturating_sub(presented_before),
             }
         }
 

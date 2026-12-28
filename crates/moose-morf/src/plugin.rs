@@ -66,6 +66,20 @@ struct Touched<P> {
     held: bool,
 }
 
+/// Monotonic non-zero owner ID generator so sibling [`Params`] instances sharing one
+/// [`TypedBridge`] hold independent gesture claims per parameter.
+static NEXT_PARAMS_GESTURE_OWNER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_gesture_owner() -> u64 {
+    loop {
+        let id = NEXT_PARAMS_GESTURE_OWNER.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
 /// Param-bound control state. Reads the store's values and sends each UI change either to the
 /// host as a complete `begin → set → end` gesture through the [`TypedBridge`] ([`Params::new`]),
 /// or straight into a host-invisible store ([`Params::local`]). Kit bindings work on both.
@@ -76,6 +90,7 @@ pub struct Params<P: Param> {
     store: Arc<dyn moose_params::Params>,
     infos: Vec<ParamInfo>,
     bridge: TypedBridge<P>,
+    gesture_owner: u64,
     sink: Sink<P>,
     /// The open action, in the order its params were first touched.
     touched: Vec<Touched<P>>,
@@ -111,6 +126,7 @@ impl<P: Param> Params<P> {
             infos: store.param_infos(),
             store,
             bridge,
+            gesture_owner: next_gesture_owner(),
             sink: Sink::Host {
                 ctx,
                 buf: Vec::new(),
@@ -143,6 +159,7 @@ impl<P: Param> Params<P> {
             infos: params.param_infos(),
             store: params,
             bridge: TypedBridge::new(0),
+            gesture_owner: next_gesture_owner(),
             sink,
             touched: Vec::new(),
             history: None,
@@ -341,8 +358,12 @@ impl<P: Param> Params<P> {
         }
         self.flush();
         match &self.sink {
-            Sink::Host { ctx: Some(ctx), .. } => ctx.begin_edit(p),
-            Sink::Host { .. } => self.bridge.begin_edit(p),
+            Sink::Host { ctx: Some(ctx), .. } => {
+                if self.bridge.acquire_edit_holder(p, self.gesture_owner) {
+                    ctx.begin_edit(p);
+                }
+            }
+            Sink::Host { .. } => self.bridge.begin_edit_owned(p, self.gesture_owner),
             Sink::Local { .. } => {}
         }
     }
@@ -381,8 +402,12 @@ impl<P: Param> Params<P> {
     fn release(&mut self, p: P) {
         self.flush();
         match &self.sink {
-            Sink::Host { ctx: Some(ctx), .. } => ctx.end_edit(p),
-            Sink::Host { .. } => self.bridge.end_edit(p),
+            Sink::Host { ctx: Some(ctx), .. } => {
+                if self.bridge.release_edit_holder(p, self.gesture_owner) {
+                    ctx.end_edit(p);
+                }
+            }
+            Sink::Host { .. } => self.bridge.end_edit_owned(p, self.gesture_owner),
             Sink::Local { .. } => {}
         }
     }
@@ -421,6 +446,12 @@ impl<P: Param> Params<P> {
         self.end(p);
     }
 
+    /// Returns `true` if any parameter edit gesture is still held open.
+    #[must_use]
+    pub fn has_active_edits(&self) -> bool {
+        self.touched.iter().any(|t| t.held)
+    }
+
     /// Closes every open gesture and keeps the values.
     pub fn finish(&mut self) {
         while let Some(p) = self.touched.iter().find(|t| t.held).map(|t| t.p) {
@@ -428,8 +459,24 @@ impl<P: Param> Params<P> {
         }
     }
 
+    /// Releases every open or orphaned gesture owned by this [`Params`] instance without reverting
+    /// current values and clears any residual touched-gesture state so undo/local commits cannot
+    /// stay permanently jammed, while leaving any sibling editor's gestures on a shared bridge
+    /// untouched.
+    ///
+    /// Called automatically on [`Drop`] (editor close/teardown) and safe to call on frame cleanup.
+    pub fn cancel_all_active_edits(&mut self) {
+        while let Some(t) = self.touched.pop() {
+            if t.held {
+                self.release(t.p);
+            }
+        }
+        self.flush();
+    }
+
     /// Takes the open action back, e.g. from [`View::cancel`]: its params return to their start
-    /// values, its gestures end, and no undo step is left.
+    /// values, its gestures end, and no undo step is left. Scoped strictly to gestures owned by
+    /// this [`Params`] instance so sibling editors sharing a bridge are never disturbed.
     pub fn cancel(&mut self) {
         while let Some(t) = self.touched.pop() {
             self.write(t.p, t.before);
@@ -437,7 +484,6 @@ impl<P: Param> Params<P> {
                 self.release(t.p);
             }
         }
-        self.bridge.cancel_active_edits();
         self.flush();
     }
 
@@ -521,6 +567,12 @@ impl<P: Param> Params<P> {
             }
         }
         true
+    }
+}
+
+impl<P: Param> Drop for Params<P> {
+    fn drop(&mut self) {
+        self.cancel_all_active_edits();
     }
 }
 
@@ -774,27 +826,12 @@ impl View for DynView {
         let update = self.updates.as_ref().is_some_and(UpdatePrompt::changed);
         self.inner.changed() || update
     }
-    fn wants_frame(&self) -> bool {
-        self.inner.wants_frame()
-    }
-    fn after_frame(&mut self, ui: &mut Ui) {
-        self.inner.after_frame(ui);
-    }
-    fn cancel(&mut self, ui: &mut Ui) {
-        self.inner.cancel(ui);
-    }
-    fn on_close_requested(&mut self) -> bool {
-        self.inner.on_close_requested()
-    }
     fn host_bounds(&self) -> Option<morf::HostBounds> {
         if self.suppress_host_bounds {
             None
         } else {
             self.inner.host_bounds().or(self.fallback_bounds)
         }
-    }
-    fn user_scale_override(&self) -> Option<f32> {
-        self.inner.user_scale_override()
     }
     fn request_resize(&mut self, w: u32, h: u32) -> bool {
         if self.inner.request_resize(w, h) {
@@ -806,24 +843,13 @@ impl View for DynView {
         }
         false
     }
-    fn rescaled(&mut self, scale: f64, logical: (u32, u32)) {
-        self.inner.rescaled(scale, logical);
-    }
-    fn viewport_changed(&mut self, viewport: &morf::ViewportState) {
-        self.inner.viewport_changed(viewport);
-    }
-    fn claims_key(&self, key: &morf::Key, mods: morf::Mods) -> bool {
-        self.inner.claims_key(key, mods)
-    }
     fn still(&self, ui: &Ui) -> bool {
         self.inner.still(ui) && !self.updates.as_ref().is_some_and(UpdatePrompt::changed)
     }
-    fn hover_only_on_target_change(&self, ui: &Ui) -> bool {
-        self.inner.hover_only_on_target_change(ui)
-    }
-    fn min_size(&self) -> morf::Size {
-        self.inner.min_size()
-    }
+    crate::delegate_view_methods!(direct inner:
+        wants_frame, after_frame, cancel, on_close_requested, user_scale_override,
+        rescaled, viewport_changed, claims_key, hover_only_on_target_change, min_size
+    );
 }
 
 struct ChildWindow {
@@ -973,16 +999,7 @@ impl PluginWindowManager {
         if !self.host_visible {
             native.set_visible(false);
         }
-        let (ns, os) = (native.scale_factor(), owner.scale_factor());
-        let scale = if ns.is_finite()
-            && ns > 0.0
-            && ((ns - 1.0).abs() > f64::EPSILON || !os.is_finite() || os <= 0.0)
-        {
-            ns
-        } else {
-            os
-        }
-        .clamp(0.25, 8.0);
+        let scale = resolve_child_window_scale(native.scale_factor(), owner.scale_factor());
         let (pw, ph) = native.size();
         let lw = ((f64::from(pw) / scale).round().max(1.0)) as u32;
         let lh = ((f64::from(ph) / scale).round().max(1.0)) as u32;
@@ -1438,20 +1455,39 @@ impl EditorWindows {
     }
 }
 
-fn backdrop_to_u8(b: Backdrop) -> u8 {
+/// Resolves a newly opened child popup window's scale factor, distinguishing an unknown/invalid
+/// scale (`!is_finite() || <= 0.0`, falling back to `owner_scale`) from an explicit native `1.0x`.
+fn resolve_child_window_scale(native_scale: f64, owner_scale: f64) -> f64 {
+    if native_scale.is_finite() && native_scale > 0.0 {
+        native_scale
+    } else if owner_scale.is_finite() && owner_scale > 0.0 {
+        owner_scale
+    } else {
+        1.0
+    }
+    .clamp(0.25, 8.0)
+}
+
+pub(crate) fn backdrop_to_u8(b: Backdrop) -> u8 {
     match b {
         Backdrop::Opaque => 0,
         Backdrop::Translucent => 1,
         Backdrop::Frosted => 2,
     }
 }
-fn backdrop_from_u8(v: u8) -> Backdrop {
+pub(crate) fn backdrop_from_u8(v: u8) -> Backdrop {
     match v {
         1 => Backdrop::Translucent,
         2 => Backdrop::Frosted,
         _ => Backdrop::Opaque,
     }
 }
+
+const HOST_KEY_PENDING: u8 = 0;
+const HOST_KEY_CLAIMED: u8 = 1;
+const HOST_KEY_TIMED_OUT: u8 = 2;
+/// Bounded grace wait when a worker already claimed a host key right as the caller timed out.
+const HOST_KEY_CLAIM_GRACE_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 struct ColdCommands {
@@ -1475,7 +1511,7 @@ struct MailboxSizeState {
 struct PendingHostKey {
     event: moose_core::HostKeyEvent,
     reply: HostKeyReplyGuard,
-    cancelled: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
 }
 
 /// Panic-safe guard stored inside [`PendingHostKey`] guaranteeing every queued or drained
@@ -1553,6 +1589,24 @@ pub(crate) struct EditorMailbox {
     host_keys: Mutex<VecDeque<PendingHostKey>>,
 }
 
+fn compute_effective_min(
+    base_min: (u32, u32),
+    bounds_handle: Option<&EditorBoundsHandle>,
+    mailbox: Option<&EditorMailbox>,
+) -> (u32, u32) {
+    let dyn_min = bounds_handle.map_or((0, 0), EditorBoundsHandle::effective_min_size);
+    let base_eff = (base_min.0.max(dyn_min.0), base_min.1.max(dyn_min.1));
+    let cur_rev = bounds_handle.map_or(0, EditorBoundsHandle::revision);
+    if let Some(mb) = mailbox
+        && !mb.dock_reserved.load(Ordering::Acquire)
+        && mb.live_min_rev.load(Ordering::Acquire) == cur_rev
+        && let Some((lw, lh)) = unpack_size(mb.live_min_size.load(Ordering::Acquire))
+    {
+        return (base_eff.0.max(lw), base_eff.1.max(lh));
+    }
+    base_eff
+}
+
 impl EditorMailbox {
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn new(size: (u32, u32)) -> Self {
@@ -1585,25 +1639,11 @@ impl EditorMailbox {
     }
 
     fn effective_min_size(&self) -> (u32, u32) {
-        let dyn_min = self
-            .bounds_handle
-            .as_ref()
-            .map_or((0, 0), EditorBoundsHandle::effective_min_size);
-        let base_eff = (
-            self.fit_spec.base_min.0.max(dyn_min.0),
-            self.fit_spec.base_min.1.max(dyn_min.1),
-        );
-        let cur_rev = self
-            .bounds_handle
-            .as_ref()
-            .map_or(0, EditorBoundsHandle::revision);
-        if !self.dock_reserved.load(Ordering::Acquire)
-            && self.live_min_rev.load(Ordering::Acquire) == cur_rev
-            && let Some((lw, lh)) = unpack_size(self.live_min_size.load(Ordering::Acquire))
-        {
-            return (base_eff.0.max(lw), base_eff.1.max(lh));
-        }
-        base_eff
+        compute_effective_min(
+            self.fit_spec.base_min,
+            self.bounds_handle.as_ref(),
+            Some(self),
+        )
     }
 
     fn fit_size(&self, size: (u32, u32)) -> (u32, u32) {
@@ -1683,14 +1723,7 @@ impl EditorMailbox {
 
     fn publish_live<V: View>(&self, ed: &MorfEditor<V>, win_count: usize) {
         let observed = self.editor_host_size_gen.load(Ordering::Acquire);
-        let logical = ed.logical_size();
-        let (accepted, changed) = self.update_live_size_if_current(logical, observed);
-        if accepted
-            && changed
-            && let Some(prefs) = &self.persisted_size
-        {
-            prefs.note_resized(self.fit_size(logical), Instant::now());
-        }
+        let _ = self.publish_size_if_current(ed.logical_size(), observed);
         self.live_scale
             .store(ed.window_scale().map_or(0, f64::to_bits), Ordering::Release);
         if ed.window().dock_edge().is_none() {
@@ -1707,8 +1740,8 @@ impl EditorMailbox {
     }
 
     fn apply_to<V: View>(&self, ed: &mut MorfEditor<V>, mgr: &mut PluginWindowManager) {
-        let pending_session = lock_unpoison(&self.cold).diag_session.take();
-        if let Some(session) = pending_session {
+        let cold = std::mem::take(&mut *lock_unpoison(&self.cold));
+        if let Some(session) = cold.diag_session {
             ed.bind_diagnostics_session(session.clone());
             mgr.bind_diagnostics_session(session);
         }
@@ -1737,38 +1770,26 @@ impl EditorMailbox {
             ed.set_visible(visible);
             mgr.set_host_visibility(visible);
         }
-        let cold = {
-            let mut g = lock_unpoison(&self.cold);
-            (
-                g.title.take(),
-                g.transient.take(),
-                g.activation_token.take(),
-                g.dock_thickness.take(),
-                g.backdrop.take(),
-                g.focus.take(),
-                std::mem::take(&mut g.request_close),
-            )
-        };
-        if let Some(title) = cold.0 {
+        if let Some(title) = cold.title {
             ed.window_mut().set_title(&title);
         }
-        if let Some(handle) = cold.1 {
+        if let Some(handle) = cold.transient {
             let _ = ed.window_mut().set_wayland_transient(&handle);
         }
-        if let Some(token) = cold.2 {
+        if let Some(token) = cold.activation_token {
             let _ = ed.window_mut().set_wayland_activation_token(&token);
         }
-        if let Some(thickness) = cold.3 {
+        if let Some(thickness) = cold.dock_thickness {
             ed.window_mut().set_dock_thickness(thickness);
         }
-        if let Some(backdrop) = cold.4 {
+        if let Some(backdrop) = cold.backdrop {
             self.granted_backdrop
                 .store(backdrop_to_u8(ed.set_backdrop(backdrop)), Ordering::Release);
         }
-        if let Some(focused) = cold.5 {
+        if let Some(focused) = cold.focus {
             let _ = ed.handle_event(morf_os::NativeEvent::FocusChanged(focused));
         }
-        if cold.6 {
+        if cold.request_close {
             let _ = ed.handle_event(morf_os::NativeEvent::CloseRequested);
         }
         let host_keys: Vec<PendingHostKey> = {
@@ -1776,7 +1797,18 @@ impl EditorMailbox {
             q.drain(..).collect()
         };
         for req in host_keys {
-            if req.cancelled.load(Ordering::Acquire) {
+            // Atomically claim Pending -> Claimed BEFORE mutating UI state so a concurrent caller
+            // timeout (`Pending -> TimedOut`) can never execute both DAW and plugin UI shortcuts.
+            if req
+                .state
+                .compare_exchange(
+                    HOST_KEY_PENDING,
+                    HOST_KEY_CLAIMED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
                 req.reply.finish(false);
                 continue;
             }
@@ -1789,11 +1821,28 @@ impl EditorMailbox {
     /// so Linux X11 VST3 `IPlugView::onKeyDown`/`onKeyUp` works without risking a host deadlock
     /// if the editor thread is exiting.
     fn send_host_key(&self, event: moose_core::HostKeyEvent, wake: &WakeHandle) -> bool {
+        self.send_host_key_inner(
+            event,
+            wake,
+            HOST_KEY_REPLY_TIMEOUT,
+            HOST_KEY_CLAIM_GRACE_TIMEOUT,
+            || {},
+        )
+    }
+
+    fn send_host_key_inner(
+        &self,
+        event: moose_core::HostKeyEvent,
+        wake: &WakeHandle,
+        reply_timeout: Duration,
+        claim_grace: Duration,
+        before_wait: impl FnOnce(),
+    ) -> bool {
         if self.stop.load(Ordering::Acquire) {
             return false;
         }
         let reply = Arc::new((Mutex::new(None), Condvar::new()));
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AtomicU8::new(HOST_KEY_PENDING));
         {
             let mut q = lock_unpoison(&self.host_keys);
             if self.stop.load(Ordering::Acquire) {
@@ -1802,44 +1851,57 @@ impl EditorMailbox {
             q.push_back(PendingHostKey {
                 event,
                 reply: HostKeyReplyGuard::new(Arc::clone(&reply)),
-                cancelled: Arc::clone(&cancelled),
+                state: Arc::clone(&state),
             });
         }
         wake.wake();
+        before_wait();
 
-        let deadline = Instant::now() + HOST_KEY_REPLY_TIMEOUT;
-        let mut slot = lock_unpoison(&reply.0);
-        let outcome = loop {
-            if let Some(consumed) = *slot {
-                break Some(consumed);
-            }
-            if self.stop.load(Ordering::Acquire) {
-                break None;
-            }
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break None;
-            };
-            if rem.is_zero() {
-                break None;
-            }
-            let (guard, res) = reply
-                .1
-                .wait_timeout(slot, rem)
-                .unwrap_or_else(|e| e.into_inner());
-            slot = guard;
-            if res.timed_out() {
-                break *slot;
+        let wait_reply = |deadline: Instant, stop_breaks: bool| -> Option<bool> {
+            let mut slot = lock_unpoison(&reply.0);
+            loop {
+                if let Some(consumed) = *slot {
+                    return Some(consumed);
+                }
+                if stop_breaks && self.stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                let rem = deadline.checked_duration_since(Instant::now())?;
+                if rem.is_zero() {
+                    return None;
+                }
+                let (guard, res) = reply
+                    .1
+                    .wait_timeout(slot, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                slot = guard;
+                if res.timed_out() {
+                    return *slot;
+                }
             }
         };
-        drop(slot);
-        match outcome {
-            Some(consumed) => consumed,
-            None => {
-                cancelled.store(true, Ordering::Release);
-                let mut q = lock_unpoison(&self.host_keys);
-                q.retain(|item| !Arc::ptr_eq(&item.cancelled, &cancelled));
-                false
-            }
+
+        if let Some(consumed) = wait_reply(Instant::now() + reply_timeout, true) {
+            return consumed;
+        }
+        // Atomically transition Pending -> TimedOut. Only if we win this transition can we safely
+        // return `false` to the DAW; if the worker already claimed the key (`Claimed`), wait
+        // briefly for its in-flight reply and, if it is still stalled inside UI dispatch, report
+        // `true` so ownership stays strictly 1:1 (the DAW never double-fires a claimed shortcut).
+        if state
+            .compare_exchange(
+                HOST_KEY_PENDING,
+                HOST_KEY_TIMED_OUT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let mut q = lock_unpoison(&self.host_keys);
+            q.retain(|item| !Arc::ptr_eq(&item.state, &state));
+            false
+        } else {
+            wait_reply(Instant::now() + claim_grace, false).unwrap_or(true)
         }
     }
 
@@ -1896,6 +1958,31 @@ pub(crate) fn step_windows<V: View>(
     active
 }
 
+/// Unified wake-deadline computation for an editor + child popup window family + persisted-size
+/// debounce timer, shared identically by embedded, threaded, and macOS dock loops so static
+/// popups with pending present retries or blink timers never sleep forever.
+pub(crate) fn family_wake_delay<V: View>(
+    ed: &MorfEditor<V>,
+    mgr: &PluginWindowManager,
+    mailbox: &EditorMailbox,
+    child_active: bool,
+    now: Instant,
+) -> Option<Duration> {
+    let refresh_ms = (ed.refresh_interval() * 1000.0).ceil().clamp(4.0, 50.0) as u64;
+    let refresh_delay = Duration::from_millis(refresh_ms);
+    let main_delay = ed.autonomous_wake_delay(now, refresh_delay);
+    let child_delay = if child_active {
+        Some(refresh_delay)
+    } else {
+        mgr.earliest_autonomous_wake_delay(now, refresh_delay)
+    };
+    let persist_delay = mailbox.pending_persist_delay(now);
+    [main_delay, child_delay, persist_delay]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
 #[inline(never)]
 fn build_child_editor(
     native: NativeWindow,
@@ -1933,6 +2020,7 @@ pub(crate) struct EditorOpenConfig {
     pub(crate) dock: Option<crate::dock::EditorDock>,
     pub(crate) is_top_level: bool,
     pub(crate) embedded_dock_stub: bool,
+    pub(crate) present_counter: Option<Arc<AtomicU64>>,
 }
 
 pub(crate) fn build_editor_state(
@@ -2032,6 +2120,7 @@ pub(crate) fn build_editor_state(
     }
     ed.set_declared_min_size(if is_docked { (1, 1) } else { eff_min });
     ed.set_max_size(if is_docked { None } else { eff_max });
+    ed.set_present_counter(cfg.present_counter.clone());
     let mut mgr = PluginWindowManager::new(caps);
     mgr.attach_diag_session_slot(diag_slot);
     Ok((ed, mgr, win_handle, init_size))
@@ -2082,6 +2171,7 @@ fn pump_embedded_slot_by_key(
 }
 
 impl EmbeddedEditor {
+    #[cfg(target_os = "macos")]
     fn wake_delay(&self) -> Duration {
         let ms = (self.ed.refresh_interval() * 1000.0)
             .ceil()
@@ -2112,19 +2202,7 @@ impl EmbeddedEditor {
         }
         let now_wake = Instant::now();
         let _ = mailbox.flush_persisted_size_if_due(now_wake);
-        let refresh_delay = self.wake_delay();
-        let main_delay = self.ed.autonomous_wake_delay(now_wake, refresh_delay);
-        let child_delay = if child_active {
-            Some(refresh_delay)
-        } else {
-            self.mgr
-                .earliest_autonomous_wake_delay(now_wake, refresh_delay)
-        };
-        let persist_delay = mailbox.pending_persist_delay(now_wake);
-        let wake_delay = [main_delay, child_delay, persist_delay]
-            .into_iter()
-            .flatten()
-            .min();
+        let wake_delay = family_wake_delay(&self.ed, &self.mgr, mailbox, child_active, now_wake);
         self.sync_child_wake(mailbox, wake_delay);
         if self.ed.close_requested()
             && let Some(cb) = self.on_native_close.take()
@@ -2320,16 +2398,7 @@ impl EmbeddedSlot {
         };
         #[cfg(not(target_os = "linux"))]
         let fd = host.ed.window().event_fd();
-        let now_wake = Instant::now();
-        let refresh_delay = host.wake_delay();
-        let main_delay = host.ed.autonomous_wake_delay(now_wake, refresh_delay);
-        let child_delay = host
-            .mgr
-            .earliest_autonomous_wake_delay(now_wake, refresh_delay);
-        let initial_wake = match (main_delay, child_delay) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let initial_wake = family_wake_delay(&host.ed, &host.mgr, &mailbox, false, Instant::now());
         host.sync_child_wake(&mailbox, initial_wake);
         let retired = edit_table(|t| {
             t.windows.insert(key, host);
@@ -2399,6 +2468,7 @@ pub(crate) struct DetachedSpec {
     pub(crate) build: Arc<BuildView>,
     pub(crate) wake_slot: WakeSlot,
     pub(crate) diag_session: Option<moose_core::diagnostics::SessionHandle>,
+    pub(crate) present_counter: Option<Arc<AtomicU64>>,
 }
 
 /// Bounded stack size (8 MiB) for background editor threads (Linux X11 / floating Wayland / headless).
@@ -2792,6 +2862,7 @@ pub struct PluginEditor {
     detached_dock_ctrl: Option<crate::dock::EditorDock>,
     build: Arc<BuildView>,
     wake_slot: WakeSlot,
+    wake_token: Option<WakeToken>,
     on_wake: Option<Arc<WakeHook>>,
     on_close_size: Option<Arc<CloseSizeHook>>,
     on_close: Option<Arc<CloseHook>>,
@@ -2806,6 +2877,7 @@ pub struct PluginEditor {
     active_ctx: Option<PluginContext>,
     active: Option<ActiveEditor>,
     diag_session: Option<moose_core::diagnostics::SessionHandle>,
+    present_counter: Option<Arc<AtomicU64>>,
     lifecycle: moose_core::EditorLifecycle,
 }
 
@@ -2863,6 +2935,7 @@ impl PluginEditor {
             detached_dock_ctrl: None,
             build: Arc::new(build),
             wake_slot: WakeSlot::new(),
+            wake_token: None,
             on_wake: None,
             on_close_size: None,
             on_close: None,
@@ -2877,6 +2950,7 @@ impl PluginEditor {
             active_ctx: None,
             active: None,
             diag_session: None,
+            present_counter: None,
             lifecycle: moose_core::EditorLifecycle::new(),
         }
     }
@@ -2934,7 +3008,11 @@ impl PluginEditor {
             .map(|(w, h)| (w.max(min.0), h.max(min.1)));
         let default_clamped = bounds.clamp_size(bounds.default.0 as f32, bounds.default.1 as f32);
         self.min = min;
-        self.size = default_clamped;
+        self.size = if self.explicit_initial_size {
+            bounds.clamp_size(self.size.0 as f32, self.size.1 as f32)
+        } else {
+            default_clamped
+        };
         self.max = max;
         self.aspect_ratio = bounds.aspect_ratio.filter(|(w, h)| *w > 0 && *h > 0);
         self.host_bounds = Some(bounds);
@@ -3092,6 +3170,7 @@ impl PluginEditor {
             detached_dock_ctrl: Some(dock),
             build: Arc::clone(&spec.build),
             wake_slot: spec.wake_slot.clone(),
+            wake_token: None,
             on_wake: None,
             on_close_size: None,
             on_close: None,
@@ -3106,6 +3185,7 @@ impl PluginEditor {
             active_ctx: None,
             active: None,
             diag_session: spec.diag_session.clone(),
+            present_counter: spec.present_counter.clone(),
             lifecycle: moose_core::EditorLifecycle::new(),
         }
     }
@@ -3126,6 +3206,7 @@ impl PluginEditor {
                 .diag_session
                 .clone()
                 .or_else(moose_core::diagnostics::current_session),
+            present_counter: self.present_counter.clone(),
         }
     }
 
@@ -3180,30 +3261,73 @@ impl PluginEditor {
         self.wake_slot = slot;
         self
     }
+
+    /// Attaches a shared monotonic counter incremented on every real visible frame presentation
+    /// (swapchain/compositor confirmed GPU present or completed CPU blit, never mere `View::build`).
+    #[must_use]
+    pub fn with_present_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.present_counter = Some(counter);
+        self
+    }
 }
 
-/// Thread-safe, poison-tolerant slot holding the open editor's [`WakeHandle`].
+/// Thread-safe, poison-tolerant multi-target fan-out holding active editors' [`WakeHandle`]s
+/// under independently revocable [`WakeToken`] registrations.
 ///
-/// Replaces the per-plugin `Arc<Mutex<Option<WakeHandle>>>` + `ctx.set_editor_waker(...)`
-/// boilerplate: pass [`Self::waker`] to `PluginContext::set_editor_waker` (or call
-/// [`Self::wake`] directly from telemetry/background threads) and attach the slot via
-/// [`PluginEditor::with_wake_slot`].
-#[derive(Clone, Default)]
+/// Multiple editors (such as an embedded DAW view and a detached/docked window) can share one
+/// `WakeSlot` without closing one editor silencing the surviving editor.
+#[derive(Clone)]
 pub struct WakeSlot {
     inner: Arc<WakeSlotInner>,
 }
 
-#[derive(Default)]
+impl Default for WakeSlot {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(WakeSlotInner {
+                targets: Mutex::new(Vec::new()),
+                target_count: AtomicUsize::new(0),
+                pending: AtomicBool::new(false),
+                next_token: AtomicU64::new(1),
+            }),
+        }
+    }
+}
+
 struct WakeSlotInner {
-    handle: Mutex<Option<WakeHandle>>,
+    targets: Mutex<Vec<(u64, WakeHandle)>>,
+    target_count: AtomicUsize,
     /// A wake that nobody has delivered yet.
     pending: AtomicBool,
+    next_token: AtomicU64,
+}
+
+/// Independently revocable wake target registration returned by [`WakeSlot::register`].
+///
+/// Dropping a `WakeToken` removes only its own target from the [`WakeSlot`], leaving all other
+/// registered editors active.
+pub struct WakeToken {
+    slot: WakeSlot,
+    id: u64,
+}
+
+impl Debug for WakeToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WakeToken").field("id", &self.id).finish()
+    }
+}
+
+impl Drop for WakeToken {
+    fn drop(&mut self) {
+        self.slot.unregister(self.id);
+    }
 }
 
 impl std::fmt::Debug for WakeSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let active = lock_unpoison(&self.inner.handle).is_some();
-        f.debug_struct("WakeSlot").field("active", &active).finish()
+        f.debug_struct("WakeSlot")
+            .field("active", &self.has_targets())
+            .finish()
     }
 }
 
@@ -3214,14 +3338,73 @@ impl WakeSlot {
         Self::default()
     }
 
-    /// Updates the active wake handle (called on editor open with `Some` and close with `None`).
-    pub fn set(&self, handle: Option<WakeHandle>) {
-        let old = std::mem::replace(&mut *lock_unpoison(&self.inner.handle), handle);
-        drop(old);
+    /// Mutates the target list under lock, keeps `target_count` synchronized, and ALWAYS flushes
+    /// any deferred `pending` wake after releasing the lock so concurrent `wake()` calls that hit
+    /// `try_lock` contention can never stay stranded.
+    fn with_targets_lock<R>(&self, f: impl FnOnce(&mut Vec<(u64, WakeHandle)>) -> R) -> R {
+        let out = {
+            let mut targets = lock_unpoison(&self.inner.targets);
+            let out = f(&mut targets);
+            self.inner
+                .target_count
+                .store(targets.len(), Ordering::Release);
+            out
+        };
         self.deliver();
+        out
     }
 
-    /// Signals the open editor to render a frame. No-op when no editor is open.
+    /// Registers `handle` as an independently revocable target in this slot.
+    ///
+    /// Dropping the returned [`WakeToken`] unregisters only this handle without disturbing any
+    /// sibling editor sharing the slot.
+    #[must_use]
+    pub fn register(&self, handle: WakeHandle) -> WakeToken {
+        let id = self.inner.next_token.fetch_add(1, Ordering::Relaxed);
+        self.with_targets_lock(|targets| targets.push((id, handle)));
+        WakeToken {
+            slot: self.clone(),
+            id,
+        }
+    }
+
+    fn unregister(&self, id: u64) {
+        let removed = self.with_targets_lock(|targets| {
+            targets
+                .iter()
+                .position(|(tid, _)| *tid == id)
+                .map(|pos| targets.swap_remove(pos))
+        });
+        drop(removed);
+    }
+
+    /// Updates the legacy default target slot (`id = 0`) without disturbing any [`Self::register`]
+    /// tokens held by other editors.
+    pub fn set(&self, handle: Option<WakeHandle>) {
+        let old = self.with_targets_lock(|targets| {
+            if let Some(pos) = targets.iter().position(|(id, _)| *id == 0) {
+                if let Some(h) = handle {
+                    Some(std::mem::replace(&mut targets[pos].1, h))
+                } else {
+                    Some(targets.swap_remove(pos).1)
+                }
+            } else {
+                if let Some(h) = handle {
+                    targets.push((0, h));
+                }
+                None
+            }
+        });
+        drop(old);
+    }
+
+    /// Returns `true` when at least one wake target is currently registered (lock-free).
+    #[must_use]
+    pub fn has_targets(&self) -> bool {
+        self.inner.target_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Signals every registered open editor to render a frame. No-op when no editor is open.
     ///
     /// Safe on the audio thread: it never waits. If another thread holds the slot, that thread
     /// delivers this wake when it lets go.
@@ -3235,17 +3418,17 @@ impl WakeSlot {
         // or the thread that holds the slot does.
         fence(Ordering::SeqCst);
         while self.inner.pending.load(Ordering::SeqCst) {
-            let slot = match self.inner.handle.try_lock() {
-                Ok(slot) => slot,
-                Err(TryLockError::Poisoned(slot)) => slot.into_inner(),
+            let targets = match self.inner.targets.try_lock() {
+                Ok(targets) => targets,
+                Err(TryLockError::Poisoned(targets)) => targets.into_inner(),
                 Err(TryLockError::WouldBlock) => return,
             };
-            if self.inner.pending.swap(false, Ordering::SeqCst)
-                && let Some(handle) = slot.as_ref()
-            {
-                handle.wake();
+            if self.inner.pending.swap(false, Ordering::SeqCst) {
+                for (_, handle) in targets.iter() {
+                    handle.wake();
+                }
             }
-            drop(slot);
+            drop(targets);
             fence(Ordering::SeqCst);
         }
     }
@@ -3393,20 +3576,27 @@ impl PluginEditor {
         if let Some(d) = &self.docking {
             d.shared.set_backdrop(backdrop);
         }
-        if let Some(ActiveEditor::Embedded(slot)) = &self.active
-            && std::thread::current().id() == slot.owner
-        {
-            let _ = slot.with(|h| {
-                slot.mailbox.granted_backdrop.store(
-                    backdrop_to_u8(h.ed.set_backdrop(backdrop)),
-                    Ordering::Release,
-                );
-            });
+        if self.with_embedded_owner(|slot, h| {
+            slot.mailbox.granted_backdrop.store(
+                backdrop_to_u8(h.ed.set_backdrop(backdrop)),
+                Ordering::Release,
+            );
+        }) {
             return;
         }
         self.notify_mailbox(|mb| {
             lock_unpoison(&mb.cold).backdrop = Some(backdrop);
         });
+    }
+
+    fn with_embedded_owner(&self, f: impl FnOnce(&EmbeddedSlot, &mut EmbeddedEditor)) -> bool {
+        if let Some(ActiveEditor::Embedded(slot)) = &self.active
+            && std::thread::current().id() == slot.owner
+        {
+            let _ = slot.with(|h| f(slot, h));
+            return true;
+        }
+        false
     }
 
     /// Returns the [`Backdrop`] granted by the platform for the currently open editor window.
@@ -3461,6 +3651,7 @@ impl PluginEditor {
             dock: self.active_dock_controller(),
             is_top_level,
             embedded_dock_stub: !is_top_level && self.docking.is_some(),
+            present_counter: self.present_counter.clone(),
         }
     }
 
@@ -3477,7 +3668,7 @@ impl PluginEditor {
     }
 
     fn activate(&mut self, editor: ActiveEditor, wake: WakeHandle, context: PluginContext) {
-        self.wake_slot.set(Some(wake.clone()));
+        self.wake_token = Some(self.wake_slot.register(wake.clone()));
         self.active_ctx = Some(context);
         if let Some(hook) = &self.on_wake {
             hook(Some(wake));
@@ -3615,7 +3806,9 @@ impl PluginEditor {
                                         let _ = mb.flush_persisted_size_if_due(Instant::now());
                                         active
                                     },
-                                    |_, _| mb.pending_persist_delay(Instant::now()),
+                                    |ed, mgr| {
+                                        family_wake_delay(ed, mgr, &mb, false, Instant::now())
+                                    },
                                 );
                                 let final_sz = ed.clamp_logical_size(ed.logical_size());
                                 let observed_gen = mb.editor_host_size_gen.load(Ordering::Acquire);
@@ -3972,12 +4165,9 @@ impl PluginEditor {
 
     /// Live-updates the docked strip thickness (clamped to `MIN_DOCK_THICKNESS_PX..=MAX_DOCK_THICKNESS_PX`).
     pub fn set_dock_thickness(&mut self, thickness_px: u32) {
-        if let Some(ActiveEditor::Embedded(slot)) = &self.active
-            && std::thread::current().id() == slot.owner
-        {
-            let _ = slot.with(|h| {
-                h.ed.window_mut().set_dock_thickness(thickness_px);
-            });
+        if self.with_embedded_owner(|_, h| {
+            h.ed.window_mut().set_dock_thickness(thickness_px);
+        }) {
             return;
         }
         self.notify_mailbox(|mb| {
@@ -4049,17 +4239,7 @@ impl Editor for PluginEditor {
         })
     }
     fn min_size(&self) -> (u32, u32) {
-        let dyn_min = self.bounds_handle.effective_min_size();
-        let base_eff = (self.min.0.max(dyn_min.0), self.min.1.max(dyn_min.1));
-        let cur_rev = self.bounds_handle.revision();
-        if let Some(mb) = self.mailbox()
-            && !mb.dock_reserved.load(Ordering::Acquire)
-            && mb.live_min_rev.load(Ordering::Acquire) == cur_rev
-            && let Some((lw, lh)) = unpack_size(mb.live_min_size.load(Ordering::Acquire))
-        {
-            return (base_eff.0.max(lw), base_eff.1.max(lh));
-        }
-        base_eff
+        compute_effective_min(self.min, Some(&self.bounds_handle), self.mailbox())
     }
     fn max_size(&self) -> (u32, u32) {
         let min = self.min_size();
@@ -4341,10 +4521,12 @@ impl Editor for PluginEditor {
         if let Some(dock) = &self.docking {
             dock.shared.on_embedded_close();
         }
-        if let Some(ctx) = self.active_ctx.take() {
+        self.wake_token = None;
+        if let Some(ctx) = self.active_ctx.take()
+            && !self.wake_slot.has_targets()
+        {
             ctx.set_editor_waker(None);
         }
-        self.wake_slot.set(None);
         if let Some(hook) = &self.on_wake {
             hook(None);
         }
@@ -6806,12 +6988,12 @@ mod child_window_tests {
             PendingHostKey {
                 event: space,
                 reply: HostKeyReplyGuard::new(Arc::clone(&r1)),
-                cancelled: Arc::new(AtomicBool::new(false)),
+                state: Arc::new(AtomicU8::new(HOST_KEY_PENDING)),
             },
             PendingHostKey {
                 event: space,
                 reply: HostKeyReplyGuard::new(Arc::clone(&r2)),
-                cancelled: Arc::new(AtomicBool::new(false)),
+                state: Arc::new(AtomicU8::new(HOST_KEY_PENDING)),
             },
         ];
         drop(batch);
@@ -7274,6 +7456,741 @@ mod child_window_tests {
         );
 
         editor_a.close();
+        slot.shutdown();
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u32)]
+    enum M2Param {
+        Gain = 0,
+        Mix = 1,
+    }
+    impl From<M2Param> for u32 {
+        fn from(p: M2Param) -> u32 {
+            p as u32
+        }
+    }
+    impl ParamIndex for M2Param {
+        const COUNT: usize = 2;
+        fn index(self) -> usize {
+            self as usize
+        }
+    }
+    struct M2Store([AtomicU64; 2]);
+    impl moose_params::__private::Sealed for M2Store {}
+    impl moose_params::Params for M2Store {
+        fn param_infos(&self) -> Vec<moose_params::ParamInfo> {
+            [("Gain", 0u32), ("Mix", 1u32)]
+                .into_iter()
+                .map(|(name, id)| moose_params::ParamInfo {
+                    id,
+                    name,
+                    short_name: name,
+                    group: "",
+                    range: moose_params::ParamRange::Linear { min: 0.0, max: 1.0 },
+                    default_plain: 0.0,
+                    flags: moose_params::ParamFlags::empty(),
+                    unit: moose_params::ParamUnit::Percent,
+                    kind: moose_params::ParamValueKind::Float,
+                    midi_map: None,
+                    midi_channel: None,
+                })
+                .collect()
+        }
+        fn param_string_ids(&self) -> Vec<(u32, String)> {
+            vec![(0, "gain".into()), (1, "mix".into())]
+        }
+        fn count(&self) -> usize {
+            2
+        }
+        fn get_normalized(&self, id: u32) -> Option<f64> {
+            self.0
+                .get(id as usize)
+                .map(|v| f64::from_bits(v.load(Ordering::Acquire)))
+        }
+        fn set_normalized(&self, id: u32, value: f64) {
+            if let Some(slot) = self.0.get(id as usize) {
+                slot.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+            }
+        }
+        fn get_plain(&self, id: u32) -> Option<f64> {
+            self.get_normalized(id)
+        }
+        fn set_plain(&self, id: u32, value: f64) {
+            self.set_normalized(id, value);
+        }
+        fn format_value(&self, _id: u32, value: f64) -> Option<String> {
+            Some(format!("{value:.2}"))
+        }
+        fn parse_value(&self, _id: u32, _text: &str) -> Option<f64> {
+            None
+        }
+        fn snap_smoothers(&self) {}
+        fn set_sample_rate(&self, _sample_rate: f64) {}
+        fn collect_values(&self) -> (Vec<u32>, Vec<f64>) {
+            (Vec::new(), Vec::new())
+        }
+        fn restore_values(&self, _entries: &[(u32, f64)]) {}
+    }
+
+    #[test]
+    fn m2_orphaned_gesture_cleanup_unblocks_undo_and_local_commits_on_teardown() {
+        use moose_core::local_params::LocalParams;
+        use moose_core::undo::History;
+
+        let store = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let local = LocalParams::new(store);
+        let history = Arc::new(Mutex::new(History::new(16, 1024 * 1024)));
+        let commits = Arc::new(AtomicUsize::new(0));
+        let commits_cb = Arc::clone(&commits);
+        let mut params: Params<M2Param> = Params::local(&local, move || {
+            commits_cb.fetch_add(1, Ordering::AcqRel);
+        })
+        .with_history(Arc::clone(&history));
+        // Orphan a gesture on Gain (begin + update, missing end).
+        params.begin(M2Param::Gain);
+        params.update(M2Param::Gain, 0.8);
+        assert!(params.has_active_edits());
+        // Cleanup guard clears the orphaned gesture without reverting Gain's value.
+        params.cancel_all_active_edits();
+        assert!(!params.has_active_edits());
+        assert!((params.norm(M2Param::Gain) - 0.8).abs() < 1e-6);
+
+        // Subsequent gesture on Mix must commit locally AND push an undo step.
+        params.set(M2Param::Mix, 0.25);
+        assert_eq!(commits.load(Ordering::Acquire), 1);
+        assert!(params.can_undo());
+        assert!(params.undo());
+        assert!(params.norm(M2Param::Mix).abs() < 1e-6);
+
+        // Shared-bridge teardown: dropping editor A must release ONLY its owned gesture (exactly
+        // one End for Gain) and must NOT interfere with editor B's active gesture on Mix.
+        let bridge = TypedBridge::<M2Param>::new(0);
+        let daw_store_a = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let daw_store_b = Arc::clone(&daw_store_a);
+        let mut daw_params_a: Params<M2Param> = Params::new(daw_store_a, bridge.clone(), None);
+        let mut daw_params_b: Params<M2Param> = Params::new(daw_store_b, bridge.clone(), None);
+        daw_params_a.begin(M2Param::Gain);
+        daw_params_b.begin(M2Param::Mix);
+        // Drain initial Begins so we inspect exact teardown emissions.
+        let mut edits = Vec::new();
+        bridge.drain_edits(&mut edits);
+        assert_eq!(
+            edits,
+            vec![
+                ParamEdit::Begin(M2Param::Gain),
+                ParamEdit::Begin(M2Param::Mix)
+            ]
+        );
+        edits.clear();
+
+        // Drop editor A: emits exactly one End(Gain) and zero End(Mix).
+        drop(daw_params_a);
+        bridge.drain_edits(&mut edits);
+        assert_eq!(
+            edits,
+            vec![ParamEdit::End(M2Param::Gain)],
+            "M-2: dropping editor A must emit exactly one End for its owned gesture without cancelling editor B's active Mix gesture"
+        );
+        edits.clear();
+
+        // Editor B's Mix gesture is still live on the shared bridge and ends cleanly when released.
+        assert!(daw_params_b.has_active_edits());
+        daw_params_b.end(M2Param::Mix);
+        bridge.drain_edits(&mut edits);
+        assert_eq!(
+            edits,
+            vec![ParamEdit::End(M2Param::Mix)],
+            "editor B's active gesture must remain intact on the shared bridge until editor B ends it"
+        );
+        drop(daw_params_b);
+        edits.clear();
+        bridge.drain_edits(&mut edits);
+        assert!(
+            edits.is_empty(),
+            "dropping idle editor B must emit no spurious End edits, got {edits:?}"
+        );
+    }
+
+    #[test]
+    fn m2_same_param_multi_editor_ownership_emits_end_only_on_last_holder() {
+        let bridge = TypedBridge::<M2Param>::new(0);
+        let store: Arc<dyn moose_params::Params> = Arc::new(M2Store([
+            AtomicU64::new(0.5f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let mut edits = Vec::new();
+
+        // Case 1: Editor A and Editor B both hold Gain; A drops -> zero End; B ends -> one End.
+        let mut ed_a: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
+        let mut ed_b: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
+        ed_a.begin(M2Param::Gain);
+        ed_b.begin(M2Param::Gain);
+        bridge.drain_edits(&mut edits);
+        assert_eq!(
+            edits,
+            vec![ParamEdit::Begin(M2Param::Gain)],
+            "two editors holding the same param must emit one shared Begin bracket"
+        );
+        edits.clear();
+
+        drop(ed_a);
+        bridge.drain_edits(&mut edits);
+        assert!(
+            edits.is_empty(),
+            "M-2: dropping editor A while editor B still holds Gain must emit zero End, got {edits:?}"
+        );
+
+        assert!(ed_b.has_active_edits());
+        ed_b.end(M2Param::Gain);
+        bridge.drain_edits(&mut edits);
+        assert_eq!(
+            edits,
+            vec![ParamEdit::End(M2Param::Gain)],
+            "M-2: releasing the last holder (editor B) must emit exactly one End"
+        );
+        edits.clear();
+        drop(ed_b);
+        bridge.drain_edits(&mut edits);
+        assert!(edits.is_empty());
+
+        // Case 2: Both editors drop without calling end() -> zero End on first drop, one End on last drop.
+        let mut ed_c: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
+        let mut ed_d: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
+        ed_c.begin(M2Param::Gain);
+        ed_d.begin(M2Param::Gain);
+        bridge.drain_edits(&mut edits);
+        assert_eq!(edits, vec![ParamEdit::Begin(M2Param::Gain)]);
+        edits.clear();
+
+        drop(ed_c);
+        bridge.drain_edits(&mut edits);
+        assert!(
+            edits.is_empty(),
+            "first teardown while another editor holds Gain must emit zero End, got {edits:?}"
+        );
+        drop(ed_d);
+        bridge.drain_edits(&mut edits);
+        assert_eq!(
+            edits,
+            vec![ParamEdit::End(M2Param::Gain)],
+            "last teardown must emit exactly one End"
+        );
+    }
+
+    #[test]
+    fn l4a01_family_wake_delay_covers_embedded_threaded_and_dock_static_popup_retries() {
+        struct StaticView;
+        impl View for StaticView {
+            fn build(&mut self, _ui: &mut morf::Ui) -> morf::El {
+                morf::El::empty()
+            }
+        }
+        let owner = NativeWindow::open(ParentWindow::Headless, 200, 120, "Main").expect("main");
+        let caps = owner.window_caps();
+        let win_handle = EditorWindows::new(caps);
+        let mut mgr = PluginWindowManager::new(caps);
+        let mailbox = EditorMailbox::new((200, 120));
+        let mut ed = MorfEditor::from_window(owner, 200, 120, 1.0, Backdrop::Opaque, StaticView)
+            .expect("editor");
+
+        let req = WindowRequest {
+            title: "Popup".to_owned(),
+            size: (200, 120),
+            min_size: (100, 80),
+            resizable: false,
+            backdrop: Backdrop::Opaque,
+            placement: Placement::Centered,
+            focus: false,
+        };
+        let reply = win_handle.queue_open(req, UserIntent::from_input(0, 0), StaticView);
+        assert!(ed.tick(1.0 / 60.0).expect("init"));
+        let _ = step_windows(&mut ed, &mut mgr, &win_handle, &mailbox, 1.0 / 60.0, None);
+        let opened = reply.borrow().expect("reply").expect("opened");
+        let _ = ed.tick(1.0 / 60.0);
+        let _ = step_windows(&mut ed, &mut mgr, &win_handle, &mailbox, 1.0 / 60.0, None);
+
+        let now = Instant::now();
+        assert_eq!(family_wake_delay(&ed, &mgr, &mailbox, false, now), None);
+
+        // Arm an unseen_retry deadline on the static popup child: all 3 loops route through
+        // `family_wake_delay`, so embedded, threaded idle wait, and macOS dock step all wake.
+        let child = mgr.find_mut(opened.id).expect("popup");
+        child
+            .editor
+            .set_test_unseen_retry_for_wake(Some(now + Duration::from_millis(65)));
+        let delay = family_wake_delay(&ed, &mgr, &mailbox, false, now);
+        assert_eq!(
+            delay,
+            Some(Duration::from_millis(65)),
+            "L4A-01: shared family_wake_delay must surface static popup retry deadline"
+        );
+        // Active child escalates to refresh delay, never None.
+        let active_delay = family_wake_delay(&ed, &mgr, &mailbox, true, now);
+        assert!(active_delay.is_some() && active_delay <= Some(Duration::from_millis(50)));
+        mgr.close(opened.id);
+        ed.close();
+    }
+
+    #[test]
+    fn l4a02_wake_slot_revocable_tokens_never_silence_surviving_editor() {
+        let slot = WakeSlot::new();
+        let mut w1 = NativeWindow::open(ParentWindow::Headless, 100, 80, "Embedded").expect("w1");
+        let w2 = NativeWindow::open(ParentWindow::Headless, 100, 80, "Detached").expect("w2");
+        let t1 = slot.register(w1.wake_handle());
+        let t2 = slot.register(w2.wake_handle());
+        assert!(slot.has_targets());
+
+        // Closing detached (dropping t2) must NOT silence surviving embedded (t1).
+        drop(t2);
+        assert!(slot.has_targets());
+        slot.wake();
+        assert!(
+            w1.wait_many_timeout(&[], Some(10)),
+            "surviving editor must still receive wakes after sibling token revokes"
+        );
+        // Closing last editor empties the slot.
+        drop(t1);
+        assert!(!slot.has_targets());
+    }
+
+    #[test]
+    fn l4a02_wake_slot_lock_free_inspect_and_contention_never_strands_wake() {
+        let slot = WakeSlot::new();
+        let mut win = NativeWindow::open(ParentWindow::Headless, 100, 80, "Contend").expect("win");
+        let _token = slot.register(win.wake_handle());
+        // Drain any initial registration wake.
+        let _ = win.wait_many_timeout(&[], Some(0));
+
+        // 1. Deterministic lock-contention proof: while `with_targets_lock` holds the targets
+        //    mutex, `has_targets()` and `Debug` are lock-free (zero deadlock / contention), and a
+        //    concurrent `wake()` hitting `try_lock` contention sets `pending = true` which
+        //    `with_targets_lock` MUST flush immediately on unlock so the wake is never stranded.
+        let slot_for_wake = slot.clone();
+        slot.with_targets_lock(|_targets| {
+            assert!(slot_for_wake.has_targets());
+            assert!(format!("{slot_for_wake:?}").contains("active: true"));
+            // Hits `TryLockError::WouldBlock` because the current thread holds `targets`.
+            slot_for_wake.wake();
+            assert!(
+                slot_for_wake.inner.pending.load(Ordering::Acquire),
+                "contended wake must latch pending=true"
+            );
+        });
+        assert!(
+            !slot.inner.pending.load(Ordering::Acquire),
+            "L4A-02: pending wake must be flushed on unlock, never stranded"
+        );
+        assert!(
+            win.wait_many_timeout(&[], Some(50)),
+            "L4A-02: registered window must receive the deferred wake"
+        );
+
+        // 2. Concurrent contention stress: hammer `has_targets()`, `Debug`, `register/drop`, and
+        //    `wake()` across threads; afterwards `pending` must be false and final wake delivered.
+        let stop = Arc::new(AtomicBool::new(false));
+        let s_inspect = slot.clone();
+        let stop_i = Arc::clone(&stop);
+        let t_inspect = std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop_i.load(Ordering::Relaxed) {
+                let _ = s_inspect.has_targets();
+                let _ = format!("{s_inspect:?}");
+                n += 1;
+                if n > 2_000 {
+                    break;
+                }
+            }
+        });
+        let s_wake = slot.clone();
+        let stop_w = Arc::clone(&stop);
+        let t_wake = std::thread::spawn(move || {
+            for _ in 0..500 {
+                s_wake.wake();
+                std::thread::yield_now();
+            }
+            stop_w.store(true, Ordering::Release);
+        });
+        for _ in 0..200 {
+            let tmp = slot.register(win.wake_handle());
+            std::thread::yield_now();
+            drop(tmp);
+        }
+        t_wake.join().expect("wake thread");
+        stop.store(true, Ordering::Release);
+        t_inspect.join().expect("inspect thread");
+
+        assert!(
+            !slot.inner.pending.load(Ordering::Acquire),
+            "no pending wake may remain stranded after concurrent contention"
+        );
+        let _ = win.wait_many_timeout(&[], Some(0));
+        slot.wake();
+        assert!(win.wait_many_timeout(&[], Some(50)));
+    }
+
+    #[test]
+    fn l4a03_host_key_atomic_claim_prevents_post_timeout_ui_mutation() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        struct KeySpy(Arc<AtomicUsize>);
+        impl View for KeySpy {
+            fn build(&mut self, ui: &mut morf::Ui) -> morf::El {
+                if ui.keys().iter().any(|k| matches!(k.key, morf::Key::Space)) {
+                    self.0.fetch_add(1, Ordering::AcqRel);
+                }
+                morf::El::empty()
+            }
+            fn claims_key(&self, key: &morf::Key, _mods: morf::Mods) -> bool {
+                matches!(key, morf::Key::Space)
+            }
+        }
+        let win = NativeWindow::open(ParentWindow::Headless, 160, 100, "Key").expect("win");
+        let caps = win.window_caps();
+        let mut ed = MorfEditor::from_window(
+            win,
+            160,
+            100,
+            1.0,
+            Backdrop::Opaque,
+            KeySpy(Arc::clone(&hits)),
+        )
+        .expect("ed");
+        let mut mgr = PluginWindowManager::new(caps);
+        let mb = EditorMailbox::new((160, 100));
+        let reply = Arc::new((Mutex::new(None), Condvar::new()));
+        let state = Arc::new(AtomicU8::new(HOST_KEY_PENDING));
+        let space = moose_core::HostKeyEvent {
+            character: Some(' '),
+            virtual_key: None,
+            modifiers: moose_core::HostKeyModifiers::default(),
+            pressed: true,
+        };
+        lock_unpoison(&mb.host_keys).push_back(PendingHostKey {
+            event: space,
+            reply: HostKeyReplyGuard::new(Arc::clone(&reply)),
+            state: Arc::clone(&state),
+        });
+        // Caller wins atomic Pending -> TimedOut BEFORE worker runs apply_to.
+        assert!(
+            state
+                .compare_exchange(
+                    HOST_KEY_PENDING,
+                    HOST_KEY_TIMED_OUT,
+                    Ordering::AcqRel,
+                    Ordering::Acquire
+                )
+                .is_ok()
+        );
+        mb.apply_to(&mut ed, &mut mgr);
+        assert_eq!(
+            *lock_unpoison(&reply.0),
+            Some(false),
+            "timed-out key must resolve false"
+        );
+        let _ = ed.tick(1.0 / 60.0);
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            0,
+            "L4A-03: worker must not mutate UI after caller timed out key"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn l4a03_host_key_worker_claim_then_stall_preserves_exact_one_to_one_ownership() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        struct KeySpy(Arc<AtomicUsize>);
+        impl View for KeySpy {
+            fn build(&mut self, ui: &mut morf::Ui) -> morf::El {
+                if ui.keys().iter().any(|k| matches!(k.key, morf::Key::Space)) {
+                    self.0.fetch_add(1, Ordering::AcqRel);
+                }
+                morf::El::empty()
+            }
+            fn claims_key(&self, key: &morf::Key, _mods: morf::Mods) -> bool {
+                matches!(key, morf::Key::Space)
+            }
+        }
+        let win = NativeWindow::open(ParentWindow::Headless, 160, 100, "StallKey").expect("win");
+        let wake = win.wake_handle();
+        let mut ed = MorfEditor::from_window(
+            win,
+            160,
+            100,
+            1.0,
+            Backdrop::Opaque,
+            KeySpy(Arc::clone(&hits)),
+        )
+        .expect("ed");
+        let _ = ed.tick(1.0 / 60.0);
+
+        let mb = Arc::new(EditorMailbox::new((160, 100)));
+        let mb_caller = Arc::clone(&mb);
+        let space = moose_core::HostKeyEvent {
+            character: Some(' '),
+            virtual_key: None,
+            modifiers: moose_core::HostKeyModifiers::default(),
+            pressed: true,
+        };
+        // Deterministic handshake so the worker ALWAYS pops and wins Pending -> Claimed before the
+        // caller starts its reply timeout clock (eliminating any CI scheduling race / hang), with
+        // finite timeouts on every wait.
+        let queued = Arc::new((Mutex::new(false), Condvar::new()));
+        let claimed = Arc::new((Mutex::new(false), Condvar::new()));
+        let queued_caller = Arc::clone(&queued);
+        let claimed_caller = Arc::clone(&claimed);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let wait_bound = Duration::from_secs(5);
+
+        let caller = std::thread::spawn(move || {
+            let consumed = mb_caller.send_host_key_inner(
+                space,
+                &wake,
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                || {
+                    {
+                        *lock_unpoison(&queued_caller.0) = true;
+                        queued_caller.1.notify_one();
+                    }
+                    let deadline = Instant::now() + wait_bound;
+                    let mut ready = lock_unpoison(&claimed_caller.0);
+                    while !*ready {
+                        let rem = deadline
+                            .checked_duration_since(Instant::now())
+                            .expect("timed out waiting for worker to claim queued host key");
+                        let (guard, res) = claimed_caller
+                            .1
+                            .wait_timeout(ready, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        ready = guard;
+                        assert!(
+                            *ready || !res.timed_out(),
+                            "timed out waiting for worker to claim queued host key"
+                        );
+                    }
+                },
+            );
+            let _ = done_tx.send(consumed);
+            consumed
+        });
+
+        // Wait (bounded) until caller has enqueued the request.
+        {
+            let deadline = Instant::now() + wait_bound;
+            let mut is_queued = lock_unpoison(&queued.0);
+            while !*is_queued {
+                let rem = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("timed out waiting for caller to enqueue host key");
+                let (guard, res) = queued
+                    .1
+                    .wait_timeout(is_queued, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                is_queued = guard;
+                assert!(
+                    *is_queued || !res.timed_out(),
+                    "timed out waiting for caller to enqueue host key"
+                );
+            }
+        }
+
+        // Worker pops the queued key and atomically wins Pending -> Claimed while caller is held
+        // before its reply timer starts.
+        let req = lock_unpoison(&mb.host_keys)
+            .pop_front()
+            .expect("queued host key must be present after queued signal");
+        assert!(
+            req.state
+                .compare_exchange(
+                    HOST_KEY_PENDING,
+                    HOST_KEY_CLAIMED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire
+                )
+                .is_ok(),
+            "worker must claim Pending -> Claimed"
+        );
+        {
+            *lock_unpoison(&claimed.0) = true;
+            claimed.1.notify_one();
+        }
+
+        // Worker intentionally stalls without replying until the caller exhausts both reply_timeout
+        // (10ms) and claim_grace (10ms) and returns (bounded wait so test can never hang).
+        let caller_consumed = done_rx
+            .recv_timeout(wait_bound)
+            .expect("caller thread must finish within bounded timeout after claim_grace");
+        let _ = caller.join().expect("caller thread");
+        let daw_fallback_runs = usize::from(!caller_consumed);
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            0,
+            "worker must still be stalled before UI execution when caller returns"
+        );
+
+        // Worker now resumes and executes the claimed key in UI.
+        let ui_consumed = ed.handle_host_key(req.event);
+        req.reply.finish(ui_consumed);
+        assert!(ui_consumed);
+        let _ = ed.tick(1.0 / 60.0);
+
+        let ui_hits = hits.load(Ordering::Acquire);
+        assert!(
+            caller_consumed,
+            "L4A-03: once worker claimed key, stalled caller must not report false passthrough to DAW"
+        );
+        assert_eq!(ui_hits, 1, "worker must execute claimed shortcut once");
+        assert_eq!(
+            daw_fallback_runs + ui_hits,
+            1,
+            "L4A-03: exact 1:1 shortcut ownership (no duplicate DAW + UI execution)"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn l4a09_with_bounds_after_with_initial_size_preserves_explicit_size() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut morf::Ui) -> morf::El {
+                morf::El::empty()
+            }
+        }
+        let bounds = morf::HostBounds::new((760, 520), (560, 400)).with_max((1200, 900));
+        let ed = PluginEditor::new("ExplicitSize", (760, 520), (560, 400), |_| EmptyView)
+            .with_initial_size(940, 640)
+            .with_bounds(bounds);
+        assert_eq!(
+            ed.size(),
+            (940, 640),
+            "L4A-09: with_bounds after with_initial_size must preserve explicit size (clamped)"
+        );
+        let clamped = PluginEditor::new("ExplicitClamp", (760, 520), (560, 400), |_| EmptyView)
+            .with_initial_size(2000, 1500)
+            .with_bounds(bounds);
+        assert_eq!(clamped.size(), (1200, 900));
+    }
+
+    #[test]
+    fn l4a10_child_window_scale_distinguishes_unknown_from_explicit_1x() {
+        assert_eq!(
+            resolve_child_window_scale(1.0, 2.0),
+            1.0,
+            "explicit native 1.0x on a 1x monitor must not be overwritten by 2.0x owner scale"
+        );
+        assert_eq!(
+            resolve_child_window_scale(0.0, 2.0),
+            2.0,
+            "unknown (0.0) child scale falls back to owner scale"
+        );
+        assert_eq!(
+            resolve_child_window_scale(f64::NAN, 1.5),
+            1.5,
+            "unknown (NaN) child scale falls back to owner scale"
+        );
+        assert_eq!(resolve_child_window_scale(f64::NAN, 0.0), 1.0);
+    }
+
+    #[test]
+    fn l4a07_live_diag_session_rebind_reaches_running_detached_editor() {
+        use crate::dock::{DockConfig, DockSlot, EditorMode};
+        use moose_core::diagnostics::{SessionGuard, SessionInfo, current_session};
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-dock-diag-rebind-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let mk_info = |id: &str| SessionInfo {
+            plugin_id: id.to_owned(),
+            plugin_name: id.to_owned(),
+            plugin_version: "1.0.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Standalone,
+            host_name: "TestHost".to_owned(),
+        };
+        let guard_a = SessionGuard::begin_in(&dir, mk_info("com.matari.test.dock_diag.a"));
+        let session_a = guard_a.handle();
+        let guard_b = SessionGuard::begin_in(&dir, mk_info("com.matari.test.dock_diag.b"));
+        let session_b = guard_b.handle();
+
+        let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let dirty = Arc::new(AtomicBool::new(true));
+
+        struct SpyView {
+            seen: Arc<Mutex<Vec<Option<String>>>>,
+            dirty: Arc<AtomicBool>,
+        }
+        impl View for SpyView {
+            fn changed(&mut self) -> bool {
+                self.dirty.swap(false, Ordering::AcqRel)
+            }
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                lock_unpoison(&self.seen).push(current_session().map(|s| s.plugin_identity().0));
+                El::empty()
+            }
+        }
+
+        let slot = DockSlot::new();
+        let mut ed = PluginEditor::new("DockDiagRebind", (320, 200), (160, 120), {
+            let seen = Arc::clone(&seen);
+            let dirty = Arc::clone(&dirty);
+            move |_ctx| SpyView {
+                seen: Arc::clone(&seen),
+                dirty: Arc::clone(&dirty),
+            }
+        })
+        .with_docking(DockConfig::new(&slot).with_headless(None));
+        ed.bind_diagnostics_session(session_a);
+
+        let (_, ctx) = recording_context();
+        let win =
+            NativeWindow::open(ParentWindow::Headless, 320, 200, "DockDiagRebind").expect("win");
+        ed.open_embedded_window(Ok(win), ctx);
+        slot.controller().set_mode(EditorMode::Floating);
+        assert!(slot.wait_idle(Duration::from_secs(5)));
+        assert!(slot.is_detached_open());
+
+        // Rebind diagnostics session live while the detached editor is already running.
+        ed.bind_diagnostics_session(session_b);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut observed_b = false;
+        while Instant::now() < deadline {
+            dirty.store(true, Ordering::Release);
+            slot.wake();
+            if lock_unpoison(&seen)
+                .iter()
+                .any(|s| s.as_deref() == Some("com.matari.test.dock_diag.b"))
+            {
+                observed_b = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            observed_b,
+            "live bind_diagnostics_session must reach an already-running detached editor (seen={:?})",
+            *lock_unpoison(&seen)
+        );
+        ed.close();
         slot.shutdown();
     }
 }

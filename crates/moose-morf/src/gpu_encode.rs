@@ -160,6 +160,10 @@ pub struct GpuSceneEncoder {
     skips: Vec<(usize, usize)>,
     /// How many times the last encode ran `detect_circular_arc` (only on draws that survived clip and cull).
     arc_detects: usize,
+    /// Reusable scratch buffers for `split_path_clip` so complex clips avoid per-frame allocations.
+    clip_scratch_prims: Vec<GpuPrimitive>,
+    clip_scratch_made: std::collections::HashMap<(CellBlock, bool), (CellClip, u32)>,
+    clip_scratch_near: Vec<[f32; 4]>,
 }
 
 /// A keyed drawing's device-px extent at one scale: `Some(rect)` holds every rect its draws are culled by
@@ -870,11 +874,7 @@ impl GpuSceneEncoder {
                         }
                     };
                     let r_q8 = (avg_r.clamp(0.0, 255.996) * 256.0).round() as u32;
-                    let sid = self.push_style(GpuStyle {
-                        fill_linear,
-                        border_linear: border,
-                        specular_linear: [0.0; 4],
-                    });
+                    let sid = self.push_style_tri(fill_linear, border, [0.0; 4]);
                     self.push_prim(GpuPrimitive {
                         rect_px: sr,
                         kind_flags_radius: (PrimitiveKind::Quad as u32)
@@ -902,11 +902,8 @@ impl GpuSceneEncoder {
                         .clamp(0.0, 255.996)
                         * 256.0)
                         .round() as u32;
-                    let sid = self.push_style(GpuStyle {
-                        fill_linear: [0.0; 4],
-                        border_linear: [0.0; 4],
-                        specular_linear: color.to_linear_rgba().to_array(),
-                    });
+                    let sid =
+                        self.push_style_tri([0.0; 4], [0.0; 4], color.to_linear_rgba().to_array());
                     self.push_prim(GpuPrimitive {
                         rect_px: sr,
                         kind_flags_radius: (PrimitiveKind::Quad as u32) | (r_q8 << 16),
@@ -942,16 +939,10 @@ impl GpuSceneEncoder {
                     if !overlaps(padded, self.clip(vp)) || self.culled(padded) {
                         continue;
                     }
-                    let sid = self.push_style(GpuStyle {
-                        fill_linear: lin,
-                        border_linear: g.box_ch,
-                        specular_linear: g.box_radii,
-                    });
+                    let sid = self.push_style_tri(lin, g.box_ch, g.box_radii);
                     if *inset {
-                        self.styles.push(GpuStyle {
-                            fill_linear: g.elem_radii,
-                            ..GpuStyle::default()
-                        });
+                        self.styles
+                            .push(style_tri(g.elem_radii, [0.0; 4], [0.0; 4]));
                     }
                     self.push_prim(GpuPrimitive::shadow(g.bounds, g.sigma, *inset, sid, 0));
                 }
@@ -1528,34 +1519,32 @@ impl GpuSceneEncoder {
                                     });
                                     (vis, Some(PathTileMode::from(*rule)))
                                 }
-                                Draw::Stroke { path, style, .. } => {
+                                Draw::Stroke { .. } | Draw::Polyline { .. } => {
                                     self.transient_records.clear();
                                     self.transient_runs.clear();
-                                    self.strokes.encode_path_local(
-                                        path,
-                                        style,
-                                        s,
-                                        off,
-                                        &mut self.transient_records,
-                                        &mut self.transient_runs,
-                                    );
-                                    let vis = self.transient_runs.iter().any(|run| {
-                                        clipped_stroke_rect(run.bounds, dev_shift, clip)
-                                            .is_some_and(|r| !self.culled(r))
-                                    });
-                                    (vis, None)
-                                }
-                                Draw::Polyline { points, cap, .. } => {
-                                    self.transient_records.clear();
-                                    self.transient_runs.clear();
-                                    self.strokes.encode_polyline_local(
-                                        points,
-                                        *cap,
-                                        s,
-                                        off,
-                                        &mut self.transient_records,
-                                        &mut self.transient_runs,
-                                    );
+                                    match draw {
+                                        Draw::Stroke { path, style, .. } => {
+                                            self.strokes.encode_path_local(
+                                                path,
+                                                style,
+                                                s,
+                                                off,
+                                                &mut self.transient_records,
+                                                &mut self.transient_runs,
+                                            )
+                                        }
+                                        Draw::Polyline { points, cap, .. } => {
+                                            self.strokes.encode_polyline_local(
+                                                points,
+                                                *cap,
+                                                s,
+                                                off,
+                                                &mut self.transient_records,
+                                                &mut self.transient_runs,
+                                            )
+                                        }
+                                        _ => unreachable!(),
+                                    }
                                     let vis = self.transient_runs.iter().any(|run| {
                                         clipped_stroke_rect(run.bounds, dev_shift, clip)
                                             .is_some_and(|r| !self.culled(r))
@@ -1592,29 +1581,17 @@ impl GpuSceneEncoder {
                             } else {
                                 let base_v4 = self.styles.len() as u32 * 3;
                                 self.styles.extend_from_slice(&self.transient_records);
-                                let hit = |r: [f32; 4]| {
-                                    cull.is_empty() || cull.iter().any(|&c| overlaps(r, c))
-                                };
-                                for run in &self.transient_runs {
-                                    let Some(r) = clipped_stroke_rect(run.bounds, dev_shift, clip)
-                                    else {
-                                        continue;
-                                    };
-                                    if !hit(r) {
-                                        continue;
-                                    }
-                                    self.prims.push(GpuPrimitive::stroke(
-                                        r,
-                                        base_v4 + run.first_vec4,
-                                        run.segs,
-                                        run.closed,
-                                        run.union,
-                                        run.cap,
-                                        run.join,
-                                        sid,
-                                        clip_id,
-                                    ));
-                                }
+                                emit_stroke_runs(
+                                    &mut self.prims,
+                                    cull,
+                                    dev_shift,
+                                    clip,
+                                    base_v4,
+                                    &self.transient_runs,
+                                    false,
+                                    sid,
+                                    clip_id,
+                                );
                             }
                             return;
                         }
@@ -1694,26 +1671,17 @@ impl GpuSceneEncoder {
                                 (b, false)
                             }
                         };
-                        for run in runs {
-                            let Some(r) = clipped_stroke_rect(run.bounds, dev_shift, clip) else {
-                                continue;
-                            };
-                            if !hit(r) {
-                                continue;
-                            }
-                            let first = base_v4 + run.first_vec4;
-                            self.prims.push(if persist {
-                                GpuPrimitive::stroke_persistent(
-                                    r, first, run.segs, run.closed, run.union, run.cap, run.join,
-                                    sid, clip_id,
-                                )
-                            } else {
-                                GpuPrimitive::stroke(
-                                    r, first, run.segs, run.closed, run.union, run.cap, run.join,
-                                    sid, clip_id,
-                                )
-                            });
-                        }
+                        emit_stroke_runs(
+                            &mut self.prims,
+                            cull,
+                            dev_shift,
+                            clip,
+                            base_v4,
+                            runs,
+                            persist,
+                            sid,
+                            clip_id,
+                        );
                     }
                 }
             }
@@ -1732,11 +1700,7 @@ impl GpuSceneEncoder {
                 {
                     return;
                 }
-                let sid = self.push_style(GpuStyle {
-                    fill_linear: *peak,
-                    border_linear: *rms,
-                    specular_linear: [0.0; 4],
-                });
+                let sid = self.push_style_tri(*peak, *rms, [0.0; 4]);
                 let n = u32::try_from(spans.len()).unwrap_or(u32::MAX);
                 let first =
                     self.push_vec4s((n >= WIDE_COUNT).then(|| wide_header(n)).into_iter().chain(
@@ -1797,11 +1761,8 @@ impl GpuSceneEncoder {
                 {
                     return;
                 }
-                let sid = self.push_style(GpuStyle {
-                    fill_linear: *fill_pos,
-                    border_linear: *fill_neg,
-                    specular_linear: [*baseline * s + oy, 0.0, 0.0, 0.0],
-                });
+                let sid =
+                    self.push_style_tri(*fill_pos, *fill_neg, [*baseline * s + oy, 0.0, 0.0, 0.0]);
                 let n = u32::try_from(values.len()).unwrap_or(u32::MAX);
                 let first =
                     self.push_vec4s((n >= WIDE_COUNT).then(|| wide_header(n)).into_iter().chain(
@@ -1880,11 +1841,7 @@ impl GpuSceneEncoder {
             let packed = PackedAxes::pack(axes, weight);
             let axis_pairs = packed.as_slice();
             let (axes_hash, face_hash) = (packed.hash(), face.content_hash());
-            let sid = self.push_style(GpuStyle {
-                fill_linear: col,
-                border_linear: [metrics.outline_scale, 0.0, 0.0, 0.0],
-                specular_linear: [0.0; 4],
-            });
+            let sid = self.push_style_tri(col, [metrics.outline_scale, 0.0, 0.0, 0.0], [0.0; 4]);
             for_each_text_line(
                 text,
                 srect,
@@ -1911,11 +1868,7 @@ impl GpuSceneEncoder {
                         let gsid = if *fi == 0 || gface.units_per_em == face.units_per_em {
                             sid
                         } else {
-                            self.push_style(GpuStyle {
-                                fill_linear: col,
-                                border_linear: [gsc, 0.0, 0.0, 0.0],
-                                specular_linear: [0.0; 4],
-                            })
+                            self.push_style_tri(col, [gsc, 0.0, 0.0, 0.0], [0.0; 4])
                         };
                         let key = GlyphCurveKey {
                             font_hash: ghash,
@@ -2035,51 +1988,76 @@ impl GpuSceneEncoder {
         } else {
             0.0
         };
-        let mut flags = u32::from(ss.filter == ImageFilter::Linear);
-        let plain = ss.is_plain_box();
-        let tm = lut.then_some(ss.tone_map).flatten();
-        let payload = if plain && tm.is_none() {
+        let tm = lut
+            .then_some(ss.tone_map)
+            .flatten()
+            .map(|t| [t.cutoff, t.base, t.inv_span, t.gamma]);
+        let rads = if has_radii {
+            clamp_radii(ss.radii, sr[2], sr[3], 1.0)
+        } else {
+            [0.0; 4]
+        };
+        let (s_src, s_dst, has_slice) = ss.nine_slice.map_or(([0.0; 4], [0.0; 4], 0.0), |ins| {
+            let (a, b) = resolve_nine_slice(ins, [w, h], [img_r[2], img_r[3]], ss.texel_scale);
+            (a, b, 1.0)
+        });
+        self.emit_image_prim(
+            vis,
+            img_r,
+            sr,
+            [at[0] as f32, at[1] as f32, w as f32, h as f32],
+            [ox as f32, oy as f32, f32::from(u8::from(lut)), row],
+            ss.tint,
+            ss.filter == ImageFilter::Linear,
+            !ss.is_plain_box(),
+            rads,
+            has_radii,
+            s_src,
+            s_dst,
+            has_slice,
+            tm,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_image_prim(
+        &mut self,
+        vis: [f32; 4],
+        img_r: [f32; 4],
+        sr: [f32; 4],
+        atlas_rect: [f32; 4],
+        spec: [f32; 4],
+        tint: [f32; 4],
+        linear: bool,
+        emit_box_extra: bool,
+        rads: [f32; 4],
+        has_radii: bool,
+        s_src: [f32; 4],
+        s_dst: [f32; 4],
+        has_slice: f32,
+        tm: Option<[f32; 4]>,
+    ) {
+        let mut flags = u32::from(linear);
+        let payload = if !emit_box_extra && tm.is_none() {
             0.0
         } else {
             let extra = self.styles.len() as u32;
-            if !plain {
+            if emit_box_extra {
                 flags |= 2;
-                let rads = if has_radii {
-                    clamp_radii(ss.radii, sr[2], sr[3], 1.0)
-                } else {
-                    [0.0; 4]
-                };
-                let (s_src, s_dst, has_slice) =
-                    ss.nine_slice.map_or(([0.0; 4], [0.0; 4], 0.0), |ins| {
-                        let (a, b) =
-                            resolve_nine_slice(ins, [w, h], [img_r[2], img_r[3]], ss.texel_scale);
-                        (a, b, 1.0)
-                    });
-                self.styles.push(GpuStyle {
-                    fill_linear: img_r,
-                    border_linear: sr,
-                    specular_linear: rads,
-                });
-                self.styles.push(GpuStyle {
-                    fill_linear: s_src,
-                    border_linear: s_dst,
-                    specular_linear: [f32::from(u8::from(has_radii)), has_slice, 0.0, 0.0],
-                });
+                self.styles.push(style_tri(img_r, sr, rads));
+                self.styles.push(style_tri(
+                    s_src,
+                    s_dst,
+                    [f32::from(u8::from(has_radii)), has_slice, 0.0, 0.0],
+                ));
             }
-            if let Some(tm) = tm {
+            if let Some(tm_vec) = tm {
                 flags |= 4;
-                self.styles.push(GpuStyle {
-                    fill_linear: [tm.cutoff, tm.base, tm.inv_span, tm.gamma],
-                    ..GpuStyle::default()
-                });
+                self.styles.push(style_tri(tm_vec, [0.0; 4], [0.0; 4]));
             }
             f32::from_bits(extra)
         };
-        let sid = self.push_style(GpuStyle {
-            fill_linear: ss.tint,
-            border_linear: [at[0] as f32, at[1] as f32, w as f32, h as f32],
-            specular_linear: [ox as f32, oy as f32, f32::from(u8::from(lut)), row],
-        });
+        let sid = self.push_style_tri(tint, atlas_rect, spec);
         self.push_prim(GpuPrimitive {
             rect_px: vis,
             kind_flags_radius: (PrimitiveKind::Image as u32) | (flags << 8),
@@ -2110,66 +2088,59 @@ impl GpuSceneEncoder {
             (self.images_full, self.images_unfit) = (true, true);
             return;
         }
-        let step_x = if w <= side {
-            vis[2]
-        } else {
-            (max_tex / sx).floor().max(1.0)
+        let axis_step = |dim: u32, span: f32, scale: f32| {
+            if dim <= side {
+                span
+            } else {
+                (max_tex / scale).floor().max(1.0)
+            }
         };
-        let step_y = if h <= side {
-            vis[3]
-        } else {
-            (max_tex / sy).floor().max(1.0)
-        };
+        let (step_x, step_y) = (axis_step(w, vis[2], sx), axis_step(h, vis[3], sy));
         let pad = i64::from(ss.filter == ImageFilter::Linear);
         let row = if lut {
             self.bake_stops(image.ramp()) as f32
         } else {
             0.0
         };
-        let tm = lut.then_some(ss.tone_map).flatten();
-        let flags =
-            u32::from(ss.filter == ImageFilter::Linear) | 2 | if tm.is_some() { 4 } else { 0 };
+        let tm = lut
+            .then_some(ss.tone_map)
+            .flatten()
+            .map(|t| [t.cutoff, t.base, t.inv_span, t.gamma]);
         let rads = if has_radii {
             clamp_radii(ss.radii, sr[2], sr[3], 1.0)
         } else {
             [0.0; 4]
         };
         let (clip, vx1, vy1) = (self.clip(vp), vis[0] + vis[2], vis[1] + vis[3]);
+        let next_edge = |c0: f32, end: f32, dim: u32, step: f32| {
+            if dim <= side {
+                end
+            } else {
+                let n = (c0.floor() + step).min(end);
+                if n <= c0 + 1e-4 { end } else { n }
+            }
+        };
+        let tex_span = |c0: f32, c1: f32, origin: f32, dim: u32, scale: f32| {
+            if dim <= side {
+                (0, dim)
+            } else {
+                let u0 = ((c0.floor() - origin) * scale).floor() as i64 - pad;
+                let u1 = ((c1.ceil() - origin) * scale).ceil() as i64 + pad;
+                let a0 = u0.clamp(0, (dim - 1) as i64) as u32;
+                (a0, u1.clamp((a0 + 1) as i64, dim as i64) as u32)
+            }
+        };
         let mut y0 = vis[1];
         while y0 < vy1 - 1e-4 {
-            let y1 = if h <= side {
-                vy1
-            } else {
-                let n = (y0.floor() + step_y).min(vy1);
-                if n <= y0 + 1e-4 { vy1 } else { n }
-            };
-            let (ay0, ay1) = if h <= side {
-                (0, h)
-            } else {
-                let u0 = ((y0.floor() - img_r[1]) * sy).floor() as i64 - pad;
-                let u1 = ((y1.ceil() - img_r[1]) * sy).ceil() as i64 + pad;
-                let a0 = u0.clamp(0, (h - 1) as i64) as u32;
-                (a0, u1.clamp((a0 + 1) as i64, h as i64) as u32)
-            };
+            let y1 = next_edge(y0, vy1, h, step_y);
+            let (ay0, ay1) = tex_span(y0, y1, img_r[1], h, sy);
             let mut x0 = vis[0];
             while x0 < vx1 - 1e-4 {
-                let x1 = if w <= side {
-                    vx1
-                } else {
-                    let n = (x0.floor() + step_x).min(vx1);
-                    if n <= x0 + 1e-4 { vx1 } else { n }
-                };
+                let x1 = next_edge(x0, vx1, w, step_x);
                 let tv = [x0, y0, x1 - x0, y1 - y0];
                 let ck = pad_rect(tv, if has_radii { 1.0 } else { 0.0 });
                 if overlaps(ck, clip) && !self.culled(ck) {
-                    let (ax0, ax1) = if w <= side {
-                        (0, w)
-                    } else {
-                        let u0 = ((x0.floor() - img_r[0]) * sx).floor() as i64 - pad;
-                        let u1 = ((x1.ceil() - img_r[0]) * sx).ceil() as i64 + pad;
-                        let a0 = u0.clamp(0, (w - 1) as i64) as u32;
-                        (a0, u1.clamp((a0 + 1) as i64, w as i64) as u32)
-                    };
+                    let (ax0, ax1) = tex_span(x0, x1, img_r[0], w, sx);
                     let (aw, ah) = (ax1 - ax0, ay1 - ay0);
                     if aw > side || ah > side {
                         (self.images_full, self.images_unfit) = (true, true);
@@ -2179,47 +2150,35 @@ impl GpuSceneEncoder {
                         self.images_full = true;
                         return;
                     };
-                    let ex0 = (f64::from(img_r[0])
-                        + (f64::from(ax0) / f64::from(w)) * f64::from(img_r[2]))
-                        as f32;
-                    let ey0 = (f64::from(img_r[1])
-                        + (f64::from(ay0) / f64::from(h)) * f64::from(img_r[3]))
-                        as f32;
-                    let ew = ((f64::from(aw) / f64::from(w)) * f64::from(img_r[2])) as f32;
-                    let eh = ((f64::from(ah) / f64::from(h)) * f64::from(img_r[3])) as f32;
-                    let tile_img_r = [ex0, ey0, ew, eh];
+                    let tile_img_r = [
+                        (f64::from(img_r[0])
+                            + (f64::from(ax0) / f64::from(w)) * f64::from(img_r[2]))
+                            as f32,
+                        (f64::from(img_r[1])
+                            + (f64::from(ay0) / f64::from(h)) * f64::from(img_r[3]))
+                            as f32,
+                        ((f64::from(aw) / f64::from(w)) * f64::from(img_r[2])) as f32,
+                        ((f64::from(ah) / f64::from(h)) * f64::from(img_r[3])) as f32,
+                    ];
                     if has_radii {
                         self.push_clip(tv, vp);
                     }
-                    let extra = self.styles.len() as u32;
-                    self.styles.push(GpuStyle {
-                        fill_linear: tile_img_r,
-                        border_linear: sr,
-                        specular_linear: rads,
-                    });
-                    self.styles.push(GpuStyle {
-                        fill_linear: [0.0; 4],
-                        border_linear: [0.0; 4],
-                        specular_linear: [f32::from(u8::from(has_radii)), 0.0, 0.0, 0.0],
-                    });
-                    if let Some(tm) = tm {
-                        self.styles.push(GpuStyle {
-                            fill_linear: [tm.cutoff, tm.base, tm.inv_span, tm.gamma],
-                            ..GpuStyle::default()
-                        });
-                    }
-                    let sid = self.push_style(GpuStyle {
-                        fill_linear: ss.tint,
-                        border_linear: [at[0] as f32, at[1] as f32, aw as f32, ah as f32],
-                        specular_linear: [0.0, 0.0, f32::from(u8::from(lut)), row],
-                    });
-                    self.push_prim(GpuPrimitive {
-                        rect_px: tv,
-                        kind_flags_radius: (PrimitiveKind::Image as u32) | (flags << 8),
-                        style_id: sid,
-                        clip_id: 0,
-                        payload: f32::from_bits(extra),
-                    });
+                    self.emit_image_prim(
+                        tv,
+                        tile_img_r,
+                        sr,
+                        [at[0] as f32, at[1] as f32, aw as f32, ah as f32],
+                        [0.0, 0.0, f32::from(u8::from(lut)), row],
+                        ss.tint,
+                        ss.filter == ImageFilter::Linear,
+                        true,
+                        rads,
+                        has_radii,
+                        [0.0; 4],
+                        [0.0; 4],
+                        0.0,
+                        tm,
+                    );
                     if has_radii {
                         self.clip_stack.pop();
                     }
@@ -2245,25 +2204,32 @@ impl GpuSceneEncoder {
         promote: bool,
     ) -> usize {
         let (sb, frame) = (s.to_bits(), self.frame);
+        let touch_entry = |entry: &mut CachedGeo,
+                           arena: &mut RecordArena,
+                           persistent_records: bool,
+                           allow_promote: bool| {
+            if entry.used != frame {
+                entry.hits = entry.hits.saturating_add(1);
+            }
+            entry.used = frame;
+            if persistent_records
+                && entry.can_persist
+                && entry.arena_range.is_none()
+                && !entry.records.is_empty()
+                && (allow_promote || entry.hits >= PROMOTE_AFTER_FRAMES)
+            {
+                entry.arena_range = Some(arena.alloc_and_stage(&entry.records));
+                entry.records.clear();
+                entry.records.shrink_to_fit();
+            }
+        };
         if let Some((drawing, idx)) = keyed
             && let Some(&mut (slot, ref mut last_used)) =
                 self.by_drawing.get_mut(&(drawing, idx, sb))
             && let Some(entry) = self.cached.get_mut(slot).and_then(Option::as_mut)
         {
             *last_used = frame;
-            if entry.used != frame {
-                entry.hits = entry.hits.saturating_add(1);
-            }
-            entry.used = frame;
-            if self.persistent_records
-                && entry.can_persist
-                && entry.arena_range.is_none()
-                && !entry.records.is_empty()
-            {
-                entry.arena_range = Some(self.record_arena.alloc_and_stage(&entry.records));
-                entry.records.clear();
-                entry.records.shrink_to_fit();
-            }
+            touch_entry(entry, &mut self.record_arena, self.persistent_records, true);
             return slot;
         }
         let hash = hash_geometry(draw, norm, sb);
@@ -2273,20 +2239,12 @@ impl GpuSceneEncoder {
                     && entry.scale_bits == sb
                     && same_shifted_geometry(&entry.draw, entry.norm, draw, norm)
                 {
-                    if entry.used != frame {
-                        entry.hits = entry.hits.saturating_add(1);
-                    }
-                    entry.used = frame;
-                    if self.persistent_records
-                        && entry.can_persist
-                        && entry.arena_range.is_none()
-                        && !entry.records.is_empty()
-                        && (keyed.is_some() || entry.hits >= PROMOTE_AFTER_FRAMES)
-                    {
-                        entry.arena_range = Some(self.record_arena.alloc_and_stage(&entry.records));
-                        entry.records.clear();
-                        entry.records.shrink_to_fit();
-                    }
+                    touch_entry(
+                        entry,
+                        &mut self.record_arena,
+                        self.persistent_records,
+                        keyed.is_some(),
+                    );
                     if let Some((drawing, idx)) = keyed {
                         self.by_drawing.insert((drawing, idx, sb), (slot, frame));
                     }
@@ -2440,28 +2398,22 @@ impl GpuSceneEncoder {
         s: f32,
     ) -> u32 {
         match paint {
-            Paint::Solid(c) => self.push_style(GpuStyle {
-                fill_linear: *c,
-                border_linear: [0.0; 4],
-                specular_linear: [0.0, 0.0, dev_shift[0], dev_shift[1]],
-            }),
+            Paint::Solid(c) => {
+                self.push_style_tri(*c, [0.0; 4], [0.0, 0.0, dev_shift[0], dev_shift[1]])
+            }
             Paint::Gradient(g) => {
                 let (code, geo, stops, focal) = gradient_params(g, s, paint_shift);
                 let row = self.bake_stops(stops);
-                let style = GpuStyle {
-                    fill_linear: gradient_peak_rgba(stops),
-                    border_linear: geo,
-                    specular_linear: [code as f32, row as f32, dev_shift[0], dev_shift[1]],
-                };
+                let style = style_tri(
+                    gradient_peak_rgba(stops),
+                    geo,
+                    [code as f32, row as f32, dev_shift[0], dev_shift[1]],
+                );
                 if let Some(f) = focal {
                     // Focal parameters sit in `styles[s3 + 3u]`: pushed as a consecutive pair without dedup.
                     let sid = self.styles.len() as u32;
                     self.styles.push(style);
-                    self.styles.push(GpuStyle {
-                        fill_linear: f,
-                        border_linear: [0.0; 4],
-                        specular_linear: [0.0; 4],
-                    });
+                    self.styles.push(style_tri(f, [0.0; 4], [0.0; 4]));
                     sid
                 } else {
                     self.push_style(style)
@@ -2508,11 +2460,11 @@ impl GpuSceneEncoder {
             self.clip_stack.last().map_or(0, |c| c.2),
             self.styles.len() as u32 + 1,
         );
-        self.styles.push(GpuStyle {
-            fill_linear: r,
-            border_linear: border,
-            specular_linear: [kind, parent_shape as f32, extra, 0.0],
-        });
+        self.styles.push(style_tri(
+            r,
+            border,
+            [kind, parent_shape as f32, extra, 0.0],
+        ));
         self.clip_stack
             .push((r, id, if is_shape { id } else { parent_shape }));
     }
@@ -2529,11 +2481,11 @@ impl GpuSceneEncoder {
             2.0
         };
         self.push_clip_entry([br.x, br.y, br.w, br.h], vp, 1.0, raw, n, true);
-        self.styles.push(GpuStyle {
-            fill_linear: clamp_radii(radii, raw[2].max(0.0), raw[3].max(0.0), 1.0),
-            border_linear: [0.0; 4],
-            specular_linear: [0.0; 4],
-        });
+        self.styles.push(style_tri(
+            clamp_radii(radii, raw[2].max(0.0), raw[3].max(0.0), 1.0),
+            [0.0; 4],
+            [0.0; 4],
+        ));
     }
 
     fn push_path_clip(&mut self, edges: &[[f32; 4]], rule: FillRule, vp: [f32; 4]) {
@@ -2557,10 +2509,14 @@ impl GpuSceneEncoder {
         let visible = intersect(self.clip(vp), bounds);
         let outer = self.clip_stack.last().map_or(0, |c| c.1) & ID;
         let cells = ClipCells::new(edges, visible);
-        let prims = self.prims.split_off(first);
-        let mut made = std::collections::HashMap::<(CellBlock, bool), (CellClip, u32)>::new();
-        let mut near = Vec::new();
-        for p in prims {
+        let mut prims = std::mem::take(&mut self.clip_scratch_prims);
+        prims.clear();
+        prims.extend(self.prims.drain(first..));
+        let mut made = std::mem::take(&mut self.clip_scratch_made);
+        made.clear();
+        let mut near = std::mem::take(&mut self.clip_scratch_near);
+        near.clear();
+        for p in prims.drain(..) {
             if p.clip_id & ID != id {
                 self.prims.push(p);
                 continue;
@@ -2637,6 +2593,9 @@ impl GpuSceneEncoder {
                 }
             }
         }
+        self.clip_scratch_prims = prims;
+        self.clip_scratch_made = made;
+        self.clip_scratch_near = near;
     }
 
     fn push_edge_clip(&mut self, br: [f32; 4], edges: &[[f32; 4]], rule: FillRule, vp: [f32; 4]) {
@@ -2706,16 +2665,18 @@ impl GpuSceneEncoder {
         };
         // Header and plates are read as one run: no dedup against the previous style.
         let header = self.styles.len() as u32;
-        self.styles.push(GpuStyle {
-            fill_linear: [bw, k, self.plates.len() as f32, n],
-            border_linear: bc,
-            specular_linear: [inset, outset, bsid_tag, 0.0],
-        });
+        self.styles.push(style_tri(
+            [bw, k, self.plates.len() as f32, n],
+            bc,
+            [inset, outset, bsid_tag, 0.0],
+        ));
         self.styles
-            .extend(self.plates.iter().map(|&([x, y, w, h], radii)| GpuStyle {
-                fill_linear: [x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5],
-                border_linear: radii,
-                specular_linear: [0.0; 4],
+            .extend(self.plates.iter().map(|&([x, y, w, h], radii)| {
+                style_tri(
+                    [x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5],
+                    radii,
+                    [0.0; 4],
+                )
             }));
         self.push_prim(GpuPrimitive::shape(r, header, sid, 0));
     }
@@ -2980,16 +2941,16 @@ impl GpuSceneEncoder {
         let (effects_start, effects_len, tail_mat) = self.pack_effect_ops(ops);
         let [sx0, sy0, _, _] = region.window;
         let sid = self.styles.len() as u32;
-        self.styles.push(GpuStyle {
-            fill_linear: [tint_lin[0] * ta, tint_lin[1] * ta, tint_lin[2] * ta, ta],
-            border_linear: clamp_radii(radius, sr[2], sr[3], s),
-            specular_linear: [sr[0] + hx - sx0 as f32, sr[1] + hy - sy0 as f32, hx, hy],
-        });
-        self.styles.push(GpuStyle {
-            fill_linear: [tail_mat.map_or(-1.0, |v| v as f32), 0.0, 0.0, 0.0],
-            border_linear: region.window.map(|v| v as f32),
-            specular_linear: region.pixels.map(|v| v as f32),
-        });
+        self.styles.push(style_tri(
+            [tint_lin[0] * ta, tint_lin[1] * ta, tint_lin[2] * ta, ta],
+            clamp_radii(radius, sr[2], sr[3], s),
+            [sr[0] + hx - sx0 as f32, sr[1] + hy - sy0 as f32, hx, hy],
+        ));
+        self.styles.push(style_tri(
+            [tail_mat.map_or(-1.0, |v| v as f32), 0.0, 0.0, 0.0],
+            region.window.map(|v| v as f32),
+            region.pixels.map(|v| v as f32),
+        ));
         let prim_idx = self.prims.len() as u32;
         let mut prim = GpuPrimitive::backdrop(&region, sid, 0);
         prim.payload = blur_sigma.unwrap_or(0.0);
@@ -3006,11 +2967,12 @@ impl GpuSceneEncoder {
 
     #[inline]
     fn push_solid(&mut self, fill_linear: [f32; 4]) -> u32 {
-        self.push_style(GpuStyle {
-            fill_linear,
-            border_linear: [0.0; 4],
-            specular_linear: [0.0; 4],
-        })
+        self.push_style_tri(fill_linear, [0.0; 4], [0.0; 4])
+    }
+
+    #[inline]
+    fn push_style_tri(&mut self, fill: [f32; 4], border: [f32; 4], spec: [f32; 4]) -> u32 {
+        self.push_style(style_tri(fill, border, spec))
     }
 
     fn push_style(&mut self, style: GpuStyle) -> u32 {
@@ -3020,6 +2982,19 @@ impl GpuSceneEncoder {
         let id = self.styles.len() as u32;
         self.styles.push(style);
         id
+    }
+}
+
+#[inline]
+const fn style_tri(
+    fill_linear: [f32; 4],
+    border_linear: [f32; 4],
+    specular_linear: [f32; 4],
+) -> GpuStyle {
+    GpuStyle {
+        fill_linear,
+        border_linear,
+        specular_linear,
     }
 }
 
@@ -3113,44 +3088,34 @@ fn gradient_params(
     &[morf::geometry::vector::ColorStop],
     Option<[f32; 4]>,
 ) {
+    let pt = |p: Point| (p.x * s + ox, p.y * s + oy);
     match g {
-        Gradient::Linear { start, end, stops } => (
-            1,
-            [
-                start.x * s + ox,
-                start.y * s + oy,
-                end.x * s + ox,
-                end.y * s + oy,
-            ],
-            stops,
-            None,
-        ),
+        Gradient::Linear { start, end, stops } => {
+            let ((x0, y0), (x1, y1)) = (pt(*start), pt(*end));
+            (1, [x0, y0, x1, y1], stops, None)
+        }
         Gradient::LinearEx {
             start,
             end,
             spread,
             stops,
-        } => (
-            1 | (spread.code() << 3),
-            [
-                start.x * s + ox,
-                start.y * s + oy,
-                end.x * s + ox,
-                end.y * s + oy,
-            ],
-            stops,
-            None,
-        ),
+        } => {
+            let ((x0, y0), (x1, y1)) = (pt(*start), pt(*end));
+            (1 | (spread.code() << 3), [x0, y0, x1, y1], stops, None)
+        }
         Gradient::Radial {
             center,
             radius,
             stops,
-        } => (
-            2,
-            [center.x * s + ox, center.y * s + oy, radius * s, 0.0],
+        }
+        | Gradient::BoxRadial {
+            center,
+            radius,
             stops,
-            None,
-        ),
+        } => {
+            let (cx, cy) = pt(*center);
+            (2, [cx, cy, radius * s, 0.0], stops, None)
+        }
         Gradient::FocalRadial {
             center,
             radius,
@@ -3158,39 +3123,38 @@ fn gradient_params(
             focal_radius,
             spread,
             stops,
-        } => (
-            4 | (spread.code() << 3),
-            [center.x * s + ox, center.y * s + oy, radius * s, 0.0],
-            stops,
-            Some([focal.x * s + ox, focal.y * s + oy, focal_radius * s, 0.0]),
-        ),
+        } => {
+            let ((cx, cy), (fx, fy)) = (pt(*center), pt(*focal));
+            (
+                4 | (spread.code() << 3),
+                [cx, cy, radius * s, 0.0],
+                stops,
+                Some([fx, fy, focal_radius * s, 0.0]),
+            )
+        }
         Gradient::Conic {
             center,
             start_angle,
             stops,
-        } => (
-            3,
-            [center.x * s + ox, center.y * s + oy, *start_angle, TAU],
-            stops,
-            None,
-        ),
+        } => {
+            let (cx, cy) = pt(*center);
+            (3, [cx, cy, *start_angle, TAU], stops, None)
+        }
         Gradient::ConicEx {
             center,
             start_angle,
             sweep_angle,
             spread,
             stops,
-        } => (
-            3 | (spread.code() << 3),
-            [
-                center.x * s + ox,
-                center.y * s + oy,
-                *start_angle,
-                *sweep_angle,
-            ],
-            stops,
-            None,
-        ),
+        } => {
+            let (cx, cy) = pt(*center);
+            (
+                3 | (spread.code() << 3),
+                [cx, cy, *start_angle, *sweep_angle],
+                stops,
+                None,
+            )
+        }
         Gradient::BoxLinear { angle_deg, stops } => {
             let a = angle_deg.to_radians();
             let (sn, cs) = (a.sin(), -a.cos());
@@ -3208,16 +3172,6 @@ fn gradient_params(
                 None,
             )
         }
-        Gradient::BoxRadial {
-            center,
-            radius,
-            stops,
-        } => (
-            2,
-            [center.x * s + ox, center.y * s + oy, radius * s, 0.0],
-            stops,
-            None,
-        ),
     }
 }
 
@@ -3366,6 +3320,39 @@ fn same_shifted_geometry(a: &Draw, na: [f32; 2], b: &Draw, nb: [f32; 2]) -> bool
 
 /// Appends each tile of `tiles` overlapping optional `clip` and `cull`: its records after the styles, then its primitive.
 // Styles, primitives, culling, shift, clip and tile records are all separate buffers/inputs.
+#[allow(clippy::too_many_arguments)]
+fn emit_stroke_runs(
+    prims: &mut Vec<GpuPrimitive>,
+    cull: &[[f32; 4]],
+    dev_shift: [f32; 2],
+    clip: [f32; 4],
+    base_v4: u32,
+    runs: &[StrokeRun],
+    persist: bool,
+    sid: u32,
+    clip_id: u32,
+) {
+    let hit = |r: [f32; 4]| cull.is_empty() || cull.iter().any(|&c| overlaps(r, c));
+    for run in runs {
+        let Some(r) = clipped_stroke_rect(run.bounds, dev_shift, clip) else {
+            continue;
+        };
+        if !hit(r) {
+            continue;
+        }
+        let first = base_v4 + run.first_vec4;
+        prims.push(if persist {
+            GpuPrimitive::stroke_persistent(
+                r, first, run.segs, run.closed, run.union, run.cap, run.join, sid, clip_id,
+            )
+        } else {
+            GpuPrimitive::stroke(
+                r, first, run.segs, run.closed, run.union, run.cap, run.join, sid, clip_id,
+            )
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_tiles(
     styles: &mut Vec<GpuStyle>,
@@ -4051,5 +4038,72 @@ mod tests {
             enc.styles().is_empty(),
             "culled Draw::ClipPath must emit zero clip styles"
         );
+    }
+
+    #[test]
+    fn l4a13_complex_path_clip_retains_scratch_capacity_across_frames() {
+        let mut clip = Path::new();
+        let n = 64usize;
+        for i in 0..n {
+            let a = (i as f32 / n as f32) * core::f32::consts::TAU;
+            let p = Point::new(64.0 + 48.0 * a.cos(), 64.0 + 48.0 * a.sin());
+            if i == 0 {
+                clip.move_to(p);
+            } else {
+                clip.line_to(p);
+            }
+        }
+        clip.close();
+
+        let mut inner = Path::new();
+        inner.move_to(Point::new(10.0, 10.0));
+        inner.line_to(Point::new(118.0, 10.0));
+        inner.line_to(Point::new(118.0, 118.0));
+        inner.line_to(Point::new(10.0, 118.0));
+        inner.close();
+
+        let draw = Draw::ClipPath {
+            path: clip,
+            rule: FillRule::NonZero,
+            ops: vec![Draw::Fill {
+                path: inner,
+                paint: Paint::Solid([0.8, 0.4, 0.2, 1.0]),
+                rule: FillRule::NonZero,
+            }],
+        };
+        let scene = ResolvedScene {
+            commands: vec![PaintCmd::Draws {
+                draws: std::sync::Arc::from([draw]),
+                offset: [0.0, 0.0],
+            }],
+            ..ResolvedScene::default()
+        };
+
+        let mut enc = GpuSceneEncoder::new();
+        enc.encode(&scene, 1.0, [128, 128], None);
+        let prims_cap = enc.clip_scratch_prims.capacity();
+        let made_cap = enc.clip_scratch_made.capacity();
+        let near_cap = enc.clip_scratch_near.capacity();
+        assert!(
+            prims_cap > 0,
+            "first complex clip must populate prims scratch"
+        );
+        assert!(
+            made_cap > 0,
+            "first complex clip must populate made map scratch"
+        );
+        assert!(
+            near_cap > 0,
+            "first complex clip must populate near scratch"
+        );
+
+        let prims_ptr = enc.clip_scratch_prims.as_ptr();
+        let near_ptr = enc.clip_scratch_near.as_ptr();
+        enc.encode(&scene, 1.0, [128, 128], None);
+        assert_eq!(enc.clip_scratch_prims.capacity(), prims_cap);
+        assert_eq!(enc.clip_scratch_prims.as_ptr(), prims_ptr);
+        assert_eq!(enc.clip_scratch_made.capacity(), made_cap);
+        assert_eq!(enc.clip_scratch_near.capacity(), near_cap);
+        assert_eq!(enc.clip_scratch_near.as_ptr(), near_ptr);
     }
 }

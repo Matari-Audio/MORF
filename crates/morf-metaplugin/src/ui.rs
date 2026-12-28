@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::text_input::{
@@ -76,6 +77,8 @@ const PROBE_WIDGET_IDS: [&str; 22] = [
 pub struct ContractSnapshot {
     /// Monotonic count of `View::build` frames completed.
     pub frames_built: u64,
+    /// Monotonic count of frames actually presented by the editor compositor/swapchain.
+    pub frames_presented: u64,
     /// Last-laid-out logical rects for all inspectable contract widgets.
     pub rects: BTreeMap<String, Rect>,
     /// Currently focused contract widget ID, if any.
@@ -185,10 +188,11 @@ impl ContractSnapshot {
         push_json_str(&mut out, &self.note_text);
         let _ = write!(
             out,
-            ",\"viewport_w\":{:.2},\"viewport_h\":{:.2},\"frames_rendered\":{},\"scroll_y\":{:.2},\"gain_db\":{:.3},\"note_cx\":{:.2},\"note_cy\":{:.2},\"knob_cx\":{:.2},\"knob_cy\":{:.2}}}",
+            ",\"viewport_w\":{:.2},\"viewport_h\":{:.2},\"frames_built\":{},\"frames_presented\":{},\"scroll_y\":{:.2},\"gain_db\":{:.3},\"note_cx\":{:.2},\"note_cy\":{:.2},\"knob_cx\":{:.2},\"knob_cy\":{:.2}}}",
             self.viewport_logical.0,
             self.viewport_logical.1,
             self.frames_built,
+            self.frames_presented,
             self.scroll_v_y,
             self.gain_db,
             note_cx,
@@ -244,6 +248,7 @@ fn continuous_animation_enabled() -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct ContractProbe {
     inner: Arc<Mutex<ContractSnapshot>>,
+    present_counter: Arc<AtomicU64>,
 }
 
 impl ContractProbe {
@@ -253,15 +258,25 @@ impl ContractProbe {
         Self::default()
     }
 
-    /// Clone the latest [`ContractSnapshot`].
+    /// Shared monotonic counter incremented by `moose-morf` on each real frame presentation.
+    #[must_use]
+    pub fn present_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.present_counter)
+    }
+
+    /// Clone the latest [`ContractSnapshot`], refreshed with the latest compositor present count.
     #[must_use]
     pub fn snapshot(&self) -> ContractSnapshot {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut snap = self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        snap.frames_presented = self.present_counter.load(Ordering::Acquire);
+        snap
     }
 
     fn update(&self, f: impl FnOnce(&mut ContractSnapshot)) {
+        let presented = self.present_counter.load(Ordering::Acquire);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
+        guard.frames_presented = presented;
     }
 }
 
@@ -335,6 +350,7 @@ pub struct MetapluginView {
     slider_dragging: bool,
     meter_l: f32,
     meter_r: f32,
+    last_peak_gen: u64,
     anim_phase: f32,
     viewport_summary: String,
     viewport_logical: (f32, f32),
@@ -417,6 +433,7 @@ impl MetapluginView {
             slider_dragging: false,
             meter_l: 0.0,
             meter_r: 0.0,
+            last_peak_gen: 0,
             anim_phase: 0.0,
             viewport_summary: format!(
                 "{}x{} @ 1.00x",
@@ -460,6 +477,7 @@ impl MetapluginView {
         probe: ContractProbe,
     ) -> PluginEditor {
         register_latest_contract_probe(&probe);
+        let present_counter = probe.present_counter();
         PluginEditor::new_with_windows(
             "MORF Metaplugin",
             DEFAULT_EDITOR_SIZE,
@@ -474,6 +492,7 @@ impl MetapluginView {
             },
         )
         .with_bounds(Self::bounds())
+        .with_present_counter(present_counter)
     }
 
     /// Declarative host bounds.
@@ -1853,9 +1872,19 @@ impl View for MetapluginView {
     fn build(&mut self, ui: &mut Ui) -> El {
         ui.set_color_tokens(metaplugin_color_tokens());
         self.params.flush();
-        let (peak_l, peak_r) = self.shared.waveform.peaks();
+        let (peak_l, peak_r) = self
+            .shared
+            .waveform
+            .take_peaks_if_updated(&mut self.last_peak_gen)
+            .unwrap_or((0.0, 0.0));
         self.meter_l = peak_l.max(self.meter_l * 0.85);
         self.meter_r = peak_r.max(self.meter_r * 0.85);
+        if self.meter_l <= 0.005 {
+            self.meter_l = 0.0;
+        }
+        if self.meter_r <= 0.005 {
+            self.meter_r = 0.0;
+        }
         self.anim_phase = (self.anim_phase + 0.08) % (2.0 * PI);
         self.last_tab = self.shared.active_tab_index();
 
@@ -1947,6 +1976,7 @@ impl View for MetapluginView {
 
     fn changed(&mut self) -> bool {
         self.last_tab != self.shared.active_tab_index()
+            || self.last_peak_gen != self.shared.waveform.peak_generation()
     }
 
     fn wants_frame(&self) -> bool {
@@ -1988,5 +2018,81 @@ impl View for MetapluginView {
 
     fn claims_key(&self, key: &Key, _mods: Mods) -> bool {
         matches!(key, Key::Escape) && (self.overlay_open || self.ctx_menu_open)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::host::Driver;
+
+    #[test]
+    fn l4b04_meter_decays_to_zero_hz_idle_after_loud_audio_stops() {
+        let shared = Arc::new(MetapluginParams::default());
+        shared.waveform.store_peaks(1.0, 0.9);
+        let view = MetapluginView::headless(Arc::clone(&shared));
+        let mut drv = Driver::new(view, Ui::new(Look::default()), Size::new(760.0, 520.0), 1.0);
+
+        // First frame consumes the published peak generation and starts decay animation.
+        assert!(drv.view_mut().changed());
+        let _ = drv.advance(1.0 / 60.0);
+        assert!(
+            drv.view().wants_frame(),
+            "loud peak must initially drive meter decay frames"
+        );
+
+        // With audio stopped (no further `store_peaks`), decay must converge cleanly to 0 Hz idle.
+        let mut settled = false;
+        for _ in 0..64 {
+            let _ = drv.advance(1.0 / 60.0);
+            if !drv.view().wants_frame() {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled,
+            "meter must decay to 0.0 and stop requesting frames once audio processing stops"
+        );
+        assert!(
+            !drv.view_mut().changed(),
+            "settled view must report changed() == false until a new audio peak generation arrives"
+        );
+
+        // A fresh loud block must immediately wake the view via peak_generation().
+        shared.waveform.store_peaks(0.8, 0.8);
+        assert!(drv.view_mut().changed());
+        let _ = drv.advance(1.0 / 60.0);
+        assert!(drv.view().wants_frame());
+    }
+
+    #[test]
+    fn l4b01_frames_built_and_frames_presented_are_tracked_independently() {
+        let shared = Arc::new(MetapluginParams::default());
+        let probe = ContractProbe::new();
+        let view = MetapluginView::new(
+            UiParams::local(&LocalParams::new(Arc::clone(&shared)), || {}),
+            Arc::clone(&shared),
+            None,
+            Some(probe.clone()),
+        );
+        let mut drv = Driver::new(view, Ui::new(Look::default()), Size::new(760.0, 520.0), 1.0);
+
+        // Building frames without real presentation receipts must advance frames_built ONLY.
+        let _ = drv.advance(1.0 / 60.0);
+        drv.mark_dirty();
+        let _ = drv.advance(1.0 / 60.0);
+        let snap = probe.snapshot();
+        assert_eq!(snap.frames_built, 2);
+        assert_eq!(
+            snap.frames_presented, 0,
+            "View::build alone must never inflate frames_presented"
+        );
+
+        // Recording a real presentation receipt advances frames_presented independently.
+        probe.present_counter().fetch_add(1, Ordering::Release);
+        let snap2 = probe.snapshot();
+        assert_eq!(snap2.frames_built, 2);
+        assert_eq!(snap2.frames_presented, 1);
     }
 }
