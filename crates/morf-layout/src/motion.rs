@@ -1,10 +1,7 @@
 //! Analytical closed-form harmonic `Spring` solver (unconditionally stable for any `dt`).
 //!
 //! Supports critically damped, underdamped, and overdamped motion, mid-flight
-//! velocity-preserving retargeting, exact 0 Hz idle settle detection, and
-//! `LayoutSpring` frame interpolation.
-
-use morf_core::Rect;
+//! velocity-preserving retargeting, and exact 0 Hz idle settle detection.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring {
@@ -51,7 +48,7 @@ impl Spring {
             self.velocity = 0.0;
             return false;
         }
-        if dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
             return false;
         }
         let omega = self.stiffness.max(1e-4).sqrt();
@@ -90,43 +87,6 @@ impl Spring {
         } else {
             true
         }
-    }
-}
-
-/// 4-channel analytical layout frame spring for `.animate_layout()`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LayoutSpring {
-    pub x: Spring,
-    pub y: Spring,
-    pub w: Spring,
-    pub h: Spring,
-}
-
-impl LayoutSpring {
-    #[must_use]
-    pub const fn new(r: Rect) -> Self {
-        Self {
-            x: Spring::snappy(r.x),
-            y: Spring::snappy(r.y),
-            w: Spring::snappy(r.w),
-            h: Spring::snappy(r.h),
-        }
-    }
-
-    pub fn set_target(&mut self, r: Rect) {
-        self.x.set_target(r.x);
-        self.y.set_target(r.y);
-        self.w.set_target(r.w);
-        self.h.set_target(r.h);
-    }
-
-    pub fn step(&mut self, dt: f32) -> bool {
-        self.x.step(dt) | self.y.step(dt) | self.w.step(dt) | self.h.step(dt)
-    }
-
-    #[must_use]
-    pub const fn current(&self) -> Rect {
-        Rect::new(self.x.value, self.y.value, self.w.value, self.h.value)
     }
 }
 

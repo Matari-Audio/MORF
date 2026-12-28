@@ -1788,3 +1788,67 @@ fn a_collection_reads_as_its_first_font() {
         many.outline_glyph(gid).expect("glyph")
     );
 }
+
+#[test]
+fn ttc_face_index_distinguishes_content_hash() {
+    let shift_sfnt_offsets = |sfnt: &[u8], delta: u32| -> Vec<u8> {
+        let mut out = sfnt.to_vec();
+        let tables = usize::from(u16::from_be_bytes([out[4], out[5]]));
+        for record in 0..tables {
+            let at = 12 + record * 16 + 8;
+            let offset = u32::from_be_bytes(out[at..at + 4].try_into().expect("four bytes"));
+            out[at..at + 4].copy_from_slice(&(offset + delta).to_be_bytes());
+        }
+        out
+    };
+    let with_glyf = |mut tables: Vec<([u8; 4], Vec<u8>)>| {
+        tables.push((*b"glyf", vec![0u8; 4]));
+        tables.push((*b"loca", vec![0u8; 12]));
+        tables.sort_by_key(|(tag, _)| *tag);
+        tables
+    };
+    let sfnt0 = pack_sfnt(
+        0x0001_0000,
+        with_glyf(base_tables(
+            2,
+            &[(500, 0), (600, 10)],
+            build_cmap_fmt4_single(b'A' as u16, 1),
+        )),
+    );
+    let sfnt1 = pack_sfnt(
+        0x0001_0000,
+        with_glyf(base_tables(
+            2,
+            &[(500, 0), (850, 20)],
+            build_cmap_fmt4_single(b'A' as u16, 1),
+        )),
+    );
+    // TTC v1 header: tag(4) + version(4) + numFonts(4) + 2 offsets(8) = 20 bytes.
+    const HEADER: u32 = 20;
+    let off0 = HEADER;
+    let off1 = off0 + sfnt0.len() as u32;
+    let mut ttc = b"ttcf".to_vec();
+    for word in [0x0001_0000u32, 2, off0, off1] {
+        ttc.extend(word.to_be_bytes());
+    }
+    ttc.extend(shift_sfnt_offsets(&sfnt0, off0));
+    ttc.extend(shift_sfnt_offsets(&sfnt1, off1));
+
+    let face0 = FontFace::parse_at(&ttc, 0).expect("face 0");
+    let face1 = FontFace::parse_at(&ttc, 1).expect("face 1");
+    assert_eq!(face0.face_index(), 0);
+    assert_eq!(face1.face_index(), 1);
+    assert_ne!(
+        face0.content_hash(),
+        face1.content_hash(),
+        "distinct TTC faces sharing one backing buffer must have distinct content hashes"
+    );
+    assert_ne!(
+        face0.advance_width_for_axes(face0.glyph_id('A'), &[]),
+        face1.advance_width_for_axes(face1.glyph_id('A'), &[])
+    );
+    // Default parse resolves index 0 with the same hash as parse_at(0).
+    let default_face = FontFace::parse(&ttc).expect("default face");
+    assert_eq!(default_face.face_index(), 0);
+    assert_eq!(default_face.content_hash(), face0.content_hash());
+}

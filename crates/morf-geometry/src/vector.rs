@@ -171,23 +171,16 @@ impl Path {
     /// Returns `Some(bounds)` if `rects` (ignoring empty/non-finite rects) union to a single axis-aligned
     /// rectangle with no holes or step corners; otherwise returns `None`.
     pub fn rects_cover_single_rect(rects: &[Rect]) -> Option<Rect> {
-        let valid: Vec<Rect> = rects
-            .iter()
-            .copied()
-            .filter(|r| {
-                r.x.is_finite()
-                    && r.y.is_finite()
-                    && r.w.is_finite()
-                    && r.h.is_finite()
-                    && r.w > 1e-4
-                    && r.h > 1e-4
-            })
-            .collect();
+        let valid = valid_union_rects(rects);
         if valid.is_empty() {
             return None;
         }
         if valid.len() == 1 {
             return Some(valid[0]);
+        }
+        let (xs, ys, occ) = rect_union_grid(&valid);
+        if xs.len() < 2 || ys.len() < 2 || !occ.iter().all(|&v| v) {
+            return None;
         }
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (
             f32::INFINITY,
@@ -201,41 +194,47 @@ impl Path {
             max_x = max_x.max(r.x + r.w);
             max_y = max_y.max(r.y + r.h);
         }
-        let (xs, ys, occ) = rect_union_grid(&valid);
-        if xs.len() < 2 || ys.len() < 2 {
+        Some(Rect {
+            x: min_x,
+            y: min_y,
+            w: max_x - min_x,
+            h: max_y - min_y,
+        })
+    }
+
+    /// Computes the exact rectilinear union of axis-aligned `rects` and fillets every outer (90°) corner
+    /// by `convex` and every inner/reflex (270°) corner by `concave`, returning `None` when the union
+    /// is empty or collapses to a single axis-aligned rectangle (computes the union grid once).
+    pub fn union_rects_filleted_if_compound(
+        rects: &[Rect],
+        convex: f32,
+        concave: f32,
+    ) -> Option<Self> {
+        let valid = valid_union_rects(rects);
+        if valid.len() <= 1 {
             return None;
         }
-        if occ.iter().all(|&v| v) {
-            Some(Rect {
-                x: min_x,
-                y: min_y,
-                w: max_x - min_x,
-                h: max_y - min_y,
-            })
-        } else {
-            None
+        let (xs, ys, occ) = rect_union_grid(&valid);
+        if xs.len() < 2 || ys.len() < 2 || occ.iter().all(|&v| v) {
+            return None;
         }
+        let p = Self::trace_union_grid(&xs, &ys, &occ, convex, concave);
+        (!p.cmds.is_empty()).then_some(p)
     }
 
     /// Computes the exact rectilinear union of axis-aligned `rects` and fillets every outer (90°) corner
     /// by `convex` and every inner/reflex (270°) corner by `concave` using circular quarter-arcs.
     pub fn union_rects_filleted(rects: &[Rect], convex: f32, concave: f32) -> Self {
-        let valid: Vec<Rect> = rects
-            .iter()
-            .copied()
-            .filter(|r| {
-                r.x.is_finite()
-                    && r.y.is_finite()
-                    && r.w.is_finite()
-                    && r.h.is_finite()
-                    && r.w > 1e-4
-                    && r.h > 1e-4
-            })
-            .collect();
-        let mut path = Self::new();
+        let valid = valid_union_rects(rects);
         if valid.is_empty() {
-            return path;
+            return Self::new();
         }
+        let (xs, ys, occ) = rect_union_grid(&valid);
+        Self::trace_union_grid(&xs, &ys, &occ, convex, concave)
+    }
+
+    fn trace_union_grid(xs: &[f32], ys: &[f32], occ: &[bool], convex: f32, concave: f32) -> Self {
+        let mut path = Self::new();
         let convex = if convex.is_finite() {
             convex.max(0.0)
         } else {
@@ -246,7 +245,6 @@ impl Path {
         } else {
             0.0
         };
-        let (xs, ys, occ) = rect_union_grid(&valid);
         let (nx, ny) = (xs.len().saturating_sub(1), ys.len().saturating_sub(1));
         if nx == 0 || ny == 0 {
             return path;
@@ -540,10 +538,26 @@ impl Path {
             .close()
     }
 
+    /// Appends a circular arc approximated by cubic Bezier segments (at most 90° per segment).
+    /// Non-finite parameters are ignored; finite sweeps are clamped to `±16` full turns
+    /// (`<= 64` cubic segments) so multi-turn arcs remain accurate without unbounded allocation.
     pub fn arc(&mut self, center: Point, radius: f32, start_angle: f32, sweep: f32) -> &mut Self {
+        const MAX_ARC_TURNS: f32 = 16.0;
+        if !center.x.is_finite()
+            || !center.y.is_finite()
+            || !radius.is_finite()
+            || !start_angle.is_finite()
+            || !sweep.is_finite()
+        {
+            return self;
+        }
+        let max_sweep = TAU * MAX_ARC_TURNS;
+        let sweep = sweep.clamp(-max_sweep, max_sweep);
         let (r, segs) = (
             radius.max(0.0),
-            (sweep.abs() / FRAC_PI_2).ceil().max(1.0) as usize,
+            (sweep.abs() / FRAC_PI_2)
+                .ceil()
+                .clamp(1.0, 4.0 * MAX_ARC_TURNS) as usize,
         );
         let (step, alpha) = (
             sweep / segs as f32,
@@ -886,8 +900,13 @@ pub fn dash_polyline(pts: &[Point], closed: bool, dash: &[f32], offset: f32) -> 
     if pts.len() < 2 {
         return Vec::new();
     }
-    let mut pattern: Vec<f32> = dash.iter().copied().map(|d| d.max(0.0)).collect();
-    if pattern.is_empty() || pattern.iter().all(|&d| d <= 1e-6) {
+    let mut pattern: Vec<f32> = dash
+        .iter()
+        .copied()
+        .map(|d| if d.is_finite() { d.max(0.0) } else { 0.0 })
+        .collect();
+    let total_pat: f32 = pattern.iter().sum();
+    if pattern.is_empty() || !total_pat.is_finite() || total_pat <= 1e-6 {
         let mut single = pts.to_vec();
         if closed {
             single.push(pts[0]);
@@ -898,26 +917,72 @@ pub fn dash_polyline(pts: &[Point], closed: bool, dash: &[f32], offset: f32) -> 
         let copy = pattern.clone();
         pattern.extend(copy);
     }
-    let (mut phase, mut idx) = (offset.rem_euclid(pattern.iter().sum::<f32>()), 0);
-    while phase >= pattern[idx] && pattern[idx] > 0.0 {
+    let period = pattern.iter().sum::<f32>();
+    if !period.is_finite() || period <= 1e-6 {
+        let mut single = pts.to_vec();
+        if closed {
+            single.push(pts[0]);
+        }
+        return vec![single];
+    }
+    let safe_off = if offset.is_finite() { offset } else { 0.0 };
+    let (mut phase, mut idx) = (safe_off.rem_euclid(period), 0);
+    let mut skipped = 0;
+    while skipped < pattern.len() && phase >= pattern[idx] {
         phase -= pattern[idx];
         idx = (idx + 1) % pattern.len();
+        skipped += 1;
     }
-    let (mut rem, mut out, mut cur) = (pattern[idx] - phase, Vec::new(), Vec::new());
+    const MAX_DASH_SEGMENTS: usize = 16_384;
+    let (mut rem, mut out, mut cur) = ((pattern[idx] - phase).max(0.0), Vec::new(), Vec::new());
     let seg_count = if closed { pts.len() } else { pts.len() - 1 };
 
     for i in 0..seg_count {
+        if out.len() >= MAX_DASH_SEGMENTS {
+            break;
+        }
         let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
         let seg_len = sub(b, a).length();
-        if seg_len <= 1e-6 {
+        if !seg_len.is_finite() || seg_len <= 1e-6 {
             continue;
         }
-        let mut pos = 0.0;
-        while pos < seg_len - 1e-6 {
+        // Reject sub-resolution dash cycles on huge segments (avoids millions of iterations
+        // before f32 precision stalls) by emitting the segment as a single solid span.
+        if seg_len > period * (MAX_DASH_SEGMENTS as f32) {
+            if cur.len() >= 2 {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            if out.len() < MAX_DASH_SEGMENTS {
+                out.push(vec![a, b]);
+            }
+            continue;
+        }
+        let mut pos = 0.0f32;
+        let mut zero_steps = 0usize;
+        while pos < seg_len - 1e-6 && out.len() < MAX_DASH_SEGMENTS {
             let step = (seg_len - pos).min(rem);
+            if step <= 0.0 {
+                zero_steps += 1;
+                if zero_steps > pattern.len() {
+                    break;
+                }
+                if idx % 2 == 0 && cur.len() >= 2 {
+                    out.push(std::mem::take(&mut cur));
+                }
+                idx = (idx + 1) % pattern.len();
+                rem = pattern[idx];
+                continue;
+            }
+            zero_steps = 0;
+            let next_pos = pos + step;
+            if !next_pos.is_finite() || next_pos <= pos {
+                break;
+            }
             let (p0, p1) = (
                 lerp_pt(a, b, pos / seg_len),
-                lerp_pt(a, b, (pos + step) / seg_len),
+                lerp_pt(a, b, next_pos / seg_len),
             );
             if idx % 2 == 0 {
                 if cur.is_empty() {
@@ -925,7 +990,7 @@ pub fn dash_polyline(pts: &[Point], closed: bool, dash: &[f32], offset: f32) -> 
                 }
                 push_unique(&mut cur, p1);
             }
-            pos += step;
+            pos = next_pos;
             rem -= step;
             if rem <= 1e-6 {
                 if idx % 2 == 0 && cur.len() >= 2 {
@@ -936,7 +1001,7 @@ pub fn dash_polyline(pts: &[Point], closed: bool, dash: &[f32], offset: f32) -> 
             }
         }
     }
-    if cur.len() >= 2 {
+    if cur.len() >= 2 && out.len() < MAX_DASH_SEGMENTS {
         out.push(cur);
     }
     out
@@ -1256,6 +1321,15 @@ impl ColorStops {
         }
     }
     #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [ColorStop] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(a) => core::slice::from_mut(a),
+            Self::Two(ab) => ab,
+            Self::Many(v) => v,
+        }
+    }
+    #[inline]
     pub fn len(&self) -> usize {
         self.as_slice().len()
     }
@@ -1457,85 +1531,53 @@ impl Gradient {
 
     /// Sets the gradient's [`SpreadMode`] (`Clamp`, `Repeat`, or `Reflect`).
     #[must_use]
-    pub fn with_spread(self, spread: SpreadMode) -> Self {
-        match self {
-            Self::Linear { start, end, stops }
-            | Self::LinearEx {
-                start, end, stops, ..
-            } => {
-                if spread == SpreadMode::Clamp {
-                    Self::Linear { start, end, stops }
-                } else {
-                    Self::LinearEx {
-                        start,
-                        end,
-                        spread,
-                        stops,
+    pub fn with_spread(mut self, spread: SpreadMode) -> Self {
+        match &mut self {
+            Self::FocalRadial { spread: s, .. } | Self::ConicEx { spread: s, .. } => {
+                *s = spread;
+                self
+            }
+            _ => match self {
+                Self::Linear { start, end, stops }
+                | Self::LinearEx {
+                    start, end, stops, ..
+                } => {
+                    if spread == SpreadMode::Clamp {
+                        Self::Linear { start, end, stops }
+                    } else {
+                        Self::LinearEx {
+                            start,
+                            end,
+                            spread,
+                            stops,
+                        }
                     }
                 }
-            }
-            Self::Radial {
-                center,
-                radius,
-                stops,
-            } => {
-                if spread == SpreadMode::Clamp {
-                    Self::Radial {
-                        center,
-                        radius,
-                        stops,
-                    }
-                } else {
-                    Self::FocalRadial {
-                        center,
-                        radius,
-                        focal: center,
-                        focal_radius: 0.0,
-                        spread,
-                        stops,
-                    }
-                }
-            }
-            Self::FocalRadial {
-                center,
-                radius,
-                focal,
-                focal_radius,
-                stops,
-                ..
-            } => Self::FocalRadial {
-                center,
-                radius,
-                focal,
-                focal_radius,
-                spread,
-                stops,
+                Self::Radial {
+                    center,
+                    radius,
+                    stops,
+                } if spread != SpreadMode::Clamp => Self::FocalRadial {
+                    center,
+                    radius,
+                    focal: center,
+                    focal_radius: 0.0,
+                    spread,
+                    stops,
+                },
+                Self::Conic {
+                    center,
+                    start_angle,
+                    stops,
+                } => Self::ConicEx {
+                    center,
+                    start_angle,
+                    sweep_angle: TAU,
+                    spread,
+                    stops,
+                },
+                other => other,
             },
-            Self::Conic {
-                center,
-                start_angle,
-                stops,
-            } => Self::ConicEx {
-                center,
-                start_angle,
-                sweep_angle: TAU,
-                spread,
-                stops,
-            },
-            Self::ConicEx {
-                center,
-                start_angle,
-                sweep_angle,
-                stops,
-                ..
-            } => Self::ConicEx {
-                center,
-                start_angle,
-                sweep_angle,
-                spread,
-                stops,
-            },
-            Self::BoxLinear { .. } | Self::BoxRadial { .. } => self,
         }
     }
 
@@ -1580,6 +1622,19 @@ impl Gradient {
         }
     }
 
+    fn stops_mut(&mut self) -> &mut ColorStops {
+        match self {
+            Self::Linear { stops, .. }
+            | Self::LinearEx { stops, .. }
+            | Self::Radial { stops, .. }
+            | Self::FocalRadial { stops, .. }
+            | Self::Conic { stops, .. }
+            | Self::ConicEx { stops, .. }
+            | Self::BoxLinear { stops, .. }
+            | Self::BoxRadial { stops, .. } => stops,
+        }
+    }
+
     /// Multiplies every gradient stop's alpha by `alpha` (clamped to `0..=1`).
     #[must_use]
     pub fn with_alpha(&self, alpha: f32) -> Self {
@@ -1588,187 +1643,52 @@ impl Gradient {
         } else {
             0.0
         };
-        let scale = |stops: &ColorStops| -> ColorStops {
-            stops
-                .iter()
-                .map(|s| ColorStop {
-                    offset: s.offset,
-                    rgba: [
-                        s.rgba[0],
-                        s.rgba[1],
-                        s.rgba[2],
-                        (s.rgba[3] * a).clamp(0.0, 1.0),
-                    ],
-                })
-                .collect()
-        };
-        match self {
-            Self::Linear { start, end, stops } => Self::Linear {
-                start: *start,
-                end: *end,
-                stops: scale(stops),
-            },
-            Self::LinearEx {
-                start,
-                end,
-                spread,
-                stops,
-            } => Self::LinearEx {
-                start: *start,
-                end: *end,
-                spread: *spread,
-                stops: scale(stops),
-            },
-            Self::Radial {
-                center,
-                radius,
-                stops,
-            } => Self::Radial {
-                center: *center,
-                radius: *radius,
-                stops: scale(stops),
-            },
-            Self::FocalRadial {
-                center,
-                radius,
-                focal,
-                focal_radius,
-                spread,
-                stops,
-            } => Self::FocalRadial {
-                center: *center,
-                radius: *radius,
-                focal: *focal,
-                focal_radius: *focal_radius,
-                spread: *spread,
-                stops: scale(stops),
-            },
-            Self::Conic {
-                center,
-                start_angle,
-                stops,
-            } => Self::Conic {
-                center: *center,
-                start_angle: *start_angle,
-                stops: scale(stops),
-            },
-            Self::ConicEx {
-                center,
-                start_angle,
-                sweep_angle,
-                spread,
-                stops,
-            } => Self::ConicEx {
-                center: *center,
-                start_angle: *start_angle,
-                sweep_angle: *sweep_angle,
-                spread: *spread,
-                stops: scale(stops),
-            },
-            Self::BoxLinear { angle_deg, stops } => Self::BoxLinear {
-                angle_deg: *angle_deg,
-                stops: scale(stops),
-            },
-            Self::BoxRadial {
-                center,
-                radius,
-                stops,
-            } => Self::BoxRadial {
-                center: *center,
-                radius: *radius,
-                stops: scale(stops),
-            },
+        let mut out = self.clone();
+        for s in out.stops_mut().as_mut_slice() {
+            s.rgba[3] = (s.rgba[3] * a).clamp(0.0, 1.0);
         }
+        out
     }
 
     /// Rotates gradient control points clockwise by `radians` around `(cx, cy)`.
     #[must_use]
     pub fn rotate_around(&self, cx: f32, cy: f32, radians: f32) -> Self {
+        let mut out = self.clone();
         if !cx.is_finite() || !cy.is_finite() || !radians.is_finite() || radians == 0.0 {
-            return self.clone();
+            return out;
         }
         let (sin, cos) = radians.sin_cos();
-        let rp = |p: Point| {
+        let rp = |p: &mut Point| {
             let (dx, dy) = (p.x - cx, p.y - cy);
-            pt(cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+            *p = pt(cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
         };
-        match self {
-            Self::Linear { start, end, stops } => Self::Linear {
-                start: rp(*start),
-                end: rp(*end),
-                stops: stops.clone(),
-            },
-            Self::LinearEx {
-                start,
-                end,
-                spread,
-                stops,
-            } => Self::LinearEx {
-                start: rp(*start),
-                end: rp(*end),
-                spread: *spread,
-                stops: stops.clone(),
-            },
-            Self::Radial {
-                center,
-                radius,
-                stops,
-            } => Self::Radial {
-                center: rp(*center),
-                radius: *radius,
-                stops: stops.clone(),
-            },
-            Self::FocalRadial {
-                center,
-                radius,
-                focal,
-                focal_radius,
-                spread,
-                stops,
-            } => Self::FocalRadial {
-                center: rp(*center),
-                radius: *radius,
-                focal: rp(*focal),
-                focal_radius: *focal_radius,
-                spread: *spread,
-                stops: stops.clone(),
-            },
+        match &mut out {
+            Self::Linear { start, end, .. } | Self::LinearEx { start, end, .. } => {
+                rp(start);
+                rp(end);
+            }
+            Self::Radial { center, .. } => rp(center),
+            Self::FocalRadial { center, focal, .. } => {
+                rp(center);
+                rp(focal);
+            }
             Self::Conic {
                 center,
                 start_angle,
-                stops,
-            } => Self::Conic {
-                center: rp(*center),
-                start_angle: *start_angle + radians,
-                stops: stops.clone(),
-            },
-            Self::ConicEx {
+                ..
+            }
+            | Self::ConicEx {
                 center,
                 start_angle,
-                sweep_angle,
-                spread,
-                stops,
-            } => Self::ConicEx {
-                center: rp(*center),
-                start_angle: *start_angle + radians,
-                sweep_angle: *sweep_angle,
-                spread: *spread,
-                stops: stops.clone(),
-            },
-            Self::BoxLinear { angle_deg, stops } => Self::BoxLinear {
-                angle_deg: *angle_deg + radians.to_degrees(),
-                stops: stops.clone(),
-            },
-            Self::BoxRadial {
-                center,
-                radius,
-                stops,
-            } => Self::BoxRadial {
-                center: *center,
-                radius: *radius,
-                stops: stops.clone(),
-            },
+                ..
+            } => {
+                rp(center);
+                *start_angle += radians;
+            }
+            Self::BoxLinear { angle_deg, .. } => *angle_deg += radians.to_degrees(),
+            Self::BoxRadial { .. } => {}
         }
+        out
     }
 
     /// Sets the angular span (radians) of a conic gradient (default `TAU`), preserving its spread mode.
@@ -1805,94 +1725,66 @@ impl Gradient {
 
     /// Affine scale + translate transform `(x * sx + tx, y * sy + ty)` for exact HiDPI scaling.
     pub fn transform(&self, sx: f32, sy: f32, tx: f32, ty: f32) -> Self {
+        let mut out = self.clone();
         if !sx.is_finite() || !sy.is_finite() || !tx.is_finite() || !ty.is_finite() {
-            return self.clone();
+            return out;
         }
         let (tp, s) = (
-            |p: Point| pt(p.x * sx + tx, p.y * sy + ty),
+            |p: &mut Point| *p = pt(p.x * sx + tx, p.y * sy + ty),
             sx.abs().max(sy.abs()),
         );
-        let xform_angle = |a: f32| {
+        let flip = (sx < 0.0) ^ (sy < 0.0);
+        let xform_angle = |a: &mut f32| {
             if sx < 0.0 && sy < 0.0 {
-                a + PI
-            } else if (sx < 0.0) ^ (sy < 0.0) {
-                -a
-            } else {
-                a
+                *a += PI;
+            } else if flip {
+                *a = -*a;
             }
         };
-        match self {
-            Self::Linear { start, end, stops } => Self::Linear {
-                start: tp(*start),
-                end: tp(*end),
-                stops: stops.clone(),
-            },
-            Self::LinearEx {
-                start,
-                end,
-                spread,
-                stops,
-            } => Self::LinearEx {
-                start: tp(*start),
-                end: tp(*end),
-                spread: *spread,
-                stops: stops.clone(),
-            },
-            Self::Radial {
-                center,
-                radius,
-                stops,
-            } => Self::Radial {
-                center: tp(*center),
-                radius: *radius * s,
-                stops: stops.clone(),
-            },
+        match &mut out {
+            Self::Linear { start, end, .. } | Self::LinearEx { start, end, .. } => {
+                tp(start);
+                tp(end);
+            }
+            Self::Radial { center, radius, .. } => {
+                tp(center);
+                *radius *= s;
+            }
             Self::FocalRadial {
                 center,
                 radius,
                 focal,
                 focal_radius,
-                spread,
-                stops,
-            } => Self::FocalRadial {
-                center: tp(*center),
-                radius: *radius * s,
-                focal: tp(*focal),
-                focal_radius: *focal_radius * s,
-                spread: *spread,
-                stops: stops.clone(),
-            },
+                ..
+            } => {
+                tp(center);
+                tp(focal);
+                *radius *= s;
+                *focal_radius *= s;
+            }
             Self::Conic {
                 center,
                 start_angle,
-                stops,
-            } => Self::Conic {
-                center: tp(*center),
-                start_angle: xform_angle(*start_angle),
-                stops: stops.clone(),
-            },
+                ..
+            } => {
+                tp(center);
+                xform_angle(start_angle);
+            }
             Self::ConicEx {
                 center,
                 start_angle,
                 sweep_angle,
-                spread,
-                stops,
+                ..
             } => {
-                let sw = if (sx < 0.0) ^ (sy < 0.0) {
-                    -*sweep_angle
-                } else {
-                    *sweep_angle
-                };
-                Self::ConicEx {
-                    center: tp(*center),
-                    start_angle: xform_angle(*start_angle),
-                    sweep_angle: sw,
-                    spread: *spread,
-                    stops: stops.clone(),
+                tp(center);
+                xform_angle(start_angle);
+                if flip {
+                    *sweep_angle = -*sweep_angle;
                 }
             }
-            Self::BoxLinear { .. } | Self::BoxRadial { .. } => self.clone(),
+            Self::BoxLinear { .. } | Self::BoxRadial { .. } => {}
         }
+        out
     }
 
     /// Interpolates gradient stops perceptually in OKLab (`L, a, b, alpha`) and returns linear sRGB RGBA.
@@ -2082,6 +1974,21 @@ pub enum Paint {
     Gradient(Gradient),
 }
 
+fn valid_union_rects(rects: &[Rect]) -> Vec<Rect> {
+    rects
+        .iter()
+        .copied()
+        .filter(|r| {
+            r.x.is_finite()
+                && r.y.is_finite()
+                && r.w.is_finite()
+                && r.h.is_finite()
+                && r.w > 1e-4
+                && r.h > 1e-4
+        })
+        .collect()
+}
+
 fn rect_union_grid(rects: &[Rect]) -> (Vec<f32>, Vec<f32>, Vec<bool>) {
     const EPS: f32 = 1e-3;
     let (mut xs, mut ys) = (
@@ -2108,16 +2015,49 @@ fn rect_union_grid(rects: &[Rect]) -> (Vec<f32>, Vec<f32>, Vec<bool>) {
     dedup(&mut xs);
     dedup(&mut ys);
     let (nx, ny) = (xs.len().saturating_sub(1), ys.len().saturating_sub(1));
-    let mut occ = vec![false; nx * ny];
-    for iy in 0..ny {
-        let cy = (ys[iy] + ys[iy + 1]) * 0.5;
-        for ix in 0..nx {
-            let cx = (xs[ix] + xs[ix + 1]) * 0.5;
-            if rects.iter().any(|r| {
-                cx >= r.x - EPS && cx <= r.x + r.w + EPS && cy >= r.y - EPS && cy <= r.y + r.h + EPS
-            }) {
-                occ[iy * nx + ix] = true;
+    if nx == 0 || ny == 0 {
+        return (xs, ys, Vec::new());
+    }
+    // Cell centers `(coords[i] + coords[i + 1]) * 0.5` are strictly increasing; binary-search
+    // the covered index range `[lo, hi)` for each rect and accumulate via a 2D difference array
+    // in O(N log N + N^2) instead of O(N^3).
+    let span = |coords: &[f32], n: usize, lo_v: f32, hi_v: f32| -> (usize, usize) {
+        let lower = |pred: &dyn Fn(f32) -> bool| -> usize {
+            let (mut l, mut r) = (0usize, n);
+            while l < r {
+                let m = l + (r - l) / 2;
+                if pred((coords[m] + coords[m + 1]) * 0.5) {
+                    l = m + 1;
+                } else {
+                    r = m;
+                }
             }
+            l
+        };
+        (lower(&|c| c < lo_v - EPS), lower(&|c| c <= hi_v + EPS))
+    };
+    let stride = nx + 1;
+    let mut diff = vec![0i32; (ny + 1) * stride];
+    for r in rects {
+        let (ix0, ix1) = span(&xs, nx, r.x, r.x + r.w);
+        let (iy0, iy1) = span(&ys, ny, r.y, r.y + r.h);
+        if ix0 < ix1 && iy0 < iy1 {
+            diff[iy0 * stride + ix0] += 1;
+            diff[iy0 * stride + ix1] -= 1;
+            diff[iy1 * stride + ix0] -= 1;
+            diff[iy1 * stride + ix1] += 1;
+        }
+    }
+    let mut occ = vec![false; nx * ny];
+    let mut col_sum = vec![0i32; nx];
+    for iy in 0..ny {
+        let mut row_acc = 0i32;
+        let drow = iy * stride;
+        let orow = iy * nx;
+        for ix in 0..nx {
+            row_acc += diff[drow + ix];
+            col_sum[ix] += row_acc;
+            occ[orow + ix] = col_sum[ix] > 0;
         }
     }
     (xs, ys, occ)

@@ -119,6 +119,18 @@ impl<V: View> Driver<V> {
         }
     }
 
+    #[inline]
+    fn scale_pos(&self, pos: Option<crate::Vec2>) -> Option<crate::Vec2> {
+        pos.map(|p| {
+            if (self.zoom - 1.0).abs() > 1e-9 {
+                let inv = (1.0 / self.zoom) as f32;
+                crate::Vec2::new(p.x * inv, p.y * inv)
+            } else {
+                p
+            }
+        })
+    }
+
     pub fn push_input(&mut self, input: crate::Input) {
         let hover = is_pure_hover(&input);
         if hover
@@ -137,13 +149,19 @@ impl<V: View> Driver<V> {
             {
                 let _ = self.pending.pop_back();
             }
-            if let Some(prev) = self.pending.back_mut()
-                && is_pure_wheel(prev)
-                && prev.pointer.down == input.pointer.down
-                && prev.pointer.mods == input.pointer.mods
-                && prev.wheel_momentum == input.wheel_momentum
-                && prev.wheel_inverted == input.wheel_inverted
-            {
+            let can_coalesce = self.pending.back().is_some_and(|prev| {
+                is_pure_wheel(prev)
+                    && prev.pointer.down == input.pointer.down
+                    && prev.pointer.mods == input.pointer.mods
+                    && prev.wheel_momentum == input.wheel_momentum
+                    && prev.wheel_inverted == input.wheel_inverted
+                    && (prev.pointer.pos == input.pointer.pos
+                        || self.ui.same_wheel_target(
+                            self.scale_pos(prev.pointer.pos),
+                            self.scale_pos(input.pointer.pos),
+                        ))
+            });
+            if can_coalesce && let Some(prev) = self.pending.back_mut() {
                 prev.wheel.x += input.wheel.x;
                 prev.wheel.y += input.wheel.y;
                 prev.pointer.pos = input.pointer.pos;
@@ -436,16 +454,10 @@ impl<V: View> Driver<V> {
                 .iter()
                 .all(|i| is_pure_hover(i) && i.pointer.mods == self.ui.mods())
         {
-            let scaled_pos = self.pending.back().and_then(|i| {
-                i.pointer.pos.map(|p| {
-                    if (self.zoom - 1.0).abs() > 1e-9 {
-                        let inv = (1.0 / self.zoom) as f32;
-                        crate::Vec2::new(p.x * inv, p.y * inv)
-                    } else {
-                        p
-                    }
-                })
-            });
+            let scaled_pos = self
+                .pending
+                .back()
+                .and_then(|i| self.scale_pos(i.pointer.pos));
             let skip_still = self.view.still(&self.ui)
                 && !self.ui.scrollbar_hover_would_change(scaled_pos)
                 && !self.ui.resize_grip_hover_would_change(scaled_pos);
