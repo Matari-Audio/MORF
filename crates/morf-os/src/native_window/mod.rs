@@ -654,7 +654,7 @@ pub(super) fn win32_clipboard_message_events(
     ])
 }
 
-/// Shared backing-scale state across Win32, X11, and Wayland backends.
+/// Shared backing-scale state across all backends.
 ///
 /// Tracks the latest OS/compositor scale (`os`) independently from an optional explicit DAW
 /// `host_override` so OS DPI/fractional-scale updates never clobber an active override (including
@@ -851,7 +851,66 @@ pub struct NativeInputQueue {
     events: Vec<NativeEvent>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn modifiers_changed(last: &mut NativeMods, next: NativeMods) -> Option<NativeMods> {
+    (std::mem::replace(last, next) != next).then_some(next)
+}
+
 impl NativeInputQueue {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn pass_key(&mut self, key: NativeKey, mods: NativeMods, pressed: bool, xkb: Option<[u32; 3]>) {
+        self.push(NativeEvent::KeyPassed {
+            key,
+            mods,
+            pressed,
+            xkb,
+        });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn kept_key(
+        &mut self,
+        key: NativeKey,
+        code: Option<crate::PhysicalKey>,
+        text: String,
+        mods: NativeMods,
+        pressed: bool,
+        repeat: bool,
+    ) {
+        self.push(if pressed {
+            NativeEvent::KeyDown {
+                key,
+                code,
+                text,
+                mods,
+                repeat,
+            }
+        } else {
+            NativeEvent::KeyUp { key, code, mods }
+        });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ime_delete(&mut self, before: usize, after: usize) {
+        for (n, key, code) in [
+            (before, NativeKey::Backspace, crate::PhysicalKey::Backspace),
+            (after, NativeKey::Delete, crate::PhysicalKey::Delete),
+        ] {
+            for _ in 0..n {
+                for down in [true, false] {
+                    self.kept_key(
+                        key,
+                        Some(code),
+                        String::new(),
+                        NativeMods::default(),
+                        down,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         Self { events: Vec::new() }
@@ -979,6 +1038,33 @@ impl WakeHandle {
             WakeInner::AppKit(rl) => rl.wake(),
         }
     }
+}
+
+/// None is a parked pump. A nested invocation leaves the existing deadline alone.
+#[derive(Clone, Copy)]
+struct PumpDeadline(Option<std::time::Duration>);
+impl PumpDeadline {
+    fn after_work(self, outcome: EmbeddedWakeOutcome) -> Self {
+        use EmbeddedWakeOutcome::*;
+        match outcome {
+            Idle => Self(None),
+            Active => Self(Some(std::time::Duration::from_millis(16))),
+            ActiveAfter(delay) => Self(Some(delay)),
+            Reentrant => self,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_ms(caller: Option<u32>, work: Option<u32>) -> Option<u32> {
+        caller.into_iter().chain(work).min()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ceil_ms(d: std::time::Duration) -> u32 {
+    d.as_nanos()
+        .div_ceil(1_000_000)
+        .min(u128::from(i32::MAX as u32)) as u32
 }
 
 /// Which event source woke [`NativeWindow::wait_many_timeout_detailed`].
@@ -1133,23 +1219,19 @@ impl Win32WakeFairness {
         outcome: EmbeddedWakeOutcome,
         now: std::time::Instant,
     ) -> Win32TimerAction {
-        if let Some(cooldown_ms) = self.cooldown_remaining_ms(now) {
-            let target = match outcome {
-                EmbeddedWakeOutcome::Active => WIN32_EMBEDDED_PUMP_DEFAULT_MS.max(cooldown_ms),
-                EmbeddedWakeOutcome::ActiveAfter(delay) => {
-                    win32_wake_delay_ms(delay).max(cooldown_ms)
-                }
-                EmbeddedWakeOutcome::Idle | EmbeddedWakeOutcome::Reentrant => {
-                    return win32_next_wake_timer_action(armed_ms, outcome);
-                }
-            };
-            return if matches!(armed_ms, Some(ms) if ms == target) {
-                Win32TimerAction::NoChange
-            } else {
-                Win32TimerAction::Arm(target)
-            };
+        let delay = PumpDeadline(armed_ms.map(|ms| std::time::Duration::from_millis(ms.into())))
+            .after_work(outcome);
+        if matches!(outcome, EmbeddedWakeOutcome::Reentrant) {
+            return Win32TimerAction::NoChange;
         }
-        win32_next_wake_timer_action(armed_ms, outcome)
+        let target = delay
+            .0
+            .map(|dur| win32_wake_delay_ms(dur).max(self.cooldown_remaining_ms(now).unwrap_or(0)));
+        if target == armed_ms {
+            Win32TimerAction::NoChange
+        } else {
+            target.map_or(Win32TimerAction::Disarm, Win32TimerAction::Arm)
+        }
     }
 }
 
@@ -1233,14 +1315,8 @@ pub(super) fn resolve_win32_popup_bounds(
     } else {
         1.0
     };
-    let req_phys = (
-        (f64::from(req_size_logical.0.max(1)) * s).round().max(1.0) as u32,
-        (f64::from(req_size_logical.1.max(1)) * s).round().max(1.0) as u32,
-    );
-    let min_phys = (
-        (f64::from(min_size_logical.0.max(1)) * s).round().max(1.0) as u32,
-        (f64::from(min_size_logical.1.max(1)) * s).round().max(1.0) as u32,
-    );
+    let req_phys = crate::floating::physical_size(req_size_logical, s);
+    let min_phys = crate::floating::physical_size(min_size_logical, s);
     let max_client_phys = (
         work_phys.2.saturating_sub(chrome_phys.0).max(1),
         work_phys.3.saturating_sub(chrome_phys.1).max(1),
@@ -1419,36 +1495,12 @@ pub(super) fn win32_modal_sizemove_interval_ms(refresh_hz: f64) -> u32 {
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
-pub(super) const fn win32_next_wake_timer_action(
+#[cfg(test)]
+fn win32_next_wake_timer_action(
     armed_ms: Option<u32>,
     outcome: EmbeddedWakeOutcome,
 ) -> Win32TimerAction {
-    match outcome {
-        EmbeddedWakeOutcome::Active => {
-            if matches!(armed_ms, Some(ms) if ms == WIN32_EMBEDDED_PUMP_DEFAULT_MS) {
-                Win32TimerAction::NoChange
-            } else {
-                Win32TimerAction::Arm(WIN32_EMBEDDED_PUMP_DEFAULT_MS)
-            }
-        }
-        EmbeddedWakeOutcome::ActiveAfter(delay) => {
-            let target = win32_wake_delay_ms(delay);
-            if matches!(armed_ms, Some(ms) if ms == target) {
-                Win32TimerAction::NoChange
-            } else {
-                Win32TimerAction::Arm(target)
-            }
-        }
-        EmbeddedWakeOutcome::Idle => {
-            if armed_ms.is_some() {
-                Win32TimerAction::Disarm
-            } else {
-                Win32TimerAction::NoChange
-            }
-        }
-        EmbeddedWakeOutcome::Reentrant => Win32TimerAction::NoChange,
-    }
+    Win32WakeFairness::default().next_timer_action(armed_ms, outcome, std::time::Instant::now())
 }
 
 /// Stable Linux `epoll` multiplexer combining an embedded editor's primary `event_fd` with
@@ -1465,35 +1517,47 @@ pub struct EventFdMux {
 
 #[cfg(target_os = "linux")]
 impl EventFdMux {
+    // Child fds are supplied as integers and may already be closed. Pass them to the
+    // kernel directly: constructing a BorrowedFd would require a live descriptor.
+    fn watch(ep: &rustix::fd::OwnedFd, fd: i32, id: Option<u64>) -> bool {
+        use rustix::{event::epoll, fd::AsRawFd};
+        unsafe extern "C" {
+            fn epoll_ctl(ep: i32, op: i32, fd: i32, event: *mut std::ffi::c_void) -> i32;
+        }
+        let mut event = epoll::Event {
+            flags: epoll::EventFlags::IN,
+            data: epoll::EventData::new_u64(id.unwrap_or_default()),
+        };
+        // EPOLL_CTL_ADD / EPOLL_CTL_DEL. rustix::Event has the native epoll_event layout.
+        unsafe {
+            epoll_ctl(
+                ep.as_raw_fd(),
+                if id.is_some() { 1 } else { 2 },
+                fd,
+                (&raw mut event).cast(),
+            ) == 0
+        }
+    }
+
     /// Creates a `CLOEXEC` epoll multiplexer watching `primary_fd` (when valid) plus an internal
     /// one-shot monotonic `timerfd` armed only when an embedded editor owes a paced frame.
     #[must_use]
     pub fn new(primary_fd: Option<i32>) -> Option<Self> {
         use rustix::event::epoll;
-        use rustix::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+        use rustix::fd::{FromRawFd as _, OwnedFd};
 
         let ep = epoll::create(epoll::CreateFlags::CLOEXEC).ok()?;
         let primary = primary_fd.filter(|&fd| fd >= 0);
-        if let Some(fd) = primary {
-            // SAFETY: `fd` is a live primary OS event fd owned by the embedded `NativeWindow`.
-            let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-            epoll::add(
-                &ep,
-                borrowed,
-                epoll::EventData::new_u64(0),
-                epoll::EventFlags::IN,
-            )
-            .ok()?;
+        if primary.is_some_and(|fd| !Self::watch(&ep, fd, Some(0))) {
+            return None;
         }
         let timer_raw = linux_sys::create_wake_timerfd();
         let timer_fd = if timer_raw >= 0 {
             // SAFETY: `timer_raw` is a freshly created `CLOEXEC | NONBLOCK` timerfd owned by `Self`.
             let owned = unsafe { OwnedFd::from_raw_fd(timer_raw) };
-            // SAFETY: `owned` is valid for the duration of `epoll::add` and remains owned by `Self`.
-            let borrowed = unsafe { BorrowedFd::borrow_raw(owned.as_raw_fd()) };
             if epoll::add(
                 &ep,
-                borrowed,
+                &owned,
                 epoll::EventData::new_u64(u64::MAX),
                 epoll::EventFlags::IN,
             )
@@ -1567,45 +1631,23 @@ impl EventFdMux {
     ///
     /// Handles closed-and-reused fd numbers safely by keying on `(window_id, fd)`.
     pub fn sync_children(&mut self, next: &[(u64, i32)]) {
-        use rustix::event::epoll;
-        use rustix::fd::BorrowedFd;
-
-        let desired: Vec<(u64, i32)> = next
-            .iter()
-            .copied()
-            .filter(|&(_, fd)| fd >= 0 && Some(fd) != self.primary_fd)
-            .collect();
-
-        for &(old_id, old_fd) in &self.children {
-            if !desired.contains(&(old_id, old_fd)) {
-                let still_watched = self
-                    .children
-                    .iter()
-                    .any(|&(id, fd)| fd == old_fd && desired.contains(&(id, fd)));
-                if !still_watched {
-                    // SAFETY: `epoll::delete` ignores `EBADF`/`ENOENT` if `old_fd` was already
-                    // closed by its owning child window.
-                    let borrowed = unsafe { BorrowedFd::borrow_raw(old_fd) };
-                    let _ = epoll::delete(&self.epoll, borrowed);
-                }
+        let ep = &self.epoll;
+        self.children.retain(|pair| {
+            if next.contains(pair) {
+                return true;
+            }
+            Self::watch(ep, pair.1, None);
+            false
+        });
+        for &(id, fd) in next {
+            if fd >= 0
+                && Some(fd) != self.primary_fd
+                && !self.children.contains(&(id, fd))
+                && Self::watch(ep, fd, Some(id))
+            {
+                self.children.push((id, fd));
             }
         }
-
-        for &(new_id, new_fd) in &desired {
-            if !self.children.contains(&(new_id, new_fd)) {
-                // SAFETY: `new_fd` belongs to a live child `NativeWindow` for the duration of
-                // `sync_children`; closed children are deregistered on the next sync or close_all.
-                let borrowed = unsafe { BorrowedFd::borrow_raw(new_fd) };
-                let _ = epoll::add(
-                    &self.epoll,
-                    borrowed,
-                    epoll::EventData::new_u64(new_id),
-                    epoll::EventFlags::IN,
-                );
-            }
-        }
-
-        self.children = desired;
     }
 
     /// Number of currently registered child window fd entries.
@@ -2779,7 +2821,16 @@ pub(super) mod linux_sys {
         pub(super) fn wake(&self) {
             if self.fd >= 0 && !self.pending.swap(true, Ordering::AcqRel) {
                 let v: u64 = 1;
-                let _ = unsafe { write(self.fd, (&v as *const u64).cast(), 8) };
+                while unsafe { write(self.fd, (&raw const v).cast(), 8) } != 8 {
+                    match std::io::Error::last_os_error().kind() {
+                        std::io::ErrorKind::Interrupted => continue,
+                        std::io::ErrorKind::WouldBlock => break, // already readable
+                        _ => {
+                            self.pending.store(false, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
             }
         }
         /// Returns the number of writes consumed.
@@ -2806,57 +2857,58 @@ pub(super) mod linux_sys {
         wake: &WakeFd,
         timeout_ms: Option<u32>,
     ) -> (bool, bool, bool) {
-        let wfd = wake.raw();
-        if primary < 0 && wfd < 0 {
+        let mut fds = [PollFd::read(primary), PollFd::read(wake.raw())];
+        if !poll_readable(&mut fds, timeout_ms) {
             return (false, false, false);
         }
-        let deadline = timeout_ms
-            .map(|m| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(m)));
-        loop {
-            let timeout = deadline.map_or(-1, |dl| {
-                dl.saturating_duration_since(std::time::Instant::now())
-                    .as_millis()
-                    .min(c_int::MAX as u128) as c_int
-            });
-            let mut pfds = [
-                PollFd {
-                    fd: primary,
-                    events: POLLIN,
-                    revents: 0,
-                },
-                PollFd {
-                    fd: wfd,
-                    events: POLLIN,
-                    revents: 0,
-                },
-            ];
-            let (ptr, nfds) = match (primary >= 0, wfd >= 0) {
-                (true, true) => (pfds.as_mut_ptr(), 2),
-                (true, false) => (pfds.as_mut_ptr(), 1),
-                (false, true) => (unsafe { pfds.as_mut_ptr().add(1) }, 1),
-                (false, false) => return (false, false, false),
-            };
-            let rc = unsafe { poll(ptr, nfds, timeout) };
-            if rc < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(4)
-                    && !deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
-                {
-                    continue;
-                }
-                return (false, false, false);
+        let disconnected = fds[0].disconnected();
+        let woke = fds[1].revents & POLLIN != 0;
+        if woke {
+            wake.drain();
+        }
+        (
+            fds[0].revents & POLLIN != 0 && !disconnected,
+            woke,
+            disconnected,
+        )
+    }
+
+    impl PollFd {
+        fn read(fd: c_int) -> Self {
+            Self {
+                fd,
+                events: POLLIN,
+                revents: 0,
             }
-            if rc == 0 {
-                return (false, false, false);
-            }
-            let p_disc = primary >= 0 && (pfds[0].revents & (POLLHUP | POLLERR)) != 0;
-            let p_ok = primary >= 0 && (pfds[0].revents & POLLIN) != 0 && !p_disc;
-            let w_ok = wfd >= 0 && (pfds[1].revents & POLLIN) != 0;
-            if w_ok {
-                wake.drain();
-            }
-            return (p_ok, w_ok, p_disc);
+        }
+        fn disconnected(&self) -> bool {
+            self.revents & (POLLHUP | POLLERR | 0x20) != 0
         }
     }
+
+    fn poll_readable(fds: &mut [PollFd], timeout: Option<u32>) -> bool {
+        if fds.iter().all(|p| p.fd < 0) {
+            return false;
+        }
+        let start = std::time::Instant::now();
+        loop {
+            let ms = timeout.map_or(-1, |ms| {
+                super::ceil_ms(
+                    std::time::Duration::from_millis(ms.into()).saturating_sub(start.elapsed()),
+                ) as c_int
+            });
+            let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as c_ulong, ms) };
+            if rc >= 0 {
+                return rc > 0;
+            }
+            if ms == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return false;
+            }
+        }
+    }
+
+    thread_local! { static POLL_SCRATCH: std::cell::RefCell<Vec<PollFd>> = const { std::cell::RefCell::new(Vec::new()) }; }
 
     pub(super) fn poll_many_fds_detailed(
         primary: Option<c_int>,
@@ -2864,114 +2916,44 @@ pub(super) mod linux_sys {
         wake: &WakeFd,
         timeout_ms: Option<u32>,
     ) -> super::WaitWake {
-        poll_many_fds_detailed_with_disc(primary, extra_fds, wake, timeout_ms).0
+        poll_many_fds_detailed_with_disc(primary, extra_fds, None, wake, timeout_ms).0
     }
 
     pub(super) fn poll_many_fds_detailed_with_disc(
         primary: Option<c_int>,
         extra_fds: &[c_int],
+        drag: Option<c_int>,
         wake: &WakeFd,
         timeout_ms: Option<u32>,
     ) -> (super::WaitWake, bool) {
-        let wfd = wake.raw();
-        let mut pfds = Vec::with_capacity(
-            extra_fds.len() + usize::from(primary.is_some()) + usize::from(wfd >= 0),
-        );
-        let mut is_extra = Vec::with_capacity(pfds.capacity());
-        let primary_idx = if let Some(fd) = primary.filter(|&f| f >= 0) {
-            pfds.push(PollFd {
-                fd,
-                events: POLLIN,
-                revents: 0,
-            });
-            // If an extra fd aliases the primary fd (e.g. fallback raw Wayland socket), treat
-            // readiness as waking extra windows too so the coalescing loop pumps them promptly.
-            is_extra.push(extra_fds.contains(&fd));
-            Some(0usize)
-        } else {
-            None
-        };
-        for &fd in extra_fds {
-            if fd >= 0 && !pfds.iter().any(|p: &PollFd| p.fd == fd) {
-                pfds.push(PollFd {
-                    fd,
-                    events: POLLIN,
-                    revents: 0,
-                });
-                is_extra.push(true);
-            }
-        }
-        let wake_idx = if wfd >= 0 {
-            pfds.push(PollFd {
-                fd: wfd,
-                events: POLLIN,
-                revents: 0,
-            });
-            is_extra.push(false);
-            Some(pfds.len() - 1)
-        } else {
-            None
-        };
-        if pfds.is_empty() {
-            return (super::WaitWake::Timeout, false);
-        }
-        let deadline = timeout_ms
-            .map(|m| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(m)));
-        loop {
-            let timeout = deadline.map_or(-1, |dl| {
-                dl.saturating_duration_since(std::time::Instant::now())
-                    .as_millis()
-                    .min(c_int::MAX as u128) as c_int
-            });
-            let rc = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as c_ulong, timeout) };
-            if rc < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(4)
-                    && !deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
-                {
-                    continue;
-                }
+        POLL_SCRATCH.with_borrow_mut(|fds| {
+            fds.clear();
+            fds.push(PollFd::read(primary.unwrap_or(-1)));
+            fds.push(PollFd::read(wake.raw()));
+            // poll permits duplicate fds. In particular a shared Wayland socket can
+            // wake both the primary and its children.
+            fds.extend(extra_fds.iter().copied().chain(drag).map(PollFd::read));
+            if !poll_readable(fds, timeout_ms) {
                 return (super::WaitWake::Timeout, false);
             }
-            if rc == 0 {
-                return (super::WaitWake::Timeout, false);
-            }
-            if let Some(i) = wake_idx
-                && (pfds[i].revents & POLLIN) != 0
-            {
+            if fds[1].revents & POLLIN != 0 {
                 wake.drain();
             }
-            let primary_disc =
-                primary_idx.is_some_and(|i| (pfds[i].revents & (POLLHUP | POLLERR)) != 0);
-            let extra_ready = pfds
-                .iter()
-                .zip(&is_extra)
-                .any(|(p, &extra)| extra && p.revents != 0);
-            let wake_kind = if extra_ready {
+            let kind = if fds[2..].iter().any(|p| p.revents != 0) {
                 super::WaitWake::Extra
             } else {
                 super::WaitWake::Primary
             };
-            return (wake_kind, primary_disc);
-        }
+            (kind, fds[0].disconnected())
+        })
     }
 
     pub(super) fn poll_extra_fds(extra_fds: &[c_int], timeout_ms: Option<u32>) -> bool {
-        let mut pfds = Vec::with_capacity(extra_fds.len());
-        for &fd in extra_fds {
-            if fd >= 0 && !pfds.iter().any(|p: &PollFd| p.fd == fd) {
-                pfds.push(PollFd {
-                    fd,
-                    events: POLLIN,
-                    revents: 0,
-                });
-            }
-        }
-        if pfds.is_empty() {
-            return false;
-        }
-        let timeout = timeout_ms.map_or(-1, |m| m.min(c_int::MAX as u32) as c_int);
-        let rc = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as c_ulong, timeout) };
-        rc > 0 && pfds.iter().any(|p| p.revents != 0)
+        POLL_SCRATCH.with_borrow_mut(|fds| {
+            fds.clear();
+            fds.extend(extra_fds.iter().copied().map(PollFd::read));
+            poll_readable(fds, timeout_ms)
+        })
     }
 
     unsafe fn probe_lib(lib: &[u8], syms: &[&[u8]]) -> bool {
@@ -3354,16 +3336,11 @@ impl NativeWindow {
                     return Err(WindowError::WindowCreateFailed);
                 }
                 let granted = crate::Backdrop::grant(req.backdrop, h.caps);
-                let wa = h.work_area.map(|(_, _, w, h)| (w, h));
-                let (lw, lh) = crate::clamp_size_to_bounds(req.size, req.min_size, None, wa);
-                let s = h.scale.clamp(0.25, 8.0);
-                let (pw, ph) = (
-                    (f64::from(lw) * s).round().max(1.0) as u32,
-                    (f64::from(lh) * s).round().max(1.0) as u32,
-                );
+                let s = h.scale.effective();
+                let (pw, ph) = crate::floating::physical_size(req.popup_size(h.work_area), s);
                 let mut child =
                     HeadlessState::new(pw, ph, &req.title, granted, req.focus, h.work_area, h.caps);
-                child.scale = s;
+                child.scale = ScaleState::new(s);
                 Ok((
                     Self::wrap(pw, ph, Backend::Headless(Box::new(child))),
                     granted,
@@ -3812,23 +3789,8 @@ impl NativeWindow {
         };
         let outcome = cb.invoke();
         if let Backend::Headless(h) = &mut self.backend {
-            match outcome {
-                EmbeddedWakeOutcome::Active => {
-                    h.embedded_wake_active = h.embedded_wake.is_some();
-                    h.embedded_wake_delay = h
-                        .embedded_wake_active
-                        .then_some(std::time::Duration::from_millis(16));
-                }
-                EmbeddedWakeOutcome::ActiveAfter(delay) => {
-                    h.embedded_wake_active = h.embedded_wake.is_some();
-                    h.embedded_wake_delay = h.embedded_wake_active.then_some(delay);
-                }
-                EmbeddedWakeOutcome::Idle => {
-                    h.embedded_wake_active = false;
-                    h.embedded_wake_delay = None;
-                }
-                EmbeddedWakeOutcome::Reentrant => {}
-            }
+            h.embedded_wake_delay = PumpDeadline(h.embedded_wake_delay).after_work(outcome).0;
+            h.embedded_wake_active = h.embedded_wake_delay.is_some();
         }
         Some(outcome)
     }
@@ -4004,7 +3966,7 @@ impl NativeWindow {
         match &self.backend {
             Backend::Headless(h) => h
                 .visibility_snapshot
-                .or_else(|| Some(default_snapshot(!h.visible, h.scale))),
+                .or_else(|| Some(default_snapshot(!h.visible, h.scale.effective()))),
             #[cfg(target_os = "linux")]
             Backend::X11(w) => Some(default_snapshot(false, w.scale_factor())),
             #[cfg(target_os = "linux")]
@@ -4026,7 +3988,7 @@ impl NativeWindow {
     }
 
     pub fn scale_factor(&self) -> f64 {
-        dispatch!(&self.backend, h => h.scale, w => w.scale_factor())
+        dispatch!(&self.backend, h => h.scale.effective(), w => w.scale_factor())
     }
 
     pub fn set_scale(&mut self, scale: f64) {
@@ -4034,7 +3996,7 @@ impl NativeWindow {
             &mut self.backend,
             h => {
                 if scale.is_finite() && scale > 0.0 {
-                    h.scale = scale.clamp(0.25, 8.0);
+                    h.scale.set_manual_scale(scale);
                 }
             },
             w => w.set_scale(scale)
@@ -4062,15 +4024,9 @@ impl NativeWindow {
             #[cfg(target_os = "linux")]
             Backend::Wayland(w) => w.set_host_scale_override(clamped),
             #[cfg(target_os = "macos")]
-            Backend::AppKit(w) => {
-                if let Some(s) = clamped {
-                    w.set_scale(s);
-                }
-            }
+            Backend::AppKit(w) => w.set_host_scale_override(clamped),
             Backend::Headless(h) => {
-                if let Some(s) = clamped {
-                    h.scale = s;
-                }
+                h.scale.set_host_override(clamped);
             }
         }
     }
@@ -5585,6 +5541,8 @@ mod tests {
             "idle mux must not signal readiness"
         );
 
+        mux.sync_children(&[(9, i32::MAX), (10, mux_fd)]);
+        assert_eq!(mux.child_count(), 0, "failed registrations must be retried");
         let child1 = TestPipe::new();
         mux.sync_children(&[(1, child1.read_fd)]);
         assert_eq!(mux.child_count(), 1);

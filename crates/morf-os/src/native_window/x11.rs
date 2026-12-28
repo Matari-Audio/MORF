@@ -4,8 +4,8 @@
 compile_error!("morf-os X11 FFI requires a 64-bit LP64 target");
 
 use super::linux_sys::{
-    POLLERR, POLLHUP, POLLIN, PollFd, Ptr, WakeFd, dlclose, dlopen, poll,
-    poll_many_fds_detailed_with_disc, poll_two_fds, x11_keysym, x11_mods,
+    POLLIN, PollFd, Ptr, WakeFd, dlclose, dlopen, poll, poll_many_fds_detailed_with_disc,
+    x11_keysym, x11_mods,
 };
 use super::{
     NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue,
@@ -37,6 +37,33 @@ const IPC_RMID: c_int = 0;
 
 #[repr(C, align(8))]
 struct XEventBuf([i32; 48]);
+
+// Closed set of Xlib union views. Only C integers and raw pointers are admissible.
+// The event tag selects the meaningful layout in the decoder below.
+macro_rules! event_views {
+    ($($name:ident: $ty:ty),+ $(,)?) => { impl XEventBuf { $(
+        fn $name(&self) -> &$ty {
+            const { assert!(size_of::<$ty>() <= size_of::<XEventBuf>() && align_of::<$ty>() <= align_of::<XEventBuf>()); }
+            unsafe { &*std::ptr::from_ref(self).cast::<$ty>() }
+        }
+    )+ } };
+}
+event_views! {
+   any: XAnyEvent,
+   selection: XSelectionEvent,
+   property: XPropertyEvent,
+   configure: XConfigureEvent,
+   client_message: XClientMessageEvent,
+   destroy: XDestroyWindowEvent,
+   unmap: XUnmapEvent,
+   reparent: XReparentEvent,
+   motion: XMotionEvent,
+   focus: XFocusChangeEvent,
+   selection_request: XSelectionRequestEvent,
+   button: super::dnd_outbound::XButtonEvent,
+   key: XKeyEvent,
+}
+
 const _: () =
     assert!(std::mem::align_of::<XEventBuf>() == 8 && std::mem::size_of::<XEventBuf>() == 192);
 #[repr(C)]
@@ -215,6 +242,7 @@ struct XClientMessageEvent {
     data: [c_long; 5],
 }
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct XKeyEvent {
     ev_type: c_int,
     serial: c_ulong,
@@ -1406,6 +1434,33 @@ impl XcbFns {
 
 static XCB_FNS: std::sync::OnceLock<Option<XcbFns>> = std::sync::OnceLock::new();
 
+struct XcbAllocation<T>(std::ptr::NonNull<T>);
+impl<T> Drop for XcbAllocation<T> {
+    fn drop(&mut self) {
+        unsafe { free(self.0.as_ptr().cast()) };
+    }
+}
+impl<T> std::ops::Deref for XcbAllocation<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { self.0.as_ref() }
+    }
+}
+
+const HOST_RESIZE_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+
+fn resize_echo_remaining(
+    now: std::time::Instant,
+    target: Option<std::time::Instant>,
+    superseded: Option<std::time::Instant>,
+) -> u32 {
+    target.zip(superseded).map_or(0, |(target, last)| {
+        super::ceil_ms(
+            HOST_RESIZE_ECHO_WINDOW.saturating_sub(now.saturating_duration_since(target.min(last))),
+        )
+    })
+}
+
 /// Checked XCB request dispatcher over an existing Xlib `Display*` (`XGetXCBConnection`).
 ///
 /// Crucially, we NEVER call `XSetEventQueueOwner(..., XCBOwnsEventQueue)` — Xlib keeps event
@@ -1418,6 +1473,22 @@ struct XcbChecked {
 }
 
 impl XcbChecked {
+    // XCB returns separate malloc-owned reply and error allocations.
+    unsafe fn reply<T, C>(
+        &self,
+        cookie: C,
+        read: unsafe extern "C" fn(Ptr, C, *mut Ptr) -> *mut T,
+    ) -> Option<XcbAllocation<T>> {
+        let mut err = null_mut();
+        let reply = std::ptr::NonNull::new(unsafe { read(self.conn, cookie, &raw mut err) })
+            .map(XcbAllocation);
+        if let Some(error) = std::ptr::NonNull::new(err) {
+            drop(XcbAllocation(error));
+            return None;
+        }
+        reply
+    }
+
     fn load(dpy: Ptr) -> Option<Self> {
         let fns = XCB_FNS.get_or_init(XcbFns::load).as_ref()?;
         let conn = unsafe { (fns.get_conn)(dpy) };
@@ -1537,20 +1608,10 @@ impl XcbChecked {
     fn has_property(&self, window: u32, property: u32) -> bool {
         let cookie =
             unsafe { (self.fns.core.get_property)(self.conn, 0, window, property, 0, 0, 4) };
-        let mut err: Ptr = null_mut();
-        let reply = unsafe { (self.fns.core.get_property_reply)(self.conn, cookie, &raw mut err) };
-        if !err.is_null() {
-            unsafe { free(err) };
-        }
-        if reply.is_null() {
+        let Some(reply) = (unsafe { self.reply(cookie, self.fns.core.get_property_reply) }) else {
             return false;
-        }
-        let present = unsafe {
-            let r = &*reply;
-            r.ty != 0 && r.value_len > 0
         };
-        unsafe { free(reply.cast()) };
-        present
+        reply.ty != 0 && reply.value_len > 0
     }
 
     fn get_geometry(&self, drawable: u32) -> Option<(u32, u32)> {
@@ -1565,20 +1626,12 @@ impl XcbChecked {
         );
         // SAFETY: `self.conn` is a live XCB connection; `err` and `reply` are freed via `free`.
         let cookie = unsafe { gg(self.conn, drawable) };
-        let mut err: Ptr = null_mut();
-        let reply = unsafe { ggr(self.conn, cookie, &raw mut err) };
-        if !err.is_null() {
-            unsafe { free(err) };
-        }
-        if reply.is_null() {
-            return None;
-        }
-        let (depth, w, h) = unsafe {
-            let r = &*reply;
-            (r.depth, u32::from(r.width), u32::from(r.height))
-        };
-        unsafe { free(reply.cast()) };
-        (w > 0 && h > 0).then_some((depth, w, h))
+        let reply = unsafe { self.reply(cookie, ggr) }?;
+        (reply.width > 0 && reply.height > 0).then_some((
+            reply.depth,
+            reply.width.into(),
+            reply.height.into(),
+        ))
     }
 
     fn get_window_attributes_visual(&self, window: u32) -> Option<u32> {
@@ -1588,17 +1641,8 @@ impl XcbChecked {
         );
         // SAFETY: `self.conn` is a live XCB connection; `err` and `reply` are freed via `free`.
         let cookie = unsafe { gwa(self.conn, window) };
-        let mut err: Ptr = null_mut();
-        let reply = unsafe { gwar(self.conn, cookie, &raw mut err) };
-        if !err.is_null() {
-            unsafe { free(err) };
-        }
-        if reply.is_null() {
-            return None;
-        }
-        let visual = unsafe { (*reply).visual };
-        unsafe { free(reply.cast()) };
-        Some(visual)
+        let reply = unsafe { self.reply(cookie, gwar) }?;
+        Some(reply.visual)
     }
 
     fn get_selection_owner(&self, selection: u32) -> Option<u32> {
@@ -1608,16 +1652,8 @@ impl XcbChecked {
         );
         // SAFETY: `self.conn` is a live XCB connection; `err` and `reply` are freed via `free`.
         let cookie = unsafe { gso(self.conn, selection) };
-        let mut err: Ptr = null_mut();
-        let reply = unsafe { gsor(self.conn, cookie, &raw mut err) };
-        if !err.is_null() {
-            unsafe { free(err) };
-        }
-        if reply.is_null() {
-            return None;
-        }
-        let owner = unsafe { (*reply).owner };
-        unsafe { free(reply.cast()) };
+        let reply = unsafe { self.reply(cookie, gsor) }?;
+        let owner = reply.owner;
         (owner != 0).then_some(owner)
     }
 
@@ -1632,19 +1668,12 @@ impl XcbChecked {
         let cookie = unsafe {
             (self.fns.core.get_property)(self.conn, 0, window, property, ty, 0, long_length)
         };
-        let mut err: Ptr = null_mut();
-        let reply = unsafe { (self.fns.core.get_property_reply)(self.conn, cookie, &raw mut err) };
-        if !err.is_null() {
-            unsafe { free(err) };
-        }
-        if reply.is_null() {
-            return None;
-        }
-        let result = unsafe {
+        let reply = unsafe { self.reply(cookie, self.fns.core.get_property_reply) }?;
+        unsafe {
             let r = &*reply;
             let ty_ok = if ty == 0 { r.ty != 0 } else { r.ty == ty };
             if ty_ok && r.format == 8 && r.value_len > 0 {
-                let ptr = (self.fns.core.get_property_value)(reply).cast::<u8>();
+                let ptr = (self.fns.core.get_property_value)(reply.0.as_ptr()).cast::<u8>();
                 if ptr.is_null() {
                     None
                 } else {
@@ -1653,26 +1682,15 @@ impl XcbChecked {
             } else {
                 None
             }
-        };
-        unsafe { free(reply.cast()) };
-        result
+        }
     }
 
     fn query_tree_parent(&self, window: u32) -> Option<(u32, u32)> {
         let (qt, qtr) = (self.fns.core.query_tree?, self.fns.core.query_tree_reply?);
         // SAFETY: `self.conn` is a live XCB connection; `err` and `reply` are freed via `free`.
         let cookie = unsafe { qt(self.conn, window) };
-        let mut err: Ptr = null_mut();
-        let reply = unsafe { qtr(self.conn, cookie, &raw mut err) };
-        if !err.is_null() {
-            unsafe { free(err) };
-        }
-        if reply.is_null() {
-            return None;
-        }
-        let pair = unsafe { ((*reply).root, (*reply).parent) };
-        unsafe { free(reply.cast()) };
-        Some(pair)
+        let reply = unsafe { self.reply(cookie, qtr) }?;
+        Some((reply.root, reply.parent))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1742,18 +1760,11 @@ impl XcbChecked {
         let cookie = unsafe {
             (self.fns.core.get_property)(self.conn, 0, window, property, ty, 0, long_length)
         };
-        let mut err: Ptr = null_mut();
-        let reply = unsafe { (self.fns.core.get_property_reply)(self.conn, cookie, &raw mut err) };
-        if !err.is_null() {
-            unsafe { free(err) };
-        }
-        if reply.is_null() {
-            return None;
-        }
-        let result = unsafe {
+        let reply = unsafe { self.reply(cookie, self.fns.core.get_property_reply) }?;
+        unsafe {
             let r = &*reply;
             if r.ty == ty && r.format == 32 && r.value_len > 0 {
-                let ptr = (self.fns.core.get_property_value)(reply).cast::<u32>();
+                let ptr = (self.fns.core.get_property_value)(reply.0.as_ptr()).cast::<u32>();
                 if ptr.is_null() {
                     None
                 } else {
@@ -1762,9 +1773,7 @@ impl XcbChecked {
             } else {
                 None
             }
-        };
-        unsafe { free(reply.cast()) };
-        result
+        }
     }
 
     fn shm_attach_checked(&self, shmid: u32, read_only: bool) -> Option<u32> {
@@ -2838,8 +2847,36 @@ linux_symbols! {
     }
 }
 
-pub(super) struct X11Window {
+struct XDisplay {
     lib: Ptr,
+    dpy: Ptr,
+    close: unsafe extern "C" fn(Ptr) -> c_int,
+}
+impl Drop for XDisplay {
+    fn drop(&mut self) {
+        unsafe {
+            (self.close)(self.dpy);
+            dlclose(self.lib);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct XdndAtoms {
+    aware: c_ulong,
+    enter: c_ulong,
+    pos: c_ulong,
+    leave: c_ulong,
+    drop_ev: c_ulong,
+    status: c_ulong,
+    finished: c_ulong,
+    selection: c_ulong,
+    copy: c_ulong,
+    uri_list: c_ulong,
+}
+
+pub(super) struct X11Window {
+    display: Option<XDisplay>,
     dpy: Ptr,
     screen: c_int,
     win: c_ulong,
@@ -2908,7 +2945,7 @@ pub(super) struct X11Window {
     dock_monitor_rect: (i32, i32, u32, u32),
     dock_root_size: (u32, u32),
     pending_dock_resize: Option<(u32, u32)>,
-    xdnd: [c_ulong; 10],
+    xdnd: XdndAtoms,
     xdnd_extra_uris: [c_ulong; 4],
     xdnd_proxy_atom: c_ulong,
     xdnd_proxy_win: c_ulong,
@@ -2964,6 +3001,11 @@ impl std::fmt::Debug for X11Window {
 }
 
 impl X11Window {
+    fn flush(&self) {
+        // The Xlib display remains live through final window teardown.
+        unsafe { (self.fns.flush)(self.dpy) };
+    }
+
     pub(super) fn open_with_options(
         parent_xid: u32,
         w: u32,
@@ -3025,7 +3067,7 @@ impl X11Window {
             {
                 unsafe { dp(self.dpy, self.win, blur) };
             }
-            unsafe { (self.fns.flush)(self.dpy) };
+            self.flush();
         }
         self.granted_backdrop = granted;
         self.apply_background_color();
@@ -3204,6 +3246,11 @@ impl X11Window {
             unsafe { dlclose(lib) };
             return Err(WindowError::DisplayOpenFailed);
         }
+        let display = XDisplay {
+            lib,
+            dpy,
+            close: fns.close_dpy,
+        };
         // Load checked XCB dispatcher immediately after `XOpenDisplay`, BEFORE any `parent`
         // query, window creation, `select_input`, or flush so concurrent host parent destruction
         // never trips Xlib's default `exit(1)` error handler (and never mutates `XSetErrorHandler`).
@@ -3283,18 +3330,18 @@ impl X11Window {
             intern(b"_NET_WM_STRUT_PARTIAL\0"),
             intern(b"_NET_WM_STRUT\0"),
         );
-        let xdnd = [
-            intern(b"XdndAware\0"),
-            intern(b"XdndEnter\0"),
-            intern(b"XdndPosition\0"),
-            intern(b"XdndLeave\0"),
-            intern(b"XdndDrop\0"),
-            intern(b"XdndStatus\0"),
-            intern(b"XdndFinished\0"),
-            intern(b"XdndSelection\0"),
-            intern(b"XdndActionCopy\0"),
-            intern(b"text/uri-list\0"),
-        ];
+        let xdnd = XdndAtoms {
+            aware: intern(b"XdndAware\0"),
+            enter: intern(b"XdndEnter\0"),
+            pos: intern(b"XdndPosition\0"),
+            leave: intern(b"XdndLeave\0"),
+            drop_ev: intern(b"XdndDrop\0"),
+            status: intern(b"XdndStatus\0"),
+            finished: intern(b"XdndFinished\0"),
+            selection: intern(b"XdndSelection\0"),
+            copy: intern(b"XdndActionCopy\0"),
+            uri_list: intern(b"text/uri-list\0"),
+        };
         let xdnd_extra_uris = [
             intern(b"x-special/gnome-copied-files\0"),
             intern(b"text/plain;charset=utf-8\0"),
@@ -3371,29 +3418,17 @@ impl X11Window {
         let mut parent_depth_visual: Option<(c_int, Ptr)> = None;
         let root = if parent != 0 {
             let Some(xcb_ref) = xcb.as_ref() else {
-                unsafe {
-                    (fns.close_dpy)(dpy);
-                    dlclose(lib);
-                }
                 return Err(WindowError::LibraryUnavailable("libX11-xcb.so.1"));
             };
             // Checked XCB queries against `parent` so a concurrently destroyed DAW parent window
             // returns `Err(WindowCreateFailed)` instead of triggering Xlib's `exit(1)` handler.
             let Some((p_depth, pw, ph)) = xcb_ref.get_geometry_with_depth(parent as u32) else {
-                unsafe {
-                    (fns.close_dpy)(dpy);
-                    dlclose(lib);
-                }
                 return Err(WindowError::WindowCreateFailed);
             };
             if pw > 0 && ph > 0 {
                 (w, h) = (pw, ph);
             }
             let Some(p_visual_id) = xcb_ref.get_window_attributes_visual(parent as u32) else {
-                unsafe {
-                    (fns.close_dpy)(dpy);
-                    dlclose(lib);
-                }
                 return Err(WindowError::WindowCreateFailed);
             };
             // Resolve `Visual*` purely client-side via `XGetVisualInfo` (no X11 wire round-trip).
@@ -3585,10 +3620,6 @@ impl X11Window {
             {
                 unsafe { fc(dpy, colormap) };
             }
-            unsafe {
-                (fns.close_dpy)(dpy);
-                dlclose(lib)
-            };
             return Err(WindowError::WindowCreateFailed);
         }
         if parent == 0 {
@@ -3633,7 +3664,7 @@ impl X11Window {
         let xdnd_proxy_win = if parent != 0 {
             let pw = unsafe { (fns.create_win)(dpy, root_win, -100, -100, 1, 1, 0, 0, 0) };
             if pw != 0
-                && xdnd[0] != 0
+                && xdnd.aware != 0
                 && let Some(cp) = fns.change_prop
             {
                 let ver: c_ulong = 5;
@@ -3642,7 +3673,7 @@ impl X11Window {
                     cp(
                         dpy,
                         pw,
-                        xdnd[0],
+                        xdnd.aware,
                         atom_ty,
                         32,
                         0,
@@ -3667,13 +3698,13 @@ impl X11Window {
         } else {
             0
         };
-        if xdnd[0] != 0 {
+        if xdnd.aware != 0 {
             let atom_ty = if atom_atom != 0 { atom_atom } else { 4 };
             if parent != 0 {
                 if let Some(xcb_ref) = xcb.as_ref() {
                     let _ = xcb_ref.replace_property_u32_checked(
                         win as u32,
-                        xdnd[0] as u32,
+                        xdnd.aware as u32,
                         atom_ty as u32,
                         &[5],
                     );
@@ -3684,7 +3715,7 @@ impl X11Window {
                     cp(
                         dpy,
                         win,
-                        xdnd[0],
+                        xdnd.aware,
                         atom_ty,
                         32,
                         0,
@@ -3867,13 +3898,8 @@ impl X11Window {
             {
                 unsafe { fc(dpy, colormap) };
             }
-            unsafe {
-                (fns.close_dpy)(dpy);
-                dlclose(lib)
-            };
             return Err(WindowError::WindowCreateFailed);
         }
-        let mut xsettings_owner: c_ulong = 0;
         if parent != 0 {
             let xcb_ref = xcb.as_ref().expect("xcb checked above for embedded parent");
             // Flush pending Xlib GC/atom requests before checked XCB operations on `parent`/`win`.
@@ -3893,10 +3919,6 @@ impl X11Window {
                 {
                     unsafe { fc(dpy, colormap) };
                 }
-                unsafe {
-                    (fns.close_dpy)(dpy);
-                    dlclose(lib);
-                }
                 return Err(WindowError::WindowCreateFailed);
             }
             unsafe { (fns.flush)(dpy) };
@@ -3914,19 +3936,6 @@ impl X11Window {
                     (fns.flush)(dpy);
                 }
             }
-            if let Some(xcb_ref) = xcb.as_ref()
-                && atom_xsettings_sel != 0
-                && let Some(owner) = xcb_ref.get_selection_owner(atom_xsettings_sel as u32)
-            {
-                let owner_ul = c_ulong::from(owner);
-                if owner_ul != 0
-                    && owner_ul != win
-                    && owner_ul != root_win
-                    && xcb_ref.select_input_checked(owner, 0x0042_0000)
-                {
-                    xsettings_owner = owner_ul;
-                }
-            }
         }
         let (xi2_opcode, xi2_scroll) =
             match init_xi2_for_window(&fns, dpy, win, xcb.as_ref(), parent) {
@@ -3937,7 +3946,7 @@ impl X11Window {
         let ime_state = Box::into_raw(Box::new(X11ImeState::new()));
         let (xim, xic) = Self::init_xim(&fns, dpy, win, ime_state, xcb.as_ref(), parent);
         let mut this = Self {
-            lib,
+            display: Some(display),
             dpy,
             screen,
             win,
@@ -3972,7 +3981,7 @@ impl X11Window {
             atom_xsettings_sel,
             atom_xsettings_settings,
             atom_manager,
-            xsettings_owner,
+            xsettings_owner: 0,
             atom_workarea,
             atom_net_wm_name,
             atom_wm_protocols,
@@ -4036,7 +4045,14 @@ impl X11Window {
             ime_state,
             fns,
         };
+        this.subscribe_xsettings_owner(None);
         if this.parent != 0 {
+            if this.root_win != 0
+                && this.root_win != this.parent
+                && let Some(xcb) = &this.xcb
+            {
+                let _ = xcb.select_input_checked(this.root_win as u32, 0x0042_0000);
+            }
             this.last_parent_size = this.query_window_geometry(this.parent);
             this.install_xdnd_proxy();
         }
@@ -4055,7 +4071,7 @@ impl X11Window {
             self.win
         };
         if let Some(xcb) = self.xcb.as_ref() {
-            unsafe { (self.fns.flush)(self.dpy) };
+            self.flush();
             for _ in 0..32 {
                 let Some((r, p)) = xcb.query_tree_parent(cur as u32) else {
                     break;
@@ -4227,8 +4243,6 @@ impl X11Window {
             crate::FALLBACK_WORK_AREA.0,
             crate::FALLBACK_WORK_AREA.1,
         ));
-        let (lw, lh) =
-            crate::clamp_size_to_bounds(req.size, req.min_size, None, Some((wa.2, wa.3)));
         let mut ex = 0;
         let mut ey = 0;
         let mut ch = 0 as c_ulong;
@@ -4253,15 +4267,12 @@ impl X11Window {
             (f64::from(self.cur_w) / s).round() as u32,
             (f64::from(self.cur_h) / s).round() as u32,
         );
-        let (lx, ly) = crate::resolve_placement(req.placement, (lw, lh), ed_rect, wa);
+        let (lx, ly, lw, lh) = req.popup_rect(ed_rect, wa);
         let (px, py) = (
             (f64::from(lx) * s).round() as i32,
             (f64::from(ly) * s).round() as i32,
         );
-        let (pw, ph) = (
-            (f64::from(lw) * s).round().max(1.0) as u32,
-            (f64::from(lh) * s).round().max(1.0) as u32,
-        );
+        let (pw, ph) = crate::floating::physical_size((lw, lh), s);
         let mut child = Self::open_inner(
             0,
             (px, py),
@@ -4350,7 +4361,7 @@ impl X11Window {
             return;
         }
         if let Some(xcb) = self.xcb.as_ref() {
-            unsafe { (self.fns.flush)(self.dpy) };
+            self.flush();
             if xcb.change_window_attributes_checked(
                 self.win as u32,
                 XCB_CW_BACK_PIXEL,
@@ -4766,9 +4777,9 @@ impl X11Window {
         }
     }
 
-    fn read_root_scale(&self) -> Option<f64> {
+    fn read_root_scale(&self) -> f64 {
         let intern = |name: &[u8]| self.intern(name);
-        Some(discover_x11_dpi(
+        discover_x11_dpi(
             self.dpy,
             self.screen,
             self.root_win,
@@ -4776,14 +4787,12 @@ impl X11Window {
             self.xcb.as_ref(),
             &intern,
             self.fns.rm_string,
-        ))
+        )
     }
 
     fn apply_os_scale_change(&mut self) {
-        if self.parent == 0
-            && let Some(new_scale) = self.read_root_scale()
-            && let Some(changed) = self.scale_state.on_os_scale(new_scale, 1e-4)
-        {
+        let new_scale = self.read_root_scale();
+        if let Some(changed) = self.scale_state.on_os_scale(new_scale, 1e-4) {
             self.queued.push(NativeEvent::ScaleChanged(changed));
             if self.standalone {
                 self.apply_standalone_size_hints();
@@ -4792,7 +4801,7 @@ impl X11Window {
     }
 
     fn subscribe_xsettings_owner(&mut self, hint_owner: Option<u32>) {
-        if self.parent != 0 || self.atom_xsettings_sel == 0 {
+        if self.atom_xsettings_sel == 0 {
             return;
         }
         let Some(xcb) = self.xcb.as_ref() else {
@@ -4824,7 +4833,7 @@ impl X11Window {
             req.target
         };
         let mut notify_prop = 0u32;
-        unsafe { (self.fns.flush)(self.dpy) };
+        self.flush();
         if req.selection == self.atom_clipboard && self.atom_clipboard != 0 {
             if req.target == self.atom_targets && self.atom_targets != 0 {
                 let targets = [self.atom_targets as u32, self.atom_utf8 as u32, 31u32];
@@ -4917,7 +4926,7 @@ impl X11Window {
                 }
                 if unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0
                 {
-                    let sel = unsafe { &*(&ev as *const XEventBuf).cast::<XSelectionEvent>() };
+                    let sel = ev.selection();
                     if sel.selection != self.atom_clipboard {
                         continue;
                     }
@@ -4976,8 +4985,7 @@ impl X11Window {
                             ctwe(self.dpy, self.win, 28, (&mut ev as *mut XEventBuf).cast())
                         } != 0
                         {
-                            let pev =
-                                unsafe { &*(&ev as *const XEventBuf).cast::<XPropertyEvent>() };
+                            let pev = ev.property();
                             if pev.atom == self.atom_prop && pev.state == 0 {
                                 let (mut c_ty, mut c_fmt, mut c_n, mut c_after) = (0, 0, 0, 0);
                                 let mut c_prop: *mut u8 = null_mut();
@@ -5103,7 +5111,7 @@ impl X11Window {
             state,
             true,
         );
-        unsafe { (self.fns.flush)(self.dpy) };
+        self.flush();
         let _ = xcb.send_event_checked(
             false,
             self.parent as u32,
@@ -5122,7 +5130,7 @@ impl X11Window {
         if self.parent == 0 {
             return;
         }
-        let key = unsafe { std::ptr::read((ev as *const XEventBuf).cast::<XKeyEvent>()) };
+        let key = *ev.key();
         let pressed = key.ev_type == 2;
         let mask = if pressed { 1u32 } else { 2u32 };
         let wire = encode_xcb_key_event(
@@ -5139,14 +5147,14 @@ impl X11Window {
             key.state as u16,
             key.same_screen != 0,
         );
-        unsafe { (self.fns.flush)(self.dpy) };
+        self.flush();
         let _ = xcb.send_event_checked(true, self.parent as u32, mask, &wire);
     }
     fn set_input_focus_window(&self, target: c_ulong, timestamp: u32) {
         const REVERT_TO_PARENT: u8 = 2;
         if let Some(xcb) = self.xcb.as_ref() {
             // SAFETY: `self.dpy` is a live X11 display handle; flush pending Xlib requests before XCB.
-            unsafe { (self.fns.flush)(self.dpy) };
+            self.flush();
             let _ = xcb.set_input_focus_checked(REVERT_TO_PARENT, target as u32, timestamp);
             return;
         }
@@ -5187,7 +5195,7 @@ impl X11Window {
         }
         if let Some(xcb) = self.xcb.as_ref() {
             // SAFETY: `self.dpy` is a live X11 display handle; flush pending Xlib requests before XCB.
-            unsafe { (self.fns.flush)(self.dpy) };
+            self.flush();
             let _ = xcb.select_input_checked(target as u32, mask as u32);
         }
         // Never fall back to `XSetErrorHandler` + `XSelectInput`: this helper targets embedded
@@ -5204,7 +5212,7 @@ impl X11Window {
             self.last_input_time,
         );
         if let Some(xcb) = self.xcb.as_ref() {
-            unsafe { (self.fns.flush)(self.dpy) };
+            self.flush();
             let _ = xcb.send_event_checked(false, self.parent as u32, 0, &wire);
         } else if let Some(se) = self.fns.send_event {
             let mut cm = XClientMessageEvent {
@@ -5284,9 +5292,8 @@ impl X11Window {
     }
 
     fn reset_input(&mut self, reason: ResetReason) {
-        if reason.resets_keyboard() {
+        if self.keys.reset_for(reason) {
             self.pending_repeat_key = None;
-            self.keys.clear_held();
             self.mod_tracker.clear();
             if !self.ime_state.is_null() {
                 // SAFETY: `self.ime_state` is owned by `self` and accessed on the UI thread.
@@ -5353,7 +5360,7 @@ impl X11Window {
         if let Some(sync) = self.fns.sync {
             unsafe { sync(self.dpy, 0) };
         } else {
-            unsafe { (self.fns.flush)(self.dpy) };
+            self.flush();
         }
         match ticket.start_x11(conn, origin, press) {
             Ok(session) => {
@@ -5430,6 +5437,24 @@ impl X11Window {
         self.outbound_drag_lmb_released = false;
         self.wake.wake();
     }
+    fn resize_timeout(&self, now: std::time::Instant) -> Option<u32> {
+        let deferred = self.deferred_parent_resize?;
+        if self.pending_host_resize {
+            return None;
+        }
+        let latest = self
+            .recent_host_sizes
+            .iter()
+            .filter(|(size, _)| *size == deferred)
+            .map(|(_, ts)| *ts)
+            .max();
+        Some(resize_echo_remaining(
+            now,
+            self.host_target_size.map(|(_, t)| t),
+            latest,
+        ))
+    }
+
     pub(super) fn has_pending_events(&mut self) -> bool {
         if self.close_pending
             || !self.queued.is_empty()
@@ -5458,81 +5483,42 @@ impl X11Window {
         if self.has_pending_events() {
             return super::WaitWake::Primary;
         }
-        let primary_fd = (!self.destroyed && !self.disconnected)
-            .then(|| self.event_fd())
-            .flatten();
-        let (wake, primary_disc) = if self.outbound_drag.is_some()
-            && let Some(conn) = &self.x11rb_conn
-        {
-            let cap_ms = Some(timeout_ms.map_or(16, |ms| ms.min(16)));
-            let mut combined = Vec::with_capacity(extra_fds.len() + 1);
-            combined.extend_from_slice(extra_fds);
-            combined.push(conn.stream().as_raw_fd());
-            poll_many_fds_detailed_with_disc(primary_fd, &combined, &self.wake, cap_ms)
-        } else {
-            poll_many_fds_detailed_with_disc(primary_fd, extra_fds, &self.wake, timeout_ms)
-        };
+        if self.destroyed || self.disconnected {
+            return super::WaitWake::Timeout;
+        }
+        let timeout_ms = super::PumpDeadline::wait_ms(
+            timeout_ms,
+            self.resize_timeout(std::time::Instant::now()),
+        );
+        let drag_fd = self
+            .x11rb_conn
+            .as_ref()
+            .filter(|_| self.outbound_drag.is_some())
+            .map(|conn| conn.stream().as_raw_fd());
+        let timeout = super::PumpDeadline::wait_ms(timeout_ms, drag_fd.map(|_| 16));
+        let (wake, primary_disc) = poll_many_fds_detailed_with_disc(
+            self.event_fd(),
+            extra_fds,
+            drag_fd,
+            &self.wake,
+            timeout,
+        );
         if primary_disc {
             self.disconnected = true;
             self.close_pending = true;
+            return super::WaitWake::Primary;
+        }
+        if !wake.woke()
+            && (self.resize_timeout(std::time::Instant::now()) == Some(0)
+                || (drag_fd.is_some() && timeout_ms != Some(0)))
+        {
             return super::WaitWake::Primary;
         }
         wake
     }
 
     pub(super) fn wait_events_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
-        if self.has_pending_events() {
-            return true;
-        }
-        if self.destroyed || self.disconnected {
-            return false;
-        }
-        let dpy_fd = unsafe { (self.fns.connection_number)(self.dpy) };
-        if self.outbound_drag.is_some()
-            && let Some(conn) = &self.x11rb_conn
-        {
-            let x11rb_fd = conn.stream().as_raw_fd();
-            let cap_ms = timeout_ms.map_or(16, |ms| ms.min(16)) as c_int;
-            let wfd = self.wake.raw();
-            let mut pfds = [
-                PollFd {
-                    fd: dpy_fd,
-                    events: POLLIN,
-                    revents: 0,
-                },
-                PollFd {
-                    fd: x11rb_fd,
-                    events: POLLIN,
-                    revents: 0,
-                },
-                PollFd {
-                    fd: wfd,
-                    events: POLLIN,
-                    revents: 0,
-                },
-            ];
-            let nfds = if wfd >= 0 { 3 } else { 2 };
-            let rc = unsafe { poll(pfds.as_mut_ptr(), nfds, cap_ms) };
-            if rc > 0 {
-                if dpy_fd >= 0 && (pfds[0].revents & (POLLHUP | POLLERR)) != 0 {
-                    self.disconnected = true;
-                    self.close_pending = true;
-                    return true;
-                }
-                if wfd >= 0 && (pfds[2].revents & POLLIN) != 0 {
-                    self.wake.drain();
-                }
-                return true;
-            }
-            return rc == 0 && timeout_ms != Some(0);
-        }
-        let (dpy_ready, wake_ready, dpy_disc) = poll_two_fds(dpy_fd, &self.wake, timeout_ms);
-        if dpy_disc {
-            self.disconnected = true;
-            self.close_pending = true;
-            return true;
-        }
-        dpy_ready || wake_ready
+        self.wait_many_timeout_detailed(&[], timeout_ms).woke()
     }
 
     fn send_xdnd_msg(&self, target: c_ulong, msg_type: c_ulong, data: [c_long; 5]) {
@@ -5544,14 +5530,14 @@ impl X11Window {
         };
         let wire =
             encode_xcb_client_message_32(target as u32, msg_type as u32, data.map(|w| w as u32));
-        unsafe { (self.fns.flush)(self.dpy) };
+        self.flush();
         let _ = xcb.send_event_checked(false, target as u32, 0, &wire);
     }
     fn uninstall_xdnd_proxy(&mut self) {
         if self.xdnd_proxy_owner != 0 {
             let top = self.xdnd_proxy_owner as u32;
             let proxy = self.xdnd_proxy_atom as u32;
-            let aware = self.xdnd[0] as u32;
+            let aware = self.xdnd.aware as u32;
             let target = self.xdnd_proxy_win as u32;
             let clear_aware = self.xdnd_proxy_set_aware;
             // Only remove XdndProxy / XdndAware from `top` if our proxy window is still installed;
@@ -5563,7 +5549,7 @@ impl X11Window {
                         .get_property_u32_vec(top, proxy, 33, 1)
                         .is_some_and(|vals| vals.first().copied() == Some(target));
                 if still_ours {
-                    unsafe { (self.fns.flush)(self.dpy) };
+                    self.flush();
                     if proxy != 0 {
                         let _ = xcb.delete_property_checked(top, proxy);
                     }
@@ -5578,7 +5564,7 @@ impl X11Window {
     }
 
     fn install_xdnd_proxy(&mut self) {
-        let aware = self.xdnd[0];
+        let aware = self.xdnd.aware;
         let proxy = self.xdnd_proxy_atom;
         let target = self.xdnd_proxy_win;
         if aware == 0 || proxy == 0 || target == 0 || self.xcb.is_none() {
@@ -5615,7 +5601,7 @@ impl X11Window {
         let top_u32 = top as u32;
         let proxy_u32 = proxy as u32;
         let aware_u32 = aware as u32;
-        unsafe { (self.fns.flush)(self.dpy) };
+        self.flush();
         // Per XDND v5 proxy spec, both the top-level wrapper and dedicated proxy window
         // carry `XdndProxy = target` (`xdnd_proxy_win`), keeping direct `self.win` drops
         // distinguishable from toplevel-proxied XWayland/compositor drops.
@@ -5640,7 +5626,7 @@ impl X11Window {
         has_type_list: bool,
     ) -> c_ulong {
         let candidates = [
-            self.xdnd[9],
+            self.xdnd.uri_list,
             self.xdnd_extra_uris[0],
             self.xdnd_extra_uris[1],
             self.xdnd_extra_uris[2],
@@ -5663,7 +5649,7 @@ impl X11Window {
         if type_list == 0 {
             return 0;
         }
-        unsafe { (self.fns.flush)(self.dpy) };
+        self.flush();
         let Some(list) = xcb.get_property_u32_vec(src as u32, type_list as u32, 4, 256) else {
             return 0;
         };
@@ -5689,7 +5675,7 @@ impl X11Window {
         ) else {
             return Vec::new();
         };
-        let (sel, prop_atom) = (self.xdnd[7], self.atom_prop);
+        let (sel, prop_atom) = (self.xdnd.selection, self.atom_prop);
         if sel == 0 || offer_atom == 0 || prop_atom == 0 {
             return Vec::new();
         }
@@ -5720,7 +5706,7 @@ impl X11Window {
             while std::time::Instant::now() < deadline {
                 if unsafe { ctwe(self.dpy, self.win, 31, (&mut ev as *mut XEventBuf).cast()) } != 0
                 {
-                    let s = unsafe { &*(&ev as *const XEventBuf).cast::<XSelectionEvent>() };
+                    let s = ev.selection();
                     if s.selection != sel {
                         continue;
                     }
@@ -5773,7 +5759,16 @@ impl X11Window {
         Vec::new()
     }
     fn handle_xdnd(&mut self, cm: &XClientMessageEvent) -> bool {
-        let [_, enter, pos, leave, drop_ev, status, finished, _, copy, _] = self.xdnd;
+        let XdndAtoms {
+            enter,
+            pos,
+            leave,
+            drop_ev,
+            status,
+            finished,
+            copy,
+            ..
+        } = self.xdnd;
         let via_proxy = self.xdnd_proxy_win != 0 && cm.window == self.xdnd_proxy_win;
         let reply_win = if via_proxy && self.xdnd_proxy_owner != 0 {
             self.xdnd_proxy_owner
@@ -6057,13 +6052,250 @@ impl X11Window {
     /// identical window, keycode, and server timestamp.
     fn is_auto_repeat_pair(release: &XKeyEvent, next: &XEventBuf, win: c_ulong) -> bool {
         // SAFETY: `XEventBuf` matches `XEvent` alignment and size; `XAnyEvent` is the common prefix.
-        let any = unsafe { &*(next as *const XEventBuf).cast::<XAnyEvent>() };
+        let any = next.any();
         if any.ev_type != 2 || any.window != win {
             return false;
         }
         // SAFETY: `ev_type == 2` is `KeyPress`, whose layout is `XKeyEvent`.
-        let press = unsafe { &*(next as *const XEventBuf).cast::<XKeyEvent>() };
+        let press = next.key();
         press.keycode == release.keycode && press.time == release.time
+    }
+
+    fn drag_button(&mut self, btn: &super::dnd_outbound::XButtonEvent, pressed: bool) {
+        use super::dnd_outbound::*;
+        if pressed && let Some(press) = x11_pointer_event_from_button(btn) {
+            self.last_press = Some(press);
+        }
+        let (Some(session), Some(conn)) = (self.outbound_drag.as_mut(), self.x11rb_conn.as_deref())
+        else {
+            return;
+        };
+        let event = if pressed {
+            x11_synthetic_button_press(btn)
+        } else {
+            self.outbound_drag_lmb_released = true;
+            x11_synthetic_button_release(btn)
+        };
+        if !matches!(
+            session.handle_event(conn, &event),
+            Ok(matari_audio_drag_and_drop::X11SessionStatus::Active)
+        ) {
+            self.outbound_drag = None;
+            self.outbound_drag_lmb_released = false;
+            self.wake.wake();
+        }
+    }
+
+    fn button_event(&mut self, button: u32, pressed: bool, mods: NativeMods) {
+        let (x, y) = self.last_pos;
+        if let Some(b) = x11_button(button) {
+            if pressed {
+                self.buttons_down.insert(b);
+                self.queued.push(NativeEvent::PointerDown(b, x, y, mods));
+            } else {
+                self.buttons_down.remove(b);
+                self.queued.push(NativeEvent::PointerUp(b, x, y, mods));
+            }
+        } else if pressed {
+            let (dx, dy) = match button {
+                4 => (0., 1.),
+                5 => (0., -1.),
+                6 => (-1., 0.),
+                7 => (1., 0.),
+                _ => return,
+            };
+            self.queued.push(NativeEvent::Wheel(dx, dy, mods));
+        }
+    }
+
+    fn dispatch_key(&mut self, ev: &mut XEventBuf, is_press: bool) {
+        let key_ev = *ev.key();
+        self.last_input_time = key_ev.time as u32;
+
+        if !is_press {
+            if let Some(peek) = self.fns.peek_event
+                && unsafe { (self.fns.pending)(self.dpy) } > 0
+            {
+                let mut next = XEventBuf([0; 48]);
+                // SAFETY: `self.dpy` is live and `next` has `XEvent` alignment and size.
+                unsafe { peek(self.dpy, (&mut next as *mut XEventBuf).cast()) };
+                if Self::is_auto_repeat_pair(&key_ev, &next, self.win) {
+                    self.pending_repeat_key = Some((key_ev.keycode, key_ev.time));
+                    return;
+                }
+            }
+            self.pending_repeat_key = None;
+        }
+        let is_repeat =
+            is_press && self.pending_repeat_key.take() == Some((key_ev.keycode, key_ev.time));
+        if !self.xic.is_null()
+            && (self.keys.accepts_text() || self.has_active_preedit())
+            && let Some(fe) = self.fns.filter_event
+            && unsafe { fe((ev as *mut XEventBuf).cast(), 0) } != 0
+        {
+            self.flush_ime_state_into_queued();
+            if is_press {
+                let _ = self.keys.admit_composing(key_ev.keycode, is_repeat);
+            }
+            return;
+        }
+        self.flush_ime_state_into_queued();
+        let pre_mods = x11_mods(key_ev.state as i32);
+        let (ks, text, is_ime_commit) = self.lookup_key_event(ev, is_press);
+        if is_ime_commit && !self.ime_state.is_null() {
+            let _ = self.keys.admit_composing(key_ev.keycode, is_repeat);
+            unsafe {
+                let st = &mut *self.ime_state;
+                st.clear();
+                st.events.push(NativeImeEvent::Commit(text));
+            }
+            self.flush_ime_state_into_queued();
+            return;
+        }
+        let is_mod = X11ModTracker::is_modifier_keysym(ks);
+        let mods = self.mod_tracker.on_key(pre_mods, ks, is_press);
+        let raw_key = x11_keysym(ks, &text);
+        let code = crate::keys::physical_key_from_evdev(key_ev.keycode.saturating_sub(8));
+        let (kept, key) = self.keys.admit_and_resolve_key(
+            Some(key_ev.keycode),
+            raw_key,
+            &text,
+            mods,
+            is_press,
+            is_repeat,
+        );
+        if is_mod {
+            if !kept {
+                self.forward_raw_key(ev);
+            }
+            if !is_repeat {
+                self.queued.push(NativeEvent::ModifiersChanged(mods));
+            }
+        } else if !kept {
+            self.forward_raw_key(ev);
+            self.queued.pass_key(key, mods, is_press, None);
+        } else {
+            self.queued
+                .kept_key(key, code, text, mods, is_press, is_repeat);
+        }
+    }
+
+    fn dispatch_xi2(&mut self, c: &XGenericEventCookie) {
+        match c.evtype {
+            XI_DEVICE_CHANGED => {
+                let dce = unsafe { &*c.data.cast::<XiDeviceChangedEvent>() };
+                if let Some(scroll) = self.xi2_scroll.as_mut() {
+                    unsafe {
+                        xi2_load_classes(scroll, dce.sourceid, dce.classes, dce.num_classes);
+                        if dce.deviceid != dce.sourceid {
+                            xi2_load_classes(scroll, dce.deviceid, dce.classes, dce.num_classes);
+                        }
+                    }
+                }
+            }
+            XI_MOTION => {
+                let dev = unsafe { &*c.data.cast::<XiDeviceEvent>() };
+                if dev.event == self.win {
+                    self.last_input_time = dev.time as u32;
+                    let mods = x11_mods(dev.mods.effective);
+                    self.mod_tracker.reconcile(mods);
+                    let (x, y) = (dev.event_x as f32, dev.event_y as f32);
+                    let moved =
+                        (x - self.last_pos.0).abs() > 1e-4 || (y - self.last_pos.1).abs() > 1e-4;
+                    self.last_pos = (x, y);
+                    let (mut sdx, mut sdy) = (0.0f32, 0.0f32);
+                    let mut saw_scroll_val = false;
+                    if let Some(scroll) = self.xi2_scroll.as_mut()
+                        && dev.valuators.mask_len > 0
+                        && !dev.valuators.mask.is_null()
+                        && !dev.valuators.values.is_null()
+                    {
+                        let mask = unsafe {
+                            std::slice::from_raw_parts(
+                                dev.valuators.mask,
+                                dev.valuators.mask_len as usize,
+                            )
+                        };
+                        let mut val_idx = 0usize;
+                        for (byte_i, &byte) in mask.iter().enumerate() {
+                            if byte == 0 {
+                                continue;
+                            }
+                            for bit in 0..8usize {
+                                if (byte & (1u8 << bit)) != 0 {
+                                    let num = (byte_i * 8 + bit) as i32;
+                                    let val = unsafe { *dev.valuators.values.add(val_idx) };
+                                    val_idx += 1;
+                                    if let Some((dx, dy)) = scroll.on_motion_valuator(
+                                        dev.sourceid,
+                                        dev.deviceid,
+                                        num,
+                                        val,
+                                    ) {
+                                        saw_scroll_val = true;
+                                        sdx += dx;
+                                        sdy += dy;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if moved || !saw_scroll_val {
+                        self.queued.push(NativeEvent::PointerMove(x, y, mods));
+                    }
+                    if sdx.abs() > 1e-6 || sdy.abs() > 1e-6 {
+                        self.queued.push(NativeEvent::Wheel(sdx, sdy, mods));
+                    }
+                }
+            }
+            XI_BUTTON_PRESS | XI_BUTTON_RELEASE => {
+                let dev = unsafe { &*c.data.cast::<XiDeviceEvent>() };
+                if dev.event == self.win {
+                    let is_press = c.evtype == XI_BUTTON_PRESS;
+                    self.last_input_time = dev.time as u32;
+                    let btn = dev.detail.max(0) as u32;
+                    let emulated = (dev.flags & XI_POINTER_EMULATED) != 0;
+                    let mods = x11_mods(dev.mods.effective);
+                    self.mod_tracker.reconcile(mods);
+                    let (x, y) = (dev.event_x as f32, dev.event_y as f32);
+                    self.last_pos = (x, y);
+                    if btn == 1 {
+                        let synth_btn = super::dnd_outbound::XButtonEvent {
+                            ev_type: if is_press { 4 } else { 5 },
+                            serial: dev.serial,
+                            send_event: dev.send_event,
+                            display: dev.display,
+                            window: dev.event,
+                            root: dev.root,
+                            subwindow: dev.child,
+                            time: dev.time,
+                            x: dev.event_x.round() as c_int,
+                            y: dev.event_y.round() as c_int,
+                            x_root: dev.root_x.round() as c_int,
+                            y_root: dev.root_y.round() as c_int,
+                            state: dev.mods.effective as c_uint,
+                            button: btn,
+                            same_screen: 1,
+                        };
+                        self.drag_button(&synth_btn, is_press);
+                    }
+                    let suppress = matches!(btn, 4..=7)
+                        && self.xi2_scroll.as_ref().is_some_and(|s| {
+                            s.should_suppress_legacy_scroll_button(
+                                dev.sourceid,
+                                dev.deviceid,
+                                btn,
+                                emulated,
+                                dev.send_event != 0,
+                            )
+                        });
+                    if !suppress {
+                        self.button_event(btn, is_press, mods);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn pump_x11_events(&mut self) {
@@ -6081,7 +6313,7 @@ impl X11Window {
         let mut child_configure: Option<(u32, u32)> = None;
         while unsafe { (self.fns.pending)(self.dpy) } > 0 {
             unsafe { (self.fns.next_event)(self.dpy, (&mut ev as *mut XEventBuf).cast()) };
-            let any = unsafe { &*(&ev as *const XEventBuf).cast::<XAnyEvent>() };
+            let any = ev.any();
             let (ev_win, ev_type) = (any.window, any.ev_type);
             if ev_type == 35
                 && self.xi2_opcode != 0
@@ -6092,297 +6324,14 @@ impl X11Window {
                 if unsafe { get_data(self.dpy, cookie) } != 0 {
                     let c = unsafe { &*cookie };
                     if c.extension == self.xi2_opcode && !c.data.is_null() {
-                        match c.evtype {
-                            XI_DEVICE_CHANGED => {
-                                let dce = unsafe { &*c.data.cast::<XiDeviceChangedEvent>() };
-                                if let Some(scroll) = self.xi2_scroll.as_mut() {
-                                    unsafe {
-                                        xi2_load_classes(
-                                            scroll,
-                                            dce.sourceid,
-                                            dce.classes,
-                                            dce.num_classes,
-                                        );
-                                        if dce.deviceid != dce.sourceid {
-                                            xi2_load_classes(
-                                                scroll,
-                                                dce.deviceid,
-                                                dce.classes,
-                                                dce.num_classes,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            XI_MOTION => {
-                                let dev = unsafe { &*c.data.cast::<XiDeviceEvent>() };
-                                if dev.event == self.win {
-                                    self.last_input_time = dev.time as u32;
-                                    let mods = x11_mods(dev.mods.effective);
-                                    self.mod_tracker.reconcile(mods);
-                                    let (x, y) = (dev.event_x as f32, dev.event_y as f32);
-                                    let moved = (x - self.last_pos.0).abs() > 1e-4
-                                        || (y - self.last_pos.1).abs() > 1e-4;
-                                    self.last_pos = (x, y);
-                                    let (mut sdx, mut sdy) = (0.0f32, 0.0f32);
-                                    let mut saw_scroll_val = false;
-                                    if let Some(scroll) = self.xi2_scroll.as_mut()
-                                        && dev.valuators.mask_len > 0
-                                        && !dev.valuators.mask.is_null()
-                                        && !dev.valuators.values.is_null()
-                                    {
-                                        let mask = unsafe {
-                                            std::slice::from_raw_parts(
-                                                dev.valuators.mask,
-                                                dev.valuators.mask_len as usize,
-                                            )
-                                        };
-                                        let mut val_idx = 0usize;
-                                        for (byte_i, &byte) in mask.iter().enumerate() {
-                                            if byte == 0 {
-                                                continue;
-                                            }
-                                            for bit in 0..8usize {
-                                                if (byte & (1u8 << bit)) != 0 {
-                                                    let num = (byte_i * 8 + bit) as i32;
-                                                    let val = unsafe {
-                                                        *dev.valuators.values.add(val_idx)
-                                                    };
-                                                    val_idx += 1;
-                                                    if let Some((dx, dy)) = scroll
-                                                        .on_motion_valuator(
-                                                            dev.sourceid,
-                                                            dev.deviceid,
-                                                            num,
-                                                            val,
-                                                        )
-                                                    {
-                                                        saw_scroll_val = true;
-                                                        sdx += dx;
-                                                        sdy += dy;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if moved || !saw_scroll_val {
-                                        self.queued.push(NativeEvent::PointerMove(x, y, mods));
-                                    }
-                                    if sdx.abs() > 1e-6 || sdy.abs() > 1e-6 {
-                                        self.queued.push(NativeEvent::Wheel(sdx, sdy, mods));
-                                    }
-                                }
-                            }
-                            XI_BUTTON_PRESS | XI_BUTTON_RELEASE => {
-                                let dev = unsafe { &*c.data.cast::<XiDeviceEvent>() };
-                                if dev.event == self.win {
-                                    let is_press = c.evtype == XI_BUTTON_PRESS;
-                                    self.last_input_time = dev.time as u32;
-                                    let btn = dev.detail.max(0) as u32;
-                                    let emulated = (dev.flags & XI_POINTER_EMULATED) != 0;
-                                    let mods = x11_mods(dev.mods.effective);
-                                    self.mod_tracker.reconcile(mods);
-                                    let (x, y) = (dev.event_x as f32, dev.event_y as f32);
-                                    self.last_pos = (x, y);
-                                    if btn == 1 {
-                                        let synth_btn = super::dnd_outbound::XButtonEvent {
-                                            ev_type: if is_press { 4 } else { 5 },
-                                            serial: dev.serial,
-                                            send_event: dev.send_event,
-                                            display: dev.display,
-                                            window: dev.event,
-                                            root: dev.root,
-                                            subwindow: dev.child,
-                                            time: dev.time,
-                                            x: dev.event_x.round() as c_int,
-                                            y: dev.event_y.round() as c_int,
-                                            x_root: dev.root_x.round() as c_int,
-                                            y_root: dev.root_y.round() as c_int,
-                                            state: dev.mods.effective as c_uint,
-                                            button: btn,
-                                            same_screen: 1,
-                                        };
-                                        if is_press {
-                                            if let Some(press) =
-                                                super::dnd_outbound::x11_pointer_event_from_button(
-                                                    &synth_btn,
-                                                )
-                                            {
-                                                self.last_press = Some(press);
-                                            }
-                                            if let (Some(session), Some(conn)) = (
-                                                self.outbound_drag.as_mut(),
-                                                self.x11rb_conn.as_deref(),
-                                            ) {
-                                                let syn =
-                                                    super::dnd_outbound::x11_synthetic_button_press(
-                                                        &synth_btn,
-                                                    );
-                                                if !matches!(
-                                                    session.handle_event(conn, &syn),
-                                                    Ok(matari_audio_drag_and_drop::X11SessionStatus::Active)
-                                                ) {
-                                                    self.outbound_drag = None;
-                                                    self.outbound_drag_lmb_released = false;
-                                                    self.wake.wake();
-                                                }
-                                            }
-                                        } else if let (Some(session), Some(conn)) = (
-                                            self.outbound_drag.as_mut(),
-                                            self.x11rb_conn.as_deref(),
-                                        ) {
-                                            self.outbound_drag_lmb_released = true;
-                                            let syn =
-                                                super::dnd_outbound::x11_synthetic_button_release(
-                                                    &synth_btn,
-                                                );
-                                            if !matches!(
-                                                session.handle_event(conn, &syn),
-                                                Ok(matari_audio_drag_and_drop::X11SessionStatus::Active)
-                                            ) {
-                                                self.outbound_drag = None;
-                                                self.outbound_drag_lmb_released = false;
-                                                self.wake.wake();
-                                            }
-                                        }
-                                    }
-                                    match btn {
-                                        4..=7 => {
-                                            let suppress =
-                                                self.xi2_scroll.as_ref().is_some_and(|s| {
-                                                    s.should_suppress_legacy_scroll_button(
-                                                        dev.sourceid,
-                                                        dev.deviceid,
-                                                        btn,
-                                                        emulated,
-                                                        dev.send_event != 0,
-                                                    )
-                                                });
-                                            if is_press && !suppress {
-                                                match btn {
-                                                    4 => self
-                                                        .queued
-                                                        .push(NativeEvent::Wheel(0.0, 1.0, mods)),
-                                                    5 => self
-                                                        .queued
-                                                        .push(NativeEvent::Wheel(0.0, -1.0, mods)),
-                                                    6 => self
-                                                        .queued
-                                                        .push(NativeEvent::Wheel(-1.0, 0.0, mods)),
-                                                    7 => self
-                                                        .queued
-                                                        .push(NativeEvent::Wheel(1.0, 0.0, mods)),
-                                                    _ => {}
-                                                }
-                                            }
-                                        }
-                                        other => {
-                                            if let Some(mapped) = x11_button(other) {
-                                                if is_press {
-                                                    self.buttons_down.insert(mapped);
-                                                    self.queued.push(NativeEvent::PointerDown(
-                                                        mapped, x, y, mods,
-                                                    ));
-                                                } else {
-                                                    self.buttons_down.remove(mapped);
-                                                    self.queued.push(NativeEvent::PointerUp(
-                                                        mapped, x, y, mods,
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
+                        self.dispatch_xi2(c);
                     }
                     unsafe { free_data(self.dpy, cookie) };
                 }
                 continue;
             }
             if matches!(ev_type, 2 | 3) && ev_win == self.win {
-                let key_ev = unsafe { &*(&ev as *const XEventBuf).cast::<XKeyEvent>() };
-                self.last_input_time = key_ev.time as u32;
-                let is_press = ev_type == 2;
-                if !is_press {
-                    if let Some(peek) = self.fns.peek_event
-                        && unsafe { (self.fns.pending)(self.dpy) } > 0
-                    {
-                        let mut next = XEventBuf([0; 48]);
-                        // SAFETY: `self.dpy` is live and `next` has `XEvent` alignment and size.
-                        unsafe { peek(self.dpy, (&mut next as *mut XEventBuf).cast()) };
-                        if Self::is_auto_repeat_pair(key_ev, &next, self.win) {
-                            self.pending_repeat_key = Some((key_ev.keycode, key_ev.time));
-                            continue;
-                        }
-                    }
-                    self.pending_repeat_key = None;
-                }
-                let is_repeat = is_press
-                    && self.pending_repeat_key.take() == Some((key_ev.keycode, key_ev.time));
-                if !self.xic.is_null()
-                    && (self.keys.accepts_text() || self.has_active_preedit())
-                    && let Some(fe) = self.fns.filter_event
-                    && unsafe { fe((&mut ev as *mut XEventBuf).cast(), 0) } != 0
-                {
-                    self.flush_ime_state_into_queued();
-                    if is_press {
-                        let _ = self.keys.admit_composing(key_ev.keycode, is_repeat);
-                    }
-                    continue;
-                }
-                self.flush_ime_state_into_queued();
-                let pre_mods = x11_mods(key_ev.state as i32);
-                let (ks, text, is_ime_commit) = self.lookup_key_event(&mut ev, is_press);
-                if is_ime_commit && !self.ime_state.is_null() {
-                    let _ = self.keys.admit_composing(key_ev.keycode, is_repeat);
-                    unsafe {
-                        let st = &mut *self.ime_state;
-                        st.clear();
-                        st.events.push(NativeImeEvent::Commit(text));
-                    }
-                    self.flush_ime_state_into_queued();
-                    continue;
-                }
-                let is_mod = X11ModTracker::is_modifier_keysym(ks);
-                let mods = self.mod_tracker.on_key(pre_mods, ks, is_press);
-                let raw_key = x11_keysym(ks, &text);
-                let code = crate::keys::physical_key_from_evdev(key_ev.keycode.saturating_sub(8));
-                let (kept, key) = self.keys.admit_and_resolve_key(
-                    Some(key_ev.keycode),
-                    raw_key,
-                    &text,
-                    mods,
-                    is_press,
-                    is_repeat,
-                );
-                if is_mod {
-                    if !kept {
-                        self.forward_raw_key(&ev);
-                    }
-                    if !is_repeat {
-                        self.queued.push(NativeEvent::ModifiersChanged(mods));
-                    }
-                } else if !kept {
-                    self.forward_raw_key(&ev);
-                    self.queued.push(NativeEvent::KeyPassed {
-                        key,
-                        mods,
-                        pressed: is_press,
-                        xkb: None,
-                    });
-                } else if is_press {
-                    self.queued.push(NativeEvent::KeyDown {
-                        key,
-                        code,
-                        text,
-                        mods,
-                        repeat: is_repeat,
-                    });
-                } else {
-                    self.queued.push(NativeEvent::KeyUp { key, code, mods });
-                }
+                self.dispatch_key(&mut ev, ev_type == 2);
                 continue;
             }
             if !self.xic.is_null()
@@ -6394,12 +6343,12 @@ impl X11Window {
             }
             self.flush_ime_state_into_queued();
             if ev_type == 22 && self.parent != 0 && ev_win == self.parent {
-                let cfg = unsafe { &*(&ev as *const XEventBuf).cast::<XConfigureEvent>() };
+                let cfg = ev.configure();
                 saw_parent_configure = Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32));
                 continue;
             }
             if ev_type == 28 {
-                let prop_ev = unsafe { &*(&ev as *const XEventBuf).cast::<XPropertyEvent>() };
+                let prop_ev = ev.property();
                 let is_rm_change =
                     ev_win == self.root_win && self.atom_rm != 0 && prop_ev.atom == self.atom_rm;
                 let is_xsettings_change = self.xsettings_owner != 0
@@ -6414,8 +6363,8 @@ impl X11Window {
                     continue;
                 }
             }
-            if ev_type == 33 && self.parent == 0 && ev_win == self.root_win {
-                let cm = unsafe { &*(&ev as *const XEventBuf).cast::<XClientMessageEvent>() };
+            if ev_type == 33 && ev_win == self.root_win {
+                let cm = ev.client_message();
                 if self.atom_manager != 0
                     && cm.message_type == self.atom_manager
                     && self.atom_xsettings_sel != 0
@@ -6427,13 +6376,13 @@ impl X11Window {
                 continue;
             }
             if ev_type == 33 && self.xdnd_proxy_win != 0 && ev_win == self.xdnd_proxy_win {
-                let cm = unsafe { &*(&ev as *const XEventBuf).cast::<XClientMessageEvent>() };
+                let cm = ev.client_message();
                 let _ = self.handle_xdnd(cm);
                 continue;
             }
             if ev_type == 17 {
                 // SAFETY: `ev_type == 17` is `DestroyNotify`, whose layout is `XDestroyWindowEvent`.
-                let dev = unsafe { &*(&ev as *const XEventBuf).cast::<XDestroyWindowEvent>() };
+                let dev = ev.destroy();
                 if dev.window == self.win {
                     self.destroyed = true;
                     // Clear local input/IME state only — avoid blocking Xlib `Xutf8ResetIC`
@@ -6448,7 +6397,7 @@ impl X11Window {
             }
             if ev_type == 18 {
                 // SAFETY: `ev_type == 18` is `UnmapNotify`, whose layout is `XUnmapEvent`.
-                let uev = unsafe { &*(&ev as *const XEventBuf).cast::<XUnmapEvent>() };
+                let uev = ev.unmap();
                 if uev.window == self.win {
                     self.reset_input(ResetReason::Unmapped);
                     self.reset_xic_preedit();
@@ -6457,7 +6406,7 @@ impl X11Window {
             }
             if ev_type == 21 {
                 // SAFETY: `ev_type == 21` is `ReparentNotify`, whose layout is `XReparentEvent`.
-                let rev = unsafe { &*(&ev as *const XEventBuf).cast::<XReparentEvent>() };
+                let rev = ev.reparent();
                 if rev.window == self.win
                     && self.parent != 0
                     && rev.parent != 0
@@ -6483,95 +6432,28 @@ impl X11Window {
                 continue;
             }
             match ev_type {
-                4 => {
-                    let btn_ev = unsafe {
-                        &*(&ev as *const XEventBuf).cast::<super::dnd_outbound::XButtonEvent>()
-                    };
-                    self.last_input_time = btn_ev.time as u32;
-                    if let Some(press) = super::dnd_outbound::x11_pointer_event_from_button(btn_ev)
-                    {
-                        self.last_press = Some(press);
+                4 | 5 => {
+                    let btn = ev.button();
+                    let pressed = ev_type == 4;
+                    self.last_input_time = btn.time as u32;
+                    if btn.button == 1 {
+                        self.drag_button(btn, pressed);
                     }
-                    if btn_ev.button == 1
-                        && let (Some(session), Some(conn)) =
-                            (self.outbound_drag.as_mut(), self.x11rb_conn.as_deref())
-                    {
-                        let syn = super::dnd_outbound::x11_synthetic_button_press(btn_ev);
-                        if !matches!(
-                            session.handle_event(conn, &syn),
-                            Ok(matari_audio_drag_and_drop::X11SessionStatus::Active)
-                        ) {
-                            self.outbound_drag = None;
-                            self.outbound_drag_lmb_released = false;
-                            self.wake.wake();
-                        }
-                    }
-                    let mods = x11_mods(btn_ev.state as i32);
+                    let mods = x11_mods(btn.state as i32);
                     self.mod_tracker.reconcile(mods);
-                    let (x, y) = (btn_ev.x as f32, btn_ev.y as f32);
-                    self.last_pos = (x, y);
-                    match btn_ev.button {
-                        4..=7 => {
-                            let suppress = btn_ev.send_event == 0
-                                && self
-                                    .xi2_scroll
-                                    .as_ref()
-                                    .is_some_and(Xi2ScrollState::has_any_scroll_valuators);
-                            if !suppress {
-                                match btn_ev.button {
-                                    4 => self.queued.push(NativeEvent::Wheel(0.0, 1.0, mods)),
-                                    5 => self.queued.push(NativeEvent::Wheel(0.0, -1.0, mods)),
-                                    6 => self.queued.push(NativeEvent::Wheel(-1.0, 0.0, mods)),
-                                    7 => self.queued.push(NativeEvent::Wheel(1.0, 0.0, mods)),
-                                    _ => {}
-                                }
-                            }
-                        }
-                        btn => {
-                            if let Some(mapped) = x11_button(btn) {
-                                self.buttons_down.insert(mapped);
-                                self.queued
-                                    .push(NativeEvent::PointerDown(mapped, x, y, mods));
-                            }
-                        }
-                    }
-                }
-                5 => {
-                    let btn_ev = unsafe {
-                        &*(&ev as *const XEventBuf).cast::<super::dnd_outbound::XButtonEvent>()
-                    };
-                    self.last_input_time = btn_ev.time as u32;
-                    if btn_ev.button == 1
-                        && let (Some(session), Some(conn)) =
-                            (self.outbound_drag.as_mut(), self.x11rb_conn.as_deref())
-                    {
-                        self.outbound_drag_lmb_released = true;
-                        let syn = super::dnd_outbound::x11_synthetic_button_release(btn_ev);
-                        if !matches!(
-                            session.handle_event(conn, &syn),
-                            Ok(matari_audio_drag_and_drop::X11SessionStatus::Active)
-                        ) {
-                            self.outbound_drag = None;
-                            self.outbound_drag_lmb_released = false;
-                            self.wake.wake();
-                        }
-                    }
-                    let mods = x11_mods(btn_ev.state as i32);
-                    self.mod_tracker.reconcile(mods);
-                    let (x, y) = (btn_ev.x as f32, btn_ev.y as f32);
-                    self.last_pos = (x, y);
-                    match btn_ev.button {
-                        4..=7 => {}
-                        btn => {
-                            if let Some(mapped) = x11_button(btn) {
-                                self.buttons_down.remove(mapped);
-                                self.queued.push(NativeEvent::PointerUp(mapped, x, y, mods));
-                            }
-                        }
+                    self.last_pos = (btn.x as f32, btn.y as f32);
+                    let suppress = matches!(btn.button, 4..=7)
+                        && btn.send_event == 0
+                        && self
+                            .xi2_scroll
+                            .as_ref()
+                            .is_some_and(Xi2ScrollState::has_any_scroll_valuators);
+                    if !suppress {
+                        self.button_event(btn.button, pressed, mods);
                     }
                 }
                 6 => {
-                    let mot = unsafe { &*(&ev as *const XEventBuf).cast::<XMotionEvent>() };
+                    let mot = ev.motion();
                     let mods = x11_mods(mot.state as i32);
                     self.mod_tracker.reconcile(mods);
                     let (x, y) = (mot.x as f32, mot.y as f32);
@@ -6595,14 +6477,14 @@ impl X11Window {
                     self.queued.push(NativeEvent::PointerLeave);
                 }
                 9 => {
-                    let xf = unsafe { &*(&ev as *const XEventBuf).cast::<XFocusChangeEvent>() };
+                    let xf = ev.focus();
                     if !x11_is_real_focus_event(xf.detail) {
                         continue;
                     }
                     self.focus_gained();
                 }
                 10 => {
-                    let xf = unsafe { &*(&ev as *const XEventBuf).cast::<XFocusChangeEvent>() };
+                    let xf = ev.focus();
                     if !x11_is_real_focus_event(xf.detail) {
                         continue;
                     }
@@ -6610,14 +6492,12 @@ impl X11Window {
                 }
                 12 => self.queued.push(NativeEvent::Expose),
                 22 => {
-                    let cfg = unsafe { &*(&ev as *const XEventBuf).cast::<XConfigureEvent>() };
+                    let cfg = ev.configure();
                     child_configure = Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32));
                 }
-                30 => self.serve_selection_request(unsafe {
-                    &*(&ev as *const XEventBuf).cast::<XSelectionRequestEvent>()
-                }),
+                30 => self.serve_selection_request(ev.selection_request()),
                 33 => {
-                    let cm = unsafe { &*(&ev as *const XEventBuf).cast::<XClientMessageEvent>() };
+                    let cm = ev.client_message();
                     if !self.handle_xdnd(cm) {
                         match classify_x11_client_message(
                             cm.format,
@@ -6804,7 +6684,7 @@ impl X11Window {
         }
 
         let attached = {
-            unsafe { (self.fns.flush)(self.dpy) };
+            self.flush();
             if let Some(seg) = xcb.shm_attach_checked(shmid as u32, false) {
                 info.shmseg = c_ulong::from(seg);
                 true
@@ -6912,7 +6792,7 @@ impl X11Window {
             // to unguarded Xlib (a destroyed parent returns BadDrawable cleanly via XCB instead of
             // tripping Xlib's fatal default error handler).
             // SAFETY: `self.dpy` is open (`!destroyed && !disconnected`).
-            unsafe { (self.fns.flush)(self.dpy) };
+            self.flush();
             return xcb.get_geometry(drawable as u32);
         }
         // Never invoke unguarded Xlib XGetGeometry on an external host parent window that can be
@@ -6988,12 +6868,11 @@ impl X11Window {
     }
 
     fn prune_host_resize_echo(&mut self, now: std::time::Instant) {
-        const HOST_RESIZE_ECHO_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
         self.recent_host_sizes
-            .retain(|(_, ts)| now.saturating_duration_since(*ts) <= HOST_RESIZE_ECHO_WINDOW);
+            .retain(|(_, ts)| now.saturating_duration_since(*ts) < HOST_RESIZE_ECHO_WINDOW);
         if self
             .host_target_size
-            .is_some_and(|(_, ts)| now.saturating_duration_since(ts) > HOST_RESIZE_ECHO_WINDOW)
+            .is_some_and(|(_, ts)| now.saturating_duration_since(ts) >= HOST_RESIZE_ECHO_WINDOW)
         {
             self.clear_host_resize_echo();
         }
@@ -7317,7 +7196,7 @@ impl X11Window {
             self.cur_cursor = 0;
         }
         self.uninstall_xdnd_proxy();
-        unsafe { (self.fns.flush)(self.dpy) };
+        self.flush();
         if self.xdnd_proxy_win != 0 {
             if let Some(xcb) = self.xcb.as_ref() {
                 let _ = xcb.destroy_window_checked(self.xdnd_proxy_win as u32);
@@ -7361,9 +7240,8 @@ impl X11Window {
         }
         unsafe {
             (self.fns.free_gc)(self.dpy, self.gc);
-            (self.fns.close_dpy)(self.dpy);
-            dlclose(self.lib);
         }
+        self.display = None;
     }
 }
 
@@ -7651,6 +7529,32 @@ mod tests {
         assert_eq!(tracker.on_key(ctrl, 0xFFE4, true), ctrl);
         tracker.reconcile(none);
         assert_eq!(tracker.on_key(ctrl, 0xFFE3, false), none);
+    }
+
+    #[test]
+    fn deferred_resize_expires_without_socket_activity() {
+        let now = std::time::Instant::now();
+        let remaining = |elapsed| resize_echo_remaining(now + elapsed, Some(now), Some(now));
+        assert_eq!(remaining(std::time::Duration::ZERO), 300);
+        assert_eq!(remaining(std::time::Duration::from_micros(299_999)), 1);
+        assert_eq!(remaining(HOST_RESIZE_ECHO_WINDOW), 0);
+        assert_eq!(resize_echo_remaining(now, Some(now), None), 0);
+        if std::env::var_os("DISPLAY").is_some() {
+            let mut win = X11Window::open_with_options(
+                0,
+                64,
+                64,
+                &super::super::WindowOpenOptions::default(),
+            )
+            .unwrap();
+            win.deferred_parent_resize = Some((80, 80));
+            win.recent_host_sizes.push(((80, 80), now));
+            win.host_target_size = Some(((90, 90), now));
+            assert_eq!(win.resize_timeout(now), Some(300));
+            win.prune_host_resize_echo(now + HOST_RESIZE_ECHO_WINDOW);
+            assert!(win.recent_host_sizes.is_empty());
+            assert!(win.wait_events_timeout(Some(0)));
+        }
     }
 
     #[test]

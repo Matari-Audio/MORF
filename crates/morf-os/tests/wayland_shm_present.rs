@@ -63,5 +63,33 @@ fn wayland_shm_consecutive_presents_resize_and_close_cleanly() {
     }
 
     win.poll_events(&mut events);
+    let (mut popup, _) = win
+        .open_top_level(
+            &morf_os::WindowRequest {
+                title: "Popup lifetime".into(),
+                size: (80, 60),
+                min_size: (40, 30),
+                resizable: true,
+                backdrop: morf_os::Backdrop::Opaque,
+                placement: morf_os::Placement::Centered,
+                focus: false,
+            },
+            &morf_os::UserIntent::from_input(0, 0),
+        )
+        .expect("create popup with its own queue");
     win.close();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !popup.surface_ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "popup never configured"
+        );
+        popup.wait_events_timeout(Some(250));
+        popup.poll_events(&mut events);
+    }
+    popup
+        .present_rgba8(80, 60, &vec![128; 80 * 60 * 4])
+        .expect("present after parent disconnect request");
+    popup.poll_events(&mut events);
+    popup.close();
 }

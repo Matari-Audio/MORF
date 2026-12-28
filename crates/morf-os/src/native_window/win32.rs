@@ -582,6 +582,17 @@ unsafe extern "system" fn dt_release(this: *mut Win32DropTarget) -> u32 {
         prev - 1
     }
 }
+
+// SAFETY: effect is either the writable OLE output pointer or null for DragLeave.
+unsafe fn catch_drop_callback(effect: *mut u32, run: impl FnOnce() -> i32) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        if !effect.is_null() {
+            unsafe { *effect = DROPEFFECT_NONE };
+        }
+        E_UNEXPECTED
+    })
+}
+
 unsafe extern "system" fn dt_drag_enter(
     this: *mut Win32DropTarget,
     data_obj: Ptr,
@@ -592,45 +603,48 @@ unsafe extern "system" fn dt_drag_enter(
     if this.is_null() || effect.is_null() {
         return E_POINTER;
     }
-    let _pin = unsafe { DropTargetRefGuard::acquire(this) };
-    let hwnd = unsafe { (*this).hwnd };
-    let applied = unsafe {
-        super::OleDropSlot::run_after_foreign_call(
-            &raw const (*this).slot,
-            || {
-                let fmt = hdrop_format_etc();
-                let has_hdrop = !data_obj.is_null() && {
-                    let obj = &*data_obj.cast::<IDataObjectRaw>();
-                    !obj.vtbl.is_null() && ((*obj.vtbl).query_get_data)(data_obj, &fmt) == S_OK
-                };
-                // Eagerly peek CF_HDROP paths on DragEnter so hover drop targets can inspect
-                // dragged filenames/extensions before Drop (matching macOS and X11). Delayed-render
-                // sources that reject GetData until Drop gracefully fall back to `Vec::new()`.
-                has_hdrop.then(|| extract_hdrop_paths(data_obj))
-            },
-            |slot, st_ptr, maybe_paths| {
-                let ok = maybe_paths.is_some();
-                slot.has_files.set(ok);
-                if let Some(paths) = maybe_paths {
-                    let (x, y) = screen_to_client_pt(hwnd, pt);
-                    let st = &mut *st_ptr;
-                    st.events
-                        .push_file_drop(InboundDropEvent::Enter(DropData::Files(paths)));
-                    st.events.push_file_drop(InboundDropEvent::Hover { x, y });
-                    post_win32_embedded_wake(hwnd, st);
-                    *effect &= DROPEFFECT_COPY;
-                } else {
-                    *effect = DROPEFFECT_NONE;
-                }
-            },
-        )
+    let run = || {
+        let _pin = unsafe { DropTargetRefGuard::acquire(this) };
+        let hwnd = unsafe { (*this).hwnd };
+        let applied = unsafe {
+            super::OleDropSlot::run_after_foreign_call(
+                &raw const (*this).slot,
+                || {
+                    let fmt = hdrop_format_etc();
+                    let has_hdrop = !data_obj.is_null() && {
+                        let obj = &*data_obj.cast::<IDataObjectRaw>();
+                        !obj.vtbl.is_null() && ((*obj.vtbl).query_get_data)(data_obj, &fmt) == S_OK
+                    };
+                    // Eagerly peek CF_HDROP paths on DragEnter so hover drop targets can inspect
+                    // dragged filenames/extensions before Drop (matching macOS and X11). Delayed-render
+                    // sources that reject GetData until Drop gracefully fall back to `Vec::new()`.
+                    has_hdrop.then(|| extract_hdrop_paths(data_obj))
+                },
+                |slot, st_ptr, maybe_paths| {
+                    let ok = maybe_paths.is_some();
+                    slot.has_files.set(ok);
+                    if let Some(paths) = maybe_paths {
+                        let (x, y) = screen_to_client_pt(hwnd, pt);
+                        let st = &mut *st_ptr;
+                        st.events
+                            .push_file_drop(InboundDropEvent::Enter(DropData::Files(paths)));
+                        st.events.push_file_drop(InboundDropEvent::Hover { x, y });
+                        post_win32_embedded_wake(hwnd, st);
+                        *effect &= DROPEFFECT_COPY;
+                    } else {
+                        *effect = DROPEFFECT_NONE;
+                    }
+                },
+            )
+        };
+        if applied.is_some() {
+            S_OK
+        } else {
+            unsafe { *effect = DROPEFFECT_NONE };
+            E_UNEXPECTED
+        }
     };
-    if applied.is_some() {
-        S_OK
-    } else {
-        unsafe { *effect = DROPEFFECT_NONE };
-        E_UNEXPECTED
-    }
+    unsafe { catch_drop_callback(effect, run) }
 }
 unsafe extern "system" fn dt_drag_over(
     this: *mut Win32DropTarget,
@@ -641,37 +655,43 @@ unsafe extern "system" fn dt_drag_over(
     if this.is_null() || effect.is_null() {
         return E_POINTER;
     }
-    let _pin = unsafe { DropTargetRefGuard::acquire(this) };
-    let dt = unsafe { &*this };
-    let Some(st_ptr) = dt.slot.state_ptr() else {
-        unsafe { *effect = DROPEFFECT_NONE };
-        return E_UNEXPECTED;
+    let run = || {
+        let _pin = unsafe { DropTargetRefGuard::acquire(this) };
+        let dt = unsafe { &*this };
+        let Some(st_ptr) = dt.slot.state_ptr() else {
+            unsafe { *effect = DROPEFFECT_NONE };
+            return E_UNEXPECTED;
+        };
+        if dt.slot.has_files.get() {
+            let (x, y) = unsafe { screen_to_client_pt(dt.hwnd, pt) };
+            let st = unsafe { &mut *st_ptr };
+            st.events.push_file_drop(InboundDropEvent::Hover { x, y });
+            post_win32_embedded_wake(dt.hwnd, st);
+            unsafe { *effect &= DROPEFFECT_COPY };
+        } else {
+            unsafe { *effect = DROPEFFECT_NONE };
+        }
+        S_OK
     };
-    if dt.slot.has_files.get() {
-        let (x, y) = unsafe { screen_to_client_pt(dt.hwnd, pt) };
-        let st = unsafe { &mut *st_ptr };
-        st.events.push_file_drop(InboundDropEvent::Hover { x, y });
-        post_win32_embedded_wake(dt.hwnd, st);
-        unsafe { *effect &= DROPEFFECT_COPY };
-    } else {
-        unsafe { *effect = DROPEFFECT_NONE };
-    }
-    S_OK
+    unsafe { catch_drop_callback(effect, run) }
 }
 unsafe extern "system" fn dt_drag_leave(this: *mut Win32DropTarget) -> i32 {
     if this.is_null() {
         return E_POINTER;
     }
-    let _pin = unsafe { DropTargetRefGuard::acquire(this) };
-    let dt = unsafe { &*this };
-    if let Some(st_ptr) = dt.slot.state_ptr()
-        && dt.slot.has_files.replace(false)
-    {
-        let st = unsafe { &mut *st_ptr };
-        st.events.push_file_drop(InboundDropEvent::Leave);
-        post_win32_embedded_wake(dt.hwnd, st);
-    }
-    S_OK
+    let run = || {
+        let _pin = unsafe { DropTargetRefGuard::acquire(this) };
+        let dt = unsafe { &*this };
+        if let Some(st_ptr) = dt.slot.state_ptr()
+            && dt.slot.has_files.replace(false)
+        {
+            let st = unsafe { &mut *st_ptr };
+            st.events.push_file_drop(InboundDropEvent::Leave);
+            post_win32_embedded_wake(dt.hwnd, st);
+        }
+        S_OK
+    };
+    unsafe { catch_drop_callback(null_mut(), run) }
 }
 unsafe extern "system" fn dt_drop(
     this: *mut Win32DropTarget,
@@ -683,36 +703,39 @@ unsafe extern "system" fn dt_drop(
     if this.is_null() || effect.is_null() {
         return E_POINTER;
     }
-    let _pin = unsafe { DropTargetRefGuard::acquire(this) };
-    let hwnd = unsafe { (*this).hwnd };
-    let applied = unsafe {
-        (*this).slot.has_files.set(false);
-        super::OleDropSlot::run_after_foreign_call(
-            &raw const (*this).slot,
-            || extract_hdrop_paths(data_obj),
-            |_slot, st_ptr, paths| {
-                let st = &mut *st_ptr;
-                if !paths.is_empty() {
-                    let (x, y) = screen_to_client_pt(hwnd, pt);
-                    st.events.push_file_drop(InboundDropEvent::Hover { x, y });
-                    st.events
-                        .push_file_drop(InboundDropEvent::Drop(DropData::Files(paths)));
-                    post_win32_embedded_wake(hwnd, st);
-                    *effect &= DROPEFFECT_COPY;
-                } else {
-                    st.events.push_file_drop(InboundDropEvent::Leave);
-                    post_win32_embedded_wake(hwnd, st);
-                    *effect = DROPEFFECT_NONE;
-                }
-            },
-        )
+    let run = || {
+        let _pin = unsafe { DropTargetRefGuard::acquire(this) };
+        let hwnd = unsafe { (*this).hwnd };
+        let applied = unsafe {
+            (*this).slot.has_files.set(false);
+            super::OleDropSlot::run_after_foreign_call(
+                &raw const (*this).slot,
+                || extract_hdrop_paths(data_obj),
+                |_slot, st_ptr, paths| {
+                    let st = &mut *st_ptr;
+                    if !paths.is_empty() {
+                        let (x, y) = screen_to_client_pt(hwnd, pt);
+                        st.events.push_file_drop(InboundDropEvent::Hover { x, y });
+                        st.events
+                            .push_file_drop(InboundDropEvent::Drop(DropData::Files(paths)));
+                        post_win32_embedded_wake(hwnd, st);
+                        *effect &= DROPEFFECT_COPY;
+                    } else {
+                        st.events.push_file_drop(InboundDropEvent::Leave);
+                        post_win32_embedded_wake(hwnd, st);
+                        *effect = DROPEFFECT_NONE;
+                    }
+                },
+            )
+        };
+        if applied.is_some() {
+            S_OK
+        } else {
+            unsafe { *effect = DROPEFFECT_NONE };
+            E_UNEXPECTED
+        }
     };
-    if applied.is_some() {
-        S_OK
-    } else {
-        unsafe { *effect = DROPEFFECT_NONE };
-        E_UNEXPECTED
-    }
+    unsafe { catch_drop_callback(effect, run) }
 }
 
 static DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
@@ -944,13 +967,18 @@ impl Win32Wake {
                 self.wake_missed.store(true, Ordering::SeqCst);
                 // Dekker re-check: if the UI thread just unlatched `wake_posted` and already read
                 // `wake_missed == false`, post `WM_MORF_WAKE` now so this wake can never be lost.
-                if !self.wake_posted.swap(true, Ordering::SeqCst)
-                    && unsafe { PostMessageW(hwnd, WM_MORF_WAKE, 0, 0) } == 0
-                {
-                    self.wake_posted.store(false, Ordering::SeqCst);
+                if self.wake_posted.swap(true, Ordering::SeqCst) {
+                    return;
                 }
-            } else if unsafe { PostMessageW(hwnd, WM_MORF_WAKE, 0, 0) } == 0 {
-                self.wake_posted.store(false, Ordering::SeqCst);
+            }
+            for attempt in 0..2 {
+                if unsafe { PostMessageW(hwnd, WM_MORF_WAKE, 0, 0) } != 0 {
+                    return;
+                }
+                self.clear_posted();
+                if attempt != 0 || self.wake_posted.swap(true, Ordering::SeqCst) {
+                    break;
+                }
             }
         }
     }
@@ -1085,10 +1113,9 @@ impl Win32State {
     /// Preserves `skip_char` on focus loss so a queued `WM_CHAR` from a host-forwarded key
     /// cannot leak in; the next keydown resets `skip_char`.
     fn reset_input(&mut self, reason: ResetReason) -> bool {
-        if reason.resets_keyboard() {
+        if self.keys.reset_for(reason) {
             self.high_surrogate = None;
             self.last_keydown_vk = None;
-            self.keys.clear_held();
             if std::mem::take(&mut self.ime_composing) {
                 self.events.push_ime(NativeImeEvent::Clear);
             }
@@ -1139,11 +1166,13 @@ impl Drop for ModalTickGuard {
 }
 
 fn arm_win32_wake_timer_ms(hwnd: Ptr, st: &mut Win32State, ms: u32) {
-    if st.wake_timer_ms != Some(ms)
-        // SAFETY: `hwnd` is a live window handle on this UI thread.
-        && unsafe { SetTimer(hwnd, EMBEDDED_PUMP_TIMER_ID, ms, None) } != 0
-    {
+    if st.wake_timer_ms == Some(ms) {
+        return;
+    }
+    if unsafe { SetTimer(hwnd, EMBEDDED_PUMP_TIMER_ID, ms, None) } != 0 {
         st.wake_timer_ms = Some(ms);
+    } else if st.wake_timer_ms.is_none() {
+        st.wake_signal.wake();
     }
 }
 
@@ -1165,6 +1194,7 @@ fn post_win32_embedded_wake(hwnd: Ptr, st: &mut Win32State) {
         // SAFETY: `hwnd` is a live window handle on this thread; posting `WM_MORF_WAKE` is async.
         if unsafe { PostMessageW(hwnd, WM_MORF_WAKE, 0, 0) } == 0 {
             st.wake_posted = false;
+            arm_win32_wake_timer_ms(hwnd, st, 1);
         }
     }
 }
@@ -1295,7 +1325,8 @@ fn run_win32_embedded_wake(hwnd: Ptr, ptr: *mut Win32State, from_wake_msg: bool)
             signal: wake_signal,
         };
         let t0 = Instant::now();
-        let outcome = cb.invoke();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb.invoke()))
+            .unwrap_or(super::EmbeddedWakeOutcome::Idle);
         let elapsed = t0.elapsed();
         drop(wake_guard);
         let wake_missed = wake_signal_after.take_missed();
@@ -1634,12 +1665,7 @@ fn admit_key(
     }
     if !kept {
         unsafe { PostMessageW(st.parent, msg, wp, lp) };
-        st.events.push(NativeEvent::KeyPassed {
-            key: resolved,
-            mods,
-            pressed,
-            xkb: None,
-        });
+        st.events.pass_key(resolved, mods, pressed, None);
         return None;
     }
     Some(resolved)
@@ -1743,6 +1769,49 @@ fn enable_non_client_dpi_scaling(hwnd: Ptr) {
     }
 }
 
+struct WindowDc(Ptr, HDC);
+impl WindowDc {
+    fn acquire(hwnd: Ptr) -> Option<Self> {
+        let dc = unsafe { GetDC(hwnd) };
+        (!dc.is_null()).then(|| Self(hwnd, dc))
+    }
+}
+impl Drop for WindowDc {
+    fn drop(&mut self) {
+        unsafe { ReleaseDC(self.0, self.1) };
+    }
+}
+
+struct Clipboard;
+impl Clipboard {
+    fn open(hwnd: Ptr) -> Option<Self> {
+        (unsafe { OpenClipboard(hwnd) } != 0).then(|| Self)
+    }
+}
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        unsafe { CloseClipboard() };
+    }
+}
+struct GlobalMemory(Ptr);
+impl Drop for GlobalMemory {
+    fn drop(&mut self) {
+        unsafe { GlobalFree(self.0) };
+    }
+}
+struct GlobalLockGuard(Ptr, *mut u16);
+impl GlobalLockGuard {
+    fn lock(handle: Ptr) -> Option<Self> {
+        let ptr = unsafe { GlobalLock(handle) }.cast::<u16>();
+        (!ptr.is_null()).then(|| Self(handle, ptr))
+    }
+}
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        unsafe { GlobalUnlock(self.0) };
+    }
+}
+
 fn try_dpi_for_window(hwnd: Ptr) -> Option<u32> {
     static GET_DPI_FOR_WINDOW: OnceLock<Option<unsafe extern "system" fn(Ptr) -> u32>> =
         OnceLock::new();
@@ -1764,14 +1833,8 @@ fn try_dpi_for_window(hwnd: Ptr) -> Option<u32> {
             return Some(dpi);
         }
     }
-    let dc = unsafe { GetDC(hwnd) };
-    let dpi = if dc.is_null() {
-        0
-    } else {
-        let d = unsafe { GetDeviceCaps(dc, LOGPIXELSX as i32) };
-        unsafe { ReleaseDC(hwnd, dc) };
-        d
-    };
+    let dc = WindowDc::acquire(hwnd)?;
+    let dpi = unsafe { GetDeviceCaps(dc.1, LOGPIXELSX as i32) };
     (dpi > 0).then_some(dpi as u32)
 }
 
@@ -2259,6 +2322,15 @@ fn win_vk(vk: u32) -> NativeKey {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) -> isize {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch_message(hwnd, msg, wp, lp)
+    }))
+    .unwrap_or(0)
+}
+
+fn dispatch_message(hwnd: Ptr, msg: u32, wp: usize, lp: isize) -> isize {
+    // Forward the original OS-supplied message unchanged.
+    let default_proc = || unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     if msg == WM_NCCREATE_MSG {
         if lp != 0 {
             // SAFETY: Win32 passes a valid `CREATESTRUCTW` pointer in `lParam` for `WM_NCCREATE`.
@@ -2267,11 +2339,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 enable_non_client_dpi_scaling(hwnd);
             }
         }
-        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        return default_proc();
     }
     let ptr = unsafe { GetWindowLongPtrW(hwnd, -21) } as *mut Win32State;
     if ptr.is_null() {
-        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        return default_proc();
     }
     if msg == WM_MORF_WAKE {
         run_win32_embedded_wake(hwnd, ptr, true);
@@ -2315,7 +2387,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                     let answer: accesskit_windows::LRESULT = answer.into();
                     answer.0
                 }
-                None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+                None => default_proc(),
             }
         }
         0x0002 => unsafe {
@@ -2389,14 +2461,14 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                     SHAppBarMessage(ABM_ACTIVATE, &mut abd);
                 }
             }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            default_proc()
         }
         0x001C => {
             // WM_ACTIVATEAPP: clear held-key/char/IME state when our process loses activation.
             if wp == 0 {
                 let _ = unsafe { &mut *ptr }.reset_input(ResetReason::FocusLost);
             }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            default_proc()
         }
         0x0018 => {
             let show = wp != 0;
@@ -2415,7 +2487,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                     remove_appbar(hwnd, ptr);
                 }
             }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            default_proc()
         }
         0x0047 => {
             let registered = {
@@ -2429,7 +2501,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                     SHAppBarMessage(ABM_WINDOWPOSCHANGED, &mut abd);
                 }
             }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            default_proc()
         }
         0x007E => {
             let dpi = try_dpi_for_window(hwnd);
@@ -2445,7 +2517,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             if has_appbar {
                 let _ = apply_appbar(hwnd, ptr);
             }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            default_proc()
         }
         APPBAR_CALLBACK_MSG => {
             match wp as u32 {
@@ -2560,7 +2632,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                     }
                 }
             }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            default_proc()
         }
         0x0214 if lp != 0 => {
             // WM_SIZING: keep client area on aspect ratio during interactive edge drags.
@@ -2595,7 +2667,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 }
                 return 1;
             }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            default_proc()
         }
         0x0082 => unsafe {
             (*ptr).alive = false;
@@ -2697,11 +2769,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             if had_capture {
                 unsafe { ReleaseCapture() };
             }
-            if msg == 0x001F {
-                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-            } else {
-                0
-            }
+            if msg == 0x001F { default_proc() } else { 0 }
         }
         0x0201 | 0x0202 | 0x0204 | 0x0205 | 0x0207 | 0x0208 | 0x020B | 0x020C => {
             let Some((btn, down)) = win32_button(msg, wp) else {
@@ -2833,15 +2901,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 0
             } else if let Some(key) = admit_key(st, msg, wp, lp, pending) {
                 st.last_keydown_vk = Some(vk);
-                st.events.push(NativeEvent::KeyDown {
-                    key,
-                    code,
-                    text: String::new(),
-                    mods: win_mods(),
-                    repeat,
-                });
+                st.events
+                    .kept_key(key, code, String::new(), win_mods(), true, repeat);
                 if msg == 0x0104 && win32_should_forward_syskey(vk, is_embedded) {
-                    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+                    default_proc()
                 } else {
                     0
                 }
@@ -2873,7 +2936,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             let is_embedded = win32_is_embedded_child(st.parent, st.style);
             st.skip_char = false;
             if win32_should_forward_syschar(wp, is_embedded) {
-                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+                default_proc()
             } else {
                 0
             }
@@ -2886,7 +2949,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
             if win32_should_suppress_syscommand(wp, lp, is_embedded) {
                 0
             } else {
-                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+                default_proc()
             }
         }
         0x0109 => {
@@ -2955,13 +3018,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                     st.last_keydown_vk = None;
                 }
                 if let Some(key) = admit_key(st, msg, wp, lp, None) {
-                    st.events.push(NativeEvent::KeyUp {
-                        key,
-                        code,
-                        mods: win_mods(),
-                    });
+                    st.events
+                        .kept_key(key, code, String::new(), win_mods(), false, false);
                     if msg == 0x0105 && win32_should_forward_syskey(vk, is_embedded) {
-                        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+                        default_proc()
                     } else {
                         0
                     }
@@ -3006,18 +3066,14 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                     st.events.push_ime(NativeImeEvent::Preedit(preedit));
                 }
             }
-            if consumed_result {
-                0
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-            }
+            if consumed_result { 0 } else { default_proc() }
         }
         WM_IME_ENDCOMPOSITION => {
             let st = unsafe { &mut *ptr };
             if std::mem::take(&mut st.ime_composing) {
                 st.events.push_ime(NativeImeEvent::Clear);
             }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            default_proc()
         }
         0x0007 => {
             unsafe { &mut *ptr }
@@ -3095,7 +3151,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 }
                 0
             } else {
-                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+                default_proc()
             }
         }
         0x0010 => {
@@ -3119,7 +3175,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Ptr, msg: u32, wp: usize, lp: isize) ->
                 }
                 let _ = apply_appbar(hwnd, ptr);
             }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            default_proc()
         }
     };
     if msg != 0x0002 && msg != 0x0082 && unsafe { IsWindow(hwnd) } != 0 {
@@ -3725,54 +3781,35 @@ impl Win32Window {
         if unsafe { IsClipboardFormatAvailable(13) } == 0 {
             return None;
         }
-        if unsafe { OpenClipboard(self.hwnd) } == 0 {
+        let _clipboard = Clipboard::open(self.hwnd)?;
+        let h = unsafe { GetClipboardData(13) };
+        if h.is_null() {
             return None;
         }
-        let mut res = None;
-        let h = unsafe { GetClipboardData(13) };
-        if !h.is_null() {
-            let max_words = (unsafe { GlobalSize(h) } / 2).min(524_288);
-            if max_words > 0 {
-                let p = unsafe { GlobalLock(h) }.cast::<u16>();
-                if !p.is_null() {
-                    let words = unsafe { std::slice::from_raw_parts(p, max_words) };
-                    res = decode_win32_unicode_clipboard(words);
-                    unsafe { GlobalUnlock(h) };
-                }
-            }
-        }
-        unsafe { CloseClipboard() };
-        res
+        let lock = GlobalLockGuard::lock(h)?;
+        let words = (unsafe { GlobalSize(h) } / 2).min(524_288);
+        decode_win32_unicode_clipboard(unsafe { std::slice::from_raw_parts(lock.1, words) })
     }
     pub(super) fn clipboard_set(&mut self, text: &str) -> bool {
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        if unsafe { OpenClipboard(self.hwnd) } == 0 {
+        let h = unsafe { GlobalAlloc(2, wide.len() * 2) };
+        if h.is_null() {
             return false;
         }
-        unsafe { EmptyClipboard() };
-        let h = unsafe { GlobalAlloc(2, wide.len() * 2) };
-        let ok = if !h.is_null() {
-            let dst = unsafe { GlobalLock(h) }.cast::<u16>();
-            if !dst.is_null() {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                    GlobalUnlock(h);
-                }
-                if !unsafe { SetClipboardData(13, h) }.is_null() {
-                    true
-                } else {
-                    unsafe { GlobalFree(h) };
-                    false
-                }
-            } else {
-                unsafe { GlobalFree(h) };
-                false
-            }
-        } else {
-            false
+        let memory = GlobalMemory(h);
+        let Some(lock) = GlobalLockGuard::lock(h) else {
+            return false;
         };
-        unsafe { CloseClipboard() };
-        ok
+        unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), lock.1, wide.len()) };
+        drop(lock);
+        let Some(_clipboard) = Clipboard::open(self.hwnd) else {
+            return false;
+        };
+        if unsafe { EmptyClipboard() } == 0 || unsafe { SetClipboardData(13, h) }.is_null() {
+            return false;
+        }
+        std::mem::forget(memory); // ownership transferred to the system
+        true
     }
     pub(super) fn set_embedded_wake_callback(
         &mut self,
@@ -3915,10 +3952,7 @@ impl Win32Window {
             (*self.state).gpu_owned = false;
         }
         rgba_to_bgra(rgba, &mut self.bgra);
-        let dc = unsafe { GetDC(self.hwnd) };
-        if dc.is_null() {
-            return Err(WindowError::PresentFailed);
-        }
+        let dc = WindowDc::acquire(self.hwnd).ok_or(WindowError::PresentFailed)?;
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: 40,
@@ -3932,7 +3966,7 @@ impl Win32Window {
         };
         let r = unsafe {
             StretchDIBits(
-                dc,
+                dc.1,
                 0,
                 0,
                 w as i32,
@@ -3947,7 +3981,6 @@ impl Win32Window {
                 0x00CC_0020,
             )
         };
-        unsafe { ReleaseDC(self.hwnd, dc) };
         if !win32_stretch_dibits_succeeded(r, h) {
             Err(WindowError::PresentFailed)
         } else {
@@ -4077,6 +4110,18 @@ impl Drop for Win32Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ole_panic_rejects_drop_with_or_without_effect() {
+        let mut effect = DROPEFFECT_COPY;
+        for out in [&raw mut effect, null_mut()] {
+            assert_eq!(
+                unsafe { catch_drop_callback(out, || panic!("drop callback")) },
+                E_UNEXPECTED
+            );
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+    }
 
     #[test]
     fn win32_lparam_is_repeat_checks_bit_30_on_press_only() {

@@ -94,69 +94,6 @@ linux_symbols! {
     }
 }
 
-#[repr(C)]
-struct WlRegistryListener {
-    global: unsafe extern "C" fn(Ptr, Ptr, u32, *const c_char, u32),
-    global_remove: unsafe extern "C" fn(Ptr, Ptr, u32),
-}
-#[repr(C)]
-struct WlBufferListener {
-    release: unsafe extern "C" fn(Ptr, Ptr),
-}
-#[repr(C)]
-struct WlCallbackListener {
-    done: unsafe extern "C" fn(Ptr, Ptr, u32),
-}
-#[repr(C)]
-struct WlSeatListener {
-    capabilities: unsafe extern "C" fn(Ptr, Ptr, u32),
-    name: unsafe extern "C" fn(Ptr, Ptr, *const c_char),
-}
-/// `wl_pointer` listener up to version 8 (`axis_value120`). `wl_seat` is clamped to `<= 8`.
-#[repr(C)]
-struct WlPointerListener {
-    enter: unsafe extern "C" fn(Ptr, Ptr, u32, Ptr, i32, i32),
-    leave: unsafe extern "C" fn(Ptr, Ptr, u32, Ptr),
-    motion: unsafe extern "C" fn(Ptr, Ptr, u32, i32, i32),
-    button: unsafe extern "C" fn(Ptr, Ptr, u32, u32, u32, u32),
-    axis: unsafe extern "C" fn(Ptr, Ptr, u32, u32, i32),
-    frame: unsafe extern "C" fn(Ptr, Ptr),
-    axis_source: unsafe extern "C" fn(Ptr, Ptr, u32),
-    axis_stop: unsafe extern "C" fn(Ptr, Ptr, u32, u32),
-    axis_discrete: unsafe extern "C" fn(Ptr, Ptr, u32, i32),
-    axis_value120: unsafe extern "C" fn(Ptr, Ptr, u32, i32),
-}
-/// `wl_touch` listener up to version 6 (`orientation`).
-#[repr(C)]
-struct WlTouchListener {
-    down: unsafe extern "C" fn(Ptr, Ptr, u32, u32, Ptr, i32, i32, i32),
-    up: unsafe extern "C" fn(Ptr, Ptr, u32, u32, i32),
-    motion: unsafe extern "C" fn(Ptr, Ptr, u32, i32, i32, i32),
-    frame: unsafe extern "C" fn(Ptr, Ptr),
-    cancel: unsafe extern "C" fn(Ptr, Ptr),
-    shape: unsafe extern "C" fn(Ptr, Ptr, i32, i32, i32),
-    orientation: unsafe extern "C" fn(Ptr, Ptr, i32, i32),
-}
-#[repr(C)]
-struct WlKeyboardListener {
-    keymap: unsafe extern "C" fn(Ptr, Ptr, u32, c_int, u32),
-    enter: unsafe extern "C" fn(Ptr, Ptr, u32, Ptr, Ptr),
-    leave: unsafe extern "C" fn(Ptr, Ptr, u32, Ptr),
-    key: unsafe extern "C" fn(Ptr, Ptr, u32, u32, u32, u32),
-    modifiers: unsafe extern "C" fn(Ptr, Ptr, u32, u32, u32, u32, u32),
-    repeat_info: unsafe extern "C" fn(Ptr, Ptr, i32, i32),
-}
-/// `zwp_text_input_v3` version 1 listener.
-#[repr(C)]
-struct ZwpTextInputV3Listener {
-    enter: unsafe extern "C" fn(Ptr, Ptr, Ptr),
-    leave: unsafe extern "C" fn(Ptr, Ptr, Ptr),
-    preedit_string: unsafe extern "C" fn(Ptr, Ptr, *const c_char, i32, i32),
-    commit_string: unsafe extern "C" fn(Ptr, Ptr, *const c_char),
-    delete_surrounding_text: unsafe extern "C" fn(Ptr, Ptr, u32, u32),
-    done: unsafe extern "C" fn(Ptr, Ptr, u32),
-}
-
 fn evdev_key(code: u32, shift: bool) -> (NativeKey, String) {
     let ch = |lo: char, hi: char| {
         let c = if shift { hi } else { lo };
@@ -329,9 +266,8 @@ impl WlInputState {
                 &mut self.events,
             );
         }
-        if reason.resets_keyboard() {
+        if self.keys.reset_for(reason) {
             self.repeat.clear();
-            self.keys.clear_held();
             self.raw_mods = 0;
             self.mods = NativeMods::default();
             if let Some(keymap) = self.keymap.as_mut() {
@@ -375,6 +311,12 @@ impl WlInputState {
         }
     }
 
+    fn commit_input(&mut self) {
+        unsafe {
+            (self.marshal_flags)(self.text_input, 7, null(), 1, 0);
+        }
+    }
+
     fn apply_text_input_state(&mut self) {
         if self.text_input.is_null() || !self.ime.focused_on_self {
             return;
@@ -404,13 +346,14 @@ impl WlInputState {
                         coords[2],
                         coords[3],
                     ); // set_cursor_rectangle
-                    (self.marshal_flags)(self.text_input, 7, null(), 1, 0); // commit
+                    self.commit_input();
                     self.ime.last_sent_rect = Some(coords);
                 }
             } else if self.ime.enabled {
                 (self.marshal_flags)(self.text_input, 2, null(), 1, 0); // disable
-                (self.marshal_flags)(self.text_input, 7, null(), 1, 0); // commit
+                self.commit_input();
                 self.ime.enabled = false;
+                self.ime.clear_active_preedit();
                 self.ime.last_sent_rect = None;
             }
         }
@@ -614,18 +557,16 @@ unsafe extern "C" fn wl_ptr_axis_value120(d: Ptr, _: Ptr, axis: u32, value120: i
         *delta = Some(delta.unwrap_or(0).saturating_add(value120));
     }
 }
-static WL_POINTER_LISTENER: WlPointerListener = WlPointerListener {
-    enter: wl_ptr_enter,
-    leave: wl_ptr_leave,
-    motion: wl_ptr_motion,
-    button: wl_ptr_button,
-    axis: wl_ptr_axis,
-    frame: wl_ptr_frame,
-    axis_source: wl_ptr_axis_src,
-    axis_stop: wl_ptr_axis_stop,
-    axis_discrete: wl_ptr_axis_disc,
-    axis_value120: wl_ptr_axis_value120,
-};
+wayland_input::listener!(wl_pointer_listener { wl_ptr_enter(Ptr, Ptr, u32, Ptr, i32, i32),
+    wl_ptr_leave(Ptr, Ptr, u32, Ptr),
+    wl_ptr_motion(Ptr, Ptr, u32, i32, i32),
+    wl_ptr_button(Ptr, Ptr, u32, u32, u32, u32),
+    wl_ptr_axis(Ptr, Ptr, u32, u32, i32),
+    wl_ptr_frame(Ptr, Ptr),
+    wl_ptr_axis_src(Ptr, Ptr, u32),
+    wl_ptr_axis_stop(Ptr, Ptr, u32, u32),
+    wl_ptr_axis_disc(Ptr, Ptr, u32, i32),
+    wl_ptr_axis_value120(Ptr, Ptr, u32, i32) });
 
 unsafe extern "C" fn wl_kb_keymap(d: Ptr, _: Ptr, format: u32, fd: c_int, size: u32) {
     use std::os::fd::FromRawFd;
@@ -695,12 +636,12 @@ unsafe extern "C" fn wl_kb_key(d: Ptr, _: Ptr, serial: u32, time: u32, key: u32,
     if !admitted {
         st.repeat.disarm(key);
         let sym = st.keymap.as_ref().map_or(0, |keymap| keymap.sym(key));
-        st.events.push(NativeEvent::KeyPassed {
-            key: k,
-            mods: st.mods,
+        st.events.pass_key(
+            k,
+            st.mods,
             pressed,
-            xkb: Some([key.saturating_add(8), sym, st.raw_mods]),
-        });
+            Some([key.saturating_add(8), sym, st.raw_mods]),
+        );
         return;
     }
     if pressed {
@@ -718,21 +659,17 @@ unsafe extern "C" fn wl_kb_key(d: Ptr, _: Ptr, serial: u32, time: u32, key: u32,
                 st.repeat.disarm(key);
             }
         }
-        st.events.push(NativeEvent::KeyDown {
-            key: k,
-            code: crate::keys::physical_key_from_evdev(key),
-            text,
-            mods: st.mods,
-            repeat: is_repeat,
-        });
     } else {
         st.repeat.disarm(key);
-        st.events.push(NativeEvent::KeyUp {
-            key: k,
-            code: crate::keys::physical_key_from_evdev(key),
-            mods: st.mods,
-        });
     }
+    st.events.kept_key(
+        k,
+        crate::keys::physical_key_from_evdev(key),
+        text,
+        st.mods,
+        pressed,
+        is_repeat,
+    );
 }
 unsafe extern "C" fn wl_kb_mods(
     d: Ptr,
@@ -747,14 +684,13 @@ unsafe extern "C" fn wl_kb_mods(
         return;
     }
     let st = unsafe { &mut *d.cast::<WlInputState>() };
-    let prev_mods = st.mods;
     st.raw_mods = dep | lat | locked;
-    st.mods = if let Some(keymap) = &mut st.keymap {
+    let next = if let Some(keymap) = &mut st.keymap {
         keymap.update(dep, lat, locked, group)
     } else {
         x11_mods((dep | lat) as i32)
     };
-    if st.kb_on_self && st.mods != prev_mods {
+    if super::modifiers_changed(&mut st.mods, next).is_some() && st.kb_on_self {
         st.events.push(NativeEvent::ModifiersChanged(st.mods));
     }
 }
@@ -766,14 +702,12 @@ unsafe extern "C" fn wl_kb_repeat(d: Ptr, _: Ptr, rate: i32, delay: i32) {
         .repeat
         .set_info(rate, delay);
 }
-static WL_KEYBOARD_LISTENER: WlKeyboardListener = WlKeyboardListener {
-    keymap: wl_kb_keymap,
-    enter: wl_kb_enter,
-    leave: wl_kb_leave,
-    key: wl_kb_key,
-    modifiers: wl_kb_mods,
-    repeat_info: wl_kb_repeat,
-};
+wayland_input::listener!(wl_keyboard_listener { wl_kb_keymap(Ptr, Ptr, u32, c_int, u32),
+    wl_kb_enter(Ptr, Ptr, u32, Ptr, Ptr),
+    wl_kb_leave(Ptr, Ptr, u32, Ptr),
+    wl_kb_key(Ptr, Ptr, u32, u32, u32, u32),
+    wl_kb_mods(Ptr, Ptr, u32, u32, u32, u32, u32),
+    wl_kb_repeat(Ptr, Ptr, i32, i32) });
 
 unsafe extern "C" fn ti_enter(d: Ptr, _: Ptr, surf: Ptr) {
     if d.is_null() {
@@ -818,23 +752,22 @@ unsafe extern "C" fn ti_commit(d: Ptr, _: Ptr, text: *const c_char) {
     });
     st.ime.on_commit(s);
 }
-unsafe extern "C" fn ti_delete_surrounding(_: Ptr, _: Ptr, _: u32, _: u32) {}
-unsafe extern "C" fn ti_done(d: Ptr, _: Ptr, _: u32) {
-    if d.is_null() {
-        return;
+unsafe extern "C" fn ti_delete_surrounding(d: Ptr, _: Ptr, before: u32, after: u32) {
+    if let Some(st) = unsafe { d.cast::<WlInputState>().as_mut() } {
+        st.ime.pending_delete = Some((before, after));
     }
-    let st = unsafe { &mut *d.cast::<WlInputState>() };
-    st.ime.on_done();
-    st.ime.flush_into(&mut st.events);
 }
-static ZWP_TEXT_INPUT_V3_LISTENER: ZwpTextInputV3Listener = ZwpTextInputV3Listener {
-    enter: ti_enter,
-    leave: ti_leave,
-    preedit_string: ti_preedit,
-    commit_string: ti_commit,
-    delete_surrounding_text: ti_delete_surrounding,
-    done: ti_done,
-};
+unsafe extern "C" fn ti_done(d: Ptr, _: Ptr, _serial: u32) {
+    if let Some(st) = unsafe { d.cast::<WlInputState>().as_mut() } {
+        st.ime.finish_batch(&mut st.events);
+    }
+}
+wayland_input::listener!(zwp_text_input_v3_listener { ti_enter(Ptr, Ptr, Ptr),
+    ti_leave(Ptr, Ptr, Ptr),
+    ti_preedit(Ptr, Ptr, *const c_char, i32, i32),
+    ti_commit(Ptr, Ptr, *const c_char),
+    ti_delete_surrounding(Ptr, Ptr, u32, u32),
+    ti_done(Ptr, Ptr, u32) });
 
 unsafe extern "C" fn wl_seat_caps(d: Ptr, seat: Ptr, caps: u32) {
     if d.is_null() {
@@ -850,7 +783,7 @@ unsafe extern "C" fn wl_seat_caps(d: Ptr, seat: Ptr, caps: u32) {
         if !p.is_null() {
             st.pointer = p;
             st.cursor.attach(st.marshal_flags, st.cursor_manager, p);
-            let lp = (&WL_POINTER_LISTENER as *const WlPointerListener).cast::<*const c_void>();
+            let lp = wl_pointer_listener::ptr();
             unsafe { (st.proxy_add_listener)(p, lp, d) };
         }
     }
@@ -875,7 +808,7 @@ unsafe extern "C" fn wl_seat_caps(d: Ptr, seat: Ptr, caps: u32) {
         };
         if !k.is_null() {
             st.keyboard = k;
-            let lk = (&WL_KEYBOARD_LISTENER as *const WlKeyboardListener).cast::<*const c_void>();
+            let lk = wl_keyboard_listener::ptr();
             unsafe { (st.proxy_add_listener)(k, lk, d) };
         }
     }
@@ -912,7 +845,7 @@ impl WlInputState {
             };
             if !t.is_null() {
                 self.touch = t;
-                let lt = (&WL_TOUCH_LISTENER as *const WlTouchListener).cast::<*const c_void>();
+                let lt = wl_touch_listener::ptr();
                 // SAFETY: the listener is static and `data` outlives the proxy, which is destroyed first.
                 unsafe { (self.proxy_add_listener)(t, lt, data) };
             }
@@ -1016,21 +949,16 @@ unsafe extern "C" fn wl_touch_cancel(d: Ptr, _: Ptr) {
 unsafe extern "C" fn wl_touch_frame(_: Ptr, _: Ptr) {}
 unsafe extern "C" fn wl_touch_shape(_: Ptr, _: Ptr, _: i32, _: i32, _: i32) {}
 unsafe extern "C" fn wl_touch_orientation(_: Ptr, _: Ptr, _: i32, _: i32) {}
-static WL_TOUCH_LISTENER: WlTouchListener = WlTouchListener {
-    down: wl_touch_down,
-    up: wl_touch_up,
-    motion: wl_touch_motion,
-    frame: wl_touch_frame,
-    cancel: wl_touch_cancel,
-    shape: wl_touch_shape,
-    orientation: wl_touch_orientation,
-};
+wayland_input::listener!(wl_touch_listener { wl_touch_down(Ptr, Ptr, u32, u32, Ptr, i32, i32, i32),
+    wl_touch_up(Ptr, Ptr, u32, u32, i32),
+    wl_touch_motion(Ptr, Ptr, u32, i32, i32, i32),
+    wl_touch_frame(Ptr, Ptr),
+    wl_touch_cancel(Ptr, Ptr),
+    wl_touch_shape(Ptr, Ptr, i32, i32, i32),
+    wl_touch_orientation(Ptr, Ptr, i32, i32) });
 
 unsafe extern "C" fn wl_seat_name(_: Ptr, _: Ptr, _: *const c_char) {}
-static WL_SEAT_LISTENER: WlSeatListener = WlSeatListener {
-    capabilities: wl_seat_caps,
-    name: wl_seat_name,
-};
+wayland_input::listener!(wl_seat_listener { wl_seat_caps(Ptr, Ptr, u32), wl_seat_name(Ptr, Ptr, *const c_char) });
 
 struct ShmSlotRelease {
     busy: AtomicBool,
@@ -1049,9 +977,7 @@ unsafe extern "C" fn wl_buffer_release(data: Ptr, _buffer: Ptr) {
         }
     }
 }
-static WL_BUFFER_LISTENER: WlBufferListener = WlBufferListener {
-    release: wl_buffer_release,
-};
+wayland_input::listener!(wl_buffer_listener { wl_buffer_release(Ptr, Ptr) });
 
 /// Tracks an in-flight `wl_surface::frame` compositor `VSync` callback.
 struct WlFrameCallbackState {
@@ -1097,9 +1023,7 @@ unsafe extern "C" fn wl_frame_callback_done(data: Ptr, cb: Ptr, time_ms: u32) {
         unsafe { (st.proxy_destroy)(cb) };
     }
 }
-static WL_CALLBACK_LISTENER: WlCallbackListener = WlCallbackListener {
-    done: wl_frame_callback_done,
-};
+wayland_input::listener!(wl_callback_listener { wl_frame_callback_done(Ptr, Ptr, u32) });
 
 /// Builds a multiplexed `CLOEXEC` epoll fd watching the Wayland socket (`EventData(0)`)
 /// and `WakeFd` `eventfd` (`EventData(1)`) so embedded host event loops wake immediately
@@ -1157,74 +1081,10 @@ custom_interface!(KDE_BLUR_MGR_IFACE, c"org_kde_kwin_blur_manager", [c"create" =
 custom_interface!(KDE_BLUR_IFACE, c"org_kde_kwin_blur", [c"commit" => c"", c"set_region" => c"?o", c"release" => c""], []);
 
 #[repr(C)]
-struct XdgWmBaseListener {
-    ping: unsafe extern "C" fn(Ptr, Ptr, u32),
-}
-#[repr(C)]
-struct XdgSurfaceListener {
-    configure: unsafe extern "C" fn(Ptr, Ptr, u32),
-}
-#[repr(C)]
-struct XdgToplevelListener {
-    configure: unsafe extern "C" fn(Ptr, Ptr, i32, i32, Ptr),
-    close: unsafe extern "C" fn(Ptr, Ptr),
-    configure_bounds: unsafe extern "C" fn(Ptr, Ptr, i32, i32),
-    wm_capabilities: unsafe extern "C" fn(Ptr, Ptr, Ptr),
-}
-#[repr(C)]
 struct WlArray {
     size: usize,
     alloc: usize,
     data: Ptr,
-}
-#[repr(C)]
-struct ZxdgToplevelDecorationListener {
-    configure: unsafe extern "C" fn(Ptr, Ptr, u32),
-}
-#[repr(C)]
-struct ClapEmbeddedListener {
-    position: unsafe extern "C" fn(Ptr, Ptr, i32, i32),
-    closed: unsafe extern "C" fn(Ptr, Ptr),
-}
-#[repr(C)]
-struct ExtBgMgrListener {
-    capabilities: unsafe extern "C" fn(Ptr, Ptr, u32),
-}
-#[repr(C)]
-struct WlOutputListener {
-    geometry:
-        unsafe extern "C" fn(Ptr, Ptr, i32, i32, i32, i32, i32, *const c_char, *const c_char, i32),
-    mode: unsafe extern "C" fn(Ptr, Ptr, u32, i32, i32, i32),
-    done: unsafe extern "C" fn(Ptr, Ptr),
-    scale: unsafe extern "C" fn(Ptr, Ptr, i32),
-    name: unsafe extern "C" fn(Ptr, Ptr, *const c_char),
-    description: unsafe extern "C" fn(Ptr, Ptr, *const c_char),
-}
-#[repr(C)]
-struct ZxdgOutputListener {
-    logical_position: unsafe extern "C" fn(Ptr, Ptr, i32, i32),
-    logical_size: unsafe extern "C" fn(Ptr, Ptr, i32, i32),
-    done: unsafe extern "C" fn(Ptr, Ptr),
-    name: unsafe extern "C" fn(Ptr, Ptr, *const c_char),
-    description: unsafe extern "C" fn(Ptr, Ptr, *const c_char),
-}
-#[repr(C)]
-struct ZwlrLayerSurfaceListener {
-    configure: unsafe extern "C" fn(Ptr, Ptr, u32, u32, u32),
-    closed: unsafe extern "C" fn(Ptr, Ptr),
-}
-#[repr(C)]
-struct XdgActTokenListener {
-    done: unsafe extern "C" fn(Ptr, Ptr, *const c_char),
-}
-#[repr(C)]
-struct WlSurfaceListener {
-    enter: unsafe extern "C" fn(Ptr, Ptr, Ptr),
-    leave: unsafe extern "C" fn(Ptr, Ptr, Ptr),
-}
-#[repr(C)]
-struct WpFracScaleListener {
-    preferred_scale: unsafe extern "C" fn(Ptr, Ptr, u32),
 }
 
 pub(super) fn layer_physical_size((cw, ch): (u32, u32), scale: f64) -> (u32, u32) {
@@ -2079,81 +1939,69 @@ unsafe extern "C" fn zwlr_layer_surface_closed(data: Ptr, _: Ptr) {
         st.close_pending = true;
     }
 }
+// The window owns the listener allocation. Completion and teardown retire the same proxy.
 struct WlActDone {
+    proxy: Ptr,
     marshal_flags: WlMarshalFlagsFn,
     activation: Ptr,
     target_surface: Ptr,
+}
+impl WlActDone {
+    fn retire(&mut self) {
+        let proxy = std::mem::replace(&mut self.proxy, null_mut());
+        if !proxy.is_null() {
+            unsafe { (self.marshal_flags)(proxy, 4, null(), 1, WL_MARSHAL_FLAG_DESTROY) };
+        }
+    }
+}
+impl Drop for WlActDone {
+    fn drop(&mut self) {
+        self.retire();
+    }
 }
 unsafe extern "C" fn xdg_act_token_done(data: Ptr, tok_obj: Ptr, token: *const c_char) {
     if data.is_null() {
         return;
     }
-    let st = unsafe { Box::from_raw(data.cast::<WlActDone>()) };
+    let st = unsafe { &mut *data.cast::<WlActDone>() };
+    if st.proxy != tok_obj || tok_obj.is_null() {
+        return;
+    }
     if !token.is_null() && !st.activation.is_null() && !st.target_surface.is_null() {
         unsafe { (st.marshal_flags)(st.activation, 2, null(), 1, 0, token, st.target_surface) };
     }
-    unsafe { (st.marshal_flags)(tok_obj, 4, null(), 1, WL_MARSHAL_FLAG_DESTROY) };
+    st.retire();
 }
 
-static XDG_WM_BASE_LISTENER: XdgWmBaseListener = XdgWmBaseListener {
-    ping: xdg_wm_base_ping,
-};
-static XDG_SURFACE_LISTENER: XdgSurfaceListener = XdgSurfaceListener {
-    configure: xdg_surface_configure,
-};
-static XDG_TOPLEVEL_LISTENER: XdgToplevelListener = XdgToplevelListener {
-    configure: xdg_toplevel_configure,
-    close: xdg_toplevel_close,
-    configure_bounds: xdg_toplevel_bounds,
-    wm_capabilities: xdg_toplevel_caps,
-};
-static ZXDG_TOPLEVEL_DECORATION_LISTENER: ZxdgToplevelDecorationListener =
-    ZxdgToplevelDecorationListener {
-        configure: zxdg_toplevel_decoration_configure,
-    };
-static CLAP_EMBEDDED_LISTENER: ClapEmbeddedListener = ClapEmbeddedListener {
-    position: clap_embedded_pos,
-    closed: clap_embedded_closed,
-};
-static EXT_BG_MGR_LISTENER: ExtBgMgrListener = ExtBgMgrListener {
-    capabilities: ext_bg_caps,
-};
-static WL_OUTPUT_LISTENER: WlOutputListener = WlOutputListener {
-    geometry: wl_out_geom,
-    mode: wl_out_mode,
-    done: wl_out_done,
-    scale: wl_out_scale,
-    name: wl_out_name,
-    description: wl_out_desc,
-};
-static ZXDG_OUTPUT_LISTENER: ZxdgOutputListener = ZxdgOutputListener {
-    logical_position: zxdg_out_pos,
-    logical_size: zxdg_out_size,
-    done: zxdg_out_done,
-    name: zxdg_out_name,
-    description: zxdg_out_desc,
-};
-static ZWLR_LAYER_SURFACE_LISTENER: ZwlrLayerSurfaceListener = ZwlrLayerSurfaceListener {
-    configure: zwlr_layer_surface_configure,
-    closed: zwlr_layer_surface_closed,
-};
-static XDG_ACT_TOKEN_LISTENER: XdgActTokenListener = XdgActTokenListener {
-    done: xdg_act_token_done,
-};
-static WL_SURFACE_LISTENER: WlSurfaceListener = WlSurfaceListener {
-    enter: wl_surface_enter,
-    leave: wl_surface_leave,
-};
-static WP_FRAC_SCALE_LISTENER: WpFracScaleListener = WpFracScaleListener {
-    preferred_scale: wp_frac_preferred_scale,
-};
+wayland_input::listener!(xdg_wm_base_listener { xdg_wm_base_ping(Ptr, Ptr, u32) });
+wayland_input::listener!(xdg_surface_listener { xdg_surface_configure(Ptr, Ptr, u32) });
+wayland_input::listener!(xdg_toplevel_listener { xdg_toplevel_configure(Ptr, Ptr, i32, i32, Ptr),
+    xdg_toplevel_close(Ptr, Ptr),
+    xdg_toplevel_bounds(Ptr, Ptr, i32, i32),
+    xdg_toplevel_caps(Ptr, Ptr, Ptr) });
+wayland_input::listener!(zxdg_toplevel_decoration_listener { zxdg_toplevel_decoration_configure(Ptr, Ptr, u32) });
+wayland_input::listener!(clap_embedded_listener { clap_embedded_pos(Ptr, Ptr, i32, i32), clap_embedded_closed(Ptr, Ptr) });
+wayland_input::listener!(ext_bg_mgr_listener { ext_bg_caps(Ptr, Ptr, u32) });
+wayland_input::listener!(wl_output_listener { wl_out_geom(Ptr, Ptr, i32, i32, i32, i32, i32, *const c_char, *const c_char, i32),
+    wl_out_mode(Ptr, Ptr, u32, i32, i32, i32),
+    wl_out_done(Ptr, Ptr),
+    wl_out_scale(Ptr, Ptr, i32),
+    wl_out_name(Ptr, Ptr, *const c_char),
+    wl_out_desc(Ptr, Ptr, *const c_char) });
+wayland_input::listener!(zxdg_output_listener { zxdg_out_pos(Ptr, Ptr, i32, i32),
+    zxdg_out_size(Ptr, Ptr, i32, i32),
+    zxdg_out_done(Ptr, Ptr),
+    zxdg_out_name(Ptr, Ptr, *const c_char),
+    zxdg_out_desc(Ptr, Ptr, *const c_char) });
+wayland_input::listener!(zwlr_layer_surface_listener { zwlr_layer_surface_configure(Ptr, Ptr, u32, u32, u32), zwlr_layer_surface_closed(Ptr, Ptr) });
+wayland_input::listener!(xdg_act_token_listener { xdg_act_token_done(Ptr, Ptr, *const c_char) });
+wayland_input::listener!(wl_surface_listener { wl_surface_enter(Ptr, Ptr, Ptr), wl_surface_leave(Ptr, Ptr, Ptr) });
+wayland_input::listener!(wp_frac_scale_listener { wp_frac_preferred_scale(Ptr, Ptr, u32) });
 
 struct WlRegState {
     marshal_flags: WlMarshalFlagsFn,
     proxy_destroy: unsafe extern "C" fn(Ptr),
     proxy_add_listener: unsafe extern "C" fn(Ptr, *const *const c_void, Ptr) -> c_int,
-    proxy_set_queue: Option<unsafe extern "C" fn(Ptr, Ptr)>,
-    queue: Ptr,
     xdg_state: *mut WlXdgState,
     want_subcompositor: bool,
     want_nested: bool,
@@ -2204,31 +2052,28 @@ unsafe extern "C" fn wl_registry_global(
     }
     let st = unsafe { &mut *data.cast::<WlRegState>() };
     let iface_bytes = unsafe { CStr::from_ptr(interface) }.to_bytes();
+    // The announced name is valid for this callback and is exactly the wire
+    // interface requested by every matching branch below.
+    let bind = |iface: *const c_void, ver: u32| unsafe {
+        (st.marshal_flags)(
+            registry,
+            0,
+            iface,
+            ver,
+            0,
+            name,
+            interface,
+            ver,
+            null::<c_void>(),
+        )
+    };
     if st.discovery_done {
         if iface_bytes == b"wl_output" && !st.output_iface.is_null() {
             let ver = version.clamp(1, 4);
-            let iface_name = unsafe { *st.output_iface.cast::<*const c_char>() };
-            let out_p = unsafe {
-                (st.marshal_flags)(
-                    registry,
-                    0,
-                    st.output_iface,
-                    ver,
-                    0,
-                    name,
-                    iface_name,
-                    ver,
-                    null::<c_void>(),
-                )
-            };
+            let out_p = bind(st.output_iface, ver);
             if !out_p.is_null() {
-                if !st.queue.is_null()
-                    && let Some(psq) = st.proxy_set_queue
-                {
-                    unsafe { psq(out_p, st.queue) };
-                }
                 let xdg_out = if !st.xdg_output_mgr.is_null() && st.xdg_output_mgr_ver >= 2 {
-                    let xo = unsafe {
+                    unsafe {
                         (st.marshal_flags)(
                             st.xdg_output_mgr,
                             1,
@@ -2238,14 +2083,7 @@ unsafe extern "C" fn wl_registry_global(
                             null::<c_void>(),
                             out_p,
                         )
-                    };
-                    if !xo.is_null()
-                        && !st.queue.is_null()
-                        && let Some(psq) = st.proxy_set_queue
-                    {
-                        unsafe { psq(xo, st.queue) };
                     }
-                    xo
                 } else {
                     null_mut()
                 };
@@ -2264,17 +2102,9 @@ unsafe extern "C" fn wl_registry_global(
                 // Attach listeners immediately on bind so initial geometry/mode/scale events
                 // dispatched before `sweep_removed_globals` are never dropped.
                 unsafe {
-                    (st.proxy_add_listener)(
-                        out_p,
-                        (&WL_OUTPUT_LISTENER as *const WlOutputListener).cast(),
-                        entry.cast(),
-                    );
+                    (st.proxy_add_listener)(out_p, wl_output_listener::ptr(), entry.cast());
                     if !xdg_out.is_null() {
-                        (st.proxy_add_listener)(
-                            xdg_out,
-                            (&ZXDG_OUTPUT_LISTENER as *const ZxdgOutputListener).cast(),
-                            entry.cast(),
-                        );
+                        (st.proxy_add_listener)(xdg_out, zxdg_output_listener::ptr(), entry.cast());
                     }
                 }
                 st.added_outputs.push(entry);
@@ -2282,211 +2112,84 @@ unsafe extern "C" fn wl_registry_global(
         }
         return;
     }
-    let bind_custom = |iface: *const c_void, cname: &CStr, ver: u32| -> Ptr {
-        unsafe {
-            (st.marshal_flags)(
-                registry,
-                0,
-                iface,
-                ver,
-                0,
-                name,
-                cname.as_ptr(),
-                ver,
-                null::<c_void>(),
-            )
-        }
-    };
     if iface_bytes == b"wl_compositor" && st.compositor.is_null() {
         let ver = version.clamp(1, 4);
-        let iface_name = unsafe { *st.compositor_iface.cast::<*const c_char>() };
-        st.compositor = unsafe {
-            (st.marshal_flags)(
-                registry,
-                0,
-                st.compositor_iface,
-                ver,
-                0,
-                name,
-                iface_name,
-                ver,
-                null::<c_void>(),
-            )
-        };
+        st.compositor = bind(st.compositor_iface, ver);
         st.compositor_ver = ver;
     } else if iface_bytes == b"wl_shm" && st.shm.is_null() {
-        let iface_name = unsafe { *st.shm_iface.cast::<*const c_char>() };
-        st.shm = unsafe {
-            (st.marshal_flags)(
-                registry,
-                0,
-                st.shm_iface,
-                1,
-                0,
-                name,
-                iface_name,
-                1u32,
-                null::<c_void>(),
-            )
-        };
+        st.shm = bind(st.shm_iface, 1);
     } else if st.want_subcompositor
         && iface_bytes == b"wl_subcompositor"
         && st.subcompositor.is_null()
     {
-        let iface_name = unsafe { *st.subcompositor_iface.cast::<*const c_char>() };
-        st.subcompositor = unsafe {
-            (st.marshal_flags)(
-                registry,
-                0,
-                st.subcompositor_iface,
-                1,
-                0,
-                name,
-                iface_name,
-                1u32,
-                null::<c_void>(),
-            )
-        };
+        st.subcompositor = bind(st.subcompositor_iface, 1);
     } else if iface_bytes == b"wl_seat" && st.seat.is_null() {
         let ver = version.clamp(1, 8);
-        let iface_name = unsafe { *st.seat_iface.cast::<*const c_char>() };
-        st.seat = unsafe {
-            (st.marshal_flags)(
-                registry,
-                0,
-                st.seat_iface,
-                ver,
-                0,
-                name,
-                iface_name,
-                ver,
-                null::<c_void>(),
-            )
-        };
+        st.seat = bind(st.seat_iface, ver);
         st.seat_ver = ver;
     } else if iface_bytes == b"wl_output" && !st.output_iface.is_null() {
         let ver = version.clamp(1, 4);
-        let iface_name = unsafe { *st.output_iface.cast::<*const c_char>() };
-        let out_p = unsafe {
-            (st.marshal_flags)(
-                registry,
-                0,
-                st.output_iface,
-                ver,
-                0,
-                name,
-                iface_name,
-                ver,
-                null::<c_void>(),
-            )
-        };
+        let out_p = bind(st.output_iface, ver);
         if !out_p.is_null() {
             st.outputs.push((name, out_p, ver));
         }
     } else if iface_bytes == b"wp_cursor_shape_manager_v1" && st.cursor_manager.is_null() {
-        st.cursor_manager = bind_custom(
-            protocol_interface::<WpCursorShapeManagerV1>(),
-            c"wp_cursor_shape_manager_v1",
-            1,
-        );
+        st.cursor_manager = bind(protocol_interface::<WpCursorShapeManagerV1>(), 1);
     } else if iface_bytes == b"wl_data_device_manager" && st.data_manager.is_null() {
         st.data_version = version.clamp(1, 3);
-        st.data_manager = bind_custom(
-            protocol_interface::<WlDataDeviceManager>(),
-            c"wl_data_device_manager",
-            st.data_version,
-        );
+        st.data_manager = bind(protocol_interface::<WlDataDeviceManager>(), st.data_version);
     } else if iface_bytes == b"xdg_wm_base" && st.xdg_wm_base.is_null() {
         st.xdg_version = version.clamp(1, 4);
-        st.xdg_wm_base = bind_custom(
+        st.xdg_wm_base = bind(
             protocol_interface::<wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase>(),
-            c"xdg_wm_base",
             st.xdg_version,
         );
     } else if iface_bytes == b"zxdg_decoration_manager_v1" && st.xdg_decoration_mgr.is_null() {
-        st.xdg_decoration_mgr = bind_custom(
-            protocol_interface::<ZxdgDecorationManagerV1>(),
-            c"zxdg_decoration_manager_v1",
-            1,
-        );
+        st.xdg_decoration_mgr = bind(protocol_interface::<ZxdgDecorationManagerV1>(), 1);
     } else if st.want_nested
         && iface_bytes == b"clap_surface_embedding_v1"
         && st.clap_embed.is_null()
     {
-        st.clap_embed = bind_custom(
-            std::ptr::from_ref(&CLAP_EMBED_IFACE).cast(),
-            c"clap_surface_embedding_v1",
-            1,
-        );
+        st.clap_embed = bind(std::ptr::from_ref(&CLAP_EMBED_IFACE).cast(), 1);
     } else if iface_bytes == b"zxdg_importer_v2" && st.zxdg_importer.is_null() {
-        st.zxdg_importer = bind_custom(
+        st.zxdg_importer = bind(
             protocol_interface::<
                 wayland_protocols::xdg::foreign::zv2::client::zxdg_importer_v2::ZxdgImporterV2,
             >(),
-            c"zxdg_importer_v2",
             1,
         );
     } else if iface_bytes == b"xdg_activation_v1" && st.xdg_activation.is_null() {
-        st.xdg_activation = bind_custom(
+        st.xdg_activation = bind(
             protocol_interface::<
                 wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1,
             >(),
-            c"xdg_activation_v1",
             1,
         );
     } else if iface_bytes == b"ext_background_effect_manager_v1" && st.ext_bg_mgr.is_null() {
-        let mgr = bind_custom(protocol_interface::<wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>(), c"ext_background_effect_manager_v1", 1);
-        if !mgr.is_null() {
-            if !st.queue.is_null()
-                && let Some(psq) = st.proxy_set_queue
-            {
-                unsafe { psq(mgr, st.queue) };
-            }
-            if !st.xdg_state.is_null() {
-                unsafe {
-                    (st.proxy_add_listener)(
-                        mgr,
-                        (&EXT_BG_MGR_LISTENER as *const ExtBgMgrListener).cast(),
-                        st.xdg_state.cast(),
-                    )
-                };
-            }
+        let mgr = bind(protocol_interface::<wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>(), 1);
+        if !mgr.is_null() && !st.xdg_state.is_null() {
+            unsafe {
+                (st.proxy_add_listener)(mgr, ext_bg_mgr_listener::ptr(), st.xdg_state.cast())
+            };
         }
         st.ext_bg_mgr = mgr;
     } else if iface_bytes == b"org_kde_kwin_blur_manager" && st.kde_blur_mgr.is_null() {
-        st.kde_blur_mgr = bind_custom(
-            std::ptr::from_ref(&KDE_BLUR_MGR_IFACE).cast(),
-            c"org_kde_kwin_blur_manager",
-            1,
-        );
+        st.kde_blur_mgr = bind(std::ptr::from_ref(&KDE_BLUR_MGR_IFACE).cast(), 1);
     } else if iface_bytes == b"wp_viewporter" && st.viewporter.is_null() {
-        st.viewporter = bind_custom(protocol_interface::<WpViewporter>(), c"wp_viewporter", 1);
+        st.viewporter = bind(protocol_interface::<WpViewporter>(), 1);
     } else if iface_bytes == b"wp_fractional_scale_manager_v1" && st.frac_mgr.is_null() {
-        st.frac_mgr = bind_custom(
-            protocol_interface::<WpFractionalScaleManagerV1>(),
-            c"wp_fractional_scale_manager_v1",
-            1,
-        );
+        st.frac_mgr = bind(protocol_interface::<WpFractionalScaleManagerV1>(), 1);
     } else if iface_bytes == b"zwlr_layer_shell_v1" && st.layer_shell.is_null() {
         st.layer_shell_ver = version.clamp(1, 4);
-        st.layer_shell = bind_custom(
-            protocol_interface::<ZwlrLayerShellV1>(),
-            c"zwlr_layer_shell_v1",
-            st.layer_shell_ver,
-        );
+        st.layer_shell = bind(protocol_interface::<ZwlrLayerShellV1>(), st.layer_shell_ver);
     } else if iface_bytes == b"zxdg_output_manager_v1" && st.xdg_output_mgr.is_null() {
         st.xdg_output_mgr_ver = version.clamp(1, 3);
-        st.xdg_output_mgr = bind_custom(
+        st.xdg_output_mgr = bind(
             protocol_interface::<ZxdgOutputManagerV1>(),
-            c"zxdg_output_manager_v1",
             st.xdg_output_mgr_ver,
         );
     } else if iface_bytes == b"zwp_text_input_manager_v3" && st.text_input_mgr.is_null() {
-        st.text_input_mgr = bind_custom(
-            protocol_interface::<ZwpTextInputManagerV3>(),
-            c"zwp_text_input_manager_v3",
-            1,
-        );
+        st.text_input_mgr = bind(protocol_interface::<ZwpTextInputManagerV3>(), 1);
     }
 }
 
@@ -2550,10 +2253,7 @@ unsafe extern "C" fn wl_registry_global_remove(data: Ptr, _: Ptr, name: u32) {
         }
     }
 }
-static WL_REGISTRY_LISTENER: WlRegistryListener = WlRegistryListener {
-    global: wl_registry_global,
-    global_remove: wl_registry_global_remove,
-};
+wayland_input::listener!(wl_registry_listener { wl_registry_global(Ptr, Ptr, u32, *const c_char, u32), wl_registry_global_remove(Ptr, Ptr, u32) });
 
 pub(super) fn create_shm_fd(size: usize) -> Result<c_int, WindowError> {
     #[cfg(target_arch = "x86_64")]
@@ -2657,6 +2357,7 @@ fn select_shm_slot_after_dispatch(
 }
 
 struct ShmSlot {
+    owner: Option<WlMarshalFlagsFn>,
     pool: Ptr,
     buffer: Ptr,
     fd: c_int,
@@ -2669,6 +2370,7 @@ struct ShmSlot {
 impl ShmSlot {
     fn empty() -> Self {
         Self {
+            owner: None,
             pool: null_mut(),
             buffer: null_mut(),
             fd: -1,
@@ -2693,7 +2395,13 @@ impl ShmSlot {
             unsafe { (*self.release).busy.store(v, Ordering::Release) };
         }
     }
-    fn destroy(&mut self, marshal_flags: WlMarshalFlagsFn) {
+}
+impl Drop for ShmSlot {
+    fn drop(&mut self) {
+        let Some(marshal_flags) = self.owner.take() else {
+            return;
+        };
+
         unsafe {
             if !self.buffer.is_null() {
                 marshal_flags(self.buffer, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
@@ -2712,9 +2420,9 @@ impl ShmSlot {
                 close(self.fd);
                 self.fd = -1;
             }
-            self.w = 0;
-            self.h = 0;
-            self.set_busy(false);
+            if !self.release.is_null() {
+                drop(Box::from_raw(self.release));
+            }
         }
     }
 }
@@ -2738,7 +2446,7 @@ unsafe extern "C" fn wl_sync_done(data: Ptr, cb: Ptr, _: u32) {
     }
 }
 
-static WL_SYNC_CALLBACK_LISTENER: WlCallbackListener = WlCallbackListener { done: wl_sync_done };
+wayland_input::listener!(wl_sync_callback_listener { wl_sync_done(Ptr, Ptr, u32) });
 
 /// Non-blocking / bounded `wl_display::sync` replacement for unbounded `wl_display_roundtrip`.
 ///
@@ -2749,41 +2457,14 @@ unsafe fn bounded_wayland_sync(dpy: Ptr, queue: Ptr, fns: &WaylandFns, timeout_m
     if dpy.is_null() || fns.callback_iface.is_null() {
         return false;
     }
-    let dpy_target = if !queue.is_null()
-        && let (Some(cw), Some(psq)) = (fns.proxy_create_wrapper, fns.proxy_set_queue)
-    {
-        let w = unsafe { cw(dpy) };
-        if !w.is_null() {
-            unsafe { psq(w, queue) };
-            w
-        } else {
-            dpy
-        }
-    } else {
-        dpy
+    let Some(target) = fns.target(dpy, queue) else {
+        return false;
     };
-    let cb = unsafe {
-        (fns.marshal_flags)(
-            dpy_target,
-            0, // wl_display::sync
-            fns.callback_iface,
-            1,
-            0,
-            null::<c_void>(),
-        )
-    };
-    if dpy_target != dpy
-        && let Some(wd) = fns.proxy_wrapper_destroy
-    {
-        unsafe { wd(dpy_target) };
-    }
+    let cb =
+        unsafe { (fns.marshal_flags)(target.ptr, 0, fns.callback_iface, 1, 0, null::<c_void>()) };
+    drop(target);
     if cb.is_null() {
         return false;
-    }
-    if !queue.is_null()
-        && let Some(psq) = fns.proxy_set_queue
-    {
-        unsafe { psq(cb, queue) };
     }
     let sync_state = WlSyncDone {
         done: AtomicBool::new(false),
@@ -2792,39 +2473,21 @@ unsafe fn bounded_wayland_sync(dpy: Ptr, queue: Ptr, fns: &WaylandFns, timeout_m
     unsafe {
         (fns.proxy_add_listener)(
             cb,
-            (&WL_SYNC_CALLBACK_LISTENER as *const WlCallbackListener).cast(),
+            wl_sync_callback_listener::ptr(),
             (&raw const sync_state).cast_mut().cast(),
         );
     }
-    let disp = |d: Ptr, q: Ptr| -> c_int {
-        if !q.is_null()
-            && let Some(dq) = fns.dispatch_queue_pending
-        {
-            unsafe { dq(d, q) }
-        } else {
-            unsafe { (fns.dispatch_pending)(d) }
-        }
-    };
-    let prep = |d: Ptr, q: Ptr| -> c_int {
-        if !q.is_null()
-            && let Some(pq) = fns.prepare_read_queue
-        {
-            unsafe { pq(d, q) }
-        } else {
-            unsafe { (fns.prepare_read)(d) }
-        }
-    };
     let fd = unsafe { (fns.get_fd)(dpy) };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let _ = unsafe { (fns.flush)(dpy) };
     while !sync_state.done.load(Ordering::Acquire) {
-        if disp(dpy, queue) < 0 {
+        if fns.dispatch(dpy, queue) < 0 {
             break;
         }
         if sync_state.done.load(Ordering::Acquire) {
             break;
         }
-        if prep(dpy, queue) != 0 {
+        if fns.prepare(dpy, queue) != 0 {
             continue;
         }
         let _ = unsafe { (fns.flush)(dpy) };
@@ -2854,7 +2517,7 @@ unsafe fn bounded_wayland_sync(dpy: Ptr, queue: Ptr, fns: &WaylandFns, timeout_m
             if unsafe { (fns.read_events)(dpy) } != 0 {
                 break;
             }
-            if disp(dpy, queue) < 0 {
+            if fns.dispatch(dpy, queue) < 0 {
                 break;
             }
         } else {
@@ -2870,6 +2533,108 @@ unsafe fn bounded_wayland_sync(dpy: Ptr, queue: Ptr, fns: &WaylandFns, timeout_m
     finished
 }
 
+// Each window holds a dlopen reference until after dropping its display lease.
+struct DisplayOwner(Ptr, unsafe extern "C" fn(Ptr));
+impl Drop for DisplayOwner {
+    fn drop(&mut self) {
+        unsafe { (self.1)(self.0) }
+    }
+}
+
+struct DisplayTarget {
+    ptr: Ptr,
+    destroy: Option<unsafe extern "C" fn(Ptr)>,
+}
+impl Drop for DisplayTarget {
+    fn drop(&mut self) {
+        if let Some(destroy) = self.destroy {
+            unsafe { destroy(self.ptr) };
+        }
+    }
+}
+
+impl WaylandFns {
+    unsafe fn release_output(&self, ptr: *mut WlOutputEntry) {
+        // The owning registry/window has removed this entry from its live set.
+        let entry = unsafe { Box::from_raw(ptr) };
+        unsafe {
+            if !entry.xdg_output.is_null() {
+                (self.marshal_flags)(entry.xdg_output, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
+            }
+            if !entry.proxy.is_null() {
+                if entry.ver >= 3 {
+                    (self.marshal_flags)(
+                        entry.proxy,
+                        0,
+                        null(),
+                        entry.ver,
+                        WL_MARSHAL_FLAG_DESTROY,
+                    );
+                } else {
+                    (self.proxy_destroy)(entry.proxy);
+                }
+            }
+        }
+    }
+
+    fn dispatch(&self, dpy: Ptr, q: Ptr) -> c_int {
+        if q.is_null() {
+            unsafe { (self.dispatch_pending)(dpy) }
+        } else {
+            self.dispatch_queue_pending
+                .map_or(-1, |f| unsafe { f(dpy, q) })
+        }
+    }
+    fn prepare(&self, dpy: Ptr, q: Ptr) -> c_int {
+        if q.is_null() {
+            unsafe { (self.prepare_read)(dpy) }
+        } else {
+            self.prepare_read_queue.map_or(-1, |f| unsafe { f(dpy, q) })
+        }
+    }
+
+    fn private_queue(&self, dpy: Ptr) -> Result<Ptr, WindowError> {
+        let fail = WindowError::WindowCreateFailed;
+        let (Some(create), Some(_), Some(_), Some(_), Some(_), Some(_), Some(_)) = (
+            self.create_queue,
+            self.queue_destroy,
+            self.proxy_create_wrapper,
+            self.proxy_wrapper_destroy,
+            self.proxy_set_queue,
+            self.dispatch_queue_pending,
+            self.prepare_read_queue,
+        ) else {
+            return Err(fail);
+        };
+        let queue = unsafe { create(dpy) };
+        (!queue.is_null()).then_some(queue).ok_or(fail)
+    }
+
+    // Construct children on their final queue atomically, even if the host reads concurrently.
+    fn target(&self, dpy: Ptr, queue: Ptr) -> Option<DisplayTarget> {
+        if queue.is_null() {
+            return Some(DisplayTarget {
+                ptr: dpy,
+                destroy: None,
+            });
+        }
+        let (create, destroy, set) = (
+            self.proxy_create_wrapper?,
+            self.proxy_wrapper_destroy?,
+            self.proxy_set_queue?,
+        );
+        let ptr = unsafe { create(dpy) };
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe { set(ptr, queue) };
+        Some(DisplayTarget {
+            ptr,
+            destroy: Some(destroy),
+        })
+    }
+}
+
 /// Native Wayland window handle.
 ///
 /// Field declaration order mirrors the required child-before-parent teardown sequence (also
@@ -2877,7 +2642,7 @@ unsafe fn bounded_wayland_sync(dpy: Ptr, queue: Ptr, fns: &WaylandFns, timeout_m
 /// 1. SHM slots and child role/extension proxies (`layer_surface`, `xdg_toplevel`, `xdg_surface`,
 ///    `clap_embedded`, `viewport`, `frac_scale`, `ext_bg_surf`, `kde_blur`, `zxdg_imported`).
 /// 2. Surface hierarchy (`subsurface`, `surface`) — destroyed before freeing listener user_data.
-/// 3. Boxed listener state (`frame_cb`, `xdg_state`, `input`, `reg_state`) and `fallback_epoll`.
+/// 3. Boxed listener state (`frame_cb`, `xdg_state`, `input`, `reg_state`).
 /// 4. Bound globals (`seat`, `outputs`, shell/extension managers, `subcompositor`, `shm`, `compositor`, `registry`).
 /// 5. Event queue (`queue`), Wayland display (`dpy`), and `libwayland-client` handle (`lib`).
 pub(super) struct WaylandWindow {
@@ -2903,7 +2668,6 @@ pub(super) struct WaylandWindow {
     xdg_state: *mut WlXdgState,
     pub(super) input: *mut WlInputState,
     reg_state: *mut WlRegState,
-    fallback_epoll: Option<OwnedFd>,
     text_input_mgr: Ptr,
     cursor_manager: Ptr,
     pub(super) data_manager: Ptr,
@@ -2929,7 +2693,7 @@ pub(super) struct WaylandWindow {
     queue: Ptr,
     dpy: Ptr,
     lib: Ptr,
-    owns_display: bool,
+    display_owner: Option<std::rc::Rc<DisplayOwner>>,
     is_nested: bool,
     readiness: WaylandSurfaceReadiness,
     dock_options: Option<crate::shell::DockOptions>,
@@ -2947,6 +2711,7 @@ pub(super) struct WaylandWindow {
     pub(super) wake: Arc<WakeFd>,
     bgra: Vec<u8>,
     last_transient: Option<String>,
+    pending_activation: Option<Box<WlActDone>>,
     last_activation_token: Option<String>,
     disconnected: bool,
     close_pending: bool,
@@ -3008,8 +2773,8 @@ impl WaylandWindow {
         parent_dpy: Option<usize>,
         parent_surf: usize,
         nested: Option<(OwnedFd, &str)>,
-        mut w: u32,
-        mut h: u32,
+        w: u32,
+        h: u32,
         title: &str,
         options: &super::WindowOpenOptions,
     ) -> Result<Self, WindowError> {
@@ -3060,24 +2825,23 @@ impl WaylandWindow {
                 }
             }
         };
-        let queue = if !owns_display {
-            fns.create_queue.map_or(null_mut(), |cq| unsafe { cq(dpy) })
-        } else {
+        let queue = if owns_display {
             null_mut()
+        } else {
+            fns.private_queue(dpy).inspect_err(|_| unsafe {
+                dlclose(lib);
+            })?
         };
-        let (marshal_flags, proxy_destroy, proxy_add_listener, proxy_set_queue) = (
-            fns.marshal_flags,
-            fns.proxy_destroy,
-            fns.proxy_add_listener,
-            fns.proxy_set_queue,
-        );
+        let (marshal_flags, proxy_destroy, proxy_add_listener) =
+            (fns.marshal_flags, fns.proxy_destroy, fns.proxy_add_listener);
         let mut win = Self {
             lib,
             dpy,
             queue,
             registry: null_mut(),
             reg_state: null_mut(),
-            owns_display,
+            display_owner: owns_display
+                .then(|| std::rc::Rc::new(DisplayOwner(dpy, fns.disconnect))),
             is_nested: nested_token.is_some(),
             readiness: WaylandSurfaceReadiness::Ready,
             compositor: null_mut(),
@@ -3150,9 +2914,9 @@ impl WaylandWindow {
             resizable: options.resizable,
             scale: 1.0,
             wake: Arc::new(WakeFd::new()),
-            fallback_epoll: None,
             bgra: Vec::new(),
             last_transient: None,
+            pending_activation: None,
             last_activation_token: None,
             disconnected: false,
             close_pending: false,
@@ -3160,41 +2924,20 @@ impl WaylandWindow {
             destroyed: false,
             fns,
         };
-        let dpy_target = if !queue.is_null()
-            && let (Some(cw), Some(psq)) = (fns.proxy_create_wrapper, proxy_set_queue)
-        {
-            let w_dpy = unsafe { cw(dpy) };
-            if !w_dpy.is_null() {
-                unsafe { psq(w_dpy, queue) };
-                w_dpy
-            } else {
-                dpy
-            }
-        } else {
-            dpy
-        };
+        let target = fns
+            .target(dpy, queue)
+            .ok_or(WindowError::WindowCreateFailed)?;
         let registry =
-            unsafe { marshal_flags(dpy_target, 1, fns.registry_iface, 1, 0, null::<c_void>()) };
-        if dpy_target != dpy
-            && let Some(wd) = fns.proxy_wrapper_destroy
-        {
-            unsafe { wd(dpy_target) };
-        }
+            unsafe { marshal_flags(target.ptr, 1, fns.registry_iface, 1, 0, null::<c_void>()) };
+        drop(target);
         if registry.is_null() {
             return Err(WindowError::WindowCreateFailed);
-        }
-        if !queue.is_null()
-            && let Some(psq) = proxy_set_queue
-        {
-            unsafe { psq(registry, queue) };
         }
         win.registry = registry;
         let reg_ptr = Box::into_raw(Box::new(WlRegState {
             marshal_flags,
             proxy_destroy,
             proxy_add_listener,
-            proxy_set_queue,
-            queue,
             xdg_state: win.xdg_state,
             want_subcompositor: parent_surf != 0,
             want_nested: nested_token.is_some(),
@@ -3234,11 +2977,7 @@ impl WaylandWindow {
         }));
         win.reg_state = reg_ptr;
         let (data_version, xdg_version, seat_ver, xdg_output_mgr_ver, outputs_discovered) = unsafe {
-            proxy_add_listener(
-                registry,
-                (&WL_REGISTRY_LISTENER as *const WlRegistryListener).cast(),
-                reg_ptr.cast(),
-            );
+            proxy_add_listener(registry, wl_registry_listener::ptr(), reg_ptr.cast());
             let synced = bounded_wayland_sync(dpy, queue, &fns, WAYLAND_INIT_SYNC_TIMEOUT_MS);
             let reg = &mut *reg_ptr;
             reg.discovery_done = true;
@@ -3281,37 +3020,8 @@ impl WaylandWindow {
                 outs,
             )
         };
-        if !queue.is_null()
-            && let Some(psq) = proxy_set_queue
-        {
-            for p in [
-                win.compositor,
-                win.shm,
-                win.subcompositor,
-                win.seat,
-                win.cursor_manager,
-                win.data_manager,
-                win.text_input_mgr,
-                win.xdg_wm_base,
-                win.xdg_decoration_mgr,
-                win.clap_embed,
-                win.zxdg_importer,
-                win.xdg_activation,
-                win.ext_bg_mgr,
-                win.kde_blur_mgr,
-                win.viewporter,
-                win.frac_mgr,
-                win.layer_shell,
-                win.xdg_output_mgr,
-            ] {
-                if !p.is_null() {
-                    unsafe { psq(p, queue) };
-                }
-            }
-            for &(_, op, _) in &outputs_discovered {
-                unsafe { psq(op, queue) };
-            }
-        }
+        // All proxies descend from the wrapped display's registry and inherit its queue
+        // at construction. Moving a proxy after construction would race the host reader.
         for (gname, op, ov) in outputs_discovered {
             win.outputs.push(Box::into_raw(Box::new(WlOutputEntry {
                 global_name: gname,
@@ -3336,11 +3046,6 @@ impl WaylandWindow {
         if win.surface.is_null() {
             return Err(WindowError::WindowCreateFailed);
         }
-        if !queue.is_null()
-            && let Some(psq) = proxy_set_queue
-        {
-            unsafe { psq(win.surface, queue) };
-        }
         if parent_surf != 0 {
             if win.subcompositor.is_null() {
                 return Err(WindowError::WindowCreateFailed);
@@ -3360,236 +3065,17 @@ impl WaylandWindow {
             if win.subsurface.is_null() {
                 return Err(WindowError::WindowCreateFailed);
             }
-            if !queue.is_null()
-                && let Some(psq) = proxy_set_queue
-            {
-                unsafe { psq(win.subsurface, queue) };
-            }
             // wl_subsurface::set_desync (opcode 5) so embedded frames & frame callbacks commit independently of parent commits.
             unsafe { marshal_flags(win.subsurface, 5, null(), 1, 0) };
         }
-        let wl_fd = unsafe { (fns.get_fd)(dpy) };
-        if !win.seat.is_null() {
-            let mut cursor = PointerCursor::default();
-            cursor.init(
-                marshal_flags,
-                win.cursor_manager,
-                win.compositor,
-                fns.surface_iface,
-                win.compositor_ver,
-                win.shm,
-            );
-            let mut drops = FileDrops::default();
-            drops.epoll = create_event_epoll(wl_fd, win.wake.raw());
-            if !win.data_manager.is_null() {
-                drops.version = data_version;
-                drops.device = unsafe {
-                    marshal_flags(
-                        win.data_manager,
-                        1,
-                        protocol_interface::<WlDataDevice>(),
-                        drops.version,
-                        0,
-                        null::<c_void>(),
-                        win.seat,
-                    )
-                };
-                if !drops.device.is_null()
-                    && !queue.is_null()
-                    && let Some(psq) = proxy_set_queue
-                {
-                    unsafe { psq(drops.device, queue) };
-                }
-            }
-            let text_input = if !win.text_input_mgr.is_null() {
-                let ti = unsafe {
-                    marshal_flags(
-                        win.text_input_mgr,
-                        1,
-                        protocol_interface::<ZwpTextInputV3>(),
-                        1,
-                        0,
-                        null::<c_void>(),
-                        win.seat,
-                    )
-                };
-                if !ti.is_null()
-                    && !queue.is_null()
-                    && let Some(psq) = proxy_set_queue
-                {
-                    unsafe { psq(ti, queue) };
-                }
-                ti
-            } else {
-                null_mut()
-            };
-            win.input = Box::into_raw(Box::new(WlInputState {
-                cursor,
-                cursor_manager: win.cursor_manager,
-                drops,
-                proxy_destroy,
-                keymap: None,
-                axis: [0.0; 2],
-                steps: [None; 2],
-                value120: [None; 2],
-                surface: win.surface,
-                marshal_flags,
-                proxy_add_listener,
-                pointer_iface: fns.pointer_iface,
-                keyboard_iface: fns.keyboard_iface,
-                touch_iface: fns.touch_iface,
-                touch: null_mut(),
-                finger: None,
-                pointer: null_mut(),
-                keyboard: null_mut(),
-                text_input,
-                ime: TextInputState::default(),
-                repeat: KeyRepeatState::default(),
-                seat_ver,
-                ptr_on_self: false,
-                kb_on_self: false,
-                buttons_down: NativeButtons::EMPTY,
-                px: 0.0,
-                py: 0.0,
-                scale_state: ScaleState::new(win.scale),
-                pending_preferred_scale: None,
-                received_fractional_scale: false,
-                mods: NativeMods::default(),
-                last_serial: 0,
-                last_press_serial: 0,
-                last_time: 0,
-                outbound_sources: Vec::new(),
-                clipboard_sources: Vec::new(),
-                events: NativeInputQueue::new(),
-                keys: if win.is_nested || !win.subsurface.is_null() || !win.clap_embedded.is_null()
-                {
-                    crate::keys::KeyGate::new_hosted()
-                } else {
-                    crate::keys::KeyGate::default()
-                },
-                raw_mods: 0,
-                xdg_toplevel: null_mut(),
-                seat: win.seat,
-                csd_active: false,
-                csd_resizable: options.resizable,
-                csd_maximized_or_fullscreen: false,
-                logical_size: (w.max(1) as f32, h.max(1) as f32),
-            }));
-            unsafe {
-                let device = (*win.input).drops.device;
-                if !device.is_null() {
-                    proxy_add_listener(
-                        device,
-                        wayland_input::data_device_listener(),
-                        win.input.cast(),
-                    );
-                }
-                if !text_input.is_null() {
-                    proxy_add_listener(
-                        text_input,
-                        (&ZWP_TEXT_INPUT_V3_LISTENER as *const ZwpTextInputV3Listener).cast(),
-                        win.input.cast(),
-                    );
-                }
-                proxy_add_listener(
-                    win.seat,
-                    (&WL_SEAT_LISTENER as *const WlSeatListener).cast(),
-                    win.input.cast(),
-                );
-            }
-        } else {
-            win.fallback_epoll = create_event_epoll(wl_fd, win.wake.raw());
-        }
-        unsafe {
-            (*win.xdg_state).surface = win.surface;
-            (*win.xdg_state).compositor_ver = win.compositor_ver;
-            (*win.xdg_state).input = win.input;
-            (*win.xdg_state).scale = win.scale;
-            proxy_add_listener(
-                win.surface,
-                (&WL_SURFACE_LISTENER as *const WlSurfaceListener).cast(),
-                win.xdg_state.cast(),
-            );
-            for &entry in &win.outputs {
-                let op = (*entry).proxy;
-                let gname = (*entry).global_name;
-                (*win.xdg_state).outputs.register(gname, op as usize);
-                let xdg_out = if !win.xdg_output_mgr.is_null() && xdg_output_mgr_ver >= 2 {
-                    let xo = marshal_flags(
-                        win.xdg_output_mgr,
-                        1,
-                        protocol_interface::<ZxdgOutputV1>(),
-                        xdg_output_mgr_ver,
-                        0,
-                        null::<c_void>(),
-                        op,
-                    );
-                    if !xo.is_null()
-                        && !queue.is_null()
-                        && let Some(psq) = proxy_set_queue
-                    {
-                        psq(xo, queue);
-                    }
-                    xo
-                } else {
-                    null_mut()
-                };
-                (*entry).xdg_output = xdg_out;
-                (*entry).xdg_state = win.xdg_state;
-                proxy_add_listener(
-                    op,
-                    (&WL_OUTPUT_LISTENER as *const WlOutputListener).cast(),
-                    entry.cast(),
-                );
-                if !xdg_out.is_null() {
-                    proxy_add_listener(
-                        xdg_out,
-                        (&ZXDG_OUTPUT_LISTENER as *const ZxdgOutputListener).cast(),
-                        entry.cast(),
-                    );
-                }
-            }
-            if !win.viewporter.is_null() {
-                win.viewport = marshal_flags(
-                    win.viewporter,
-                    1,
-                    protocol_interface::<WpViewport>(),
-                    1,
-                    0,
-                    null::<c_void>(),
-                    win.surface,
-                );
-                if !win.viewport.is_null()
-                    && !queue.is_null()
-                    && let Some(psq) = proxy_set_queue
-                {
-                    psq(win.viewport, queue);
-                }
-            }
-            if !win.frac_mgr.is_null() && !win.viewport.is_null() {
-                win.frac_scale = marshal_flags(
-                    win.frac_mgr,
-                    1,
-                    protocol_interface::<WpFractionalScaleV1>(),
-                    1,
-                    0,
-                    null::<c_void>(),
-                    win.surface,
-                );
-                if !win.frac_scale.is_null() {
-                    if !queue.is_null()
-                        && let Some(psq) = proxy_set_queue
-                    {
-                        psq(win.frac_scale, queue);
-                    }
-                    proxy_add_listener(
-                        win.frac_scale,
-                        (&WP_FRAC_SCALE_LISTENER as *const WpFracScaleListener).cast(),
-                        win.input.cast(),
-                    );
-                }
-            }
-        }
+        win.install_surface_listeners(
+            data_version,
+            seat_ver,
+            xdg_output_mgr_ver,
+            options.resizable,
+            w,
+            h,
+        );
         if parent_surf == 0
             && nested_token.is_none()
             && let Some(opts) = options.dock.as_ref()
@@ -3631,11 +3117,9 @@ impl WaylandWindow {
                     );
                     if !ls.is_null() {
                         win.layer_surface = ls;
-                        win.assign_queue(ls);
                         proxy_add_listener(
                             ls,
-                            (&ZWLR_LAYER_SURFACE_LISTENER as *const ZwlrLayerSurfaceListener)
-                                .cast(),
+                            zwlr_layer_surface_listener::ptr(),
                             win.xdg_state.cast(),
                         );
                         let (anchor, lw, lh, zone) =
@@ -3680,11 +3164,7 @@ impl WaylandWindow {
                     return Err(WindowError::WindowCreateFailed);
                 }
                 win.clap_embedded = emb;
-                proxy_add_listener(
-                    emb,
-                    (&CLAP_EMBEDDED_LISTENER as *const ClapEmbeddedListener).cast(),
-                    win.xdg_state.cast(),
-                );
+                proxy_add_listener(emb, clap_embedded_listener::ptr(), win.xdg_state.cast());
                 marshal_flags(win.surface, 6, null(), win.compositor_ver, 0);
                 // Non-blocking flush + immediate zero-timeout drain: never stall the DAW UI thread.
                 win.flush_track();
@@ -3697,7 +3177,7 @@ impl WaylandWindow {
             unsafe {
                 proxy_add_listener(
                     win.xdg_wm_base,
-                    (&XDG_WM_BASE_LISTENER as *const XdgWmBaseListener).cast(),
+                    xdg_wm_base_listener::ptr(),
                     win.xdg_state.cast(),
                 );
                 let xdg_surf = marshal_flags(
@@ -3712,13 +3192,8 @@ impl WaylandWindow {
                     win.surface,
                 );
                 if !xdg_surf.is_null() {
-                    win.assign_queue(xdg_surf);
                     win.xdg_surface = xdg_surf;
-                    proxy_add_listener(
-                        xdg_surf,
-                        (&XDG_SURFACE_LISTENER as *const XdgSurfaceListener).cast(),
-                        win.xdg_state.cast(),
-                    );
+                    proxy_add_listener(xdg_surf, xdg_surface_listener::ptr(), win.xdg_state.cast());
                     let toplevel = marshal_flags(
                         xdg_surf,
                         1,
@@ -3730,11 +3205,10 @@ impl WaylandWindow {
                         null::<c_void>(),
                     );
                     if !toplevel.is_null() {
-                        win.assign_queue(toplevel);
                         win.xdg_toplevel = toplevel;
                         proxy_add_listener(
                             toplevel,
-                            (&XDG_TOPLEVEL_LISTENER as *const XdgToplevelListener).cast(),
+                            xdg_toplevel_listener::ptr(),
                             win.xdg_state.cast(),
                         );
                         if let Ok(ttl) = std::ffi::CString::new(title) {
@@ -3751,13 +3225,10 @@ impl WaylandWindow {
                                 toplevel,
                             );
                             if !deco.is_null() {
-                                win.assign_queue(deco);
                                 win.xdg_decoration = deco;
                                 proxy_add_listener(
                                     deco,
-                                    (&ZXDG_TOPLEVEL_DECORATION_LISTENER
-                                        as *const ZxdgToplevelDecorationListener)
-                                        .cast(),
+                                    zxdg_toplevel_decoration_listener::ptr(),
                                     win.xdg_state.cast(),
                                 );
                                 // Request Server-Side Decorations (`mode = 2`) before initial commit.
@@ -3787,66 +3258,35 @@ impl WaylandWindow {
                     win.readiness.on_configure((*win.xdg_state).configured);
                 }
             }
-        } else if !win.dock_reserved
-            && (!win.outputs.is_empty()
-                || !win.ext_bg_mgr.is_null()
-                || !win.input.is_null()
-                || !win.frac_scale.is_null())
-        {
+        } else if !win.dock_reserved {
             // Non-blocking flush + zero-timeout drain; any late scale/output/seat events arrive
             // through the regular event loop.
             win.flush_track();
             let _ = win.dispatch_with_timeout(Some(0));
         }
-        let pref = (!win.input.is_null())
-            .then(|| unsafe { (*win.input).pending_preferred_scale.take() })
-            .flatten();
-        if let Some(s) = pref {
-            if !win.input.is_null() {
-                unsafe {
-                    (*win.input)
-                        .events
-                        .retain(|e| !matches!(e, NativeEvent::ScaleChanged(_)));
-                    (*win.input).scale_state = ScaleState::new(s);
-                }
-            }
-            win.set_scale(s);
+        // Both listener boxes now exist, even without a seat. A fractional preference
+        // of exactly 1.0 also takes precedence over a larger integer output scale.
+        let input = unsafe { &mut *win.input };
+        let shell = unsafe { &mut *win.xdg_state };
+        let output_scale = shell.outputs.effective_scale();
+        let _ = shell.outputs.take_scale_dirty();
+        let scale = if input.received_fractional_scale {
+            input.pending_preferred_scale = None;
+            input
+                .events
+                .retain(|e| !matches!(e, NativeEvent::ScaleChanged(_)));
+            input.scale_state.effective()
         } else {
-            let out_scale = unsafe { (*win.xdg_state).outputs.effective_scale() };
-            let _ = unsafe { (*win.xdg_state).outputs.take_scale_dirty() };
-            if out_scale > 1 {
-                let s = f64::from(out_scale);
-                if !win.input.is_null() {
-                    unsafe {
-                        (*win.input).scale_state = ScaleState::new(s);
-                    }
-                }
-                win.set_scale(s);
-            } else {
-                win.pending_surface_geometry = true;
-            }
+            f64::from(output_scale.max(1))
+        };
+        if let Some(logical) = shell.layer_configured {
+            (win.buf_w, win.buf_h) = crate::floating::physical_size(logical, scale);
+            shell.pending_resize = None;
+            input
+                .events
+                .retain(|e| !matches!(e, NativeEvent::Resize(..)));
         }
-        if let Some((cw, ch)) = unsafe { (*win.xdg_state).layer_configured } {
-            let s = if win.scale.is_finite() && win.scale > 0.0 {
-                win.scale
-            } else {
-                1.0
-            };
-            (w, h) = (
-                (f64::from(cw) * s).round().max(1.0) as u32,
-                (f64::from(ch) * s).round().max(1.0) as u32,
-            );
-            (win.buf_w, win.buf_h) = (w, h);
-            win.pending_surface_geometry = true;
-            unsafe {
-                (*win.xdg_state).pending_resize = None;
-                if !win.input.is_null() {
-                    (*win.input)
-                        .events
-                        .retain(|e| !matches!(e, NativeEvent::Resize(..)));
-                }
-            }
-        }
+        win.set_scale(scale);
         // CPU `wl_shm` buffers are allocated lazily inside `present_rgba8` so GPU/Vulkan
         // windows avoid allocating unused shared-memory pools on open or resize.
         if parent_surf == 0 && nested_token.is_none() {
@@ -3859,12 +3299,201 @@ impl WaylandWindow {
         Ok(win)
     }
 
-    pub(super) fn assign_queue(&self, proxy: Ptr) {
-        if !proxy.is_null()
-            && !self.queue.is_null()
-            && let Some(psq) = self.fns.proxy_set_queue
+    fn install_surface_listeners(
+        &mut self,
+        data_version: u32,
+        seat_ver: u32,
+        xdg_output_mgr_ver: u32,
+        resizable: bool,
+        w: u32,
+        h: u32,
+    ) {
+        let fns = self.fns;
+        let (marshal_flags, proxy_add_listener, proxy_destroy) =
+            (fns.marshal_flags, fns.proxy_add_listener, fns.proxy_destroy);
+        let wl_fd = unsafe { (fns.get_fd)(self.dpy) };
         {
-            unsafe { psq(proxy, self.queue) };
+            // Surface events and fractional scale exist even on seatless compositors.
+            let mut cursor = PointerCursor::default();
+            if !self.seat.is_null() {
+                cursor.init(
+                    marshal_flags,
+                    self.cursor_manager,
+                    self.compositor,
+                    fns.surface_iface,
+                    self.compositor_ver,
+                    self.shm,
+                );
+            }
+            let mut drops = FileDrops::default();
+            drops.epoll = create_event_epoll(wl_fd, self.wake.raw());
+            if !self.seat.is_null() && !self.data_manager.is_null() {
+                drops.version = data_version;
+                drops.device = unsafe {
+                    marshal_flags(
+                        self.data_manager,
+                        1,
+                        protocol_interface::<WlDataDevice>(),
+                        drops.version,
+                        0,
+                        null::<c_void>(),
+                        self.seat,
+                    )
+                };
+            }
+            let text_input = if !self.seat.is_null() && !self.text_input_mgr.is_null() {
+                unsafe {
+                    marshal_flags(
+                        self.text_input_mgr,
+                        1,
+                        protocol_interface::<ZwpTextInputV3>(),
+                        1,
+                        0,
+                        null::<c_void>(),
+                        self.seat,
+                    )
+                }
+            } else {
+                null_mut()
+            };
+            self.input = Box::into_raw(Box::new(WlInputState {
+                cursor,
+                cursor_manager: self.cursor_manager,
+                drops,
+                proxy_destroy,
+                keymap: None,
+                axis: [0.0; 2],
+                steps: [None; 2],
+                value120: [None; 2],
+                surface: self.surface,
+                marshal_flags,
+                proxy_add_listener,
+                pointer_iface: fns.pointer_iface,
+                keyboard_iface: fns.keyboard_iface,
+                touch_iface: fns.touch_iface,
+                touch: null_mut(),
+                finger: None,
+                pointer: null_mut(),
+                keyboard: null_mut(),
+                text_input,
+                ime: TextInputState::default(),
+                repeat: KeyRepeatState::default(),
+                seat_ver,
+                ptr_on_self: false,
+                kb_on_self: false,
+                buttons_down: NativeButtons::EMPTY,
+                px: 0.0,
+                py: 0.0,
+                scale_state: ScaleState::new(self.scale),
+                pending_preferred_scale: None,
+                received_fractional_scale: false,
+                mods: NativeMods::default(),
+                last_serial: 0,
+                last_press_serial: 0,
+                last_time: 0,
+                outbound_sources: Vec::new(),
+                clipboard_sources: Vec::new(),
+                events: NativeInputQueue::new(),
+                keys: if self.is_nested
+                    || !self.subsurface.is_null()
+                    || !self.clap_embedded.is_null()
+                {
+                    crate::keys::KeyGate::new_hosted()
+                } else {
+                    crate::keys::KeyGate::default()
+                },
+                raw_mods: 0,
+                xdg_toplevel: null_mut(),
+                seat: self.seat,
+                csd_active: false,
+                csd_resizable: resizable,
+                csd_maximized_or_fullscreen: false,
+                logical_size: (w.max(1) as f32, h.max(1) as f32),
+            }));
+            unsafe {
+                let device = (*self.input).drops.device;
+                if !device.is_null() {
+                    proxy_add_listener(
+                        device,
+                        wayland_input::data_device_listener(),
+                        self.input.cast(),
+                    );
+                }
+                if !text_input.is_null() {
+                    proxy_add_listener(
+                        text_input,
+                        zwp_text_input_v3_listener::ptr(),
+                        self.input.cast(),
+                    );
+                }
+                if !self.seat.is_null() {
+                    proxy_add_listener(self.seat, wl_seat_listener::ptr(), self.input.cast());
+                }
+            }
+        }
+        unsafe {
+            (*self.xdg_state).surface = self.surface;
+            (*self.xdg_state).compositor_ver = self.compositor_ver;
+            (*self.xdg_state).input = self.input;
+            (*self.xdg_state).scale = self.scale;
+            proxy_add_listener(
+                self.surface,
+                wl_surface_listener::ptr(),
+                self.xdg_state.cast(),
+            );
+            for &entry in &self.outputs {
+                let op = (*entry).proxy;
+                let gname = (*entry).global_name;
+                (*self.xdg_state).outputs.register(gname, op as usize);
+                let xdg_out = if !self.xdg_output_mgr.is_null() && xdg_output_mgr_ver >= 2 {
+                    marshal_flags(
+                        self.xdg_output_mgr,
+                        1,
+                        protocol_interface::<ZxdgOutputV1>(),
+                        xdg_output_mgr_ver,
+                        0,
+                        null::<c_void>(),
+                        op,
+                    )
+                } else {
+                    null_mut()
+                };
+                (*entry).xdg_output = xdg_out;
+                (*entry).xdg_state = self.xdg_state;
+                proxy_add_listener(op, wl_output_listener::ptr(), entry.cast());
+                if !xdg_out.is_null() {
+                    proxy_add_listener(xdg_out, zxdg_output_listener::ptr(), entry.cast());
+                }
+            }
+            if !self.viewporter.is_null() {
+                self.viewport = marshal_flags(
+                    self.viewporter,
+                    1,
+                    protocol_interface::<WpViewport>(),
+                    1,
+                    0,
+                    null::<c_void>(),
+                    self.surface,
+                );
+            }
+            if !self.frac_mgr.is_null() && !self.viewport.is_null() {
+                self.frac_scale = marshal_flags(
+                    self.frac_mgr,
+                    1,
+                    protocol_interface::<WpFractionalScaleV1>(),
+                    1,
+                    0,
+                    null::<c_void>(),
+                    self.surface,
+                );
+                if !self.frac_scale.is_null() {
+                    proxy_add_listener(
+                        self.frac_scale,
+                        wp_frac_scale_listener::ptr(),
+                        self.input.cast(),
+                    );
+                }
+            }
         }
     }
 
@@ -3895,7 +3524,6 @@ impl WaylandWindow {
         if removed.is_empty() {
             return;
         }
-        let mf = self.fns.marshal_flags;
         let mut idx = 0;
         while idx < self.outputs.len() {
             let entry_ptr = self.outputs[idx];
@@ -3906,17 +3534,7 @@ impl WaylandWindow {
                     unsafe { (*self.xdg_state).outputs.remove_by_global_name(gname) };
                 }
                 unsafe {
-                    let entry = Box::from_raw(entry_ptr);
-                    if !entry.xdg_output.is_null() {
-                        mf(entry.xdg_output, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                    }
-                    if !entry.proxy.is_null() {
-                        if entry.ver >= 3 {
-                            mf(entry.proxy, 0, null(), entry.ver, WL_MARSHAL_FLAG_DESTROY);
-                        } else {
-                            (self.fns.proxy_destroy)(entry.proxy);
-                        }
-                    }
+                    self.fns.release_output(entry_ptr);
                 }
             } else {
                 idx += 1;
@@ -3925,12 +3543,7 @@ impl WaylandWindow {
     }
 
     fn active_epoll(&self) -> Option<&OwnedFd> {
-        if !self.input.is_null()
-            && let Some(ep) = &unsafe { &*self.input }.drops.epoll
-        {
-            return Some(ep);
-        }
-        self.fallback_epoll.as_ref()
+        unsafe { self.input.as_ref() }?.drops.epoll.as_ref()
     }
 
     pub(super) fn flush_track(&mut self) -> c_int {
@@ -3987,13 +3600,8 @@ impl WaylandWindow {
         if cb.is_null() {
             return false;
         }
-        self.assign_queue(cb);
         unsafe {
-            (self.fns.proxy_add_listener)(
-                cb,
-                (&WL_CALLBACK_LISTENER as *const WlCallbackListener).cast(),
-                self.frame_cb.cast(),
-            )
+            (self.fns.proxy_add_listener)(cb, wl_callback_listener::ptr(), self.frame_cb.cast())
         };
         st.pending_cb = cb;
         true
@@ -4032,7 +3640,7 @@ impl WaylandWindow {
             if st.ime.enabled && !st.text_input.is_null() {
                 unsafe {
                     (self.fns.marshal_flags)(st.text_input, 2, null(), 1, 0); // zwp_text_input_v3::disable
-                    (self.fns.marshal_flags)(st.text_input, 7, null(), 1, 0); // zwp_text_input_v3::commit
+                    st.commit_input();
                 }
                 st.ime.enabled = false;
                 st.ime.last_sent_rect = None;
@@ -4266,7 +3874,6 @@ impl WaylandWindow {
             )
         };
         if !r.is_null() {
-            self.assign_queue(r);
             unsafe { (self.fns.marshal_flags)(r, 1, null(), 1, 0, 0i32, 0i32, lw, lh) };
         }
         r
@@ -4356,7 +3963,6 @@ impl WaylandWindow {
                         (self.fns.marshal_flags)(self.ext_bg_mgr, 1, protocol_interface::<wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>(), 1, 0, null::<c_void>(), self.surface)
                     };
                     if !s.is_null() {
-                        self.assign_queue(s);
                         self.ext_bg_surf = s;
                     }
                 } else if !self.kde_blur_mgr.is_null() {
@@ -4372,7 +3978,6 @@ impl WaylandWindow {
                         )
                     };
                     if !b.is_null() {
-                        self.assign_queue(b);
                         self.kde_blur = b;
                     }
                 }
@@ -4407,6 +4012,8 @@ impl WaylandWindow {
         if self.xdg_activation.is_null() || self.surface.is_null() {
             return false;
         }
+        // Only the latest focus request may activate this surface.
+        self.pending_activation = None;
         if let Some(tok) = host_token.or(self.last_activation_token.as_deref())
             && let Ok(ct) = std::ffi::CString::new(tok)
         {
@@ -4430,22 +4037,22 @@ impl WaylandWindow {
         if tok_obj.is_null() {
             return false;
         }
-        if !self.queue.is_null()
-            && let Some(psq) = self.fns.proxy_set_queue
-        {
-            unsafe { psq(tok_obj, self.queue) };
-        }
-        let ctx = Box::into_raw(Box::new(WlActDone {
+        let ctx = self.pending_activation.insert(Box::new(WlActDone {
+            proxy: tok_obj,
             marshal_flags: self.fns.marshal_flags,
             activation: self.xdg_activation,
             target_surface: self.surface,
         }));
         unsafe {
-            (self.fns.proxy_add_listener)(
+            if (self.fns.proxy_add_listener)(
                 tok_obj,
-                (&XDG_ACT_TOKEN_LISTENER as *const XdgActTokenListener).cast(),
-                ctx.cast(),
-            );
+                xdg_act_token_listener::ptr(),
+                (&raw mut **ctx).cast(),
+            ) != 0
+            {
+                self.pending_activation = None;
+                return false;
+            }
             if !self.seat.is_null() && intent.serial() != 0 {
                 (self.fns.marshal_flags)(tok_obj, 0, null(), 1, 0, intent.serial(), self.seat);
             }
@@ -4528,17 +4135,8 @@ impl WaylandWindow {
                 } else if let Some(prev) = self.last_presented_slot
                     && !self.slots[prev].buffer.is_null()
                 {
+                    self.attach_slot(prev);
                     unsafe {
-                        (self.fns.marshal_flags)(
-                            self.surface,
-                            1,
-                            null(),
-                            self.compositor_ver,
-                            0,
-                            self.slots[prev].buffer,
-                            0i32,
-                            0i32,
-                        );
                         (self.fns.marshal_flags)(self.surface, 6, null(), self.compositor_ver, 0);
                     }
                     self.flush_track();
@@ -4556,13 +4154,9 @@ impl WaylandWindow {
             return Err(WindowError::WindowCreateFailed);
         }
         let granted = crate::Backdrop::grant(req.backdrop, caps);
-        let wa = self.work_area().map(|(_, _, w, h)| (w, h));
-        let (lw, lh) = crate::clamp_size_to_bounds(req.size, req.min_size, None, wa);
+        let (lw, lh) = req.popup_size(self.work_area());
         let s = self.scale.clamp(0.25, 8.0);
-        let (pw, ph) = (
-            ((f64::from(lw) * s).round().max(1.0)) as u32,
-            ((f64::from(lh) * s).round().max(1.0)) as u32,
-        );
+        let (pw, ph) = crate::floating::physical_size((lw, lh), s);
         let mut child = Self::open_inner(
             Some(self.dpy as usize),
             0,
@@ -4577,6 +4171,7 @@ impl WaylandWindow {
                 ..super::WindowOpenOptions::default()
             },
         )?;
+        child.display_owner.clone_from(&self.display_owner);
         if (child.scale - 1.0).abs() <= f64::EPSILON && (s - 1.0).abs() > f64::EPSILON {
             child.set_scale(s);
         } else if (child.scale - s).abs() > 1e-4 {
@@ -4601,30 +4196,10 @@ impl WaylandWindow {
             } else if let Some(h) = &self.last_transient {
                 let _ = child.set_transient(h);
             }
-            let (mw, mh) = (req.min_size.0.max(1) as i32, req.min_size.1.max(1) as i32);
-            unsafe { (child.fns.marshal_flags)(child.xdg_toplevel, 8, null(), 1, 0, mw, mh) };
-            if !req.resizable {
-                unsafe {
-                    (child.fns.marshal_flags)(
-                        child.xdg_toplevel,
-                        8,
-                        null(),
-                        1,
-                        0,
-                        lw as i32,
-                        lh as i32,
-                    );
-                    (child.fns.marshal_flags)(
-                        child.xdg_toplevel,
-                        7,
-                        null(),
-                        1,
-                        0,
-                        lw as i32,
-                        lh as i32,
-                    );
-                }
-            }
+            child.set_resize_limits(super::WindowResizeLimits {
+                min_size: Some((req.min_size.0.max(1), req.min_size.1.max(1))),
+                ..Default::default()
+            });
         }
         let granted = child.granted_backdrop();
         if req.focus {
@@ -4708,19 +4283,7 @@ impl WaylandWindow {
             None
         };
         if let Some(eff) = eff {
-            self.scale = eff;
-            if !self.xdg_state.is_null() {
-                unsafe {
-                    (*self.xdg_state).scale = eff;
-                }
-            }
-            if !self.input.is_null() {
-                let (lw, lh) = wayland_surface_logical_extent(self.buf_w, self.buf_h, eff);
-                unsafe {
-                    (*self.input).logical_size = (lw as f32, lh as f32);
-                }
-            }
-            self.pending_surface_geometry = true;
+            self.apply_scale(eff);
         }
     }
     pub(super) fn set_host_scale_override(&mut self, scale: Option<f64>) {
@@ -4731,6 +4294,9 @@ impl WaylandWindow {
         } else {
             ScaleState::new(self.scale).set_host_override(scale)
         };
+        self.apply_scale(eff);
+    }
+    fn apply_scale(&mut self, eff: f64) {
         self.scale = eff;
         if !self.xdg_state.is_null() {
             unsafe {
@@ -4811,7 +4377,6 @@ impl WaylandWindow {
         if source.is_null() {
             return false;
         }
-        self.assign_queue(source);
         let state_ptr = Box::into_raw(Box::new(WlClipboardSource::new(source, ver, text)));
         unsafe {
             (self.fns.proxy_add_listener)(source, clipboard_source_listener(), state_ptr.cast());
@@ -4831,20 +4396,36 @@ impl WaylandWindow {
         true
     }
 
+    fn attach_slot(&self, idx: usize) {
+        let slot = &self.slots[idx];
+        slot.set_busy(true);
+        unsafe {
+            (self.fns.marshal_flags)(
+                self.surface,
+                1,
+                null(),
+                self.compositor_ver,
+                0,
+                slot.buffer,
+                0i32,
+                0i32,
+            );
+        }
+    }
+
     fn alloc_slot(&mut self, idx: usize, w: u32, h: u32) -> Result<(), WindowError> {
         if self.shm.is_null() {
             return Err(WindowError::PresentFailed);
         }
         let mf = self.fns.marshal_flags;
-        self.slots[idx].destroy(mf);
-        if self.slots[idx].release.is_null() {
-            self.slots[idx].release = Box::into_raw(Box::new(ShmSlotRelease {
-                busy: AtomicBool::new(false),
-                backpressure_waiting: Arc::clone(&self.shm_backpressure_waiting),
-                redraw_ready: Arc::clone(&self.shm_redraw_ready),
-                wake: Arc::clone(&self.wake),
-            }));
-        }
+        let mut slot = ShmSlot::empty();
+        slot.owner = Some(mf);
+        slot.release = Box::into_raw(Box::new(ShmSlotRelease {
+            busy: AtomicBool::new(false),
+            backpressure_waiting: Arc::clone(&self.shm_backpressure_waiting),
+            redraw_ready: Arc::clone(&self.shm_redraw_ready),
+            wake: Arc::clone(&self.wake),
+        }));
         let stride = w.checked_mul(4).ok_or(WindowError::InvalidDimensions)?;
         let size = (stride as usize)
             .checked_mul(h as usize)
@@ -4861,9 +4442,9 @@ impl WaylandWindow {
             unsafe { close(fd) };
             return Err(WindowError::WindowCreateFailed);
         }
-        self.slots[idx].fd = fd;
-        self.slots[idx].ptr = ptr;
-        self.slots[idx].size = size;
+        slot.fd = fd;
+        slot.ptr = ptr;
+        slot.size = size;
         let pool = unsafe {
             mf(
                 self.shm,
@@ -4877,15 +4458,9 @@ impl WaylandWindow {
             )
         };
         if pool.is_null() {
-            self.slots[idx].destroy(mf);
             return Err(WindowError::WindowCreateFailed);
         }
-        if !self.queue.is_null()
-            && let Some(psq) = self.fns.proxy_set_queue
-        {
-            unsafe { psq(pool, self.queue) };
-        }
-        self.slots[idx].pool = pool;
+        slot.pool = pool;
         let buffer = unsafe {
             mf(
                 pool,
@@ -4902,25 +4477,18 @@ impl WaylandWindow {
             )
         };
         if buffer.is_null() {
-            self.slots[idx].destroy(mf);
             return Err(WindowError::WindowCreateFailed);
         }
-        if !self.queue.is_null()
-            && let Some(psq) = self.fns.proxy_set_queue
+        slot.buffer = buffer;
+        if unsafe {
+            (self.fns.proxy_add_listener)(buffer, wl_buffer_listener::ptr(), slot.release.cast())
+        } != 0
         {
-            unsafe { psq(buffer, self.queue) };
+            return Err(WindowError::WindowCreateFailed);
         }
-        unsafe {
-            (self.fns.proxy_add_listener)(
-                buffer,
-                (&WL_BUFFER_LISTENER as *const WlBufferListener).cast(),
-                self.slots[idx].release.cast(),
-            )
-        };
-        self.slots[idx].buffer = buffer;
-        self.slots[idx].w = w;
-        self.slots[idx].h = h;
-        self.slots[idx].set_busy(false);
+        slot.w = w;
+        slot.h = h;
+        self.slots[idx] = slot;
         Ok(())
     }
 
@@ -4929,11 +4497,7 @@ impl WaylandWindow {
             return timeout_ms;
         }
         let rep = unsafe { (*self.input).repeat.time_until_next_ms(Instant::now()) };
-        match (timeout_ms, rep) {
-            (Some(t), Some(r)) => Some(t.min(r)),
-            (None, Some(r)) => Some(r),
-            (t, None) => t,
-        }
+        super::PumpDeadline::wait_ms(timeout_ms, rep)
     }
 
     fn dispatch_with_timeout(&mut self, timeout_ms: Option<u32>) -> bool {
@@ -4959,30 +4523,9 @@ impl WaylandWindow {
                     return true;
                 }
             }
-            let (prepare, prepare_queue) = (self.fns.prepare_read, self.fns.prepare_read_queue);
-            let (dispatch, dispatch_queue) =
-                (self.fns.dispatch_pending, self.fns.dispatch_queue_pending);
-            let prep = |d: Ptr, q: Ptr| -> c_int {
-                if !q.is_null()
-                    && let Some(prq) = prepare_queue
-                {
-                    prq(d, q)
-                } else {
-                    prepare(d)
-                }
-            };
-            let disp = |d: Ptr, q: Ptr| -> c_int {
-                if !q.is_null()
-                    && let Some(dqp) = dispatch_queue
-                {
-                    dqp(d, q)
-                } else {
-                    dispatch(d)
-                }
-            };
             let mut dispatched = false;
-            while prep(self.dpy, self.queue) != 0 {
-                let n = disp(self.dpy, self.queue);
+            while self.fns.prepare(self.dpy, self.queue) != 0 {
+                let n = self.fns.dispatch(self.dpy, self.queue);
                 if n < 0 {
                     return false;
                 }
@@ -5024,7 +4567,7 @@ impl WaylandWindow {
             }
             if wl_ready {
                 let read_ok = (self.fns.read_events)(self.dpy) == 0;
-                let disp_ok = disp(self.dpy, self.queue) >= 0;
+                let disp_ok = self.fns.dispatch(self.dpy, self.queue) >= 0;
                 (read_ok && disp_ok) || wake_ready
             } else {
                 (self.fns.cancel_read)(self.dpy);
@@ -5069,15 +4612,7 @@ impl WaylandWindow {
         self.flush_track();
         // Dispatch any events already buffered in libwayland's userspace queue without blocking.
         // SAFETY: `self.dpy` (and `self.queue`, if non-null) are live while `!self.disconnected`.
-        let dispatched = unsafe {
-            if !self.queue.is_null()
-                && let Some(dqp) = self.fns.dispatch_queue_pending
-            {
-                dqp(self.dpy, self.queue)
-            } else {
-                (self.fns.dispatch_pending)(self.dpy)
-            }
-        };
+        let dispatched = self.fns.dispatch(self.dpy, self.queue);
         dispatched > 0
     }
 
@@ -5246,22 +4781,13 @@ impl WaylandWindow {
         if self.bgra.len() > self.slots[idx].size {
             return Err(WindowError::PresentFailed);
         }
-        let buf = self.slots[idx].buffer;
         let dst = self.slots[idx].ptr.cast::<u8>();
-        self.slots[idx].set_busy(true);
         self.apply_pending_surface_state(w, h);
         unsafe {
             std::ptr::copy_nonoverlapping(self.bgra.as_ptr(), dst, self.bgra.len());
-            (self.fns.marshal_flags)(
-                self.surface,
-                1,
-                null(),
-                self.compositor_ver,
-                0,
-                buf,
-                0i32,
-                0i32,
-            );
+        }
+        self.attach_slot(idx);
+        unsafe {
             let damage_op = if self.compositor_ver >= 4 { 9 } else { 2 };
             (self.fns.marshal_flags)(
                 self.surface,
@@ -5351,11 +4877,10 @@ impl WaylandWindow {
                 }
             }
         }
-        let buf = self.slots[0].buffer;
-        if buf.is_null() {
+        if self.slots[0].buffer.is_null() {
             return false;
         }
-        self.commit_standalone_host_surface_with_buffer(buf, buf_w, buf_h, lw, lh, use_viewport);
+        self.commit_standalone_host_surface_with_buffer(buf_w, buf_h, lw, lh, use_viewport);
         self.host_backdrop_size = Some((lw, lh));
         self.host_backdrop_seq = cur_seq;
         true
@@ -5363,7 +4888,6 @@ impl WaylandWindow {
 
     fn commit_standalone_host_surface_with_buffer(
         &mut self,
-        buf: Ptr,
         buf_w: u32,
         buf_h: u32,
         lw: u32,
@@ -5392,17 +4916,7 @@ impl WaylandWindow {
                 lw as i32,
                 lh as i32,
             );
-            // wl_surface::attach(buf, 0, 0) (opcode 1).
-            mf(
-                self.surface,
-                1,
-                null(),
-                self.compositor_ver,
-                0,
-                buf,
-                0i32,
-                0i32,
-            );
+            self.attach_slot(0);
             // wl_surface::damage_buffer (opcode 9, ver >= 4) or wl_surface::damage (opcode 2).
             let (damage_op, dw, dh) = if self.compositor_ver >= 4 {
                 (9u32, buf_w as i32, buf_h as i32)
@@ -5497,15 +5011,8 @@ impl WaylandWindow {
         self.destroyed = true;
         let _ = self.sweep_outbound_sources(true);
         let mf = self.fns.marshal_flags;
-        for slot in &mut self.slots {
-            slot.destroy(mf);
-            if !slot.release.is_null() {
-                unsafe {
-                    drop(Box::from_raw(slot.release));
-                }
-                slot.release = null_mut();
-            }
-        }
+        // Drop live slots while the dispatch table and display are still valid.
+        self.slots = std::array::from_fn(|_| ShmSlot::empty());
         unsafe {
             if !self.registry.is_null() {
                 (self.fns.proxy_destroy)(self.registry);
@@ -5514,17 +5021,7 @@ impl WaylandWindow {
             if !self.reg_state.is_null() {
                 let reg = Box::from_raw(self.reg_state);
                 for entry_ptr in reg.added_outputs {
-                    let entry = Box::from_raw(entry_ptr);
-                    if !entry.xdg_output.is_null() {
-                        mf(entry.xdg_output, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                    }
-                    if !entry.proxy.is_null() {
-                        if entry.ver >= 3 {
-                            mf(entry.proxy, 0, null(), entry.ver, WL_MARSHAL_FLAG_DESTROY);
-                        } else {
-                            (self.fns.proxy_destroy)(entry.proxy);
-                        }
-                    }
+                    self.fns.release_output(entry_ptr);
                 }
                 self.reg_state = null_mut();
             }
@@ -5553,32 +5050,27 @@ impl WaylandWindow {
                     }
                 }
             }
-            if !self.text_input_mgr.is_null() {
-                mf(self.text_input_mgr, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.text_input_mgr = null_mut();
-            }
-            if !self.cursor_manager.is_null() {
-                mf(self.cursor_manager, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.cursor_manager = null_mut();
-            }
-            if !self.data_manager.is_null() {
-                (self.fns.proxy_destroy)(self.data_manager);
-                self.data_manager = null_mut();
-            }
-            if !self.seat.is_null() {
-                (self.fns.proxy_destroy)(self.seat);
-                self.seat = null_mut();
-            }
-            if !self.layer_surface.is_null() {
-                mf(
-                    self.layer_surface,
-                    7,
-                    null(),
-                    self.layer_shell_ver.max(1),
-                    WL_MARSHAL_FLAG_DESTROY,
-                );
-                self.layer_surface = null_mut();
-            }
+            let release = |slot: &mut Ptr, opcode, version| {
+                if !slot.is_null() {
+                    mf(
+                        std::mem::replace(slot, null_mut()),
+                        opcode,
+                        null(),
+                        version,
+                        WL_MARSHAL_FLAG_DESTROY,
+                    );
+                }
+            };
+            let destroy = |slot: &mut Ptr| {
+                if !slot.is_null() {
+                    (self.fns.proxy_destroy)(std::mem::replace(slot, null_mut()));
+                }
+            };
+            release(&mut self.text_input_mgr, 0, 1);
+            release(&mut self.cursor_manager, 0, 1);
+            destroy(&mut self.data_manager);
+            destroy(&mut self.seat);
+            release(&mut self.layer_surface, 7, self.layer_shell_ver.max(1));
             if !self.layer_shell.is_null() {
                 if self.layer_shell_ver >= 3 {
                     mf(
@@ -5594,122 +5086,38 @@ impl WaylandWindow {
                 self.layer_shell = null_mut();
             }
             for entry_ptr in self.outputs.drain(..) {
-                let entry = Box::from_raw(entry_ptr);
-                if !entry.xdg_output.is_null() {
-                    mf(entry.xdg_output, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                }
-                if !entry.proxy.is_null() {
-                    if entry.ver >= 3 {
-                        mf(entry.proxy, 0, null(), entry.ver, WL_MARSHAL_FLAG_DESTROY);
-                    } else {
-                        (self.fns.proxy_destroy)(entry.proxy);
-                    }
-                }
+                self.fns.release_output(entry_ptr);
             }
-            if !self.xdg_output_mgr.is_null() {
-                mf(self.xdg_output_mgr, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.xdg_output_mgr = null_mut();
-            }
-            if !self.ext_bg_surf.is_null() {
-                mf(self.ext_bg_surf, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.ext_bg_surf = null_mut();
-            }
-            if !self.ext_bg_mgr.is_null() {
-                mf(self.ext_bg_mgr, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.ext_bg_mgr = null_mut();
-            }
-            if !self.kde_blur.is_null() {
-                mf(self.kde_blur, 2, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.kde_blur = null_mut();
-            }
-            if !self.kde_blur_mgr.is_null() {
-                (self.fns.proxy_destroy)(self.kde_blur_mgr);
-                self.kde_blur_mgr = null_mut();
-            }
-            if !self.zxdg_imported.is_null() {
-                mf(self.zxdg_imported, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.zxdg_imported = null_mut();
-            }
-            if !self.zxdg_importer.is_null() {
-                mf(self.zxdg_importer, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.zxdg_importer = null_mut();
-            }
-            if !self.xdg_activation.is_null() {
-                mf(self.xdg_activation, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.xdg_activation = null_mut();
-            }
-            if !self.clap_embedded.is_null() {
-                mf(self.clap_embedded, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.clap_embedded = null_mut();
-            }
-            if !self.clap_embed.is_null() {
-                mf(self.clap_embed, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.clap_embed = null_mut();
-            }
+            release(&mut self.xdg_output_mgr, 0, 1);
+            release(&mut self.ext_bg_surf, 0, 1);
+            release(&mut self.ext_bg_mgr, 0, 1);
+            release(&mut self.kde_blur, 2, 1);
+            destroy(&mut self.kde_blur_mgr);
+            release(&mut self.zxdg_imported, 0, 1);
+            release(&mut self.zxdg_importer, 0, 1);
+            self.pending_activation = None;
+            release(&mut self.xdg_activation, 0, 1);
+            release(&mut self.clap_embedded, 0, 1);
+            release(&mut self.clap_embed, 0, 1);
             // Destroy `zxdg_toplevel_decoration_v1` BEFORE `xdg_toplevel` (avoids `orphaned` error).
-            if !self.xdg_decoration.is_null() {
-                mf(self.xdg_decoration, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.xdg_decoration = null_mut();
-            }
-            if !self.xdg_decoration_mgr.is_null() {
-                mf(
-                    self.xdg_decoration_mgr,
-                    0,
-                    null(),
-                    1,
-                    WL_MARSHAL_FLAG_DESTROY,
-                );
-                self.xdg_decoration_mgr = null_mut();
-            }
-            if !self.xdg_toplevel.is_null() {
-                mf(self.xdg_toplevel, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.xdg_toplevel = null_mut();
-            }
-            if !self.xdg_surface.is_null() {
-                mf(self.xdg_surface, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.xdg_surface = null_mut();
-            }
-            if !self.xdg_wm_base.is_null() {
-                mf(self.xdg_wm_base, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.xdg_wm_base = null_mut();
-            }
-            if !self.frac_scale.is_null() {
-                mf(self.frac_scale, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.frac_scale = null_mut();
-            }
-            if !self.viewport.is_null() {
-                mf(self.viewport, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.viewport = null_mut();
-            }
-            if !self.frac_mgr.is_null() {
-                mf(self.frac_mgr, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.frac_mgr = null_mut();
-            }
-            if !self.viewporter.is_null() {
-                mf(self.viewporter, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.viewporter = null_mut();
-            }
+            release(&mut self.xdg_decoration, 0, 1);
+            release(&mut self.xdg_decoration_mgr, 0, 1);
+            release(&mut self.xdg_toplevel, 0, 1);
+            release(&mut self.xdg_surface, 0, 1);
+            release(&mut self.xdg_wm_base, 0, 1);
+            release(&mut self.frac_scale, 0, 1);
+            release(&mut self.viewport, 0, 1);
+            release(&mut self.frac_mgr, 0, 1);
+            release(&mut self.viewporter, 0, 1);
             if !self.frame_cb.is_null() {
                 let mut cb = Box::from_raw(self.frame_cb);
                 self.frame_cb = null_mut();
                 cb.cleanup();
             }
             // Destroy `subsurface` and `surface` BEFORE freeing `xdg_state` / `input` because
-            // `wl_surface` carries `WL_SURFACE_LISTENER` pointing at `xdg_state`.
-            if !self.subsurface.is_null() {
-                mf(self.subsurface, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.subsurface = null_mut();
-            }
-            if !self.surface.is_null() {
-                mf(
-                    self.surface,
-                    0,
-                    null(),
-                    self.compositor_ver,
-                    WL_MARSHAL_FLAG_DESTROY,
-                );
-                self.surface = null_mut();
-            }
+            // `wl_surface` carries `wl_surface_listener` pointing at `xdg_state`.
+            release(&mut self.subsurface, 0, 1);
+            release(&mut self.surface, 0, self.compositor_ver);
             if !self.xdg_state.is_null() {
                 drop(Box::from_raw(self.xdg_state));
                 self.xdg_state = null_mut();
@@ -5718,19 +5126,9 @@ impl WaylandWindow {
                 drop(Box::from_raw(self.input));
                 self.input = null_mut();
             }
-            self.fallback_epoll = None;
-            if !self.subcompositor.is_null() {
-                mf(self.subcompositor, 0, null(), 1, WL_MARSHAL_FLAG_DESTROY);
-                self.subcompositor = null_mut();
-            }
-            if !self.shm.is_null() {
-                (self.fns.proxy_destroy)(self.shm);
-                self.shm = null_mut();
-            }
-            if !self.compositor.is_null() {
-                (self.fns.proxy_destroy)(self.compositor);
-                self.compositor = null_mut();
-            }
+            release(&mut self.subcompositor, 0, 1);
+            destroy(&mut self.shm);
+            destroy(&mut self.compositor);
             if !self.queue.is_null()
                 && let Some(qd) = self.fns.queue_destroy
             {
@@ -5738,11 +5136,8 @@ impl WaylandWindow {
                 self.queue = null_mut();
             }
             if !self.dpy.is_null() {
-                if self.owns_display {
-                    (self.fns.disconnect)(self.dpy);
-                } else {
-                    let _ = (self.fns.flush)(self.dpy);
-                }
+                let _ = (self.fns.flush)(self.dpy);
+                self.display_owner = None;
                 self.dpy = null_mut();
             }
             if !self.lib.is_null() {
@@ -5781,7 +5176,6 @@ unsafe extern "C" fn wl_probe_global(
     let iface_bytes = unsafe { CStr::from_ptr(interface) }.to_bytes();
     if iface_bytes == b"wl_output" && !st.output_iface.is_null() {
         let ver = version.clamp(1, 4);
-        let iface_name = unsafe { *st.output_iface.cast::<*const c_char>() };
         let op = unsafe {
             (st.marshal_flags)(
                 registry,
@@ -5790,7 +5184,7 @@ unsafe extern "C" fn wl_probe_global(
                 ver,
                 0,
                 name,
-                iface_name,
+                interface,
                 ver,
                 null::<c_void>(),
             )
@@ -5820,10 +5214,7 @@ unsafe extern "C" fn wl_probe_global(
     }
 }
 unsafe extern "C" fn wl_probe_global_remove(_: Ptr, _: Ptr, _: u32) {}
-static WL_PROBE_REGISTRY_LISTENER: WlRegistryListener = WlRegistryListener {
-    global: wl_probe_global,
-    global_remove: wl_probe_global_remove,
-};
+wayland_input::listener!(wl_probe_registry_listener { wl_probe_global(Ptr, Ptr, u32, *const c_char, u32), wl_probe_global_remove(Ptr, Ptr, u32) });
 
 pub(super) fn dock_outputs() -> Vec<String> {
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
@@ -5861,7 +5252,7 @@ pub(super) fn dock_outputs() -> Vec<String> {
             };
             proxy_add_listener(
                 registry,
-                (&WL_PROBE_REGISTRY_LISTENER as *const WlRegistryListener).cast(),
+                wl_probe_registry_listener::ptr(),
                 (&raw mut probe).cast(),
             );
             if bounded_wayland_sync(dpy, null_mut(), &fns, WAYLAND_INIT_SYNC_TIMEOUT_MS)
@@ -5885,11 +5276,7 @@ pub(super) fn dock_outputs() -> Vec<String> {
                     .collect();
                 for entry in &mut entries {
                     let ptr: *mut WlOutputEntry = &raw mut **entry;
-                    proxy_add_listener(
-                        entry.proxy,
-                        (&WL_OUTPUT_LISTENER as *const WlOutputListener).cast(),
-                        ptr.cast(),
-                    );
+                    proxy_add_listener(entry.proxy, wl_output_listener::ptr(), ptr.cast());
                     if entry.ver < 4 && !probe.xdg_output_mgr.is_null() {
                         let xo = marshal_flags(
                             probe.xdg_output_mgr,
@@ -5902,11 +5289,7 @@ pub(super) fn dock_outputs() -> Vec<String> {
                         );
                         if !xo.is_null() {
                             entry.xdg_output = xo;
-                            proxy_add_listener(
-                                xo,
-                                (&ZXDG_OUTPUT_LISTENER as *const ZxdgOutputListener).cast(),
-                                ptr.cast(),
-                            );
+                            proxy_add_listener(xo, zxdg_output_listener::ptr(), ptr.cast());
                         }
                     }
                 }
@@ -5949,6 +5332,58 @@ pub(super) fn dock_outputs() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_proxy_retires_once_on_completion_or_early_close() {
+        use std::sync::Mutex;
+        static CALLS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn record(
+            _: Ptr,
+            op: u32,
+            _: *const c_void,
+            _: u32,
+            flags: u32,
+            _: ...
+        ) -> Ptr {
+            CALLS.lock().unwrap().push((op, flags));
+            null_mut()
+        }
+        let proxy = std::ptr::dangling_mut::<c_void>();
+        let pending = || {
+            Box::new(WlActDone {
+                proxy,
+                marshal_flags: record,
+                activation: proxy,
+                target_surface: proxy,
+            })
+        };
+        drop(pending());
+        let mut completed = pending();
+        unsafe { xdg_act_token_done((&raw mut *completed).cast(), proxy, c"token".as_ptr()) };
+        drop(completed);
+        assert_eq!(
+            *CALLS.lock().unwrap(),
+            [
+                (4, WL_MARSHAL_FLAG_DESTROY),
+                (2, 0),
+                (4, WL_MARSHAL_FLAG_DESTROY)
+            ]
+        );
+    }
+
+    #[test]
+    fn popup_keeps_owned_display_alive_after_parent_drop() {
+        unsafe extern "C" fn disconnect(p: Ptr) {
+            unsafe { *p.cast::<bool>() = true };
+        }
+        let mut closed = false;
+        let parent = std::rc::Rc::new(DisplayOwner((&raw mut closed).cast(), disconnect));
+        let child = parent.clone();
+        drop(parent);
+        assert!(!closed);
+        drop(child);
+        assert!(closed);
+    }
 
     #[test]
     fn wayland_fractional_scale_and_viewport_plan() {
@@ -6518,6 +5953,27 @@ mod tests {
         assert_eq!(*OPCODES.lock().expect("lock"), vec![6, 7]);
         assert_eq!(st.ime.last_sent_rect, Some([44, 21, 1, 16]));
 
+        st.ime.surrounding = Some(("é日".into(), 2));
+        let data = (&raw mut st).cast();
+        unsafe {
+            ti_delete_surrounding(data, dummy_ti, 2, 3);
+            ti_commit(data, dummy_ti, c"x".as_ptr());
+        }
+        assert!(st.events.is_empty());
+        unsafe {
+            ti_done(data, dummy_ti, 0); // Older than both cursor commits.
+        }
+        let mut batch = Vec::new();
+        st.events.drain_into(&mut batch);
+        assert!(
+            matches!(&batch[..],[NativeEvent::KeyDown { key: NativeKey::Backspace,.. }, NativeEvent::KeyUp{..}, NativeEvent::KeyDown {key:NativeKey::Delete,..}, NativeEvent::KeyUp{..}, NativeEvent::Ime(crate::NativeImeEvent::Commit(s))] if s=="x")
+        );
+        st.ime.surrounding = Some(("é".into(), 2));
+        unsafe {
+            ti_delete_surrounding(data, dummy_ti, 1, 0);
+            ti_done(data, dummy_ti, 0); // Older than both cursor commits.
+        }
+        assert!(st.events.is_empty());
         // Clearing cursor rect disables + commits.
         OPCODES.lock().expect("lock").clear();
         st.ime.cursor_rect = None;
@@ -7385,7 +6841,6 @@ mod tests {
             xdg_state: &raw mut *xdg_state,
             input: null_mut(),
             reg_state: null_mut(),
-            fallback_epoll: None,
             text_input_mgr: null_mut(),
             cursor_manager: null_mut(),
             data_manager: null_mut(),
@@ -7411,7 +6866,7 @@ mod tests {
             queue: null_mut(),
             dpy: null_mut(),
             lib: null_mut(),
-            owns_display: false,
+            display_owner: None,
             is_nested: false,
             readiness: WaylandSurfaceReadiness::AwaitingInitialConfigure,
             dock_options: None,
@@ -7429,6 +6884,7 @@ mod tests {
             wake: Arc::new(WakeFd::new()),
             bgra: Vec::new(),
             last_transient: None,
+            pending_activation: None,
             last_activation_token: None,
             disconnected: false,
             close_pending: false,
@@ -7675,7 +7131,6 @@ mod tests {
             xdg_state: null_mut(),
             input: null_mut(),
             reg_state: null_mut(),
-            fallback_epoll: None,
             text_input_mgr: null_mut(),
             cursor_manager: null_mut(),
             data_manager: null_mut(),
@@ -7701,7 +7156,7 @@ mod tests {
             queue: null_mut(),
             dpy: dummy_dpy,
             lib: null_mut(),
-            owns_display: false,
+            display_owner: None,
             is_nested: false,
             readiness: WaylandSurfaceReadiness::Ready,
             dock_options: None,
@@ -7719,6 +7174,7 @@ mod tests {
             wake: Arc::new(WakeFd::new()),
             bgra: Vec::new(),
             last_transient: None,
+            pending_activation: None,
             last_activation_token: None,
             disconnected: false,
             close_pending: false,
@@ -7767,6 +7223,7 @@ mod tests {
             wake: Arc::clone(&win.wake),
         }));
         win.slots[0] = ShmSlot {
+            owner: None,
             pool: null_mut(),
             buffer: dummy_buf,
             fd: -1,
@@ -7811,6 +7268,33 @@ mod tests {
             "staged surface state must precede attach and commit: {shm_calls:?}"
         );
 
+        win.slots[0].set_busy(false);
+        let role = std::mem::replace(&mut win.xdg_surface, null_mut());
+        win.set_visible(true);
+        win.xdg_surface = role;
+        assert!(
+            win.slots[0].is_busy(),
+            "remap must reacquire compositor ownership"
+        );
+        assert!(win.fns.private_queue(win.dpy).is_err());
+        unsafe extern "C" fn no_queue(_: Ptr) -> Ptr {
+            null_mut()
+        }
+        unsafe extern "C" fn set_queue(_: Ptr, _: Ptr) {}
+        unsafe extern "C" fn dispatch(_: Ptr, _: Ptr) -> c_int {
+            0
+        }
+        let mut fns = win.fns;
+        fns.create_queue = Some(no_queue);
+        fns.queue_destroy = Some(stub_destroy);
+        fns.proxy_set_queue = Some(set_queue);
+        fns.proxy_create_wrapper = Some(no_queue);
+        fns.proxy_wrapper_destroy = Some(stub_destroy);
+        fns.dispatch_queue_pending = Some(dispatch);
+        fns.prepare_read_queue = Some(dispatch);
+        assert!(fns.private_queue(win.dpy).is_err());
+        assert!(fns.target(win.dpy, dummy_surf).is_none());
+
         // 3b. When all 3 SHM slots are busy (backpressure), present_rgba8 returns Ok(())
         // without committing and marks cpu_present_deferred() == true.
         let mut extra_bufs = [[0u8; 4 * 4 * 4]; 2];
@@ -7832,6 +7316,7 @@ mod tests {
             extra_bufs.iter_mut().zip(extra_rels.iter()).enumerate()
         {
             win.slots[slot_idx + 1] = ShmSlot {
+                owner: None,
                 fd: -1,
                 ptr: buf.as_mut_ptr().cast(),
                 size: buf.len(),
@@ -8260,8 +7745,6 @@ mod tests {
             marshal_flags: mock_marshal_flags,
             proxy_destroy: mock_proxy_destroy,
             proxy_add_listener: mock_add_listener,
-            proxy_set_queue: None,
-            queue: null_mut(),
             xdg_state: &raw mut xdg,
             want_subcompositor: false,
             want_nested: false,
