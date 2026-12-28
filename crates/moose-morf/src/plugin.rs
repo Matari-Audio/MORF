@@ -28,6 +28,7 @@ use morf_os::{
 
 use moose_params::ParamIndex;
 
+use crate::editor::{DiagSessionSlot, with_diag_session_slot, with_opt_diag_session};
 use crate::update_prompt::UpdatePrompt;
 use crate::{GpuComputeHandle, MorfEditor, ParamEdit, TypedBridge};
 
@@ -842,6 +843,8 @@ pub struct PluginWindowManager {
     host_visible: bool,
     windows: Vec<ChildWindow>,
     events: Vec<PluginWindowEvent>,
+    diag_session: Option<moose_core::diagnostics::SessionHandle>,
+    diag_session_slot: Option<Rc<RefCell<DiagSessionSlot>>>,
 }
 
 impl Debug for PluginWindowManager {
@@ -862,7 +865,54 @@ impl PluginWindowManager {
             host_visible: true,
             windows: Vec::new(),
             events: Vec::new(),
+            diag_session: None,
+            diag_session_slot: None,
         }
+    }
+
+    /// Binds this window manager and all currently open child windows to `session`.
+    pub fn bind_diagnostics_session(&mut self, session: moose_core::diagnostics::SessionHandle) {
+        if let Some(slot) = &self.diag_session_slot {
+            slot.borrow_mut().set(session.clone());
+        }
+        self.diag_session = Some(session.clone());
+        for w in &mut self.windows {
+            w.editor.bind_diagnostics_session(session.clone());
+        }
+    }
+
+    pub(crate) fn attach_diag_session_slot(&mut self, slot: Rc<RefCell<DiagSessionSlot>>) {
+        let already_same = self
+            .diag_session_slot
+            .as_ref()
+            .is_some_and(|existing| Rc::ptr_eq(existing, &slot));
+        if already_same {
+            if let Some(session) = slot.borrow().get() {
+                self.diag_session = Some(session);
+            }
+            return;
+        }
+        {
+            let mut guard = slot.borrow_mut();
+            if let Some(session) = guard.get() {
+                self.diag_session = Some(session);
+            } else if let Some(session) = &self.diag_session {
+                guard.set(session.clone());
+            }
+        }
+        for w in &mut self.windows {
+            w.editor.set_diag_session_slot(Rc::clone(&slot));
+        }
+        self.diag_session_slot = Some(slot);
+    }
+
+    fn effective_diag_session(&self) -> Option<moose_core::diagnostics::SessionHandle> {
+        if let Some(slot) = &self.diag_session_slot
+            && let Some(session) = slot.borrow().get()
+        {
+            return Some(session);
+        }
+        self.diag_session.clone()
     }
     fn find(&self, id: WindowId) -> Option<&ChildWindow> {
         self.windows.iter().find(|w| w.id == id)
@@ -936,15 +986,23 @@ impl PluginWindowManager {
         let (pw, ph) = native.size();
         let lw = ((f64::from(pw) / scale).round().max(1.0)) as u32;
         let lh = ((f64::from(ph) / scale).round().max(1.0)) as u32;
-        let editor = build_child_editor(
-            native,
-            lw,
-            lh,
-            scale,
-            granted,
-            request.min_size,
-            Box::new(view),
-        )?;
+        let effective_session = self.effective_diag_session();
+        let mut editor = with_opt_diag_session(effective_session.as_ref(), || {
+            build_child_editor(
+                native,
+                lw,
+                lh,
+                scale,
+                granted,
+                request.min_size,
+                Box::new(view),
+            )
+        })?;
+        if let Some(slot) = &self.diag_session_slot {
+            editor.set_diag_session_slot(Rc::clone(slot));
+        } else if let Some(session) = effective_session {
+            editor.bind_diagnostics_session(session);
+        }
         let raw = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         let id = WindowId::new(raw).ok_or(WindowRefused::Platform)?;
@@ -1110,10 +1168,11 @@ impl PluginWindowManager {
                     .push(PluginWindowEvent::Resized(w.id, sz.0, sz.1));
             }
             let has_pending = w.editor.window_mut().has_pending_events();
-            if w.editor.driver().ui().is_animating()
-                || w.editor.driver().wants_frame()
-                || has_pending
-            {
+            let child_session = w.editor.current_diag_session();
+            let child_wants_frame = with_opt_diag_session(child_session.as_ref(), || {
+                w.editor.driver().ui().is_animating() || w.editor.driver().wants_frame()
+            });
+            if child_wants_frame || has_pending {
                 active = true;
             }
         }
@@ -1174,6 +1233,7 @@ enum WindowOp {
 struct EditorWindowsInner {
     caps: WindowCaps,
     intent: Rc<RefCell<Option<UserIntent>>>,
+    diag_session: Rc<RefCell<DiagSessionSlot>>,
     compute: GpuComputeHandle,
     pending_self_resize: Rc<Cell<Option<(u32, u32)>>>,
     open_ids: Vec<WindowId>,
@@ -1228,6 +1288,9 @@ impl EditorWindows {
             inner: Rc::new(RefCell::new(EditorWindowsInner {
                 caps,
                 intent: Rc::new(RefCell::new(None)),
+                diag_session: Rc::new(RefCell::new(DiagSessionSlot::new(
+                    moose_core::diagnostics::current_session(),
+                ))),
                 compute: GpuComputeHandle::new_unavailable(),
                 pending_self_resize: Rc::new(Cell::new(None)),
                 open_ids: Vec::new(),
@@ -1236,6 +1299,23 @@ impl EditorWindows {
             })),
             dock,
         }
+    }
+    /// Binds this window handle (and any child popups opened through it) to `session`.
+    pub fn bind_diagnostics_session(&self, session: moose_core::diagnostics::SessionHandle) {
+        let slot = self.diag_session_slot();
+        slot.borrow_mut().set(session);
+    }
+    /// Returns the diagnostics session currently bound to this window handle, if any.
+    #[must_use]
+    pub fn diagnostics_session(&self) -> Option<moose_core::diagnostics::SessionHandle> {
+        self.inner.borrow().diag_session.borrow().get()
+    }
+    pub(crate) fn diag_session_slot(&self) -> Rc<RefCell<DiagSessionSlot>> {
+        Rc::clone(&self.inner.borrow().diag_session)
+    }
+    pub(crate) fn with_diag_session<R>(&self, f: impl FnOnce() -> R) -> R {
+        let slot = self.diag_session_slot();
+        with_diag_session_slot(&slot, f)
     }
     /// Opt-in desktop docking controller when [`PluginEditor::with_docking`] is configured.
     #[inline]
@@ -1315,32 +1395,36 @@ impl EditorWindows {
         self.inner.borrow().pending_self_resize.take()
     }
     fn flush_ops(&self, mgr: &mut PluginWindowManager, owner: &NativeWindow) -> bool {
+        let slot = self.diag_session_slot();
+        mgr.attach_diag_session_slot(Rc::clone(&slot));
         let ops = std::mem::take(&mut self.inner.borrow_mut().ops);
         let had_ops = !ops.is_empty();
-        for op in ops {
-            match op {
-                WindowOp::Open {
-                    req,
-                    intent,
-                    view,
-                    reply,
-                } => {
-                    *reply.borrow_mut() =
-                        Some(mgr.open_with_view(owner, req, intent, DynView::plain(view)));
-                }
-                WindowOp::Close(id) => mgr.close(id),
-                WindowOp::Focus(id, intent) => {
-                    let _ = mgr.focus(id, intent);
-                }
-                WindowOp::SetTitle(id, title) => mgr.set_title(id, &title),
-                WindowOp::SetBackdrop(id, backdrop) => {
-                    let _ = mgr.set_backdrop(id, backdrop);
-                }
-                WindowOp::Resize(id, size, min_size) => {
-                    mgr.resize_window(id, size, min_size);
+        with_diag_session_slot(&slot, || {
+            for op in ops {
+                match op {
+                    WindowOp::Open {
+                        req,
+                        intent,
+                        view,
+                        reply,
+                    } => {
+                        *reply.borrow_mut() =
+                            Some(mgr.open_with_view(owner, req, intent, DynView::plain(view)));
+                    }
+                    WindowOp::Close(id) => mgr.close(id),
+                    WindowOp::Focus(id, intent) => {
+                        let _ = mgr.focus(id, intent);
+                    }
+                    WindowOp::SetTitle(id, title) => mgr.set_title(id, &title),
+                    WindowOp::SetBackdrop(id, backdrop) => {
+                        let _ = mgr.set_backdrop(id, backdrop);
+                    }
+                    WindowOp::Resize(id, size, min_size) => {
+                        mgr.resize_window(id, size, min_size);
+                    }
                 }
             }
-        }
+        });
         self.sync_events(mgr) || had_ops
     }
     fn sync_events(&self, mgr: &mut PluginWindowManager) -> bool {
@@ -1378,6 +1462,7 @@ struct ColdCommands {
     backdrop: Option<Backdrop>,
     focus: Option<bool>,
     request_close: bool,
+    diag_session: Option<moose_core::diagnostics::SessionHandle>,
 }
 
 #[derive(Default)]
@@ -1516,6 +1601,11 @@ impl EditorMailbox {
     }
 
     fn apply_to<V: View>(&self, ed: &mut MorfEditor<V>, mgr: &mut PluginWindowManager) {
+        let pending_session = lock_unpoison(&self.cold).diag_session.take();
+        if let Some(session) = pending_session {
+            ed.bind_diagnostics_session(session.clone());
+            mgr.bind_diagnostics_session(session);
+        }
         if let Some(bh) = &self.bounds_handle {
             let rev = bh.revision();
             if self.applied_bounds_rev.swap(rev, Ordering::AcqRel) != rev {
@@ -1823,6 +1913,8 @@ pub(crate) fn build_editor_state(
         ed.set_user_scale_override(Some(us));
     }
     ed.set_intent_cell(win_handle.intent_cell());
+    let diag_slot = win_handle.diag_session_slot();
+    ed.set_diag_session_slot(Rc::clone(&diag_slot));
     ed.on_passed_xkb_key(move |[keycode, keysym, mods], pressed| {
         let _ = host_for_xkb.forward_xkb_key(keycode, keysym, mods, pressed);
     });
@@ -1834,7 +1926,9 @@ pub(crate) fn build_editor_state(
     }
     ed.set_declared_min_size(if is_docked { (1, 1) } else { eff_min });
     ed.set_max_size(if is_docked { None } else { eff_max });
-    Ok((ed, PluginWindowManager::new(caps), win_handle, init_size))
+    let mut mgr = PluginWindowManager::new(caps);
+    mgr.attach_diag_session_slot(diag_slot);
+    Ok((ed, mgr, win_handle, init_size))
 }
 
 struct EmbeddedEditor {
@@ -2196,6 +2290,7 @@ pub(crate) struct DetachedSpec {
     pub(crate) backdrop: Backdrop,
     pub(crate) build: Arc<BuildView>,
     pub(crate) wake_slot: WakeSlot,
+    pub(crate) diag_session: Option<moose_core::diagnostics::SessionHandle>,
 }
 
 /// Bounded stack size (8 MiB) for background editor threads (Linux X11 / floating Wayland / headless).
@@ -2476,6 +2571,7 @@ pub struct PluginEditor {
     last_activation_token: Option<String>,
     active_ctx: Option<PluginContext>,
     active: Option<ActiveEditor>,
+    diag_session: Option<moose_core::diagnostics::SessionHandle>,
     lifecycle: moose_core::EditorLifecycle,
 }
 
@@ -2546,7 +2642,30 @@ impl PluginEditor {
             last_activation_token: None,
             active_ctx: None,
             active: None,
+            diag_session: None,
             lifecycle: moose_core::EditorLifecycle::new(),
+        }
+    }
+
+    /// Explicitly binds this editor (and any open main/popup views and `EditorWindows`) to
+    /// `session`, ensuring `moose_core::diagnostics::current_session()` resolves strictly to the
+    /// owning plugin instance across main and child popup frames.
+    pub fn bind_diagnostics_session(&mut self, session: moose_core::diagnostics::SessionHandle) {
+        self.diag_session = Some(session.clone());
+        self.sync_docking_spec();
+        match &self.active {
+            Some(ActiveEditor::Embedded(slot)) => {
+                let _ = slot.with(|h| {
+                    h.ed.bind_diagnostics_session(session.clone());
+                    h.win_handle.bind_diagnostics_session(session.clone());
+                    h.mgr.bind_diagnostics_session(session.clone());
+                });
+            }
+            Some(ActiveEditor::Threaded { mailbox, wake, .. }) => {
+                lock_unpoison(&mailbox.cold).diag_session = Some(session);
+                wake.wake();
+            }
+            None => {}
         }
     }
 
@@ -2751,6 +2870,7 @@ impl PluginEditor {
             last_activation_token: None,
             active_ctx: None,
             active: None,
+            diag_session: spec.diag_session.clone(),
             lifecycle: moose_core::EditorLifecycle::new(),
         }
     }
@@ -2767,6 +2887,16 @@ impl PluginEditor {
             backdrop: self.backdrop,
             build: Arc::clone(&self.build),
             wake_slot: self.wake_slot.clone(),
+            diag_session: self
+                .diag_session
+                .clone()
+                .or_else(moose_core::diagnostics::current_session),
+        }
+    }
+
+    fn capture_diag_session_if_unbound(&mut self) {
+        if self.diag_session.is_none() {
+            self.diag_session = moose_core::diagnostics::current_session();
         }
     }
 
@@ -3160,6 +3290,7 @@ impl PluginEditor {
         caps: Option<WindowCaps>,
     ) {
         self.close();
+        self.capture_diag_session_if_unbound();
         self.sync_docking_spec();
         self.open_threaded(
             ParentWindow::Headless,
@@ -3198,7 +3329,8 @@ impl PluginEditor {
             Arc::clone(&done),
         );
         let (tx, rx) = mpsc::sync_channel::<WakeHandle>(1);
-        let diag_session = moose_core::diagnostics::current_session();
+        self.capture_diag_session_if_unbound();
+        let diag_session = self.diag_session.clone();
         let thread = std::thread::Builder::new()
             .name(format!("{}-editor", self.title.to_lowercase()))
             .stack_size(EDITOR_THREAD_STACK_SIZE)
@@ -3335,13 +3467,17 @@ impl PluginEditor {
         host_backend: crate::dock::HostDisplayBackend,
         on_native_close: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
+        self.capture_diag_session_if_unbound();
         if !is_top_level {
             self.sync_docking_spec();
         }
         let ctx_for_dock = context.clone();
         context.set_editor_waker(Some(self.wake_slot.waker()));
         let cfg = self.editor_open_config(is_top_level);
-        let state = win.and_then(|w| build_editor_state(w, &cfg, context, &*self.build));
+        let diag_session = self.diag_session.clone();
+        let state = with_opt_diag_session(diag_session.as_ref(), || {
+            win.and_then(|w| build_editor_state(w, &cfg, context, &*self.build))
+        });
         let (mut ed, mgr, win_handle, init_size) = match state {
             Ok(s) => s,
             Err(e) => {
@@ -3904,6 +4040,7 @@ impl Editor for PluginEditor {
             cb(None);
         }
         self.sync_user_scale();
+        self.capture_diag_session_if_unbound();
         self.sync_docking_spec();
         let host_backend = crate::dock::HostDisplayBackend::from_raw_parent(&parent);
         let (pw, ph) = phys_size(self.size, self.scale);
@@ -3995,26 +4132,32 @@ impl Editor for PluginEditor {
     /// Renders one frame of the view at the current logical size and scale in a headless window
     /// (what `cargo moose screenshot` and `moose_test::assert_screenshot` capture): RGBA8 at physical size.
     fn screenshot(&mut self, params: Arc<dyn moose_params::Params>) -> Option<(Vec<u8>, u32, u32)> {
-        let view = self.build_headless_view(for_test_params(params));
-        // `cargo moose screenshot --scale` and `*_at_scale` set the override; a headless editor never gets a host scale.
-        let scale = moose_core::screenshot::override_scale().unwrap_or(self.scale);
-        let mut ed = MorfEditor::open(
-            ParentWindow::Headless,
-            self.size.0,
-            self.size.1,
-            scale,
-            self.title,
-            view,
-        )
-        .ok()?;
-        if let Some(us) = self.bounds_handle.user_scale_override() {
-            ed.set_user_scale_override(Some(us));
-        }
-        ed.set_declared_min_size(self.min_size());
-        ed.set_max_size(self.max);
-        ed.tick(1.0 / 60.0).ok()?;
-        let px = ed.pixmap();
-        Some((px.data().to_vec(), px.width(), px.height()))
+        let diag_session = self
+            .diag_session
+            .clone()
+            .or_else(moose_core::diagnostics::current_session);
+        with_opt_diag_session(diag_session.as_ref(), || {
+            let view = self.build_headless_view(for_test_params(params));
+            // `cargo moose screenshot --scale` and `*_at_scale` set the override; a headless editor never gets a host scale.
+            let scale = moose_core::screenshot::override_scale().unwrap_or(self.scale);
+            let mut ed = MorfEditor::open(
+                ParentWindow::Headless,
+                self.size.0,
+                self.size.1,
+                scale,
+                self.title,
+                view,
+            )
+            .ok()?;
+            if let Some(us) = self.bounds_handle.user_scale_override() {
+                ed.set_user_scale_override(Some(us));
+            }
+            ed.set_declared_min_size(self.min_size());
+            ed.set_max_size(self.max);
+            ed.tick(1.0 / 60.0).ok()?;
+            let px = ed.pixmap();
+            Some((px.data().to_vec(), px.width(), px.height()))
+        })
     }
 
     fn standalone_window_host(&self) -> Option<Box<dyn moose_core::editor::StandaloneWindowHost>> {
@@ -4025,15 +4168,21 @@ impl Editor for PluginEditor {
 impl PluginEditor {
     fn build_headless_view(&mut self, ctx: PluginContext) -> DynView {
         self.sync_user_scale();
-        let wins =
-            EditorWindows::new_with_dock(WindowCaps::default(), self.active_dock_controller());
-        DynView {
-            inner: (self.build)(ctx, wins),
-            fallback_bounds: self.host_bounds,
-            suppress_host_bounds: false,
-            host_resize: None,
-            updates: None,
-        }
+        let diag_session = self
+            .diag_session
+            .clone()
+            .or_else(moose_core::diagnostics::current_session);
+        with_opt_diag_session(diag_session.as_ref(), || {
+            let wins =
+                EditorWindows::new_with_dock(WindowCaps::default(), self.active_dock_controller());
+            DynView {
+                inner: (self.build)(ctx, wins),
+                fallback_bounds: self.host_bounds,
+                suppress_host_bounds: false,
+                host_resize: None,
+                updates: None,
+            }
+        })
     }
 
     /// Builds a headless [`morf::host::Driver`] over this editor's view without opening a window,
@@ -6235,5 +6384,403 @@ mod child_window_tests {
         );
         mgr.close(opened.id);
         ed.close();
+    }
+
+    #[test]
+    fn plugin_editor_and_popup_views_observe_bound_diag_session_and_rebind_updates_popups() {
+        let _diag_lock = lock_unpoison(&crate::editor::DIAG_SESSION_TEST_LOCK);
+        use crate::popup_window::{PopupWindowHost, PopupWindowSpec};
+        use moose_core::diagnostics::{
+            SessionGuard, SessionInfo, current_session, with_active_session,
+        };
+        use std::sync::atomic::AtomicU64;
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-plugin-popup-diag-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let sample_info = |id: &str| SessionInfo {
+            plugin_id: id.to_owned(),
+            plugin_name: id.to_owned(),
+            plugin_version: "1.0.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Standalone,
+            host_name: "TestHost".to_owned(),
+        };
+
+        let id_a = "com.matari.test.plugin_popup_diag.a";
+        let id_b = "com.matari.test.plugin_popup_diag.b";
+        let id_c = "com.matari.test.plugin_popup_diag.c";
+
+        let guard_a = SessionGuard::begin_in(&dir, sample_info(id_a));
+        let session_a = guard_a.handle();
+        let guard_c = SessionGuard::begin_in(&dir, sample_info(id_c));
+        let session_c = guard_c.handle();
+        // Create session B last so PROCESS_ACTIVE_SESSION points at B.
+        let guard_b = SessionGuard::begin_in(&dir, sample_info(id_b));
+        let session_b = guard_b.handle();
+        assert_eq!(
+            current_session().map(|s| s.plugin_identity().0),
+            Some(id_b.to_owned())
+        );
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum DialogKey {
+            Settings,
+            Diagnostics,
+        }
+
+        struct ChildSpyView {
+            builds: Arc<Mutex<Vec<Option<String>>>>,
+            dirty: Arc<AtomicBool>,
+        }
+
+        impl View for ChildSpyView {
+            fn changed(&mut self) -> bool {
+                self.dirty.swap(false, Ordering::AcqRel)
+            }
+
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                lock_unpoison(&self.builds).push(current_session().map(|s| s.plugin_identity().0));
+                morf::El::empty()
+            }
+        }
+
+        struct MainSpyView {
+            wins: EditorWindows,
+            popups: PopupWindowHost<DialogKey>,
+            open_second: Arc<AtomicBool>,
+            main_dirty: Arc<AtomicBool>,
+            child_dirty: Arc<AtomicBool>,
+            main_builds: Arc<Mutex<Vec<Option<String>>>>,
+            popup_builds: Arc<Mutex<Vec<Option<String>>>>,
+            popup2_builds: Arc<Mutex<Vec<Option<String>>>>,
+        }
+
+        impl View for MainSpyView {
+            fn changed(&mut self) -> bool {
+                self.popups.poll(&self.wins) || self.main_dirty.swap(false, Ordering::AcqRel)
+            }
+
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                lock_unpoison(&self.main_builds)
+                    .push(current_session().map(|s| s.plugin_identity().0));
+                let mut desired = vec![(
+                    DialogKey::Settings,
+                    PopupWindowSpec::new("Settings", (240, 160)),
+                )];
+                if self.open_second.load(Ordering::Acquire) {
+                    desired.push((
+                        DialogKey::Diagnostics,
+                        PopupWindowSpec::new("Diagnostics", (240, 160)),
+                    ));
+                }
+                let popup_builds = Arc::clone(&self.popup_builds);
+                let popup2_builds = Arc::clone(&self.popup2_builds);
+                let child_dirty = Arc::clone(&self.child_dirty);
+                let _ = self.popups.sync(&self.wins, &desired, |key| match key {
+                    DialogKey::Settings => Box::new(ChildSpyView {
+                        builds: Arc::clone(&popup_builds),
+                        dirty: Arc::clone(&child_dirty),
+                    }),
+                    DialogKey::Diagnostics => Box::new(ChildSpyView {
+                        builds: Arc::clone(&popup2_builds),
+                        dirty: Arc::new(AtomicBool::new(true)),
+                    }),
+                });
+                morf::El::empty()
+            }
+        }
+
+        let open_second = Arc::new(AtomicBool::new(false));
+        let main_dirty = Arc::new(AtomicBool::new(true));
+        let child_dirty = Arc::new(AtomicBool::new(true));
+        let main_builds = Arc::new(Mutex::new(Vec::new()));
+        let popup_builds = Arc::new(Mutex::new(Vec::new()));
+        let popup2_builds = Arc::new(Mutex::new(Vec::new()));
+
+        let mut editor =
+            PluginEditor::new_with_windows("DiagPopupPlugin", (320, 200), (160, 120), {
+                let open_second = Arc::clone(&open_second);
+                let main_dirty = Arc::clone(&main_dirty);
+                let child_dirty = Arc::clone(&child_dirty);
+                let main_builds = Arc::clone(&main_builds);
+                let popup_builds = Arc::clone(&popup_builds);
+                let popup2_builds = Arc::clone(&popup2_builds);
+                move |_ctx, wins| MainSpyView {
+                    wins,
+                    popups: PopupWindowHost::new(true),
+                    open_second: Arc::clone(&open_second),
+                    main_dirty: Arc::clone(&main_dirty),
+                    child_dirty: Arc::clone(&child_dirty),
+                    main_builds: Arc::clone(&main_builds),
+                    popup_builds: Arc::clone(&popup_builds),
+                    popup2_builds: Arc::clone(&popup2_builds),
+                }
+            });
+        // Bind editor explicitly to session A while session B is process-active.
+        editor.bind_diagnostics_session(session_a);
+
+        let mut win =
+            NativeWindow::open(ParentWindow::Headless, 320, 200, "DiagPopupMain").expect("win");
+        win.set_window_caps(WindowCaps {
+            windows: true,
+            transient: true,
+            positioning: true,
+            backdrop: Backdrop::Opaque,
+        });
+        editor.open_embedded_window(Ok(win), empty_test_ctx());
+
+        let (slot_key, slot_alive, slot_mb) = match &editor.active {
+            Some(ActiveEditor::Embedded(slot)) => {
+                (slot.key, Arc::clone(&slot.alive), Arc::clone(&slot.mailbox))
+            }
+            _ => panic!("expected embedded active editor"),
+        };
+
+        // Pump under outer TLS session B: both main editor and child popup must observe session A,
+        // and session B must be restored immediately after pump returns.
+        with_active_session(&session_b, || {
+            let _ = pump_embedded_slot_by_key(slot_key, &slot_alive, &slot_mb);
+            assert_eq!(
+                current_session().map(|s| s.plugin_identity().0),
+                Some(id_b.to_owned()),
+                "pump must restore outer TLS session B on return"
+            );
+        });
+        assert_eq!(
+            lock_unpoison(&main_builds)
+                .last()
+                .and_then(Option::as_deref),
+            Some(id_a),
+            "main PluginEditor View::build must observe session A"
+        );
+        assert_eq!(
+            lock_unpoison(&popup_builds)
+                .last()
+                .and_then(Option::as_deref),
+            Some(id_a),
+            "child popup View::build must observe session A"
+        );
+
+        // Rebind to session C AFTER EditorWindows and the first popup are already open.
+        editor.bind_diagnostics_session(session_c);
+        main_dirty.store(true, Ordering::Release);
+        child_dirty.store(true, Ordering::Release);
+        open_second.store(true, Ordering::Release);
+
+        // Pump again with session B still process-active and bound on TLS.
+        with_active_session(&session_b, || {
+            let _ = pump_embedded_slot_by_key(slot_key, &slot_alive, &slot_mb);
+            let _ = pump_embedded_slot_by_key(slot_key, &slot_alive, &slot_mb);
+            assert_eq!(
+                current_session().map(|s| s.plugin_identity().0),
+                Some(id_b.to_owned())
+            );
+        });
+
+        assert_eq!(
+            lock_unpoison(&main_builds)
+                .last()
+                .and_then(Option::as_deref),
+            Some(id_c),
+            "main view must observe rebound session C"
+        );
+        assert_eq!(
+            lock_unpoison(&popup_builds)
+                .last()
+                .and_then(Option::as_deref),
+            Some(id_c),
+            "already-open popup must observe rebound session C"
+        );
+        assert_eq!(
+            lock_unpoison(&popup2_builds)
+                .last()
+                .and_then(Option::as_deref),
+            Some(id_c),
+            "newly opened popup after late rebind must observe session C"
+        );
+
+        editor.close();
+        assert_eq!(
+            current_session().map(|s| s.plugin_identity().0),
+            Some(id_b.to_owned())
+        );
+    }
+
+    #[test]
+    fn detached_dock_editor_captures_tls_diag_session_and_isolates_instances() {
+        let _diag_lock = lock_unpoison(&crate::editor::DIAG_SESSION_TEST_LOCK);
+        use crate::dock::{DockConfig, DockSlot, EditorDock, EditorMode};
+        use moose_core::diagnostics::{
+            SessionGuard, SessionInfo, current_session, with_active_session,
+        };
+        use std::sync::atomic::AtomicU64;
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-dock-diag-iso-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let sample_info = |id: &str| SessionInfo {
+            plugin_id: id.to_owned(),
+            plugin_name: id.to_owned(),
+            plugin_version: "1.0.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Standalone,
+            host_name: "TestHost".to_owned(),
+        };
+
+        let id_a = "com.matari.test.dock_diag_iso.a";
+        let id_b = "com.matari.test.dock_diag_iso.b";
+
+        let guard_a = SessionGuard::begin_in(&dir, sample_info(id_a));
+        let session_a = guard_a.handle();
+        // Create session B last so PROCESS_ACTIVE_SESSION points at B.
+        let _guard_b = SessionGuard::begin_in(&dir, sample_info(id_b));
+        assert_eq!(
+            current_session().map(|s| s.plugin_identity().0),
+            Some(id_b.to_owned())
+        );
+
+        type ModeSessionLog = Arc<Mutex<Vec<(EditorMode, Option<String>)>>>;
+
+        struct DockSessionSpyView {
+            mode_at_ctor: EditorMode,
+            builds: ModeSessionLog,
+        }
+        impl View for DockSessionSpyView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                lock_unpoison(&self.builds).push((
+                    self.mode_at_ctor,
+                    current_session().map(|s| s.plugin_identity().0),
+                ));
+                block(320.0, 180.0).fill(Color::from_rgba8(30, 120, 200, 255))
+            }
+        }
+
+        let slot = DockSlot::new();
+        let seen_dock = Arc::new(Mutex::new(None::<EditorDock>));
+        let ctor_sessions = Arc::new(Mutex::new(Vec::<(EditorMode, Option<String>)>::new()));
+        let build_sessions = Arc::new(Mutex::new(Vec::<(EditorMode, Option<String>)>::new()));
+
+        // Construct instance A's editor while session B is process-active, WITHOUT calling
+        // `bind_diagnostics_session` manually (mirrors real DAW plugin construction).
+        let mut editor_a = PluginEditor::from_bounds_with_windows(
+            "DockDiagIsoA",
+            morf::HostBounds::new((800, 500), (480, 300)),
+            {
+                let seen_dock = Arc::clone(&seen_dock);
+                let ctor_sessions = Arc::clone(&ctor_sessions);
+                let build_sessions = Arc::clone(&build_sessions);
+                move |_ctx, wins| {
+                    let mode = wins.dock().map_or(EditorMode::Embedded, EditorDock::mode);
+                    *lock_unpoison(&seen_dock) = wins.dock().cloned();
+                    lock_unpoison(&ctor_sessions)
+                        .push((mode, current_session().map(|s| s.plugin_identity().0)));
+                    DockSessionSpyView {
+                        mode_at_ctor: mode,
+                        builds: Arc::clone(&build_sessions),
+                    }
+                }
+            },
+        )
+        .with_docking(
+            DockConfig::new(&slot)
+                .with_headless(Some((0, 0, 1920, 1080)))
+                .with_initial_thickness_pt(220),
+        );
+
+        let (_, ctx) = recording_context();
+        let win =
+            NativeWindow::open(ParentWindow::Headless, 800, 500, "DockDiagIsoA").expect("win");
+        // Host format wrapper binds session A in TLS only for the duration of `open`.
+        with_active_session(&session_a, || {
+            editor_a.open_embedded_window(Ok(win), ctx.clone());
+        });
+        assert_eq!(
+            current_session().map(|s| s.plugin_identity().0),
+            Some(id_b.to_owned()),
+            "session B must remain process-active after open() returns"
+        );
+
+        let dock_ctrl = lock_unpoison(&seen_dock)
+            .clone()
+            .expect("EditorWindows::dock() must be Some");
+
+        // Detach A to a docked top strip while session B is process-active and TLS is unset.
+        dock_ctrl.set_mode(EditorMode::Docked(morf_os::DockEdge::Top));
+        assert!(slot.wait_idle(Duration::from_secs(10)));
+        assert!(slot.is_detached_open());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if lock_unpoison(&build_sessions)
+                .iter()
+                .any(|(m, _)| *m == EditorMode::Docked(morf_os::DockEdge::Top))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Also switch to Floating while session B is still process-active.
+        dock_ctrl.set_mode(EditorMode::Floating);
+        assert!(slot.wait_idle(Duration::from_secs(10)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if lock_unpoison(&build_sessions)
+                .iter()
+                .any(|(m, _)| *m == EditorMode::Floating)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let ctors = lock_unpoison(&ctor_sessions).clone();
+        let builds = lock_unpoison(&build_sessions).clone();
+        for &(mode, ref seen) in ctors.iter().chain(builds.iter()) {
+            assert_eq!(
+                seen.as_deref(),
+                Some(id_a),
+                "instance A in mode {mode:?} must observe session A, never process-active session B"
+            );
+        }
+        assert!(
+            builds
+                .iter()
+                .any(|(m, _)| *m == EditorMode::Docked(morf_os::DockEdge::Top)),
+            "expected docked view build to run"
+        );
+        assert!(
+            builds.iter().any(|(m, _)| *m == EditorMode::Floating),
+            "expected floating view build to run"
+        );
+
+        editor_a.close();
+        slot.shutdown();
     }
 }

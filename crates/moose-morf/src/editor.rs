@@ -74,6 +74,63 @@ impl HalStageHook for WatchdogStageHook {
     }
 }
 
+/// Shared editor-thread slot holding the active diagnostics session for a parent editor,
+/// its [`EditorWindows`](crate::EditorWindows) handle, and all child popup windows.
+#[derive(Debug, Default)]
+pub(crate) struct DiagSessionSlot {
+    session: Option<moose_core::diagnostics::SessionHandle>,
+    generation: u64,
+}
+
+impl DiagSessionSlot {
+    pub(crate) fn new(session: Option<moose_core::diagnostics::SessionHandle>) -> Self {
+        let generation = u64::from(session.is_some());
+        Self {
+            session,
+            generation,
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<moose_core::diagnostics::SessionHandle> {
+        self.session.clone()
+    }
+
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn set(&mut self, session: moose_core::diagnostics::SessionHandle) {
+        self.session = Some(session);
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+/// Runs `f` with `session` bound as the thread-local active diagnostics session when `Some`.
+pub(crate) fn with_opt_diag_session<R>(
+    session: Option<&moose_core::diagnostics::SessionHandle>,
+    f: impl FnOnce() -> R,
+) -> R {
+    match session {
+        Some(s) => moose_core::diagnostics::with_active_session(s, f),
+        None => f(),
+    }
+}
+
+/// Runs `f` with the session currently stored in `slot` bound in TLS (releasing the `RefCell`
+/// borrow before invoking `f` so nested or re-entrant updates never panic).
+pub(crate) fn with_diag_session_slot<R>(
+    slot: &Rc<RefCell<DiagSessionSlot>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let session = slot.borrow().get();
+    with_opt_diag_session(session.as_ref(), f)
+}
+
+/// Serializes unit tests that mutate the process-global `moose_core::diagnostics` active session
+/// (`SessionGuard::begin_in`) so shared-process `cargo test` runs never race on `current_session()`.
+#[cfg(test)]
+pub(crate) static DIAG_SESSION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 const UI_NEVER_VISIBLE_THRESHOLD: Duration = Duration::from_secs(5);
 
 fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1093,6 +1150,8 @@ pub struct MorfEditor<V: View> {
     dnd: DragCoordinator,
     pace: ResizePace,
     diag_session: Option<moose_core::diagnostics::SessionHandle>,
+    diag_session_slot: Option<Rc<RefCell<DiagSessionSlot>>>,
+    diag_session_gen: u64,
     /// Watchdog probe over frame and event handling (`hang` report if one is stuck).
     ui_probe: moose_core::diagnostics::HangProbe,
     /// When this editor opened, and how many pointer events reached it since; reported on
@@ -1364,13 +1423,16 @@ impl ResizePace {
 
 impl<V: View> Drop for MorfEditor<V> {
     fn drop(&mut self) {
-        self.maybe_report_ui_never_visible(Instant::now());
-        if let Some(session) = &self.diag_session {
-            let open_ms = u64::try_from(self.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            session.record_editor_visit(open_ms, self.pointer_events);
-        }
-        self.gpu.detach_surface();
-        self.driver.cancel();
+        self.with_diag_session_mut(|this| {
+            this.maybe_report_ui_never_visible(Instant::now());
+            if let Some(session) = &this.diag_session {
+                let open_ms =
+                    u64::try_from(this.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                session.record_editor_visit(open_ms, this.pointer_events);
+            }
+            this.gpu.detach_surface();
+            this.driver.cancel();
+        });
     }
 }
 
@@ -2134,396 +2196,405 @@ impl<V: View> MorfEditor<V> {
         };
         // Probe the open itself too: a slow driver or shader compile here freezes the host.
         let diag_session = moose_core::diagnostics::current_session();
-        let ui_probe = Self::build_ui_probe(diag_session.as_ref());
-        ui_probe.register_current_thread();
-        let open_probe = ui_probe.clone();
-        let _opening = open_probe.enter();
-        let _stage = open_probe.enter_static_stage(WatchdogStage::GpuAttach);
-        let adapter_has_hw = adapter_probe.has_hw_adapter;
-        let (mut gpu, mut gpu_force_cpu, mut gpu_init_status) =
-            init_gpu_with_probe(sentinel, force_cpu, adapter_probe, probe_fn);
-        gpu.set_stage_hook(Some(Arc::new(WatchdogStageHook(ui_probe.clone()))));
-        let async_gpu_error_pending = Arc::new(AtomicBool::new(false));
-        {
-            let wake_handle = window.wake_handle();
-            let err_flag = Arc::clone(&async_gpu_error_pending);
-            gpu.set_async_error_wake(Some(Arc::new(move || {
-                err_flag.store(true, Ordering::Release);
-                wake_handle.wake();
-            })));
-        }
-        record_gpu_probe_result(
-            &gpu,
-            &format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-        );
-        // Defense-in-depth WARP / software-GPU guard: if a native backend still resolved to an
-        // emulated software rasterizer (WARP / llvmpipe) without explicit opt-in, degrade cleanly
-        // to MORF's native CPU TileGrid rasterizer before registering atlases or compiling shaders.
-        let warp_degraded_to_cpu = !gpu_force_cpu
-            && should_degrade_software_gpu_to_cpu(
-                gpu.is_gpu_software_rasterizer(),
-                software_gpu_opt_in(),
-                morf_hal_native::gpu_required(),
-            );
-        if warp_degraded_to_cpu {
-            diagnostics::log_event(
-                "info",
-                "gpu.warp_degraded_to_cpu",
-                &format!(
-                    "backend={:?} ({}) adapter={} -> native CPU TileGrid",
-                    gpu.capabilities().backend,
-                    gpu.capabilities().device_name,
-                    gpu.adapter_name(),
-                ),
-            );
-            gpu_force_cpu = true;
-            gpu_init_status = GpuInitStatus::SoftwareGpuDegraded;
-        }
-        let mut fallbacks = FallbackCounts::default();
-        let mut image_atlas_side = crate::images::INITIAL_IMAGE_TEXTURE_SIDE;
-        if !gpu_force_cpu && gpu.capabilities().backend != GpuActiveBackend::ParallelCpu {
-            match register_default_atlases(&mut gpu) {
-                Ok(side) => image_atlas_side = side,
-                Err((atlas_id, err)) => {
-                    fallbacks.surface_attach_failed += 1;
-                    let detail = format!(
-                        "atlas {:?} ({:?}): {err}",
-                        atlas_id,
-                        gpu.capabilities().backend
-                    );
-                    diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
-                    let (api_call, domain, code) = err.structured_parts();
-                    moose_core::diagnostics::record_gpu_error(&GpuErrorDetail {
-                        stage: "gpu.atlas_register_failed",
-                        api_call,
-                        domain,
-                        code,
-                        pipeline_id: "",
-                        pixel_format: "",
-                        prims: 0,
-                        draws: 0,
-                        atlas_size: [crate::images::IMAGE_TEXTURE_SIDE; 2],
-                        upload_bytes: 0,
-                        staging_capacity: gpu.staging_capacity_bytes(),
-                        attempt: 0,
-                        action: "RetireToCpuFallback",
-                        message: &detail,
-                    });
-                    eprintln!("morf GPU atlas registration failed ({detail})");
-                    if morf_hal_native::gpu_required() {
-                        return Err(WindowError::PresentFailed);
-                    }
-                    gpu_force_cpu = true;
-                    gpu_init_status = GpuInitStatus::InitFailed;
-                }
+        let active_diag = diag_session.clone();
+        with_opt_diag_session(active_diag.as_ref(), || {
+            let ui_probe = Self::build_ui_probe(diag_session.as_ref());
+            ui_probe.register_current_thread();
+            let open_probe = ui_probe.clone();
+            let _opening = open_probe.enter();
+            let _stage = open_probe.enter_static_stage(WatchdogStage::GpuAttach);
+            let adapter_has_hw = adapter_probe.has_hw_adapter;
+            let (mut gpu, mut gpu_force_cpu, mut gpu_init_status) =
+                init_gpu_with_probe(sentinel, force_cpu, adapter_probe, probe_fn);
+            gpu.set_stage_hook(Some(Arc::new(WatchdogStageHook(ui_probe.clone()))));
+            let async_gpu_error_pending = Arc::new(AtomicBool::new(false));
+            {
+                let wake_handle = window.wake_handle();
+                let err_flag = Arc::clone(&async_gpu_error_pending);
+                gpu.set_async_error_wake(Some(Arc::new(move || {
+                    err_flag.store(true, Ordering::Release);
+                    wake_handle.wake();
+                })));
             }
-        }
-        let has_native_surface = window.raw_surface_handle().is_some();
-        let surface_ready = window.surface_ready();
-        // If initial device creation failed transiently when a hardware adapter was probed (and
-        // CPU mode was NOT forced by user/sentinel/WARP guard), arm bounded backend rebuild retry.
-        let initial_device_retry = !gpu_force_cpu
-            && adapter_has_hw
-            && has_native_surface
-            && gpu_init_status == GpuInitStatus::InitFailed
-            && gpu.capabilities().backend == GpuActiveBackend::ParallelCpu;
-        if initial_device_retry {
-            let _ = gpu.record_submit_failure(GpuErrorClass::TransientBackend, Instant::now());
-        }
-        let deferred_gpu_attach = !gpu_force_cpu
-            && gpu.capabilities().backend != GpuActiveBackend::ParallelCpu
-            && has_native_surface
-            && !surface_ready;
-        let (display_hz, display_scale_pct) = display_metrics(&window, scale);
-        let (gpu_surface_attached, initial_attach_retry) = if gpu_force_cpu
-            || gpu.capabilities().backend == GpuActiveBackend::ParallelCpu
-            || deferred_gpu_attach
-        {
-            (false, false)
-        } else {
-            match window.raw_surface_handle() {
-                Some(raw) => {
-                    // Flush any deferred native window resize (e.g. HiDPI scale adoption on X11)
-                    // before Vulkan/D3D11 queries surface capabilities during swapchain attach.
-                    window.prepare_gpu_present(phys_width, phys_height);
-                    moose_core::diagnostics::record_milestone(
-                        moose_core::diagnostics::Milestone::SwapchainAttachEnter,
-                        &format!("{phys_width}x{phys_height}"),
-                    );
-                    match gpu.attach_surface_with_alpha(
-                        to_native_surface(raw),
-                        phys_width,
-                        phys_height,
-                        backdrop >= Backdrop::Translucent,
-                    ) {
-                        Ok(()) => {
-                            let mode_name = gpu.swapchain_mode_name();
-                            moose_core::diagnostics::record_display_info(
-                                mode_name,
-                                display_hz,
-                                display_scale_pct,
-                            );
-                            moose_core::diagnostics::record_milestone(
-                                moose_core::diagnostics::Milestone::SwapchainAttachOk,
-                                &format!(
-                                    "{:?} ({mode_name} {phys_width}x{phys_height} @ {display_hz}Hz {display_scale_pct}%)",
-                                    gpu.capabilities().backend
-                                ),
-                            );
-                            (true, false)
+            record_gpu_probe_result(
+                &gpu,
+                &format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            );
+            // Defense-in-depth WARP / software-GPU guard: if a native backend still resolved to an
+            // emulated software rasterizer (WARP / llvmpipe) without explicit opt-in, degrade cleanly
+            // to MORF's native CPU TileGrid rasterizer before registering atlases or compiling shaders.
+            let warp_degraded_to_cpu = !gpu_force_cpu
+                && should_degrade_software_gpu_to_cpu(
+                    gpu.is_gpu_software_rasterizer(),
+                    software_gpu_opt_in(),
+                    morf_hal_native::gpu_required(),
+                );
+            if warp_degraded_to_cpu {
+                diagnostics::log_event(
+                    "info",
+                    "gpu.warp_degraded_to_cpu",
+                    &format!(
+                        "backend={:?} ({}) adapter={} -> native CPU TileGrid",
+                        gpu.capabilities().backend,
+                        gpu.capabilities().device_name,
+                        gpu.adapter_name(),
+                    ),
+                );
+                gpu_force_cpu = true;
+                gpu_init_status = GpuInitStatus::SoftwareGpuDegraded;
+            }
+            let mut fallbacks = FallbackCounts::default();
+            let mut image_atlas_side = crate::images::INITIAL_IMAGE_TEXTURE_SIDE;
+            if !gpu_force_cpu && gpu.capabilities().backend != GpuActiveBackend::ParallelCpu {
+                match register_default_atlases(&mut gpu) {
+                    Ok(side) => image_atlas_side = side,
+                    Err((atlas_id, err)) => {
+                        fallbacks.surface_attach_failed += 1;
+                        let detail = format!(
+                            "atlas {:?} ({:?}): {err}",
+                            atlas_id,
+                            gpu.capabilities().backend
+                        );
+                        diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
+                        let (api_call, domain, code) = err.structured_parts();
+                        moose_core::diagnostics::record_gpu_error(&GpuErrorDetail {
+                            stage: "gpu.atlas_register_failed",
+                            api_call,
+                            domain,
+                            code,
+                            pipeline_id: "",
+                            pixel_format: "",
+                            prims: 0,
+                            draws: 0,
+                            atlas_size: [crate::images::IMAGE_TEXTURE_SIDE; 2],
+                            upload_bytes: 0,
+                            staging_capacity: gpu.staging_capacity_bytes(),
+                            attempt: 0,
+                            action: "RetireToCpuFallback",
+                            message: &detail,
+                        });
+                        eprintln!("morf GPU atlas registration failed ({detail})");
+                        if morf_hal_native::gpu_required() {
+                            return Err(WindowError::PresentFailed);
                         }
-                        Err(e) => {
-                            let detail = format_surface_attach_failed_detail(
-                                gpu.capabilities().backend,
-                                &e,
-                                phys_width,
-                                phys_height,
-                                None,
-                            );
-                            if morf_hal_native::gpu_required() {
-                                diagnostics::log_event(
-                                    "error",
-                                    "gpu.surface_attach_failed",
-                                    &detail,
-                                );
-                                let (api_call, domain, code) = e.structured_parts();
-                                moose_core::diagnostics::record_gpu_error(&GpuErrorDetail {
-                                    stage: "gpu.surface_attach_failed",
-                                    api_call,
-                                    domain,
-                                    code,
-                                    pipeline_id: "",
-                                    pixel_format: "",
-                                    prims: 0,
-                                    draws: 0,
-                                    atlas_size: [image_atlas_side; 2],
-                                    upload_bytes: 0,
-                                    staging_capacity: gpu.staging_capacity_bytes(),
-                                    attempt: 0,
-                                    action: "GpuRequired",
-                                    message: &detail,
-                                });
-                                return Err(WindowError::PresentFailed);
-                            }
-                            if is_deferrable_surface_attach_error(&e) {
-                                // Transient swapchain availability condition (e.g. DXGI
-                                // `0x887A0022` `NOT_CURRENTLY_AVAILABLE`): defer cleanly to
-                                // bounded `try_reattach_gpu_surface` retries before faulting.
-                                diagnostics::log_event(
-                                    "warn",
-                                    "gpu.surface_attach_deferred",
-                                    &detail,
-                                );
-                                (false, true)
-                            } else {
-                                fallbacks.surface_attach_failed += 1;
-                                diagnostics::log_event(
-                                    "error",
-                                    "gpu.surface_attach_failed",
-                                    &detail,
-                                );
-                                let (api_call, domain, code) = e.structured_parts();
-                                let transient = is_transient_initial_surface_attach_error(&e);
-                                moose_core::diagnostics::record_gpu_error(&GpuErrorDetail {
-                                    stage: "gpu.surface_attach_failed",
-                                    api_call,
-                                    domain,
-                                    code,
-                                    pipeline_id: "",
-                                    pixel_format: "",
-                                    prims: 0,
-                                    draws: 0,
-                                    atlas_size: [image_atlas_side; 2],
-                                    upload_bytes: 0,
-                                    staging_capacity: gpu.staging_capacity_bytes(),
-                                    attempt: 0,
-                                    action: if transient {
-                                        "RecreateSurface"
-                                    } else {
-                                        "RetireToCpuFallback"
-                                    },
-                                    message: &detail,
-                                });
-                                eprintln!("morf GPU surface attach failed ({detail})");
-                                (false, transient)
-                            }
-                        }
+                        gpu_force_cpu = true;
+                        gpu_init_status = GpuInitStatus::InitFailed;
                     }
                 }
-                None => (false, false),
             }
-        };
-        if has_native_surface
-            && !deferred_gpu_attach
-            && (!gpu_surface_attached || gpu_force_cpu || gpu.is_software_rasterizer())
-        {
-            let mode_name = if gpu_surface_attached {
-                gpu.swapchain_mode_name()
+            let has_native_surface = window.raw_surface_handle().is_some();
+            let surface_ready = window.surface_ready();
+            // If initial device creation failed transiently when a hardware adapter was probed (and
+            // CPU mode was NOT forced by user/sentinel/WARP guard), arm bounded backend rebuild retry.
+            let initial_device_retry = !gpu_force_cpu
+                && adapter_has_hw
+                && has_native_surface
+                && gpu_init_status == GpuInitStatus::InitFailed
+                && gpu.capabilities().backend == GpuActiveBackend::ParallelCpu;
+            if initial_device_retry {
+                let _ = gpu.record_submit_failure(GpuErrorClass::TransientBackend, Instant::now());
+            }
+            let deferred_gpu_attach = !gpu_force_cpu
+                && gpu.capabilities().backend != GpuActiveBackend::ParallelCpu
+                && has_native_surface
+                && !surface_ready;
+            let (display_hz, display_scale_pct) = display_metrics(&window, scale);
+            let (gpu_surface_attached, initial_attach_retry) = if gpu_force_cpu
+                || gpu.capabilities().backend == GpuActiveBackend::ParallelCpu
+                || deferred_gpu_attach
+            {
+                (false, false)
             } else {
-                "Software"
+                match window.raw_surface_handle() {
+                    Some(raw) => {
+                        // Flush any deferred native window resize (e.g. HiDPI scale adoption on X11)
+                        // before Vulkan/D3D11 queries surface capabilities during swapchain attach.
+                        window.prepare_gpu_present(phys_width, phys_height);
+                        moose_core::diagnostics::record_milestone(
+                            moose_core::diagnostics::Milestone::SwapchainAttachEnter,
+                            &format!("{phys_width}x{phys_height}"),
+                        );
+                        match gpu.attach_surface_with_alpha(
+                            to_native_surface(raw),
+                            phys_width,
+                            phys_height,
+                            backdrop >= Backdrop::Translucent,
+                        ) {
+                            Ok(()) => {
+                                let mode_name = gpu.swapchain_mode_name();
+                                moose_core::diagnostics::record_display_info(
+                                    mode_name,
+                                    display_hz,
+                                    display_scale_pct,
+                                );
+                                moose_core::diagnostics::record_milestone(
+                                    moose_core::diagnostics::Milestone::SwapchainAttachOk,
+                                    &format!(
+                                        "{:?} ({mode_name} {phys_width}x{phys_height} @ {display_hz}Hz {display_scale_pct}%)",
+                                        gpu.capabilities().backend
+                                    ),
+                                );
+                                (true, false)
+                            }
+                            Err(e) => {
+                                let detail = format_surface_attach_failed_detail(
+                                    gpu.capabilities().backend,
+                                    &e,
+                                    phys_width,
+                                    phys_height,
+                                    None,
+                                );
+                                if morf_hal_native::gpu_required() {
+                                    diagnostics::log_event(
+                                        "error",
+                                        "gpu.surface_attach_failed",
+                                        &detail,
+                                    );
+                                    let (api_call, domain, code) = e.structured_parts();
+                                    moose_core::diagnostics::record_gpu_error(&GpuErrorDetail {
+                                        stage: "gpu.surface_attach_failed",
+                                        api_call,
+                                        domain,
+                                        code,
+                                        pipeline_id: "",
+                                        pixel_format: "",
+                                        prims: 0,
+                                        draws: 0,
+                                        atlas_size: [image_atlas_side; 2],
+                                        upload_bytes: 0,
+                                        staging_capacity: gpu.staging_capacity_bytes(),
+                                        attempt: 0,
+                                        action: "GpuRequired",
+                                        message: &detail,
+                                    });
+                                    return Err(WindowError::PresentFailed);
+                                }
+                                if is_deferrable_surface_attach_error(&e) {
+                                    // Transient swapchain availability condition (e.g. DXGI
+                                    // `0x887A0022` `NOT_CURRENTLY_AVAILABLE`): defer cleanly to
+                                    // bounded `try_reattach_gpu_surface` retries before faulting.
+                                    diagnostics::log_event(
+                                        "warn",
+                                        "gpu.surface_attach_deferred",
+                                        &detail,
+                                    );
+                                    (false, true)
+                                } else {
+                                    fallbacks.surface_attach_failed += 1;
+                                    diagnostics::log_event(
+                                        "error",
+                                        "gpu.surface_attach_failed",
+                                        &detail,
+                                    );
+                                    let (api_call, domain, code) = e.structured_parts();
+                                    let transient = is_transient_initial_surface_attach_error(&e);
+                                    moose_core::diagnostics::record_gpu_error(&GpuErrorDetail {
+                                        stage: "gpu.surface_attach_failed",
+                                        api_call,
+                                        domain,
+                                        code,
+                                        pipeline_id: "",
+                                        pixel_format: "",
+                                        prims: 0,
+                                        draws: 0,
+                                        atlas_size: [image_atlas_side; 2],
+                                        upload_bytes: 0,
+                                        staging_capacity: gpu.staging_capacity_bytes(),
+                                        attempt: 0,
+                                        action: if transient {
+                                            "RecreateSurface"
+                                        } else {
+                                            "RetireToCpuFallback"
+                                        },
+                                        message: &detail,
+                                    });
+                                    eprintln!("morf GPU surface attach failed ({detail})");
+                                    (false, transient)
+                                }
+                            }
+                        }
+                    }
+                    None => (false, false),
+                }
             };
-            moose_core::diagnostics::record_display_info(mode_name, display_hz, display_scale_pct);
-            if !force_cpu {
-                let detail = format!(
-                    "backend={:?} ({}) adapter={} swapchain={} {}x{} @ {}Hz {}%{}",
-                    gpu.capabilities().backend,
-                    gpu.capabilities().device_name,
-                    gpu.adapter_name(),
+            if has_native_surface
+                && !deferred_gpu_attach
+                && (!gpu_surface_attached || gpu_force_cpu || gpu.is_software_rasterizer())
+            {
+                let mode_name = if gpu_surface_attached {
+                    gpu.swapchain_mode_name()
+                } else {
+                    "Software"
+                };
+                moose_core::diagnostics::record_display_info(
                     mode_name,
-                    phys_width,
-                    phys_height,
                     display_hz,
                     display_scale_pct,
-                    gpu.probe_error()
-                        .map_or_else(String::new, |e| format!(" error={e}")),
                 );
-                // Without a usable GPU this is how the editor should draw. Anything else that
-                // stopped a real GPU from starting is a fault worth a report.
-                if is_benign_probe_error(gpu.probe_error()) {
-                    moose_core::diagnostics::record_software_render("init", &detail);
-                } else {
-                    moose_core::diagnostics::record_gpu_failure("gpu.probe_failed", &detail);
+                if !force_cpu {
+                    let detail = format!(
+                        "backend={:?} ({}) adapter={} swapchain={} {}x{} @ {}Hz {}%{}",
+                        gpu.capabilities().backend,
+                        gpu.capabilities().device_name,
+                        gpu.adapter_name(),
+                        mode_name,
+                        phys_width,
+                        phys_height,
+                        display_hz,
+                        display_scale_pct,
+                        gpu.probe_error()
+                            .map_or_else(String::new, |e| format!(" error={e}")),
+                    );
+                    // Without a usable GPU this is how the editor should draw. Anything else that
+                    // stopped a real GPU from starting is a fault worth a report.
+                    if is_benign_probe_error(gpu.probe_error()) {
+                        moose_core::diagnostics::record_software_render("init", &detail);
+                    } else {
+                        moose_core::diagnostics::record_gpu_failure("gpu.probe_failed", &detail);
+                    }
                 }
             }
-        }
-        let mut gpu_encoder = GpuSceneEncoder::new();
-        gpu_encoder.set_image_side(image_atlas_side);
-        gpu_encoder.set_persistent_records(
-            !gpu_force_cpu && gpu.capabilities().backend != GpuActiveBackend::ParallelCpu,
-        );
-        let cap = gpu.compute_capability();
-        compute.sync_status(
-            cap,
-            !gpu_force_cpu && cap.supported && gpu_surface_attached,
-            gpu_encoder.images().reset_count(),
-        );
-        let view = build_view(&compute);
-        let mut driver = Box::new(Driver::new(
-            view,
-            Ui::new(Look::StudioDark),
-            Size::new(width as f32, height as f32),
-            scale,
-        ));
-        let initial_os_dpi = if host_override.is_some() {
-            win_scale
-        } else {
-            scale
-        };
-        driver.set_os_dpi(initial_os_dpi);
-        // A window without a screen draws the same on every machine.
-        if window.raw_surface_handle().is_some() {
-            let ui = driver.ui_mut();
-            ui.set_system_reduced_motion(morf_os::prefers_reduced_motion());
-            if morf_os::prefers_high_contrast() {
-                ui.set_system_high_contrast();
-            }
-            morf::font::system::enable();
-        }
-        driver.set_host_scale_override(host_override);
-        let mut renderer = SoftwareRenderer::new(phys_width, phys_height);
-        renderer.set_scale(driver.ui_scale() as f32);
-        if backdrop >= Backdrop::Translucent {
-            renderer.set_clear_color(Color::oklcha(0.0, 0.0, 0.0, 0.0));
-        }
-        let initial_bg_rgba = linear_rgba_to_srgb_rgba8(renderer.clear_color());
-        window.set_background_color(initial_bg_rgba);
-        Ok(Self {
-            window,
-            driver,
-            renderer,
-            pixmap: Pixmap::new(phys_width, phys_height),
-            guard: CallbackGuard::new(),
-            gpu,
-            gpu_encoder,
-            compute,
-            ramp_staging: Vec::new(),
-            curve_staging: Vec::new(),
-            last_gpu_receipt: None,
-            fallbacks,
-            gpu_surface_attached,
-            gpu_surface_needs_reattach: deferred_gpu_attach
-                || initial_attach_retry
-                || initial_device_retry,
-            image_atlas_side,
-            image_atlas_max_side: crate::images::IMAGE_TEXTURE_SIDE,
-            images_atlas_has_storage: false,
-            image_atlas_epoch: 0,
-            gpu_atlas_grew_this_frame: false,
-            deferred_present_until_ready: !surface_ready,
-            unseen_retry: None,
-            busy_backoff: None,
-            busy_retry: false,
-            busy_streak: 0,
-            gpu_reattach_attempts: 0,
-            consecutive_device_losses: 0,
-            device_loss_stable_frames: 0,
-            device_loss_recovered_at: None,
-            gpu_force_cpu,
-            gpu_init_status,
-            gpu_offscreen: false,
-            gpu_state: if initial_device_retry {
-                let backoff = GpuState::next_backoff(0);
-                GpuState::CpuFallback {
-                    cause: FallbackCause::SubmitFailed,
-                    fingerprint: 0,
-                    retry_in: backoff,
-                    backoff,
-                }
+            let mut gpu_encoder = GpuSceneEncoder::new();
+            gpu_encoder.set_image_side(image_atlas_side);
+            gpu_encoder.set_persistent_records(
+                !gpu_force_cpu && gpu.capabilities().backend != GpuActiveBackend::ParallelCpu,
+            );
+            let cap = gpu.compute_capability();
+            compute.sync_status(
+                cap,
+                !gpu_force_cpu && cap.supported && gpu_surface_attached,
+                gpu_encoder.images().reset_count(),
+            );
+            let view = build_view(&compute);
+            let mut driver = Box::new(Driver::new(
+                view,
+                Ui::new(Look::StudioDark),
+                Size::new(width as f32, height as f32),
+                scale,
+            ));
+            let initial_os_dpi = if host_override.is_some() {
+                win_scale
             } else {
-                GpuState::NeedsFull
-            },
-            #[cfg(test)]
-            allow_cpu_fallback: false,
-            #[cfg(test)]
-            test_surface_handle: None,
-            gpu_force_full: false,
-            last_gpu_had_effects: false,
-            eff_scale: scale as f32,
-            events: Vec::new(),
-            frame_edits: Vec::new(),
-            input: morf::InputState::default(),
-            keyboard_focused: false,
-            self_releasing_focus: false,
-            ime_composing: false,
-            last_ime_rect: None,
-            last_ime_scale_bits: scale.to_bits(),
-            #[cfg(test)]
-            ime_rect_updates: 0,
-            key_claims: morf_os::KeyClaims::default(),
-            xkb_forward: None,
-            host_scale_changed: None,
-            last_animating: false,
-            close_requested: false,
-            width,
-            height,
-            phys_width,
-            phys_height,
-            presented_phys_size: None,
-            last_window_bg_rgba: Some(initial_bg_rgba),
-            declared_min: (1, 1),
-            max_size: None,
-            scale,
-            host_scale_override: host_override,
-            backdrop,
-            pending_intent: Rc::new(RefCell::new(None)),
-            dnd: DragCoordinator::new(),
-            pace: ResizePace::default(),
-            diag_session,
-            ui_probe,
-            opened_at: std::time::Instant::now(),
-            pointer_events: 0,
-            first_frame_submitted_reported: false,
-            first_frame_present_ok_reported: false,
-            shown_frames: 0,
-            busy_frames: 0,
-            hidden_frames: 0,
-            retry_frames: 0,
-            last_confirmed_gpu_presents: 0,
-            async_gpu_error_pending,
-            never_visible_reported: false,
-            reported_encode_fallbacks: 0,
-            #[cfg(feature = "hot-reload")]
-            hot_reload: ShaderHotReloader::new(),
+                scale
+            };
+            driver.set_os_dpi(initial_os_dpi);
+            // A window without a screen draws the same on every machine.
+            if window.raw_surface_handle().is_some() {
+                let ui = driver.ui_mut();
+                ui.set_system_reduced_motion(morf_os::prefers_reduced_motion());
+                if morf_os::prefers_high_contrast() {
+                    ui.set_system_high_contrast();
+                }
+                morf::font::system::enable();
+            }
+            driver.set_host_scale_override(host_override);
+            let mut renderer = SoftwareRenderer::new(phys_width, phys_height);
+            renderer.set_scale(driver.ui_scale() as f32);
+            if backdrop >= Backdrop::Translucent {
+                renderer.set_clear_color(Color::oklcha(0.0, 0.0, 0.0, 0.0));
+            }
+            let initial_bg_rgba = linear_rgba_to_srgb_rgba8(renderer.clear_color());
+            window.set_background_color(initial_bg_rgba);
+            Ok(Self {
+                window,
+                driver,
+                renderer,
+                pixmap: Pixmap::new(phys_width, phys_height),
+                guard: CallbackGuard::new(),
+                gpu,
+                gpu_encoder,
+                compute,
+                ramp_staging: Vec::new(),
+                curve_staging: Vec::new(),
+                last_gpu_receipt: None,
+                fallbacks,
+                gpu_surface_attached,
+                gpu_surface_needs_reattach: deferred_gpu_attach
+                    || initial_attach_retry
+                    || initial_device_retry,
+                image_atlas_side,
+                image_atlas_max_side: crate::images::IMAGE_TEXTURE_SIDE,
+                images_atlas_has_storage: false,
+                image_atlas_epoch: 0,
+                gpu_atlas_grew_this_frame: false,
+                deferred_present_until_ready: !surface_ready,
+                unseen_retry: None,
+                busy_backoff: None,
+                busy_retry: false,
+                busy_streak: 0,
+                gpu_reattach_attempts: 0,
+                consecutive_device_losses: 0,
+                device_loss_stable_frames: 0,
+                device_loss_recovered_at: None,
+                gpu_force_cpu,
+                gpu_init_status,
+                gpu_offscreen: false,
+                gpu_state: if initial_device_retry {
+                    let backoff = GpuState::next_backoff(0);
+                    GpuState::CpuFallback {
+                        cause: FallbackCause::SubmitFailed,
+                        fingerprint: 0,
+                        retry_in: backoff,
+                        backoff,
+                    }
+                } else {
+                    GpuState::NeedsFull
+                },
+                #[cfg(test)]
+                allow_cpu_fallback: false,
+                #[cfg(test)]
+                test_surface_handle: None,
+                gpu_force_full: false,
+                last_gpu_had_effects: false,
+                eff_scale: scale as f32,
+                events: Vec::new(),
+                frame_edits: Vec::new(),
+                input: morf::InputState::default(),
+                keyboard_focused: false,
+                self_releasing_focus: false,
+                ime_composing: false,
+                last_ime_rect: None,
+                last_ime_scale_bits: scale.to_bits(),
+                #[cfg(test)]
+                ime_rect_updates: 0,
+                key_claims: morf_os::KeyClaims::default(),
+                xkb_forward: None,
+                host_scale_changed: None,
+                last_animating: false,
+                close_requested: false,
+                width,
+                height,
+                phys_width,
+                phys_height,
+                presented_phys_size: None,
+                last_window_bg_rgba: Some(initial_bg_rgba),
+                declared_min: (1, 1),
+                max_size: None,
+                scale,
+                host_scale_override: host_override,
+                backdrop,
+                pending_intent: Rc::new(RefCell::new(None)),
+                dnd: DragCoordinator::new(),
+                pace: ResizePace::default(),
+                diag_session,
+                diag_session_slot: None,
+                diag_session_gen: 0,
+                ui_probe,
+                opened_at: std::time::Instant::now(),
+                pointer_events: 0,
+                first_frame_submitted_reported: false,
+                first_frame_present_ok_reported: false,
+                shown_frames: 0,
+                busy_frames: 0,
+                hidden_frames: 0,
+                retry_frames: 0,
+                last_confirmed_gpu_presents: 0,
+                async_gpu_error_pending,
+                never_visible_reported: false,
+                reported_encode_fallbacks: 0,
+                #[cfg(feature = "hot-reload")]
+                hot_reload: ShaderHotReloader::new(),
+            })
         })
     }
 
@@ -2544,10 +2615,71 @@ impl<V: View> MorfEditor<V> {
     }
 
     /// Explicitly binds this editor and its UI watchdog probe to `session`, ensuring UI stall
-    /// reports attribute strictly to the owning plugin instance.
+    /// reports, view builds, and child popup windows attribute strictly to the owning plugin
+    /// instance.
     pub fn bind_diagnostics_session(&mut self, session: moose_core::diagnostics::SessionHandle) {
         self.ui_probe.bind_session(&session);
+        if let Some(slot) = &self.diag_session_slot {
+            let mut guard = slot.borrow_mut();
+            guard.set(session.clone());
+            self.diag_session_gen = guard.generation();
+        }
         self.diag_session = Some(session);
+    }
+
+    pub(crate) fn set_diag_session_slot(&mut self, slot: Rc<RefCell<DiagSessionSlot>>) {
+        {
+            let mut guard = slot.borrow_mut();
+            if let Some(session) = guard.get() {
+                self.ui_probe.bind_session(&session);
+                self.diag_session = Some(session);
+            } else if let Some(session) = &self.diag_session {
+                guard.set(session.clone());
+            }
+            self.diag_session_gen = guard.generation();
+        }
+        self.diag_session_slot = Some(slot);
+    }
+
+    pub(crate) fn current_diag_session(&self) -> Option<moose_core::diagnostics::SessionHandle> {
+        if let Some(slot) = &self.diag_session_slot {
+            let guard = slot.borrow();
+            if guard.generation() != self.diag_session_gen {
+                return guard.get();
+            }
+        }
+        self.diag_session.clone()
+    }
+
+    fn sync_diag_session(&mut self) -> Option<moose_core::diagnostics::SessionHandle> {
+        if let Some(slot) = &self.diag_session_slot {
+            let (generation, next_session) = {
+                let guard = slot.borrow();
+                let generation = guard.generation();
+                let next = (generation != self.diag_session_gen)
+                    .then(|| guard.get())
+                    .flatten();
+                (generation, next)
+            };
+            if generation != self.diag_session_gen {
+                self.diag_session_gen = generation;
+                if let Some(session) = next_session {
+                    self.ui_probe.bind_session(&session);
+                    self.diag_session = Some(session);
+                }
+            }
+        }
+        self.diag_session.clone()
+    }
+
+    fn with_diag_session<R>(&self, f: impl FnOnce(&Self) -> R) -> R {
+        let session = self.current_diag_session();
+        with_opt_diag_session(session.as_ref(), || f(self))
+    }
+
+    fn with_diag_session_mut<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let session = self.sync_diag_session();
+        with_opt_diag_session(session.as_ref(), || f(self))
     }
 
     /// Opens the editor and attaches `window.wake_handle()` to `bridge` for true 0 Hz audio wake.
@@ -2771,6 +2903,10 @@ impl<V: View> MorfEditor<V> {
     }
 
     pub(crate) fn handle_event(&mut self, ev: NativeEvent) -> Result<bool, WindowError> {
+        self.with_diag_session_mut(|this| this.handle_event_inner(ev))
+    }
+
+    fn handle_event_inner(&mut self, ev: NativeEvent) -> Result<bool, WindowError> {
         let probe = self.ui_probe.clone();
         let _busy = probe.enter();
         if matches!(
@@ -3010,6 +3146,10 @@ impl<V: View> MorfEditor<V> {
     /// directly without forwarding unclaimed keys back to the parent HWND (preventing host loops).
     /// Returns `true` iff the editor consumed the key.
     pub fn handle_host_key(&mut self, event: moose_core::HostKeyEvent) -> bool {
+        self.with_diag_session_mut(|this| this.handle_host_key_inner(event))
+    }
+
+    fn handle_host_key_inner(&mut self, event: moose_core::HostKeyEvent) -> bool {
         use moose_core::HostVirtualKey as V;
         let mods = host_key_mods(event.modifiers);
         let mapped_key = match event.virtual_key {
@@ -3128,6 +3268,14 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn tick_with_poll(
+        &mut self,
+        dt: f64,
+        poll: impl FnOnce(&mut NativeWindow, &mut Vec<NativeEvent>),
+    ) -> Result<bool, WindowError> {
+        self.with_diag_session_mut(|this| this.tick_with_poll_inner(dt, poll))
+    }
+
+    fn tick_with_poll_inner(
         &mut self,
         dt: f64,
         poll: impl FnOnce(&mut NativeWindow, &mut Vec<NativeEvent>),
@@ -4129,19 +4277,21 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn min_size_u32(&self) -> (u32, u32) {
-        let vp = self.driver.viewport();
-        let (mut mw, mut mh) = vp.host_size_for_layout(self.driver.min_size());
-        if let Some(b) = self.driver.host_bounds() {
-            let min = Size::new(b.min.0 as f32, b.min.1 as f32);
-            // With a fit scale the bounds already are the scaled window size.
-            let (bw, bh) = if b.max_fit_scale.is_some() {
-                b.min
-            } else {
-                vp.host_size_for_layout(min)
-            };
-            (mw, mh) = (mw.max(bw), mh.max(bh));
-        }
-        (mw, mh)
+        self.with_diag_session(|this| {
+            let vp = this.driver.viewport();
+            let (mut mw, mut mh) = vp.host_size_for_layout(this.driver.min_size());
+            if let Some(b) = this.driver.host_bounds() {
+                let min = Size::new(b.min.0 as f32, b.min.1 as f32);
+                // With a fit scale the bounds already are the scaled window size.
+                let (bw, bh) = if b.max_fit_scale.is_some() {
+                    b.min
+                } else {
+                    vp.host_size_for_layout(min)
+                };
+                (mw, mh) = (mw.max(bw), mh.max(bh));
+            }
+            (mw, mh)
+        })
     }
 
     /// Logical monitor work area `(w, h)` for this editor's current scale, if known.
@@ -4177,19 +4327,34 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn sync_window_min_size(&mut self, scale: f64) {
-        let m = self.driver.min_size();
-        let has_layout = m.w.is_finite() && m.h.is_finite() && m.w > 0.0 && m.h > 0.0;
-        if !has_layout && self.declared_min.0 <= 1 && self.declared_min.1 <= 1 {
-            return;
-        }
-        let (min_w, min_h) = self.bounded_min_size();
-        self.window.set_min_size(Some((
-            physical_dim(min_w, scale),
-            physical_dim(min_h, scale),
-        )));
+        self.with_diag_session_mut(|this| {
+            let m = this.driver.min_size();
+            let has_layout = m.w.is_finite() && m.h.is_finite() && m.w > 0.0 && m.h > 0.0;
+            if !has_layout && this.declared_min.0 <= 1 && this.declared_min.1 <= 1 {
+                return;
+            }
+            let (min_w, min_h) = this.bounded_min_size();
+            this.window.set_min_size(Some((
+                physical_dim(min_w, scale),
+                physical_dim(min_h, scale),
+            )));
+        });
     }
 
     fn apply_resize(
+        &mut self,
+        logical_w: u32,
+        logical_h: u32,
+        phys_w: u32,
+        phys_h: u32,
+        scale: f64,
+    ) {
+        self.with_diag_session_mut(|this| {
+            this.apply_resize_inner(logical_w, logical_h, phys_w, phys_h, scale);
+        });
+    }
+
+    fn apply_resize_inner(
         &mut self,
         logical_w: u32,
         logical_h: u32,
@@ -4315,7 +4480,7 @@ impl<V: View> MorfEditor<V> {
                 || self.pace.deferred_expose
                 || self.redraw_owed()
                 || self.driver.ui().is_animating()
-                || self.driver.wants_frame())
+                || self.with_diag_session(|this| this.driver.wants_frame()))
             {
                 // Coalesce high-polling-rate pointer moves to one frame per display refresh while preserving
                 // 0 ms wake latency on discrete clicks/keys and true 0 Hz OS sleep once input settles.
@@ -4346,7 +4511,7 @@ impl<V: View> MorfEditor<V> {
                         }
                     }
                     if woke
-                        || self.driver.wants_frame()
+                        || self.with_diag_session(|this| this.driver.wants_frame())
                         || self.pace.owed
                         || self.pace.deferred_expose
                         || self.has_async_gpu_error_pending()
@@ -4456,7 +4621,7 @@ impl<V: View> MorfEditor<V> {
             || self.busy_backoff.is_some()
             || (self.deferred_present_until_ready && self.window.surface_ready())
             || self.driver.ui().is_animating()
-            || self.driver.wants_frame()
+            || self.with_diag_session(|this| this.driver.wants_frame())
         {
             return Some(refresh_delay);
         }
@@ -4478,7 +4643,7 @@ impl<V: View> MorfEditor<V> {
             || self.redraw_owed()
             || (self.deferred_present_until_ready && self.window.surface_ready())
             || self.driver.ui().is_animating()
-            || self.driver.wants_frame()
+            || self.with_diag_session(|this| this.driver.wants_frame())
     }
 
     #[cfg(test)]
@@ -4525,7 +4690,9 @@ impl<V: View> MorfEditor<V> {
     }
     /// Sets an explicit Settings UI scale override (`None` = `1.0`).
     pub fn set_user_scale_override(&mut self, scale: Option<f32>) {
-        self.driver.set_user_scale_override(scale);
+        self.with_diag_session_mut(|this| {
+            this.driver.set_user_scale_override(scale);
+        });
     }
     /// Returns the explicit host DPI scale override, if any (`Some(1.0)` is distinct from `None`).
     #[must_use]
@@ -4535,36 +4702,40 @@ impl<V: View> MorfEditor<V> {
     /// Sets or clears an explicit host DPI scale override, updating the native window and resizing
     /// physical buffers atomically without letting OS DPI events clobber it.
     pub fn set_host_scale_override(&mut self, scale: Option<f64>) {
-        let clamped = scale
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .map(|s| s.clamp(0.25, 8.0));
-        self.host_scale_override = clamped;
-        self.driver.set_host_scale_override(clamped);
-        self.window.set_host_scale_override(clamped);
-        let eff_dpi = clamped.unwrap_or(self.driver.viewport().os_dpi);
-        self.resize(self.width, self.height, eff_dpi);
+        self.with_diag_session_mut(|this| {
+            let clamped = scale
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .map(|s| s.clamp(0.25, 8.0));
+            this.host_scale_override = clamped;
+            this.driver.set_host_scale_override(clamped);
+            this.window.set_host_scale_override(clamped);
+            let eff_dpi = clamped.unwrap_or(this.driver.viewport().os_dpi);
+            this.resize(this.width, this.height, eff_dpi);
+        });
     }
 
     /// Coalesces an optional host logical size and an optional host DPI scale override into ONE
     /// `resize` call so simultaneous host `set_scale_factor` + `set_size` updates never emit an
     /// intermediate resize at the old dimensions.
     pub(crate) fn apply_host_geometry(&mut self, size: Option<(u32, u32)>, scale: Option<f64>) {
-        let target_scale = if let Some(s) = scale {
-            let clamped = Some(s)
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|v| v.clamp(0.25, 8.0));
-            self.host_scale_override = clamped;
-            self.driver.set_host_scale_override(clamped);
-            self.window.set_host_scale_override(clamped);
-            clamped.unwrap_or(self.driver.viewport().os_dpi)
-        } else {
-            self.scale
-        };
-        match size {
-            Some((w, h)) => self.resize(w, h, target_scale),
-            None if scale.is_some() => self.resize(self.width, self.height, target_scale),
-            None => {}
-        }
+        self.with_diag_session_mut(|this| {
+            let target_scale = if let Some(s) = scale {
+                let clamped = Some(s)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.clamp(0.25, 8.0));
+                this.host_scale_override = clamped;
+                this.driver.set_host_scale_override(clamped);
+                this.window.set_host_scale_override(clamped);
+                clamped.unwrap_or(this.driver.viewport().os_dpi)
+            } else {
+                this.scale
+            };
+            match size {
+                Some((w, h)) => this.resize(w, h, target_scale),
+                None if scale.is_some() => this.resize(this.width, this.height, target_scale),
+                None => {}
+            }
+        });
     }
 
     fn sync_window_background_color(&mut self, linear_rgba: [f32; 4]) {
@@ -4652,7 +4823,7 @@ impl<V: View> MorfEditor<V> {
     }
     #[must_use]
     pub fn min_size(&self) -> Size {
-        self.driver.min_size()
+        self.with_diag_session(|this| this.driver.min_size())
     }
     pub fn set_max_size(&mut self, max: Option<(u32, u32)>) {
         self.max_size = max.filter(|&(w, h)| w > 0 && h > 0);
@@ -7212,6 +7383,7 @@ mod tests {
 
     #[test]
     fn platform_gpu_fallback_and_reattach_contracts() {
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
         use moose_core::diagnostics::{SessionGuard, SessionInfo};
         use morf_hal_native::resilience::{GpuErrorClass, GpuRecoveryAction};
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -8433,6 +8605,7 @@ mod tests {
 
     #[test]
     fn morf_editor_ui_probe_binds_to_owning_session_not_global_fallback() {
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
         struct EmptyView;
         impl View for EmptyView {
             fn build(&mut self, _ui: &mut Ui) -> morf::El {
@@ -8933,6 +9106,7 @@ mod tests {
     #[test]
     fn win32_gpu_submit_error_records_submit_failed_before_detach_and_benign_fallback_skips_failure()
      {
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
         use moose_core::diagnostics::{
             ReportKind, SessionGuard, SessionInfo, take_pending_crash_reports_in,
         };
@@ -9425,6 +9599,7 @@ mod tests {
 
     #[test]
     fn poll_events_suspends_ui_probe_while_handle_event_stays_watched() {
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
         use moose_core::diagnostics::{
             HangProbe, ReportKind, SessionGuard, SessionInfo, take_pending_crash_reports_in,
         };
@@ -9544,6 +9719,7 @@ mod tests {
 
     #[test]
     fn benign_win32_detach_skips_software_render_and_display_info_overwrite() {
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
         use moose_core::diagnostics::{SessionGuard, SessionInfo};
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11282,6 +11458,7 @@ mod tests {
 
     #[test]
     fn diagnostics_v2_first_frame_milestones_and_ui_never_visible() {
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
         use moose_core::diagnostics::{
             Milestone, ReportKind, SessionGuard, SessionInfo, take_pending_crash_reports_in,
         };
@@ -11414,6 +11591,7 @@ mod tests {
 
     #[test]
     fn async_gpu_error_latch_forces_idle_recovery_and_preserves_backend_and_occlusion_accuracy() {
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
         use moose_core::diagnostics::{Milestone, SessionGuard, SessionInfo};
 
         struct StaticSolidView;
@@ -11585,5 +11763,221 @@ mod tests {
             "W2: exhausted DeviceLost budget during live backdrop change must retire to CPU cleanly"
         );
         ed.close();
+    }
+
+    #[test]
+    fn diag_session_bound_during_view_build_events_and_restores_outer_session() {
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
+        use moose_core::diagnostics::{
+            SessionGuard, SessionInfo, current_session, with_active_session,
+        };
+        use std::sync::atomic::AtomicU64;
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-diag-view-bind-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let sample_info = |id: &str| SessionInfo {
+            plugin_id: id.to_owned(),
+            plugin_name: id.to_owned(),
+            plugin_version: "1.0.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Standalone,
+            host_name: "TestHost".to_owned(),
+        };
+
+        let id_a = "com.matari.test.view_bind.a";
+        let id_b = "com.matari.test.view_bind.b";
+        let id_c = "com.matari.test.view_bind.c";
+
+        let guard_a = SessionGuard::begin_in(&dir, sample_info(id_a));
+        let session_a = guard_a.handle();
+        let guard_c = SessionGuard::begin_in(&dir, sample_info(id_c));
+        let session_c = guard_c.handle();
+        // Create session B last so PROCESS_ACTIVE_SESSION points at B.
+        let guard_b = SessionGuard::begin_in(&dir, sample_info(id_b));
+        let session_b = guard_b.handle();
+        assert_eq!(
+            current_session().map(|s| s.plugin_identity().0),
+            Some(id_b.to_owned())
+        );
+
+        struct SessionSpyView {
+            dirty: Rc<std::cell::Cell<bool>>,
+            build_ids: Rc<RefCell<Vec<Option<String>>>>,
+            cancel_ids: Rc<RefCell<Vec<Option<String>>>>,
+            key_ids: Rc<RefCell<Vec<Option<String>>>>,
+            close_ids: Rc<RefCell<Vec<Option<String>>>>,
+        }
+
+        impl View for SessionSpyView {
+            fn changed(&mut self) -> bool {
+                self.dirty.replace(false)
+            }
+
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                self.build_ids
+                    .borrow_mut()
+                    .push(current_session().map(|s| s.plugin_identity().0));
+                morf::El::empty()
+            }
+
+            fn cancel(&mut self, _ui: &mut Ui) {
+                self.cancel_ids
+                    .borrow_mut()
+                    .push(current_session().map(|s| s.plugin_identity().0));
+            }
+
+            fn claims_key(&self, key: &Key, _mods: Mods) -> bool {
+                if *key == Key::Space {
+                    self.key_ids
+                        .borrow_mut()
+                        .push(current_session().map(|s| s.plugin_identity().0));
+                    return true;
+                }
+                false
+            }
+
+            fn on_close_requested(&mut self) -> bool {
+                self.close_ids
+                    .borrow_mut()
+                    .push(current_session().map(|s| s.plugin_identity().0));
+                false
+            }
+        }
+
+        let dirty = Rc::new(std::cell::Cell::new(true));
+        let build_ids = Rc::new(RefCell::new(Vec::new()));
+        let cancel_ids = Rc::new(RefCell::new(Vec::new()));
+        let key_ids = Rc::new(RefCell::new(Vec::new()));
+        let close_ids = Rc::new(RefCell::new(Vec::new()));
+        let ctor_id = Rc::new(RefCell::new(None));
+
+        let win =
+            NativeWindow::open(ParentWindow::Headless, 200, 120, "DiagViewBind").expect("win");
+        let mut ed = with_active_session(&session_a, || {
+            let dirty = Rc::clone(&dirty);
+            let build_ids = Rc::clone(&build_ids);
+            let cancel_ids = Rc::clone(&cancel_ids);
+            let key_ids = Rc::clone(&key_ids);
+            let close_ids = Rc::clone(&close_ids);
+            let ctor_id = Rc::clone(&ctor_id);
+            MorfEditor::from_window_with_compute(
+                win,
+                200,
+                120,
+                1.0,
+                Backdrop::Opaque,
+                GpuComputeHandle::new_unavailable(),
+                move |_| {
+                    *ctor_id.borrow_mut() = current_session().map(|s| s.plugin_identity().0);
+                    SessionSpyView {
+                        dirty,
+                        build_ids,
+                        cancel_ids,
+                        key_ids,
+                        close_ids,
+                    }
+                },
+            )
+            .expect("open editor under session A")
+        });
+        assert_eq!(ctor_id.borrow().as_deref(), Some(id_a));
+        assert_eq!(
+            current_session().map(|s| s.plugin_identity().0),
+            Some(id_b.to_owned()),
+            "session B must remain process-active outside editor ticks"
+        );
+
+        // 1. Tick with no TLS session (process-active is B): View::build must see A, then restore B.
+        assert!(ed.tick(1.0 / 60.0).expect("tick 1"));
+        assert_eq!(
+            build_ids.borrow().last().and_then(Option::as_deref),
+            Some(id_a),
+            "View::build must observe bound session A while B is process-active"
+        );
+        assert_eq!(
+            current_session().map(|s| s.plugin_identity().0),
+            Some(id_b.to_owned()),
+            "tick() must restore process-active session B on return"
+        );
+
+        // 2. Tick while outer TLS explicitly holds session B: View::build must still see A,
+        //    and outer TLS session B must be restored on return.
+        dirty.set(true);
+        with_active_session(&session_b, || {
+            assert!(ed.tick(1.0 / 60.0).expect("tick 2 under outer B"));
+            assert_eq!(
+                current_session().map(|s| s.plugin_identity().0),
+                Some(id_b.to_owned()),
+                "nested tick() must restore outer TLS session B immediately on return"
+            );
+        });
+        assert_eq!(
+            build_ids.borrow().last().and_then(Option::as_deref),
+            Some(id_a)
+        );
+
+        // 3. Direct event / host-key dispatch must also see session A and restore session B.
+        with_active_session(&session_b, || {
+            let _ = ed
+                .handle_event(NativeEvent::FocusChanged(false))
+                .expect("focus");
+            let _ = ed.handle_event(NativeEvent::CloseRequested).expect("close");
+            let claimed = ed.handle_host_key(moose_core::HostKeyEvent {
+                pressed: true,
+                character: Some(' '),
+                virtual_key: Some(moose_core::HostVirtualKey::Space),
+                modifiers: moose_core::HostKeyModifiers::default(),
+            });
+            assert!(claimed);
+            assert_eq!(
+                current_session().map(|s| s.plugin_identity().0),
+                Some(id_b.to_owned())
+            );
+        });
+        assert_eq!(
+            cancel_ids.borrow().last().and_then(Option::as_deref),
+            Some(id_a)
+        );
+        assert_eq!(
+            close_ids.borrow().last().and_then(Option::as_deref),
+            Some(id_a)
+        );
+        assert_eq!(
+            key_ids.borrow().last().and_then(Option::as_deref),
+            Some(id_a)
+        );
+
+        // 4. Explicit rebinding updates subsequent View::build and Drop::cancel to session C.
+        ed.bind_diagnostics_session(session_c);
+        dirty.set(true);
+        assert!(ed.tick(1.0 / 60.0).expect("tick 3 after rebind"));
+        assert_eq!(
+            build_ids.borrow().last().and_then(Option::as_deref),
+            Some(id_c)
+        );
+        ed.close();
+        assert_eq!(
+            cancel_ids.borrow().last().and_then(Option::as_deref),
+            Some(id_c),
+            "Drop::cancel must observe rebound session C"
+        );
+        assert_eq!(
+            current_session().map(|s| s.plugin_identity().0),
+            Some(id_b.to_owned())
+        );
     }
 }
