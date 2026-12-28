@@ -76,6 +76,11 @@ pub struct Driver<V: View> {
     idle_dt: f64,
     last_grow_state: Option<(f64, [u32; 2])>,
     last_floor_request: Option<(u32, u32, [u32; 2])>,
+    last_view_changed: bool,
+    last_view_wants_frame: bool,
+    last_advance_full_build: bool,
+    last_advance_text_edit_consumed: bool,
+    last_advance_multi_click: bool,
 }
 
 impl<V: View> std::fmt::Debug for Driver<V> {
@@ -116,7 +121,46 @@ impl<V: View> Driver<V> {
             idle_dt: 0.0,
             last_grow_state: None,
             last_floor_request: None,
+            last_view_changed: false,
+            last_view_wants_frame: false,
+            last_advance_full_build: false,
+            last_advance_text_edit_consumed: false,
+            last_advance_multi_click: false,
         }
+    }
+
+    /// Whether [`View::changed`] returned `true` on the most recent [`Self::advance`] call.
+    #[inline]
+    #[must_use]
+    pub const fn last_view_changed(&self) -> bool {
+        self.last_view_changed
+    }
+    /// Returns whether `View::wants_frame()` was `true` on the most recent [`Self::advance`] call.
+    #[inline]
+    #[must_use]
+    pub const fn last_view_wants_frame(&self) -> bool {
+        self.last_view_wants_frame
+    }
+    /// Returns whether the most recent [`Self::advance`] executed a genuine full `View::build`
+    /// (as opposed to returning `None`, flushing geometry lanes only, or reusing a retained tree).
+    #[inline]
+    #[must_use]
+    pub const fn last_advance_full_build(&self) -> bool {
+        self.last_advance_full_build
+    }
+    /// Returns whether a focused text control consumed typed text, paste, or clipboard text on any
+    /// step of the most recent [`Self::advance`] call.
+    #[inline]
+    #[must_use]
+    pub const fn last_advance_text_edit_consumed(&self) -> bool {
+        self.last_advance_text_edit_consumed
+    }
+    /// Returns whether a double-click or triple-click was classified on any step of the most
+    /// recent [`Self::advance`] call.
+    #[inline]
+    #[must_use]
+    pub const fn last_advance_multi_click(&self) -> bool {
+        self.last_advance_multi_click
     }
 
     #[inline]
@@ -427,6 +471,11 @@ impl<V: View> Driver<V> {
         }
         let total_dt = self.idle_dt + safe_dt;
         let (changed, wants) = (self.view.changed(), self.view.wants_frame());
+        self.last_view_changed = changed;
+        self.last_view_wants_frame = wants;
+        self.last_advance_full_build = false;
+        self.last_advance_text_edit_consumed = false;
+        self.last_advance_multi_click = false;
         let blink_due = blink_dl.is_some_and(|dl| self.ui.clock_s() + total_dt >= dl);
         let tip_due = tip_dl.is_some_and(|dl| self.ui.clock_s() + total_dt >= dl);
         let timer_due = blink_due || tip_due;
@@ -553,6 +602,7 @@ impl<V: View> Driver<V> {
                 crate::dsl::recycle_el(old);
             }
             self.ui.clear_sized_cache();
+            self.last_advance_full_build = true;
             if self.pending.is_empty() {
                 let input = crate::Input::from(crate::PointerInput {
                     pos: self.ui.last_pointer_silent(),
@@ -561,6 +611,8 @@ impl<V: View> Driver<V> {
                     ..crate::PointerInput::default()
                 });
                 self.run_one(input, layout_size, logical, dt, true);
+                self.last_advance_text_edit_consumed = self.ui.text_edit_consumed();
+                self.last_advance_multi_click = self.ui.had_multi_click();
             } else {
                 let (mut all_edits, mut last_clip, mut any_clip_req, mut last_drag, z) =
                     (Vec::new(), None, false, None, self.zoom as f32);
@@ -597,6 +649,8 @@ impl<V: View> Driver<V> {
                     let is_last = self.pending.is_empty();
                     let step_dt = if is_last { dt } else { 0.0 };
                     self.run_one(input, layout_size, logical, step_dt, is_last);
+                    self.last_advance_text_edit_consumed |= self.ui.text_edit_consumed();
+                    self.last_advance_multi_click |= self.ui.had_multi_click();
                     all_edits.extend(self.ui.edits().iter().cloned());
                     if let Some(c) = self.ui.take_frame_clipboard() {
                         last_clip = Some(c);

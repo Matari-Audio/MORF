@@ -8,10 +8,10 @@ use super::linux_sys::{
     x11_keysym, x11_mods,
 };
 use super::{
-    CpuSurfaceAlpha, NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent,
-    NativeInputQueue, NativeKey, NativeMods, RawSurfaceHandle, ResetReason, ScaleState,
-    WindowError, apply_pointer_reset, rgba8_to_bgra8_for_surface, rgba8_to_bgra8_for_surface_slice,
-    x11_button,
+    ClipboardReadResult, CpuSurfaceAlpha, NativeButton, NativeButtons, NativeCursor, NativeEvent,
+    NativeImeEvent, NativeInputQueue, NativeKey, NativeMods, RawSurfaceHandle, ResetReason,
+    ScaleState, WindowError, apply_pointer_reset, rgba8_to_bgra8_for_surface,
+    rgba8_to_bgra8_for_surface_slice, x11_button,
 };
 use std::ffi::{CStr, c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use std::os::fd::AsRawFd;
@@ -57,6 +57,8 @@ event_views! {
    client_message: XClientMessageEvent,
    destroy: XDestroyWindowEvent,
    unmap: XUnmapEvent,
+   map: XMapEvent,
+   visibility: XVisibilityEvent,
    reparent: XReparentEvent,
    motion: XMotionEvent,
    focus: XFocusChangeEvent,
@@ -297,6 +299,25 @@ struct XUnmapEvent {
     event: c_ulong,
     window: c_ulong,
     from_configure: c_int,
+}
+#[repr(C)]
+struct XMapEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    event: c_ulong,
+    window: c_ulong,
+    override_redirect: c_int,
+}
+#[repr(C)]
+struct XVisibilityEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    window: c_ulong,
+    state: c_int,
 }
 #[repr(C)]
 struct XReparentEvent {
@@ -1132,18 +1153,24 @@ pub(super) fn decode_x11_clipboard_bytes(
     actual_fmt: c_int,
     bytes: &[u8],
     atoms: X11ClipboardAtoms,
-) -> Option<String> {
-    if actual_fmt != 8 || actual_type == 0 || bytes.is_empty() {
-        return None;
+) -> ClipboardReadResult {
+    if actual_fmt != 8 || actual_type == 0 {
+        return ClipboardReadResult::Ready(None);
+    }
+    if bytes.is_empty() {
+        return ClipboardReadResult::Ready(None);
     }
     if (atoms.utf8_string != 0 && actual_type == atoms.utf8_string)
         || (atoms.text_plain_utf8 != 0 && actual_type == atoms.text_plain_utf8)
     {
-        String::from_utf8(bytes.to_vec()).ok()
+        match String::from_utf8(bytes.to_vec()) {
+            Ok(s) => ClipboardReadResult::Ready(Some(s)),
+            Err(_) => ClipboardReadResult::Failed,
+        }
     } else if atoms.string != 0 && actual_type == atoms.string {
-        Some(bytes.iter().copied().map(char::from).collect())
+        ClipboardReadResult::Ready(Some(bytes.iter().copied().map(char::from).collect()))
     } else {
-        None
+        ClipboardReadResult::Ready(None)
     }
 }
 
@@ -1188,8 +1215,11 @@ impl IncrAssembler {
         self.buf.extend_from_slice(chunk);
         Ok(true)
     }
-    pub(super) fn finish(self) -> Option<String> {
-        decode_x11_clipboard_bytes(self.actual_type?, 8, &self.buf, self.atoms)
+    pub(super) fn finish(self) -> ClipboardReadResult {
+        let Some(ty) = self.actual_type else {
+            return ClipboardReadResult::Ready(None);
+        };
+        decode_x11_clipboard_bytes(ty, 8, &self.buf, self.atoms)
     }
 }
 
@@ -2895,28 +2925,43 @@ struct XdndAtoms {
 
 // The worker owns a separate connection and requestor. It cannot consume UI events,
 // stale replies, or the property of a concurrent drag.
-fn read_selection(selection: u32, prop: u32, atoms: X11ClipboardAtoms) -> Option<String> {
+// Preserves connection/protocol/timeout errors as `ClipboardReadResult::Failed` while
+// returning `ClipboardReadResult::Ready(None)` when the selection owner has no text targets.
+fn read_selection(
+    selection: u32,
+    prop: u32,
+    atoms: X11ClipboardAtoms,
+) -> super::ClipboardReadResult {
+    use super::ClipboardReadResult;
     use std::time::{Duration, Instant};
     use x11rb::{
         connection::Connection,
         protocol::{Event, xproto::*},
     };
-    let (conn, screen) = x11rb::connect(None).ok()?;
-    let win = conn.generate_id().ok()?;
-    conn.create_window(
-        0,
-        win,
-        conn.setup().roots[screen].root,
-        0,
-        0,
-        1,
-        1,
-        0,
-        WindowClass::INPUT_ONLY,
-        0,
-        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-    )
-    .ok()?;
+    let Ok((conn, screen)) = x11rb::connect(None) else {
+        return ClipboardReadResult::Failed;
+    };
+    let Ok(win) = conn.generate_id() else {
+        return ClipboardReadResult::Failed;
+    };
+    if conn
+        .create_window(
+            0,
+            win,
+            conn.setup().roots[screen].root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .is_err()
+    {
+        return ClipboardReadResult::Failed;
+    }
     let mut fd = PollFd {
         fd: conn.stream().as_raw_fd(),
         events: POLLIN,
@@ -2926,14 +2971,23 @@ fn read_selection(selection: u32, prop: u32, atoms: X11ClipboardAtoms) -> Option
         .into_iter()
         .filter(|t| *t != 0)
     {
-        conn.convert_selection(win, selection, target as u32, prop, 0u32)
-            .ok()?;
-        conn.flush().ok()?;
+        if conn
+            .convert_selection(win, selection, target as u32, prop, 0u32)
+            .is_err()
+            || conn.flush().is_err()
+        {
+            return ClipboardReadResult::Failed;
+        }
         let mut deadline = Instant::now() + Duration::from_millis(100);
         let mut incr: Option<IncrAssembler> = None;
         loop {
-            let remaining = deadline.checked_duration_since(Instant::now())?;
-            match conn.poll_for_event().ok()? {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return ClipboardReadResult::Failed;
+            };
+            let Ok(ev) = conn.poll_for_event() else {
+                return ClipboardReadResult::Failed;
+            };
+            match ev {
                 Some(Event::SelectionNotify(e))
                     if incr.is_none()
                         && e.requestor == win
@@ -2944,7 +2998,7 @@ fn read_selection(selection: u32, prop: u32, atoms: X11ClipboardAtoms) -> Option
                         break;
                     }
                     if e.property != prop {
-                        return None;
+                        return ClipboardReadResult::Failed;
                     }
                 }
                 Some(Event::PropertyNotify(e))
@@ -2962,25 +3016,27 @@ fn read_selection(selection: u32, prop: u32, atoms: X11ClipboardAtoms) -> Option
                         continue;
                     }
                     if rc <= 0 {
-                        return None;
+                        return ClipboardReadResult::Failed;
                     }
                     continue;
                 }
             }
-            let reply = conn
-                .get_property(true, win, prop, AtomEnum::ANY, 0, 262144)
-                .ok()?
-                .reply()
-                .ok()?;
+            let Ok(cookie) = conn.get_property(true, win, prop, AtomEnum::ANY, 0, 262144) else {
+                return ClipboardReadResult::Failed;
+            };
+            let Ok(reply) = cookie.reply() else {
+                return ClipboardReadResult::Failed;
+            };
             if reply.bytes_after != 0 {
-                return None;
+                return ClipboardReadResult::Failed;
             }
             let (ty, fmt) = (u64::from(reply.type_), i32::from(reply.format));
             if let Some(mut chunks) = incr.take() {
-                if !chunks.push_chunk(ty, fmt, &reply.value).ok()? {
-                    return chunks.finish();
+                match chunks.push_chunk(ty, fmt, &reply.value) {
+                    Ok(false) => return chunks.finish(),
+                    Ok(true) => incr = Some(chunks),
+                    Err(_) => return ClipboardReadResult::Failed,
                 }
-                incr = Some(chunks);
             } else if ty != 0 && ty == atoms.incr {
                 deadline = Instant::now() + Duration::from_millis(500);
                 incr = Some(IncrAssembler::new(atoms));
@@ -2989,7 +3045,7 @@ fn read_selection(selection: u32, prop: u32, atoms: X11ClipboardAtoms) -> Option
             }
         }
     }
-    None
+    ClipboardReadResult::Ready(None)
 }
 
 struct PendingDrop {
@@ -3015,6 +3071,10 @@ pub(super) struct X11Window {
     /// Last observed parent window dimensions (embedded windows only) so we follow genuine parent
     /// resizes while ignoring stale queued `ConfigureNotify` payloads that reflect unchanged parent
     /// geometry after a host `set_size` (preserving stale-event protection without permanently latching).
+    /// Authoritative X11 map state (`None` until first `MapNotify`/`UnmapNotify`/`VisibilityNotify`).
+    mapped: Option<bool>,
+    /// Authoritative X11 `VisibilityNotify` state (`Some(true)` when `VisibilityFullyObscured`).
+    visibility_obscured: Option<bool>,
     last_parent_size: Option<(u32, u32)>,
     /// Last dimensions actually applied to `self.win` via `XResizeWindow` (or at window creation).
     applied_win_size: (u32, u32),
@@ -3604,7 +3664,7 @@ impl X11Window {
                         h16,
                         0, // XCB_COPY_FROM_PARENT
                         XCB_CW_BIT_GRAVITY | XCB_CW_EVENT_MASK,
-                        &[1, 0x0062_807F],
+                        &[1, 0x0063_807F],
                     )
                     .map_or(0, c_ulong::from)
             };
@@ -3655,7 +3715,7 @@ impl X11Window {
                                         | XCB_CW_BIT_GRAVITY
                                         | XCB_CW_EVENT_MASK
                                         | XCB_CW_COLORMAP,
-                                    &[0, 0, 1, 0x0062_807F, colormap as u32],
+                                    &[0, 0, 1, 0x0063_807F, colormap as u32],
                                 )
                                 .map_or(0, c_ulong::from)
                         } else {
@@ -4032,7 +4092,7 @@ impl X11Window {
             unsafe { (fns.flush)(dpy) };
             let parent_ok = xcb_ref.select_input_checked(parent as u32, 0x0002_0000);
             let win_ok = parent_ok
-                && xcb_ref.select_input_checked(win as u32, 0x0062_807F)
+                && xcb_ref.select_input_checked(win as u32, 0x0063_807F)
                 && xcb_ref.map_window_checked(win as u32);
             if !win_ok {
                 if xdnd_proxy_win != 0 {
@@ -4050,7 +4110,7 @@ impl X11Window {
             unsafe { (fns.flush)(dpy) };
         } else {
             unsafe {
-                (fns.select_input)(dpy, win, 0x0062_807F);
+                (fns.select_input)(dpy, win, 0x0063_807F);
                 if root_win != 0 && root_win != win {
                     // PropertyChangeMask | StructureNotifyMask (for RESOURCE_MANAGER + ICCCM MANAGER).
                     (fns.select_input)(dpy, root_win, 0x0042_0000);
@@ -4084,6 +4144,8 @@ impl X11Window {
             colormap,
             scale_state: ScaleState::new(os_dpi),
             refresh_hz,
+            mapped: None,
+            visibility_obscured: None,
             last_parent_size: None,
             applied_win_size: (w, h),
             pending_win_resize: None,
@@ -4291,6 +4353,23 @@ impl X11Window {
             backdrop: x11_backdrop_cap(has_argb, has_blur),
         }
     }
+    /// Returns authoritative `(view_hidden, has_window, occlusion_bits)` for X11.
+    ///
+    /// Uninitialized windows (`mapped == None`, before the first `MapNotify`/`VisibilityNotify`)
+    /// are NOT treated as authoritatively visible (`view_hidden = true`, `occlusion_bits = 0`).
+    pub(super) const fn visibility_state(&self) -> (bool, bool, u64) {
+        let has_window = !self.destroyed && !self.disconnected;
+        if !has_window || !matches!(self.mapped, Some(true)) {
+            return (true, has_window, 0);
+        }
+        let occlusion_bits = if matches!(self.visibility_obscured, Some(true)) {
+            0
+        } else {
+            1 << 1
+        };
+        (false, true, occlusion_bits)
+    }
+
     pub(super) fn set_visible(&mut self, visible: bool) {
         if self.destroyed || self.disconnected {
             return;
@@ -4301,6 +4380,8 @@ impl X11Window {
                 (self.fns.flush)(self.dpy);
             }
         } else if let Some(um) = self.fns.unmap_win {
+            self.mapped = Some(false);
+            self.visibility_obscured = None;
             unsafe {
                 um(self.dpy, self.win);
                 (self.fns.flush)(self.dpy);
@@ -4993,7 +5074,15 @@ impl X11Window {
     }
 
     pub(super) fn clipboard_read(&self) -> super::ClipboardRead {
-        if self.destroyed || self.disconnected || self.atom_clipboard == 0 {
+        if self.destroyed || self.disconnected {
+            return self
+                .clipboard
+                .clone()
+                .map_or(super::ClipboardRead::Failed, |t| {
+                    super::ClipboardRead::Ready(Some(t))
+                });
+        }
+        if self.atom_clipboard == 0 {
             return super::ClipboardRead::Ready(self.clipboard.clone());
         }
         if let Some(owner) = self.fns.get_sel_owner {
@@ -6373,10 +6462,22 @@ impl X11Window {
                 }
                 continue;
             }
+            if ev_type == 15 {
+                // SAFETY: `ev_type == 15` is `VisibilityNotify`, whose layout is `XVisibilityEvent`.
+                let vev = ev.visibility();
+                if vev.window == self.win {
+                    self.mapped = Some(true);
+                    // X11 `VisibilityFullyObscured == 2`.
+                    self.visibility_obscured = Some(vev.state == 2);
+                }
+                continue;
+            }
             if ev_type == 18 {
                 // SAFETY: `ev_type == 18` is `UnmapNotify`, whose layout is `XUnmapEvent`.
                 let uev = ev.unmap();
                 if uev.window == self.win {
+                    self.mapped = Some(false);
+                    self.visibility_obscured = None;
                     self.reset_input(ResetReason::Unmapped);
                     self.reset_xic_preedit();
                 }
@@ -6400,10 +6501,17 @@ impl X11Window {
                 }
                 continue;
             }
-            if ev_type == 19 && self.parent != 0 && (ev_win == self.win || ev_win == self.parent) {
-                self.install_xdnd_proxy();
-                if ev_win != self.win {
-                    continue;
+            if ev_type == 19 {
+                // SAFETY: `ev_type == 19` is `MapNotify`, whose layout is `XMapEvent`.
+                let mev = ev.map();
+                if mev.window == self.win {
+                    self.mapped = Some(true);
+                }
+                if self.parent != 0 && (ev_win == self.win || ev_win == self.parent) {
+                    self.install_xdnd_proxy();
+                    if ev_win != self.win {
+                        continue;
+                    }
                 }
             }
             if ev_win != self.win {
@@ -7298,30 +7406,30 @@ mod tests {
             incr: 102,
         };
         assert_eq!(
-            decode_x11_clipboard_bytes(100, 8, "Hello \u{1F3B5}".as_bytes(), atoms).as_deref(),
-            Some("Hello \u{1F3B5}")
+            decode_x11_clipboard_bytes(100, 8, "Hello \u{1F3B5}".as_bytes(), atoms),
+            ClipboardReadResult::Ready(Some("Hello \u{1F3B5}".into()))
         );
         assert_eq!(
-            decode_x11_clipboard_bytes(101, 8, b"text/plain utf8", atoms).as_deref(),
-            Some("text/plain utf8")
+            decode_x11_clipboard_bytes(101, 8, b"text/plain utf8", atoms),
+            ClipboardReadResult::Ready(Some("text/plain utf8".into()))
         );
         assert_eq!(
-            decode_x11_clipboard_bytes(31, 8, b"Caf\xe9", atoms).as_deref(),
-            Some("Caf\u{00E9}")
+            decode_x11_clipboard_bytes(31, 8, b"Caf\xe9", atoms),
+            ClipboardReadResult::Ready(Some("Caf\u{00E9}".into()))
         );
         assert_eq!(
             decode_x11_clipboard_bytes(100, 8, &[0xFF, 0xFE, 0x80], atoms),
-            None,
-            "invalid UTF-8 must be rejected"
+            ClipboardReadResult::Failed,
+            "invalid UTF-8 must report ClipboardReadResult::Failed, not empty Ready(None)"
         );
         assert_eq!(
             decode_x11_clipboard_bytes(200, 8, b"\x89PNG\r\n", atoms),
-            None,
-            "image/png MIME type must be rejected"
+            ClipboardReadResult::Ready(None),
+            "image/png MIME type must be treated as non-text empty"
         );
         assert_eq!(
             decode_x11_clipboard_bytes(100, 32, b"abcd", atoms),
-            None,
+            ClipboardReadResult::Ready(None),
             "non-8-bit format must be rejected"
         );
     }
@@ -7341,7 +7449,10 @@ mod tests {
         );
         assert_eq!(incr.push_chunk(100, 8, &[0x8E, 0xB5]), Ok(true));
         assert_eq!(incr.push_chunk(100, 8, &[]), Ok(false));
-        assert_eq!(incr.finish().as_deref(), Some("Hi \u{1F3B5}"));
+        assert_eq!(
+            incr.finish(),
+            ClipboardReadResult::Ready(Some("Hi \u{1F3B5}".into()))
+        );
 
         let mut bad_mime = IncrAssembler::new(atoms);
         assert_eq!(bad_mime.push_chunk(999, 8, b"PNGDATA"), Err(()));
@@ -9679,5 +9790,33 @@ mod tests {
             win.present_rgba8(32, 32, &frame),
             Err(WindowError::PresentFailed)
         ));
+    }
+
+    #[test]
+    fn x11_uninitialized_visibility_is_not_treated_as_visible_before_map_notify() {
+        // anti-slop:allow-silent-return requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let mut win =
+            X11Window::open_with_options(0, 64, 64, &super::super::WindowOpenOptions::default())
+                .expect("open X11 window under DISPLAY");
+        // Before any MapNotify / VisibilityNotify is processed, mapped == None must report
+        // view_hidden = true and occlusion_bits = 0 (not authoritatively visible).
+        assert_eq!(win.mapped, None);
+        assert_eq!(win.visibility_state(), (true, true, 0));
+
+        // Once mapped and unobscured, visibility_state reports visible (occlusion_bits = 1 << 1).
+        win.mapped = Some(true);
+        win.visibility_obscured = Some(false);
+        assert_eq!(win.visibility_state(), (false, true, 1 << 1));
+
+        // Fully obscured clears occlusion visibility bit.
+        win.visibility_obscured = Some(true);
+        assert_eq!(win.visibility_state(), (false, true, 0));
+
+        // Explicit hide resets mapped = Some(false) -> hidden.
+        win.set_visible(false);
+        assert_eq!(win.visibility_state(), (true, true, 0));
     }
 }

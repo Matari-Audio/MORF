@@ -10,8 +10,9 @@ pub(super) struct HeadlessState {
     pub(super) last_alpha_mode: super::CpuAlphaMode,
     pub(super) wake: Arc<AtomicBool>,
     pub(super) clipboard: Option<String>,
+    pub(super) clipboard_set_override: Option<bool>,
     pub(super) pending_clipboard_rx:
-        std::sync::Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<Option<String>>>>,
+        std::sync::Mutex<std::collections::VecDeque<super::ClipboardJob>>,
     pub(super) queue: NativeInputQueue,
     pub(super) ime_cursor_rect: Option<crate::LogicalRect>,
     pub(super) outbound_drags: Vec<(Vec<std::path::PathBuf>, Option<crate::dnd::DragPreview>)>,
@@ -56,6 +57,7 @@ impl HeadlessState {
             last_alpha_mode: super::CpuAlphaMode::Straight,
             wake: Arc::new(AtomicBool::new(false)),
             clipboard: None,
+            clipboard_set_override: None,
             pending_clipboard_rx: std::sync::Mutex::new(std::collections::VecDeque::new()),
             queue: NativeInputQueue::new(),
             ime_cursor_rect: None,

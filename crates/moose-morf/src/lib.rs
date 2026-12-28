@@ -53,6 +53,7 @@ pub mod plugin;
 pub mod popup_window;
 pub mod standalone;
 pub mod testing;
+pub(crate) mod ui_health;
 pub mod update_prompt;
 
 pub use diagnostics::{diagnostics_log_dir, gpu_forced_cpu, sentinel_dir};
@@ -75,6 +76,7 @@ pub use morf::{
     HostBounds, WINDOW_RESIZE_EDGE_THICKNESS, WINDOW_RESIZE_GRIP_SIZE, window_resize_grip,
     window_resize_grip_with_edges,
 };
+pub use morf_os::FloatingWindowRole;
 pub use morf_os::native_window::{
     NativeButton, NativeCursor, NativeEvent, NativeKey, NativeMods, NativeWindow, ParentWindow,
     RawSurfaceHandle, WakeHandle, WindowError,
@@ -90,6 +92,7 @@ pub use plugin::{
 pub use popup_window::{PopupWindowHost, PopupWindowSpec, supports_native_popups};
 pub use standalone::{MorfStandaloneWindowHost, standalone_window_host};
 pub use testing::crawl_editor;
+pub use ui_health::{UiHealthModalSuspendGuard, suspend_ui_health_modal_wait};
 
 /// Emits a sandboxed `#[test]` running the headless UI contract crawler against a plugin editor.
 ///

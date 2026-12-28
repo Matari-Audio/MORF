@@ -55,7 +55,7 @@ pub use runtime::{
     AccessNode, Axis, Button, Buttons, Clipboard, DEFAULT_DOUBLE_CLICK_MAX_PX,
     DEFAULT_DOUBLE_CLICK_MAX_SECS, DRAG_THRESHOLD, Edit, FileDrag, Frame, FrameStages, HitTarget,
     Ime, Input, InputState, Key, KeyEvent, KeyPress, Mods, MotionPolicy, OutboundDragEvent,
-    OutboundDragOutcome, PhysicalKey, PointerInput, TipPolicy, Ui, Vec2,
+    OutboundDragOutcome, PhysicalKey, PointerInput, PrimaryHitProbe, TipPolicy, Ui, Vec2,
 };
 pub use shader::{
     ParamField, ShaderCpuOverride, ShaderData, ShaderDesc, ShaderFill, ShaderInput, ShaderParams,

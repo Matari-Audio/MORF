@@ -28,7 +28,10 @@ use morf_os::{
 
 use moose_params::ParamIndex;
 
-use crate::editor::{DiagSessionSlot, with_diag_session_slot, with_opt_diag_session};
+use crate::editor::{
+    DiagSessionSlot, explicit_tls_diag_session, with_diag_session_slot,
+    with_explicit_ui_health_session, with_opt_diag_session,
+};
 use crate::update_prompt::UpdatePrompt;
 use crate::{GpuComputeHandle, MorfEditor, ParamEdit, TypedBridge};
 
@@ -512,6 +515,11 @@ impl<P: Param> CloserHandle<P> {
 /// [`TypedBridge`] hold independent gesture claims per parameter.
 static NEXT_PARAMS_GESTURE_OWNER: AtomicU64 = AtomicU64::new(1);
 
+#[inline]
+fn bump_param_action_epoch() {
+    crate::ui_health::record_editor_action_ack();
+}
+
 fn next_gesture_owner() -> u64 {
     NEXT_PARAMS_GESTURE_OWNER
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -856,6 +864,7 @@ impl<P: Param> Params<P> {
 
     /// Opens a gesture on `p` (a host `begin_edit`; nothing for local params).
     pub fn begin(&mut self, p: P) {
+        bump_param_action_epoch();
         let before = self.norm(p);
         let name = self.name(p);
         let (hold_gen, in_transaction) = {
@@ -974,6 +983,7 @@ impl<P: Param> Params<P> {
         if !norm.is_finite() {
             return;
         }
+        bump_param_action_epoch();
         let norm = norm.clamp(0.0, 1.0);
         let _delivery = self.delivery.enter();
         self.write_inner(p, norm, true);
@@ -1051,6 +1061,7 @@ impl<P: Param> Params<P> {
     /// Closes the gesture on `p` (a host `end_edit`). The last open gesture ends the action: the
     /// commit for local params, and an undo step.
     pub fn end(&mut self, p: P) {
+        bump_param_action_epoch();
         let name = self.name(p);
         self.closer_handle().close(p, name, None);
     }
@@ -1570,7 +1581,9 @@ pub struct PluginWindowManager {
     windows: Vec<ChildWindow>,
     events: Vec<Result<PluginWindowEvent, WindowId>>,
     diag_session: Option<moose_core::diagnostics::SessionHandle>,
+    diag_session_explicit: bool,
     diag_session_slot: Option<Rc<RefCell<DiagSessionSlot>>>,
+    action_scope: Option<crate::ui_health::EditorActionScope>,
 }
 
 impl Debug for PluginWindowManager {
@@ -1592,7 +1605,21 @@ impl PluginWindowManager {
             windows: Vec::new(),
             events: Vec::new(),
             diag_session: None,
+            diag_session_explicit: false,
             diag_session_slot: None,
+            action_scope: None,
+        }
+    }
+
+    pub(crate) fn attach_action_scope(&mut self, scope: crate::ui_health::EditorActionScope) {
+        self.action_scope = Some(scope);
+    }
+
+    fn record_window_action(&self) {
+        if let Some(scope) = &self.action_scope {
+            scope.bump();
+        } else {
+            crate::ui_health::record_editor_action_ack();
         }
     }
 
@@ -1602,6 +1629,7 @@ impl PluginWindowManager {
             slot.borrow_mut().set(session.clone());
         }
         self.diag_session = Some(session.clone());
+        self.diag_session_explicit = true;
         for w in &mut self.windows {
             w.editor.bind_diagnostics_session(session.clone());
         }
@@ -1612,19 +1640,21 @@ impl PluginWindowManager {
             .diag_session_slot
             .as_ref()
             .is_some_and(|existing| Rc::ptr_eq(existing, &slot));
+        {
+            // Direct assignment (never sticky `|=`) from the incoming slot so reusing an
+            // explicitly bound manager with an implicit or unbound `EditorWindows` slot never
+            // promotes the implicit session into explicit `ui_health_v1` emission.
+            let guard = slot.borrow();
+            self.diag_session = guard.get();
+            self.diag_session_explicit = guard.explicit_get().is_some();
+        }
         if already_same {
-            if let Some(session) = slot.borrow().get() {
-                self.diag_session = Some(session);
+            if !self.diag_session_explicit {
+                for w in &mut self.windows {
+                    w.editor.set_diag_session_slot(Rc::clone(&slot));
+                }
             }
             return;
-        }
-        {
-            let mut guard = slot.borrow_mut();
-            if let Some(session) = guard.get() {
-                self.diag_session = Some(session);
-            } else if let Some(session) = &self.diag_session {
-                guard.set(session.clone());
-            }
         }
         for w in &mut self.windows {
             w.editor.set_diag_session_slot(Rc::clone(&slot));
@@ -1633,12 +1663,21 @@ impl PluginWindowManager {
     }
 
     fn effective_diag_session(&self) -> Option<moose_core::diagnostics::SessionHandle> {
-        if let Some(slot) = &self.diag_session_slot
-            && let Some(session) = slot.borrow().get()
-        {
-            return Some(session);
+        if let Some(slot) = &self.diag_session_slot {
+            return slot.borrow().get();
         }
         self.diag_session.clone()
+    }
+
+    fn effective_explicit_ui_health_session(
+        &self,
+    ) -> Option<moose_core::diagnostics::SessionHandle> {
+        if let Some(slot) = &self.diag_session_slot {
+            return slot.borrow().explicit_get();
+        }
+        self.diag_session_explicit
+            .then(|| self.diag_session.clone())
+            .flatten()
     }
     fn find(&self, id: WindowId) -> Option<&ChildWindow> {
         self.windows.iter().find(|w| w.id == id)
@@ -1678,12 +1717,30 @@ impl PluginWindowManager {
     pub fn declared_min_size(&self, id: WindowId) -> Option<(u32, u32)> {
         self.find(id).map(|w| w.editor.declared_min_size())
     }
+    #[cfg(test)]
+    pub(crate) fn child_ui_health_context(
+        &self,
+        id: WindowId,
+    ) -> Option<crate::ui_health::UiHealthContext> {
+        self.find(id).map(|w| w.editor.ui_health_context())
+    }
+    #[cfg(test)]
+    pub(crate) fn with_child_editor_for_test<R>(
+        &mut self,
+        id: WindowId,
+        f: impl FnOnce(&mut MorfEditor<DynView>) -> R,
+    ) -> Option<R> {
+        self.find_mut(id).map(|w| f(&mut w.editor))
+    }
 
-    /// Opens a plugin-owned top-level window hosting `view` on the editor thread.
-    pub fn open_with_view<V: View + 'static>(
+    /// Opens a plugin-owned top-level window hosting `view` on the editor thread with an explicit
+    /// [`morf_os::FloatingWindowRole`] for diagnostics / `ui_health_v1` attribution (never
+    /// inferred from localized title strings).
+    pub fn open_with_view_role<V: View + 'static>(
         &mut self,
         owner: &NativeWindow,
         request: WindowRequest,
+        role: morf_os::FloatingWindowRole,
         intent: UserIntent,
         view: V,
     ) -> Result<OpenedWindow, WindowRefused> {
@@ -1704,26 +1761,39 @@ impl PluginWindowManager {
         let lw = ((f64::from(pw) / scale).round().max(1.0)) as u32;
         let lh = ((f64::from(ph) / scale).round().max(1.0)) as u32;
         let effective_session = self.effective_diag_session();
+        let explicit_ui_health = self.effective_explicit_ui_health_session();
         let mut editor = with_opt_diag_session(effective_session.as_ref(), || {
-            build_child_editor(
-                native,
-                lw,
-                lh,
-                scale,
-                granted,
-                request.min_size,
-                Box::new(view),
-            )
+            with_explicit_ui_health_session(explicit_ui_health.as_ref(), || {
+                build_child_editor(
+                    native,
+                    lw,
+                    lh,
+                    scale,
+                    granted,
+                    request.min_size,
+                    Box::new(view),
+                )
+            })
         })?;
         editor.window_role = crate::editor::WindowRole::Child;
         if let Some(slot) = &self.diag_session_slot {
             editor.set_diag_session_slot(Rc::clone(slot));
-        } else if let Some(session) = effective_session {
+        } else if let Some(session) = explicit_ui_health {
             editor.bind_diagnostics_session(session);
+        } else if let Some(session) = effective_session {
+            editor.bind_implicit_diagnostics_session(session);
         }
         let raw = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         let id = WindowId::new(raw).ok_or(WindowRefused::Platform)?;
+        let ui_role = crate::ui_health::map_floating_window_role(role);
+        let ordinal = u16::try_from(raw).unwrap_or(u16::MAX);
+        editor.set_ui_health_identity(
+            ui_role,
+            moose_core::diagnostics::UiSurfaceRoute::NativeChild,
+            ordinal,
+        );
+        self.record_window_action();
         self.windows.push(ChildWindow {
             id,
             backdrop: granted,
@@ -1739,8 +1809,30 @@ impl PluginWindowManager {
         })
     }
 
+    /// Opens a plugin-owned top-level window hosting `view` on the editor thread (explicitly
+    /// classified as [`morf_os::FloatingWindowRole::Popup`]).
+    pub fn open_with_view<V: View + 'static>(
+        &mut self,
+        owner: &NativeWindow,
+        request: WindowRequest,
+        intent: UserIntent,
+        view: V,
+    ) -> Result<OpenedWindow, WindowRefused> {
+        self.open_with_view_role(
+            owner,
+            request,
+            morf_os::FloatingWindowRole::Popup,
+            intent,
+            view,
+        )
+    }
+
     pub fn close(&mut self, id: WindowId) {
+        let before = self.windows.len();
         self.windows.retain(|w| w.id != id);
+        if self.windows.len() != before {
+            self.record_window_action();
+        }
     }
     pub fn close_all(&mut self) {
         self.windows.clear();
@@ -1948,6 +2040,7 @@ impl PluginWindowManager {
 enum WindowOp {
     Open {
         req: WindowRequest,
+        role: morf_os::FloatingWindowRole,
         intent: UserIntent,
         view: Box<dyn View>,
         reply: Rc<RefCell<Option<Result<OpenedWindow, WindowRefused>>>>,
@@ -1964,6 +2057,7 @@ struct EditorWindowsInner {
     caps: WindowCaps,
     intent: Rc<RefCell<Option<UserIntent>>>,
     diag_session: Rc<RefCell<DiagSessionSlot>>,
+    action_scope: Option<crate::ui_health::EditorActionScope>,
     compute: GpuComputeHandle,
     pending_self_resize: Rc<Cell<Option<(u32, u32)>>>,
     open_ids: Vec<WindowId>,
@@ -2019,9 +2113,14 @@ impl EditorWindows {
                 hosted_macos: false,
                 caps,
                 intent: Rc::new(RefCell::new(None)),
-                diag_session: Rc::new(RefCell::new(DiagSessionSlot::new(
-                    moose_core::diagnostics::current_session(),
-                ))),
+                diag_session: Rc::new(RefCell::new(
+                    if let Some(explicit) = explicit_tls_diag_session() {
+                        DiagSessionSlot::new_explicit(explicit)
+                    } else {
+                        DiagSessionSlot::new_implicit(moose_core::diagnostics::current_session())
+                    },
+                )),
+                action_scope: None,
                 compute: GpuComputeHandle::new_unavailable(),
                 pending_self_resize: Rc::new(Cell::new(None)),
                 open_ids: Vec::new(),
@@ -2086,25 +2185,52 @@ impl EditorWindows {
     pub(crate) fn drain_window_results(&self) -> Vec<Result<PluginWindowEvent, WindowId>> {
         std::mem::take(&mut self.inner.borrow_mut().events)
     }
-    pub fn queue_open<V: View + 'static>(
+    pub(crate) fn attach_action_scope(&self, scope: crate::ui_health::EditorActionScope) {
+        self.inner.borrow_mut().action_scope = Some(scope);
+    }
+
+    fn record_window_action(&self) {
+        if let Some(scope) = self.inner.borrow().action_scope.as_ref() {
+            scope.bump();
+        } else {
+            crate::ui_health::record_editor_action_ack();
+        }
+    }
+
+    /// Queues a child window open with an explicit [`morf_os::FloatingWindowRole`] for
+    /// diagnostics / `ui_health_v1` attribution (never inferred from localized title strings).
+    pub fn queue_open_with_role<V: View + 'static>(
         &self,
         req: WindowRequest,
+        role: morf_os::FloatingWindowRole,
         intent: UserIntent,
         view: V,
     ) -> Rc<RefCell<Option<Result<OpenedWindow, WindowRefused>>>> {
+        self.record_window_action();
         let reply = Rc::new(RefCell::new(None));
         self.inner.borrow_mut().ops.push(WindowOp::Open {
             req,
+            role,
             intent,
             view: Box::new(view),
             reply: Rc::clone(&reply),
         });
         reply
     }
+    pub fn queue_open<V: View + 'static>(
+        &self,
+        req: WindowRequest,
+        intent: UserIntent,
+        view: V,
+    ) -> Rc<RefCell<Option<Result<OpenedWindow, WindowRefused>>>> {
+        self.queue_open_with_role(req, morf_os::FloatingWindowRole::Popup, intent, view)
+    }
     pub fn close(&self, id: WindowId) {
+        self.record_window_action();
         self.inner.borrow_mut().ops.push(WindowOp::Close(id));
     }
     pub fn focus(&self, id: WindowId, intent: UserIntent) {
+        self.record_window_action();
         self.inner
             .borrow_mut()
             .ops
@@ -2147,12 +2273,18 @@ impl EditorWindows {
                 match op {
                     WindowOp::Open {
                         req,
+                        role,
                         intent,
                         view,
                         reply,
                     } => {
-                        *reply.borrow_mut() =
-                            Some(mgr.open_with_view(owner, req, intent, DynView::plain(view)));
+                        *reply.borrow_mut() = Some(mgr.open_with_view_role(
+                            owner,
+                            req,
+                            role,
+                            intent,
+                            DynView::plain(view),
+                        ));
                     }
                     WindowOp::Close(id) => mgr.close(id),
                     WindowOp::Focus(id, intent) => {
@@ -2836,9 +2968,17 @@ pub(crate) fn build_editor_state(
     if is_top_level {
         ed.window_role = crate::editor::WindowRole::TopLevel;
     }
+    let route = if is_top_level {
+        moose_core::diagnostics::UiSurfaceRoute::Standalone
+    } else {
+        moose_core::diagnostics::UiSurfaceRoute::Embedded
+    };
+    ed.set_ui_health_identity(moose_core::diagnostics::UiWindowRole::Main, route, 0);
     ed.set_intent_cell(win_handle.intent_cell());
     let diag_slot = win_handle.diag_session_slot();
     ed.set_diag_session_slot(Rc::clone(&diag_slot));
+    let action_scope = ed.action_scope();
+    win_handle.attach_action_scope(action_scope.clone());
     ed.on_passed_xkb_key(move |[keycode, keysym, mods], pressed| {
         let _ = host_for_xkb.forward_xkb_key(keycode, keysym, mods, pressed);
     });
@@ -2853,6 +2993,7 @@ pub(crate) fn build_editor_state(
     ed.set_present_counter(cfg.present_counter.clone());
     let mut mgr = PluginWindowManager::new(caps);
     mgr.attach_diag_session_slot(diag_slot);
+    mgr.attach_action_scope(action_scope);
     Ok((ed, mgr, win_handle, init_size))
 }
 
@@ -3198,6 +3339,7 @@ pub(crate) struct DetachedSpec {
     pub(crate) build: Arc<BuildView>,
     pub(crate) wake_slot: WakeSlot,
     pub(crate) diag_session: Option<moose_core::diagnostics::SessionHandle>,
+    pub(crate) diag_session_explicit: bool,
     pub(crate) present_counter: Option<Arc<AtomicU64>>,
 }
 
@@ -3607,6 +3749,7 @@ pub struct PluginEditor {
     active_ctx: Option<PluginContext>,
     active: Option<ActiveEditor>,
     diag_session: Option<moose_core::diagnostics::SessionHandle>,
+    diag_session_explicit: bool,
     present_counter: Option<Arc<AtomicU64>>,
     lifecycle: moose_core::EditorLifecycle,
 }
@@ -3680,6 +3823,7 @@ impl PluginEditor {
             active_ctx: None,
             active: None,
             diag_session: None,
+            diag_session_explicit: false,
             present_counter: None,
             lifecycle: moose_core::EditorLifecycle::new(),
         }
@@ -3690,6 +3834,7 @@ impl PluginEditor {
     /// owning plugin instance across main and child popup frames.
     pub fn bind_diagnostics_session(&mut self, session: moose_core::diagnostics::SessionHandle) {
         self.diag_session = Some(session.clone());
+        self.diag_session_explicit = true;
         self.sync_docking_spec();
         match &self.active {
             Some(ActiveEditor::Embedded(slot)) => {
@@ -3915,6 +4060,7 @@ impl PluginEditor {
             active_ctx: None,
             active: None,
             diag_session: spec.diag_session.clone(),
+            diag_session_explicit: spec.diag_session_explicit,
             present_counter: spec.present_counter.clone(),
             lifecycle: moose_core::EditorLifecycle::new(),
         }
@@ -3936,13 +4082,33 @@ impl PluginEditor {
                 .diag_session
                 .clone()
                 .or_else(moose_core::diagnostics::current_session),
+            diag_session_explicit: self.diag_session_explicit,
             present_counter: self.present_counter.clone(),
+        }
+    }
+
+    pub(crate) fn bind_implicit_diagnostics_session(
+        &mut self,
+        session: moose_core::diagnostics::SessionHandle,
+    ) {
+        if self.diag_session_explicit {
+            return;
+        }
+        self.diag_session = Some(session.clone());
+        if let Some(ActiveEditor::Embedded(slot)) = &self.active {
+            let _ = slot.with(|h| {
+                h.ed.bind_implicit_diagnostics_session(session.clone());
+            });
         }
     }
 
     fn capture_diag_session_if_unbound(&mut self) {
         if self.diag_session.is_none() {
+            // Capture legacy diagnostics context for existing milestone/docking tests without
+            // setting `diag_session_explicit`, so `ui_health_v1` NEVER inherits
+            // `PROCESS_ACTIVE_SESSION` unless `bind_diagnostics_session` was called explicitly.
             self.diag_session = moose_core::diagnostics::current_session();
+            self.diag_session_explicit = false;
         }
     }
 
@@ -4492,6 +4658,10 @@ impl PluginEditor {
         let (tx, rx) = mpsc::sync_channel::<WakeHandle>(1);
         self.capture_diag_session_if_unbound();
         let diag_session = self.diag_session.clone();
+        let explicit_ui_health = self
+            .diag_session_explicit
+            .then(|| diag_session.clone())
+            .flatten();
         let thread = std::thread::Builder::new()
             .name(format!("{}-editor", self.title.to_lowercase()))
             .stack_size(EDITOR_THREAD_STACK_SIZE)
@@ -4561,7 +4731,9 @@ impl PluginEditor {
                         eprintln!("{} editor: {error}", opts.title);
                     }
                 };
-                if let Some(session) = diag_session {
+                if let Some(session) = explicit_ui_health {
+                    with_explicit_ui_health_session(Some(&session), run_editor);
+                } else if let Some(session) = diag_session {
                     moose_core::diagnostics::with_active_session(&session, run_editor);
                 } else {
                     run_editor();
@@ -4613,7 +4785,7 @@ impl PluginEditor {
     }
 
     #[cfg(test)]
-    fn open_embedded_window(
+    pub(crate) fn open_embedded_window(
         &mut self,
         win: Result<NativeWindow, WindowError>,
         context: PluginContext,
@@ -4625,6 +4797,17 @@ impl PluginEditor {
             crate::dock::HostDisplayBackend::DefaultOs,
             None,
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_active_embedded_editor_for_test<R>(
+        &self,
+        f: impl FnOnce(&mut MorfEditor<DynView>) -> R,
+    ) -> Option<R> {
+        let ActiveEditor::Embedded(slot) = self.active.as_ref()? else {
+            return None;
+        };
+        slot.with(|host| f(&mut host.ed))
     }
 
     fn open_embedded_window_full(
@@ -4643,8 +4826,14 @@ impl PluginEditor {
         context.set_editor_waker(Some(self.wake_slot.waker()));
         let cfg = self.editor_open_config(is_top_level);
         let diag_session = self.diag_session.clone();
+        let explicit_ui_health = self
+            .diag_session_explicit
+            .then(|| diag_session.clone())
+            .flatten();
         let state = with_opt_diag_session(diag_session.as_ref(), || {
-            win.and_then(|w| build_editor_state(w, &cfg, context, &*self.build))
+            with_explicit_ui_health_session(explicit_ui_health.as_ref(), || {
+                win.and_then(|w| build_editor_state(w, &cfg, context, &*self.build))
+            })
         });
         let (mut ed, mgr, win_handle, init_size) = match state {
             Ok(s) => s,

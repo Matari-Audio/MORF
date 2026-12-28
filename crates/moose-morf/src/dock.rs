@@ -194,12 +194,22 @@ type PersistHook = dyn Fn(&DockPersistState) + Send + Sync;
 type OpenChangedHook = dyn Fn(bool) + Send + Sync;
 
 enum WorkerCmd {
-    Reconcile { seq: u64 },
+    Reconcile {
+        seq: u64,
+    },
     SetThickness(u32),
     SetBackdrop(Backdrop),
-    RebindDiagSession(moose_core::diagnostics::SessionHandle),
-    NativeClosed { epoch: u64, seq: u64 },
-    SimulateNativeClose { seq: u64 },
+    RebindDiagSession {
+        session: moose_core::diagnostics::SessionHandle,
+        explicit: bool,
+    },
+    NativeClosed {
+        epoch: u64,
+        seq: u64,
+    },
+    SimulateNativeClose {
+        seq: u64,
+    },
     Shutdown,
 }
 
@@ -228,7 +238,7 @@ struct ColdDockState {
     #[cfg(target_os = "macos")]
     mac_pump: Option<(u64, EditorMode, Option<String>, MainThreadPump)>,
     #[cfg(target_os = "macos")]
-    mac_pending_diag_session: Option<moose_core::diagnostics::SessionHandle>,
+    mac_pending_diag_session: Option<(moose_core::diagnostics::SessionHandle, bool)>,
 }
 
 impl ColdDockState {
@@ -538,6 +548,7 @@ impl DockShared {
 
     pub(crate) fn update_spec(&self, spec: DetachedSpec) {
         let diag = spec.diag_session.clone();
+        let diag_explicit = spec.diag_session_explicit;
         let worker_tx = {
             let mut c = lock_unpoison(&self.cold);
             c.backdrop = Some(spec.backdrop);
@@ -546,14 +557,17 @@ impl DockShared {
             if let Some(session) = diag.clone()
                 && c.mac_pump.is_some()
             {
-                c.mac_pending_diag_session = Some(session);
+                c.mac_pending_diag_session = Some((session, diag_explicit));
                 self.mac_has_pending_diag.store(true, Ordering::Release);
             }
             c.worker.as_ref().map(|w| w.tx.clone())
         };
         if let Some(session) = diag {
             if let Some(tx) = worker_tx {
-                let _ = tx.send(WorkerCmd::RebindDiagSession(session));
+                let _ = tx.send(WorkerCmd::RebindDiagSession {
+                    session,
+                    explicit: diag_explicit,
+                });
             }
             #[cfg(target_os = "macos")]
             if self.mac_has_pending_diag.load(Ordering::Acquire) {
@@ -1423,9 +1437,13 @@ fn run_dock_worker(
                     cur.editor.set_backdrop(backdrop);
                 }
             }
-            WorkerCmd::RebindDiagSession(session) => {
+            WorkerCmd::RebindDiagSession { session, explicit } => {
                 if let Some(cur) = &mut active {
-                    cur.editor.bind_diagnostics_session(session);
+                    if explicit {
+                        cur.editor.bind_diagnostics_session(session);
+                    } else {
+                        cur.editor.bind_implicit_diagnostics_session(session);
+                    }
                 }
             }
             WorkerCmd::SimulateNativeClose { seq } => {
@@ -1475,8 +1493,14 @@ fn run_dock_worker(
                     && (!target.is_docked() || cur.output == output)
                     && cur.editor.is_open()
                 {
-                    if let Some(session) = spec.as_ref().and_then(|s| s.diag_session.clone()) {
-                        cur.editor.bind_diagnostics_session(session);
+                    if let Some(spec_ref) = spec.as_ref()
+                        && let Some(session) = spec_ref.diag_session.clone()
+                    {
+                        if spec_ref.diag_session_explicit {
+                            cur.editor.bind_diagnostics_session(session);
+                        } else {
+                            cur.editor.bind_implicit_diagnostics_session(session);
+                        }
                     }
                     shared.mark_applied(seq);
                     continue;
@@ -1587,8 +1611,10 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
             && (!target.is_docked() || *cur_out == output_from(&c))
             && pump.is_active()
         {
-            if let Some(session) = c.spec.as_ref().and_then(|s| s.diag_session.clone()) {
-                c.mac_pending_diag_session = Some(session);
+            if let Some(spec_ref) = c.spec.as_ref()
+                && let Some(session) = spec_ref.diag_session.clone()
+            {
+                c.mac_pending_diag_session = Some((session, spec_ref.diag_session_explicit));
                 shared.mac_has_pending_diag.store(true, Ordering::Release);
                 drop(c);
                 shared.wake_detached_blocking();
@@ -1655,39 +1681,47 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
             } else {
                 shared_init.display_scale()
             };
+            let explicit_ui_health = spec
+                .diag_session_explicit
+                .then(|| spec.diag_session.clone())
+                .flatten();
             let built = crate::editor::with_opt_diag_session(spec.diag_session.as_ref(), || {
-                let win_res = NativeWindow::open_with_options(
-                    ParentWindow::AppKit(0),
-                    open_w,
-                    open_h,
-                    &title,
-                    WindowOpenOptions {
-                        dock: dock_opts,
-                        backdrop: spec.backdrop,
-                        ..WindowOpenOptions::default()
-                    },
-                );
-                win_res.and_then(|mut win| {
-                    win.set_main_thread_waker(Some(waker.clone()));
-                    let reserved = target.is_docked() && win.is_dock_reserved();
-                    shared_init.reserved.store(reserved, Ordering::Release);
-                    let dock_ctrl = EditorDock {
-                        shared: Arc::clone(&shared_init),
-                    };
-                    let cfg = crate::plugin::EditorOpenConfig {
-                        size: init_sz,
-                        min: init_min,
-                        max: (!target.is_docked()).then_some(spec.max).flatten(),
-                        scale: open_scale,
-                        host_scale_override: None,
-                        host_bounds: (!target.is_docked()).then_some(spec.host_bounds).flatten(),
-                        bounds_handle: spec.bounds_handle.clone(),
-                        dock: Some(dock_ctrl),
-                        present_counter: spec.present_counter.clone(),
-                        is_top_level: true,
-                        embedded_dock_stub: false,
-                    };
-                    crate::plugin::build_editor_state(win, &cfg, ctx, &*spec.build)
+                crate::editor::with_explicit_ui_health_session(explicit_ui_health.as_ref(), || {
+                    let win_res = NativeWindow::open_with_options(
+                        ParentWindow::AppKit(0),
+                        open_w,
+                        open_h,
+                        &title,
+                        WindowOpenOptions {
+                            dock: dock_opts,
+                            backdrop: spec.backdrop,
+                            ..WindowOpenOptions::default()
+                        },
+                    );
+                    win_res.and_then(|mut win| {
+                        win.set_main_thread_waker(Some(waker.clone()));
+                        let reserved = target.is_docked() && win.is_dock_reserved();
+                        shared_init.reserved.store(reserved, Ordering::Release);
+                        let dock_ctrl = EditorDock {
+                            shared: Arc::clone(&shared_init),
+                        };
+                        let cfg = crate::plugin::EditorOpenConfig {
+                            size: init_sz,
+                            min: init_min,
+                            max: (!target.is_docked()).then_some(spec.max).flatten(),
+                            scale: open_scale,
+                            host_scale_override: None,
+                            host_bounds: (!target.is_docked())
+                                .then_some(spec.host_bounds)
+                                .flatten(),
+                            bounds_handle: spec.bounds_handle.clone(),
+                            dock: Some(dock_ctrl),
+                            present_counter: spec.present_counter.clone(),
+                            is_top_level: true,
+                            embedded_dock_stub: false,
+                        };
+                        crate::plugin::build_editor_state(win, &cfg, ctx, &*spec.build)
+                    })
                 })
             });
             match built {
@@ -1744,11 +1778,15 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
             if shared_step
                 .mac_has_pending_diag
                 .swap(false, Ordering::AcqRel)
-                && let Some(session) = lock_unpoison(&shared_step.cold)
+                && let Some((session, explicit)) = lock_unpoison(&shared_step.cold)
                     .mac_pending_diag_session
                     .take()
             {
-                active.ed.bind_diagnostics_session(session);
+                if explicit {
+                    active.ed.bind_diagnostics_session(session);
+                } else {
+                    active.ed.bind_implicit_diagnostics_session(session);
+                }
             }
             if shared_step.mac_simulate_close.swap(false, Ordering::AcqRel) {
                 let _ = active.ed.handle_event(morf_os::NativeEvent::CloseRequested);

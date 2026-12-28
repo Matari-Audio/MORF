@@ -3342,46 +3342,125 @@ macro_rules! dispatch {
     };
 }
 
+/// Typed outcome of a native OS clipboard read, distinguishing normal empty/non-text
+/// clipboards (`Ready(None)`) from OS, protocol, timeout, or worker errors (`Failed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardReadResult {
+    /// Read completed cleanly (`Some(text)` or normal empty/non-text clipboard `None`).
+    Ready(Option<String>),
+    /// OS clipboard read failed (connection/pipe error, timeout, or worker abort).
+    Failed,
+}
+
 enum ClipboardRead {
     Ready(Option<String>),
     #[cfg(target_os = "linux")]
-    Remote(Box<dyn FnOnce() -> Option<String> + Send>),
+    Failed,
+    #[cfg(target_os = "linux")]
+    Remote(Box<dyn FnOnce() -> ClipboardReadResult + Send>),
 }
 /// Local text is ready immediately. A pending job wakes the owning window.
 #[derive(Debug)]
 pub enum ClipboardResponse {
     Ready(Option<String>),
     Pending(ClipboardJob),
+    /// Synchronous OS clipboard read or async worker startup failed.
+    Failed,
+}
+
+/// Non-blocking poll result for an asynchronous [`ClipboardJob`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardPoll {
+    /// Worker has not completed yet.
+    Pending,
+    /// Worker completed cleanly (`Some(text)` or normal empty/non-text `None`).
+    Ready(Option<String>),
+    /// OS clipboard read failed (native error, timeout, or worker disconnected).
+    Failed,
+}
+
+#[derive(Debug)]
+enum ClipboardJobReceiver {
+    Typed(std::sync::mpsc::Receiver<ClipboardReadResult>),
+    Legacy(std::sync::mpsc::Receiver<Option<String>>),
 }
 
 /// A clipboard response. Poll after wake. Dropping joins any outstanding
 /// worker so no thread can run plugin code after unload.
 #[derive(Debug)]
 pub struct ClipboardJob {
-    result: std::sync::mpsc::Receiver<Option<String>>,
+    result: ClipboardJobReceiver,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl ClipboardJob {
-    /// Creates a pending clipboard job backed by a caller-supplied channel (for deterministic async tests).
+    /// Creates a pending clipboard job backed by a typed [`ClipboardReadResult`] channel.
     #[must_use]
-    pub fn from_receiver(result: std::sync::mpsc::Receiver<Option<String>>) -> Self {
+    pub fn from_result_receiver(result: std::sync::mpsc::Receiver<ClipboardReadResult>) -> Self {
         Self {
-            result,
+            result: ClipboardJobReceiver::Typed(result),
             worker: None,
         }
     }
 
+    /// Wraps a typed clipboard result receiver alongside a worker thread handle (used by
+    /// integration tests to verify non-blocking eviction of stalled clipboard workers).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_result_receiver_with_worker(
+        result: std::sync::mpsc::Receiver<ClipboardReadResult>,
+        worker: std::thread::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            result: ClipboardJobReceiver::Typed(result),
+            worker: Some(worker),
+        }
+    }
+
+    /// Creates a pending clipboard job backed by a caller-supplied `Option<String>` channel
+    /// (for deterministic async tests; channel disconnect surfaces as [`ClipboardPoll::Failed`]).
+    #[must_use]
+    pub fn from_receiver(result: std::sync::mpsc::Receiver<Option<String>>) -> Self {
+        Self {
+            result: ClipboardJobReceiver::Legacy(result),
+            worker: None,
+        }
+    }
+
+    /// Polls this clipboard job without blocking, distinguishing normal empty completion
+    /// (`Ready(None)`) from typed OS/worker read failures (`Failed`).
+    #[must_use]
+    pub fn try_poll(&self) -> ClipboardPoll {
+        match &self.result {
+            ClipboardJobReceiver::Typed(rx) => match rx.try_recv() {
+                Ok(ClipboardReadResult::Ready(text)) => ClipboardPoll::Ready(text),
+                Ok(ClipboardReadResult::Failed) => ClipboardPoll::Failed,
+                Err(std::sync::mpsc::TryRecvError::Empty) => ClipboardPoll::Pending,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => ClipboardPoll::Failed,
+            },
+            ClipboardJobReceiver::Legacy(rx) => match rx.try_recv() {
+                Ok(text) => ClipboardPoll::Ready(text),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ClipboardPoll::Pending,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => ClipboardPoll::Failed,
+            },
+        }
+    }
+
     pub fn try_result(&self) -> Option<Option<String>> {
-        match self.result.try_recv() {
-            Ok(text) => Some(text),
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+        match self.try_poll() {
+            ClipboardPoll::Pending => None,
+            ClipboardPoll::Ready(text) => Some(text),
+            ClipboardPoll::Failed => Some(None),
         }
     }
 }
 impl Drop for ClipboardJob {
     fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
+        // CRITICAL: never synchronously `.join()` a stalled or evicted clipboard worker on the
+        // UI thread. Only join when the worker has already finished (zero-wait cleanup); otherwise
+        // drop the JoinHandle so the OS thread detaches cleanly without blocking UI ticks.
+        if let Some(worker) = self.worker.take()
+            && worker.is_finished()
+        {
             let _ = worker.join();
         }
     }
@@ -4239,29 +4318,79 @@ impl NativeWindow {
     }
 
     /// Returns a point-in-time visibility/geometry snapshot of the native window/view, if supported.
+    ///
+    /// `view_w`/`view_h`/`layer_w`/`layer_h` are normalized to **logical points** across all
+    /// backends (matching `NSView.bounds` on macOS), while `drawable_w`/`drawable_h` hold
+    /// **physical pixels**.
     #[must_use]
     pub fn surface_visibility_snapshot(&self) -> Option<WindowVisibilitySnapshot> {
-        let default_snapshot = |view_hidden: bool, scale: f64| WindowVisibilitySnapshot {
-            view_hidden,
-            has_window: true,
-            occlusion_bits: if view_hidden { 0 } else { 1 << 1 },
-            view_w: self.width,
-            view_h: self.height,
-            layer_w: self.width,
-            layer_h: self.height,
-            drawable_w: ((f64::from(self.width) * scale).round().max(0.0)) as u32,
-            drawable_h: ((f64::from(self.height) * scale).round().max(0.0)) as u32,
-        };
+        let default_snapshot =
+            |view_hidden: bool, has_window: bool, occlusion_bits: u64, scale: f64| {
+                let safe_scale = if scale.is_finite() && scale > 0.0 {
+                    scale
+                } else {
+                    1.0
+                };
+                let to_logical = |phys: u32| -> u32 {
+                    if phys == 0 {
+                        0
+                    } else {
+                        ((f64::from(phys) / safe_scale).round().max(1.0)) as u32
+                    }
+                };
+                let (logical_w, logical_h) = (to_logical(self.width), to_logical(self.height));
+                WindowVisibilitySnapshot {
+                    view_hidden,
+                    has_window,
+                    occlusion_bits,
+                    view_w: logical_w,
+                    view_h: logical_h,
+                    layer_w: logical_w,
+                    layer_h: logical_h,
+                    drawable_w: self.width,
+                    drawable_h: self.height,
+                }
+            };
         match &self.backend {
-            Backend::Headless(h) => h
-                .visibility_snapshot
-                .or_else(|| Some(default_snapshot(!h.visible, h.scale.effective()))),
+            Backend::Headless(h) => h.visibility_snapshot.or_else(|| {
+                let hidden = !h.visible;
+                Some(default_snapshot(
+                    hidden,
+                    true,
+                    if hidden { 0 } else { 1 << 1 },
+                    h.scale.effective(),
+                ))
+            }),
             #[cfg(target_os = "linux")]
-            Backend::X11(w) => Some(default_snapshot(false, w.scale_factor())),
+            Backend::X11(w) => {
+                let (view_hidden, has_window, occlusion_bits) = w.visibility_state();
+                Some(default_snapshot(
+                    view_hidden,
+                    has_window,
+                    occlusion_bits,
+                    w.scale_factor(),
+                ))
+            }
             #[cfg(target_os = "linux")]
-            Backend::Wayland(w) => Some(default_snapshot(!w.surface_ready(), w.scale_factor())),
+            Backend::Wayland(w) => {
+                let hidden = !w.surface_ready();
+                Some(default_snapshot(
+                    hidden,
+                    true,
+                    if hidden { 0 } else { 1 << 1 },
+                    w.scale_factor(),
+                ))
+            }
             #[cfg(target_os = "windows")]
-            Backend::Win32(w) => Some(default_snapshot(false, w.scale_factor())),
+            Backend::Win32(w) => {
+                let hidden = !w.surface_ready();
+                Some(default_snapshot(
+                    hidden,
+                    true,
+                    if hidden { 0 } else { 1 << 1 },
+                    w.scale_factor(),
+                ))
+            }
             #[cfg(target_os = "macos")]
             Backend::AppKit(w) => w.surface_visibility_snapshot(),
         }
@@ -4330,9 +4459,34 @@ impl NativeWindow {
             && let Ok(mut guard) = h.pending_clipboard_rx.lock()
         {
             match rx {
-                Some(rx) => guard.push_back(rx),
+                Some(rx) => guard.push_back(ClipboardJob::from_receiver(rx)),
                 None => guard.clear(),
             }
+        }
+    }
+
+    /// Scripts a pending typed [`ClipboardReadResult`] asynchronous clipboard response on a
+    /// headless test window (allowing deterministic simulation of `Ready(Some)`, `Ready(None)`,
+    /// and native `Failed` outcomes without spawning helper threads).
+    pub fn set_headless_pending_clipboard_result(
+        &mut self,
+        rx: Option<std::sync::mpsc::Receiver<ClipboardReadResult>>,
+    ) {
+        if let Backend::Headless(h) = &mut self.backend
+            && let Ok(mut guard) = h.pending_clipboard_rx.lock()
+        {
+            match rx {
+                Some(rx) => guard.push_back(ClipboardJob::from_result_receiver(rx)),
+                None => guard.clear(),
+            }
+        }
+    }
+
+    /// Overrides the observed outcome of [`Self::clipboard_set`] on a headless test window
+    /// (`None` restores normal success).
+    pub fn set_headless_clipboard_set_result(&mut self, result: Option<bool>) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.clipboard_set_override = result;
         }
     }
 
@@ -4360,12 +4514,14 @@ impl NativeWindow {
     pub fn request_clipboard(&self) -> ClipboardResponse {
         if let Backend::Headless(h) = &self.backend
             && let Ok(mut guard) = h.pending_clipboard_rx.lock()
-            && let Some(rx) = guard.pop_front()
+            && let Some(job) = guard.pop_front()
         {
-            return ClipboardResponse::Pending(ClipboardJob::from_receiver(rx));
+            return ClipboardResponse::Pending(job);
         }
         match self.clipboard_read() {
             ClipboardRead::Ready(text) => ClipboardResponse::Ready(text),
+            #[cfg(target_os = "linux")]
+            ClipboardRead::Failed => ClipboardResponse::Failed,
             #[cfg(target_os = "linux")]
             ClipboardRead::Remote(read) => {
                 let wake = self.wake_handle();
@@ -4377,10 +4533,10 @@ impl NativeWindow {
                         wake.wake();
                     })
                 else {
-                    return ClipboardResponse::Ready(None);
+                    return ClipboardResponse::Failed;
                 };
                 ClipboardResponse::Pending(ClipboardJob {
-                    result,
+                    result: ClipboardJobReceiver::Typed(result),
                     worker: Some(worker),
                 })
             }
@@ -4392,7 +4548,12 @@ impl NativeWindow {
         match self.clipboard_read() {
             ClipboardRead::Ready(text) => text,
             #[cfg(target_os = "linux")]
-            ClipboardRead::Remote(read) => read(),
+            ClipboardRead::Failed => None,
+            #[cfg(target_os = "linux")]
+            ClipboardRead::Remote(read) => match read() {
+                ClipboardReadResult::Ready(text) => text,
+                ClipboardReadResult::Failed => None,
+            },
         }
     }
 
@@ -4400,8 +4561,15 @@ impl NativeWindow {
         dispatch!(
             &mut self.backend,
             h => {
-                h.clipboard = Some(text.to_owned());
-                true
+                if let Some(ok) = h.clipboard_set_override {
+                    if ok {
+                        h.clipboard = Some(text.to_owned());
+                    }
+                    ok
+                } else {
+                    h.clipboard = Some(text.to_owned());
+                    true
+                }
             },
             w => w.clipboard_set(text)
         )
@@ -7276,5 +7444,55 @@ mod tests {
                 64, 128, 255, 0, // straight RGB preserved untouched on opaque sink
             ]
         );
+    }
+
+    #[test]
+    fn surface_visibility_snapshot_normalizes_hidpi_logical_view_and_physical_drawable() {
+        let mut win = NativeWindow::open(ParentWindow::Headless, 4, 4, "hidpi")
+            .expect("open headless window");
+        win.set_scale(2.0);
+        let snap = win
+            .surface_visibility_snapshot()
+            .expect("headless snapshot available");
+        assert!(!snap.view_hidden);
+        assert!(snap.has_window);
+        assert_eq!(snap.view_w, 2);
+        assert_eq!(snap.view_h, 2);
+        assert_eq!(snap.layer_w, 2);
+        assert_eq!(snap.layer_h, 2);
+        assert_eq!(snap.drawable_w, 4);
+        assert_eq!(snap.drawable_h, 4);
+
+        win.set_scale(1.5);
+        win.resize_logical(100, 80);
+        let snap2 = win
+            .surface_visibility_snapshot()
+            .expect("resized headless snapshot");
+        assert_eq!(snap2.view_w, 100);
+        assert_eq!(snap2.view_h, 80);
+        assert_eq!(snap2.drawable_w, 150);
+        assert_eq!(snap2.drawable_h, 120);
+    }
+
+    #[test]
+    fn clipboard_job_drop_detaches_blocked_worker_without_blocking() {
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (_res_tx, res_rx) = std::sync::mpsc::channel::<ClipboardReadResult>();
+        let worker = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let _ = unblock_rx.recv();
+        });
+        started_rx.recv().expect("worker started");
+        let job = ClipboardJob::from_result_receiver_with_worker(res_rx, worker);
+        let t0 = std::time::Instant::now();
+        drop(job);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "dropping a stalled ClipboardJob must detach without blocking the UI thread (took {elapsed:?})"
+        );
+        // Cleanly release the detached worker so the test leaks no thread.
+        let _ = unblock_tx.send(());
     }
 }

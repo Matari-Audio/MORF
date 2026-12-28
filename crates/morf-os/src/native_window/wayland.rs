@@ -4323,13 +4323,8 @@ impl WaylandWindow {
     /// Reads the OS clipboard via `wl_data_device` selection offer (`wl_data_offer::receive`),
     /// or directly from our live `wl_data_source` when this window owns the selection.
     pub(super) fn clipboard_read(&self) -> super::ClipboardRead {
-        self.begin_clipboard()
-            .unwrap_or(super::ClipboardRead::Ready(None))
-    }
-
-    fn begin_clipboard(&self) -> Option<super::ClipboardRead> {
         if self.input.is_null() || self.disconnected {
-            return None;
+            return super::ClipboardRead::Failed;
         }
         let st = unsafe { &*self.input };
         // If we own the active selection source (not cancelled), serve locally to avoid self-deadlock.
@@ -4338,10 +4333,14 @@ impl WaylandWindow {
                 .then(|| unsafe { &*p })
                 .and_then(WlClipboardSource::text)
         }) {
-            return Some(super::ClipboardRead::Ready(Some(own)));
+            return super::ClipboardRead::Ready(Some(own));
         }
-        let (offer, mime) = st.drops.clipboard_offer_and_mime()?;
-        let (rx, tx) = UnixStream::pair().ok()?;
+        let Some((offer, mime)) = st.drops.clipboard_offer_and_mime() else {
+            return super::ClipboardRead::Ready(None);
+        };
+        let Ok((rx, tx)) = UnixStream::pair() else {
+            return super::ClipboardRead::Failed;
+        };
         unsafe {
             // wl_data_offer::receive (opcode 1) transfers dup'd write-end fd to the selection owner.
             (self.fns.marshal_flags)(
@@ -4356,9 +4355,9 @@ impl WaylandWindow {
             let _ = (self.fns.flush)(self.dpy);
         }
         drop(tx);
-        Some(super::ClipboardRead::Remote(Box::new(move || {
+        super::ClipboardRead::Remote(Box::new(move || {
             read_clipboard_pipe(rx, Duration::from_millis(120))
-        })))
+        }))
     }
 
     /// Publishes `text` to the Wayland OS clipboard via `wl_data_device_manager::create_data_source`

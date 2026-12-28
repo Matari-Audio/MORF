@@ -58,17 +58,18 @@ pub mod shell {
 }
 
 pub use floating::{
-    Backdrop, FALLBACK_WORK_AREA, MAX_PLUGIN_WINDOWS, OpenedWindow, Placement, PluginWindowEvent,
-    PluginWindows, UserIntent, WindowCaps, WindowId, WindowRefused, WindowRequest,
-    clamp_size_to_bounds, resolve_placement,
+    Backdrop, FALLBACK_WORK_AREA, FloatingWindowRole, MAX_PLUGIN_WINDOWS, OpenedWindow, Placement,
+    PluginWindowEvent, PluginWindows, UserIntent, WindowCaps, WindowId, WindowRefused,
+    WindowRequest, clamp_size_to_bounds, resolve_placement,
 };
 pub use native_window::{
-    CpuAlphaMode, CpuSurfaceAlpha, EmbeddedWakeOutcome, MainThreadError, MainThreadPump,
-    MainThreadStep, MainThreadWaker, NamedMutexGuard, NativeButton, NativeEvent, NativeImeEvent,
-    NativeInputEvent, NativeInputQueue, NativeKey, NativeMods, NativeWindow, ParentWindow,
-    RawSurfaceHandle, ScrollMeta, ScrollPhase, TopLevelKind, WaitWake, WakeHandle, WindowError,
-    WindowOpenOptions, WindowResizeLimits, WindowVisibilitySnapshot, acquire_named_mutex,
-    dispatch_on_main_thread, dock_outputs, is_macos_main_thread, run_on_main_thread,
+    ClipboardJob, ClipboardPoll, ClipboardReadResult, ClipboardResponse, CpuAlphaMode,
+    CpuSurfaceAlpha, EmbeddedWakeOutcome, MainThreadError, MainThreadPump, MainThreadStep,
+    MainThreadWaker, NamedMutexGuard, NativeButton, NativeEvent, NativeImeEvent, NativeInputEvent,
+    NativeInputQueue, NativeKey, NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle,
+    ScrollMeta, ScrollPhase, TopLevelKind, WaitWake, WakeHandle, WindowError, WindowOpenOptions,
+    WindowResizeLimits, WindowVisibilitySnapshot, acquire_named_mutex, dispatch_on_main_thread,
+    dock_outputs, is_macos_main_thread, run_on_main_thread,
 };
 #[cfg(target_os = "linux")]
 pub use native_window::{EventFdMux, probe_linux_display_libs};

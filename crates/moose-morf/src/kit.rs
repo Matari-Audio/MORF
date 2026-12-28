@@ -100,12 +100,13 @@ fn launch_os_deep_link(url: &str) {
 /// with a strict scheme/character allowlist, avoiding shell injection and Windows `cmd /C start`
 /// `&` query truncation without adding external crate dependencies to `moose-morf`.
 pub fn open_url(url: &str) {
-    if morf_os::external::denied() {
-        return;
-    }
     let Some(_kind) = classify_url(url) else {
         return;
     };
+    crate::ui_health::record_editor_action_ack();
+    if morf_os::external::denied() {
+        return;
+    }
     if !try_claim_cooldown(monotonic_ms(), &LAST_OPEN_MS) {
         return;
     }

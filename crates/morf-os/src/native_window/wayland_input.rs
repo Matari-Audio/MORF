@@ -377,8 +377,16 @@ pub(super) fn sweep_clipboard_sources(
 }
 
 /// Reads UTF-8 / plain text from a nonblocking clipboard transfer pipe with bounded deadline.
-pub(super) fn read_clipboard_pipe(mut rx: UnixStream, timeout: Duration) -> Option<String> {
-    rx.set_nonblocking(true).ok()?;
+///
+/// Distinguishes clean EOF (`ClipboardReadResult::Ready`) from pipe errors, size overflow, and
+/// transfer timeouts (`ClipboardReadResult::Failed`).
+pub(super) fn read_clipboard_pipe(
+    mut rx: UnixStream,
+    timeout: Duration,
+) -> super::ClipboardReadResult {
+    if rx.set_nonblocking(true).is_err() {
+        return super::ClipboardReadResult::Failed;
+    }
     let fd = rx.as_raw_fd();
     let deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
@@ -388,7 +396,7 @@ pub(super) fn read_clipboard_pipe(mut rx: UnixStream, timeout: Duration) -> Opti
             Ok(0) => break,
             Ok(n) => {
                 if buf.len().saturating_add(n) > MAX_CLIPBOARD_BYTES {
-                    return None;
+                    return super::ClipboardReadResult::Failed;
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
@@ -396,7 +404,7 @@ pub(super) fn read_clipboard_pipe(mut rx: UnixStream, timeout: Duration) -> Opti
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
-                    return None;
+                    return super::ClipboardReadResult::Failed;
                 }
                 let mut pfd = PollFd {
                     fd,
@@ -404,14 +412,23 @@ pub(super) fn read_clipboard_pipe(mut rx: UnixStream, timeout: Duration) -> Opti
                     revents: 0,
                 };
                 let rc = unsafe { poll(&mut pfd, 1, rem.as_millis().min(20) as c_int) };
+                if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return super::ClipboardReadResult::Failed;
+                }
                 if rc <= 0 && Instant::now() >= deadline {
-                    return None;
+                    return super::ClipboardReadResult::Failed;
                 }
             }
-            Err(_) => return None,
+            Err(_) => return super::ClipboardReadResult::Failed,
         }
     }
-    String::from_utf8(buf).ok()
+    if buf.is_empty() {
+        return super::ClipboardReadResult::Ready(None);
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => super::ClipboardReadResult::Ready(Some(text)),
+        Err(_) => super::ClipboardReadResult::Failed,
+    }
 }
 
 #[derive(Default)]
@@ -1477,10 +1494,27 @@ mod tests {
         let (rx, tx) = UnixStream::pair().unwrap();
         src.on_send(TEXT_PLAIN_UTF8, tx.into());
         assert_eq!(
-            read_clipboard_pipe(rx, Duration::from_millis(200)).as_deref(),
-            Some("MORF Wayland \u{1F3B5}")
+            read_clipboard_pipe(rx, Duration::from_millis(200)),
+            super::super::ClipboardReadResult::Ready(Some("MORF Wayland \u{1F3B5}".into()))
         );
         assert_eq!(src.text().as_deref(), Some("MORF Wayland \u{1F3B5}"));
+
+        // Stalled peer (write end stays open without writing) must report Failed, not Ready(None).
+        let (rx_stall, _tx_stall) = UnixStream::pair().unwrap();
+        assert_eq!(
+            read_clipboard_pipe(rx_stall, Duration::from_millis(10)),
+            super::super::ClipboardReadResult::Failed
+        );
+
+        // Malformed UTF-8 payload must report Failed, not Ready(None).
+        let (rx_bad, mut tx_bad) = UnixStream::pair().unwrap();
+        use std::io::Write as _;
+        tx_bad.write_all(&[0xFF, 0xFE, 0x80]).unwrap();
+        drop(tx_bad);
+        assert_eq!(
+            read_clipboard_pipe(rx_bad, Duration::from_millis(200)),
+            super::super::ClipboardReadResult::Failed
+        );
     }
 
     #[test]
