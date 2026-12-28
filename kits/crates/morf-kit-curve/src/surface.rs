@@ -4,7 +4,7 @@ use morf::geometry::{Point, Rect, Vec2};
 use morf::prelude::{Button, Id, Key, Ui};
 
 use crate::model::{CurveModel, SegmentMode, Tag};
-use crate::state::{CurveState, GestureInput, Hit};
+use crate::state::{CurveAction, CurveState, GestureInput, Hit};
 
 /// Where the pointer is on the curve, and the room of the curve, both in px of the curve.
 /// The caller turns its own axes (mirrored, warped, one half of a picture) into this.
@@ -38,7 +38,8 @@ pub struct CurveSurface<T: Tag = ()> {
     pub seen: u32,
     held: Option<Place>,
     down: bool,
-    unsaved: bool,
+    drag_unsaved: bool,
+    direct_unsaved: bool,
     keys: bool,
 }
 
@@ -50,7 +51,8 @@ impl<T: Tag> CurveSurface<T> {
             seen,
             held: None,
             down: false,
-            unsaved: false,
+            drag_unsaved: false,
+            direct_unsaved: false,
             keys: false,
         }
     }
@@ -78,7 +80,7 @@ impl<T: Tag> CurveSurface<T> {
     pub fn close(&mut self) -> bool {
         self.state.let_go();
         (self.down, self.held, self.keys) = (false, None, false);
-        std::mem::take(&mut self.unsaved)
+        std::mem::take(&mut self.drag_unsaved) | std::mem::take(&mut self.direct_unsaved)
     }
 
     /// A curve of points and bends. A double click on the line adds a point, on a point removes
@@ -91,28 +93,48 @@ impl<T: Tag> CurveSurface<T> {
         at: Option<Place>,
         spec: PointSpec,
     ) -> Edited {
-        let (id, old) = (id.into(), model.clone());
+        let id = id.into();
         let (at, mut input) = self.pointer(ui, id, at);
-        let hit = at.map(|(pos, rect)| self.state.hit_test(model, rect, pos));
+        let secondary_clicked = ui.clicked_with(id, Button::Secondary);
+        let needs_hit =
+            input.hovered || self.state.is_dragging() || input.primary_pressed || secondary_clicked;
+        let hit = if needs_hit {
+            at.map(|(pos, rect)| self.state.hit_test(model, rect, pos))
+        } else {
+            None
+        };
         let pressed = input.primary_pressed;
         input.escape &= self.state.is_dragging();
         input.primary_pressed &= input.double_click || !matches!(hit, None | Some(Hit::Ground));
         if pressed && !input.primary_pressed {
             self.state.selected.clear();
         }
+        let mut direct_changed = false;
+        let mut reuse_hit = hit;
         if pressed
             && input.double_click
             && let Some(Hit::Segment { x, y, .. }) = hit
         {
-            model.insert(x, Some(y), spec.mode);
+            if model.insert(x, Some(y), spec.mode).is_some() {
+                direct_changed = true;
+                reuse_hit = None;
+            }
             self.state.selected.clear();
             input.double_click = false;
         }
-        if let Some((_, rect)) = at {
-            self.state.process_input(model, rect, &input);
+        let consumed_escape = at.is_some() && input.escape && self.state.is_dragging();
+        let action = if let Some((_, rect)) = at {
+            self.state
+                .process_input_with_hit(model, rect, &input, reuse_hit)
+        } else {
+            CurveAction::None
+        };
+        if consumed_escape {
+            morf_kit::behavior::consume_escape(ui);
         }
-        self.picked(ui, id, model, hit, spec);
-        self.end(*model != old)
+        let post_hit = if direct_changed { None } else { hit };
+        direct_changed |= self.picked(ui, id, model, post_hit, secondary_clicked, spec);
+        self.finish(ui, action, direct_changed)
     }
 
     /// A lane with everything: also a marquee, the pen, zoom and pan, and menus, which open where
@@ -124,10 +146,10 @@ impl<T: Tag> CurveSurface<T> {
         model: &mut CurveModel<T>,
         at: Option<Place>,
     ) -> Edited {
-        let (id, old) = (id.into(), model.clone());
+        let id = id.into();
         let (at, input) = self.pointer(ui, id, at);
         let Some((_, rect)) = at else {
-            return self.end(false);
+            return self.finish(ui, CurveAction::None, false);
         };
         let wheel = ui.wheel_over(id);
         let input = GestureInput {
@@ -138,8 +160,15 @@ impl<T: Tag> CurveSurface<T> {
             mods: ui.mods(),
             ..input
         };
-        self.state.process_input(model, rect, &input);
-        self.end(*model != old)
+        let consumed_escape = input.escape
+            && (self.state.is_dragging()
+                || self.state.menu_knot.is_some()
+                || self.state.menu_ground.is_some());
+        let action = self.state.process_input(model, rect, &input);
+        if consumed_escape {
+            morf_kit::behavior::consume_escape(ui);
+        }
+        self.finish(ui, action, false)
     }
 
     /// The primary button on the curve. A release or Escape also counts away from it, where the
@@ -157,7 +186,7 @@ impl<T: Tag> CurveSurface<T> {
             primary_pressed: pressed,
             primary_released: released,
             double_click: pressed && ui.double_click(id),
-            escape: ui.key_down(Key::Escape),
+            escape: morf_kit::behavior::unconsumed_escape(ui),
             ..GestureInput::default()
         };
         (at, input)
@@ -169,40 +198,45 @@ impl<T: Tag> CurveSurface<T> {
         id: Id,
         model: &mut CurveModel<T>,
         hit: Option<Hit>,
+        secondary_clicked: bool,
         spec: PointSpec,
-    ) {
+    ) -> bool {
         let [right, up] = spec.step;
         let selected = &mut self.state.selected;
         selected.retain(|&i| i < model.len());
         self.keys = ui.focused(id) && !selected.is_empty();
         if self.state.is_dragging() {
-            return;
+            return false;
         }
+        let mut changed = false;
         let selected = &mut self.state.selected;
-        if ui.clicked_with(id, Button::Secondary) {
+        if secondary_clicked {
             match hit {
-                Some(Hit::Knot(i)) if model.remove(i) => selected.clear(),
+                Some(Hit::Knot(i)) if model.remove(i) => {
+                    selected.clear();
+                    changed = true;
+                }
                 Some(Hit::Segment { index, .. }) => {
                     if let Some(cycle) = spec.next_mode {
                         if let Some(k) = model.knots().get(index) {
                             let next = cycle(k.mode);
-                            model.set_mode(index, next);
+                            changed |= model.set_mode(index, next);
                         }
                     } else {
-                        model.straighten(index);
+                        changed |= model.straighten(index);
                     }
                 }
                 _ => {}
             }
         }
         if !self.keys {
-            return;
+            return changed;
         }
         if ui.key_down(Key::Delete) || ui.key_down(Key::Backspace) {
             for i in std::mem::take(selected).into_iter().rev() {
-                model.remove(i);
+                changed |= model.remove(i);
             }
-            return;
+            return changed;
         }
         let way =
             |to: Key, from: Key| f32::from(i8::from(ui.key_down(to)) - i8::from(ui.key_down(from)));
@@ -212,14 +246,43 @@ impl<T: Tag> CurveSurface<T> {
         );
         if dx != 0.0 || dy != 0.0 {
             let base = model.knots().to_vec();
-            model.move_group(&base, selected, dx, dy);
+            changed |= model.move_group(&base, selected, dx, dy);
         }
+        changed
     }
 
-    fn end(&mut self, changed: bool) -> Edited {
-        self.unsaved |= changed;
-        let save = self.unsaved && !self.state.is_dragging();
-        self.unsaved &= !save;
+    fn finish(&mut self, ui: &Ui, action: CurveAction<T>, direct_changed: bool) -> Edited {
+        self.direct_unsaved |= direct_changed;
+        let (changed, commit_save) = match action {
+            CurveAction::Cancel { .. } => {
+                // Restored pre-drag model: consume Escape so enclosing modals stay open and clear
+                // drag-origin unsaved so Escape never triggers a spurious save.
+                if ui.key_down(Key::Escape) {
+                    morf_kit::behavior::consume_escape(ui);
+                }
+                let restored_drag = std::mem::take(&mut self.drag_unsaved);
+                (restored_drag || direct_changed, false)
+            }
+            CurveAction::Preview(_) => {
+                self.drag_unsaved = true;
+                (true, false)
+            }
+            CurveAction::Commit(_) => {
+                self.drag_unsaved = false;
+                (true, true)
+            }
+            CurveAction::None => {
+                if !self.state.is_dragging() {
+                    self.drag_unsaved = false;
+                }
+                (direct_changed, false)
+            }
+        };
+        let save = if !self.state.is_dragging() {
+            commit_save | std::mem::take(&mut self.direct_unsaved)
+        } else {
+            false
+        };
         Edited { changed, save }
     }
 }

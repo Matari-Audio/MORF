@@ -11,6 +11,7 @@ pub mod behavior;
 mod bind;
 mod card;
 pub mod container;
+pub mod curve_hit;
 mod drop_marks;
 pub mod paint;
 pub mod plane;
@@ -31,6 +32,7 @@ pub use axis::{AxisScale, format_beats, format_samples, format_seconds};
 #[cfg(feature = "moose")]
 pub use bind::{Bind, Bound};
 pub use card::{CardBuilder, CardResponse, Inverted, card, power_button};
+pub use curve_hit::{CurveHit, closest_on_segment};
 pub use drop_marks::{drop_zone, insertion_bar};
 pub use plane::{
     AccentFill, Edge, Elevation, Emphasis, Rhythm, Ring, Role, Separation, Skin, State, Style,
@@ -55,8 +57,8 @@ pub use tokens::{
     Tokens, Tone, Type, TypeScale, delta_e,
 };
 pub use value::{
-    ModReach, ModSpan, Polarity, Ranged, Switch, Value, Values, activated, commit, cycle, drive,
-    flip, snap,
+    BindingKey, ModReach, ModSpan, Polarity, Ranged, Switch, Value, Values, activated, commit,
+    cycle, drive, flip, snap,
 };
 pub use value_core::AnimSet;
 
@@ -117,6 +119,7 @@ fn anim_channel<T: Default + 'static>(
 
 /// How hovered `id` is, eased over the tokens' hover time: 0 at rest, 1 under the pointer.
 pub fn hover(ui: &mut morf::Ui, t: &Tokens, id: impl Into<morf::Id>) -> f32 {
+    behavior::prune_orphans(ui);
     let id = id.into();
     let on = ui.hovered(id) || ui.active(id);
     anim_channel::<HoverAnim>(ui, t, id, "hover", on, t.motion.hover_s, |a| &mut a.0)
@@ -150,6 +153,7 @@ pub fn part_id(base: morf::Id, index: usize) -> morf::Id {
 /// How actively pressed `id` is, eased over `(t.motion.hover_s * 0.55).max(0.04)`: 0 at rest, 1
 /// while held. Tracked in a separate [`AnimSet`] so an untouched idle editor requests 0 Hz frames.
 pub fn press(ui: &mut morf::Ui, t: &Tokens, id: impl Into<morf::Id>) -> f32 {
+    behavior::prune_orphans(ui);
     let id = id.into();
     let on = ui.active(id);
     let dur = (t.motion.hover_s * 0.55).max(0.04);

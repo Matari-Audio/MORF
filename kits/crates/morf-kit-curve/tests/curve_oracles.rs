@@ -1331,3 +1331,181 @@ fn a_spline_keeps_its_slope_through_knots_and_at_the_ends() {
     assert!(off(&line(SegmentMode::Spline)) < 1e-5);
     assert!(off(&line(SegmentMode::SCurve)) > 0.02);
 }
+
+/// Regression for `L5-02`: projected micro-chord hit testing must have zero dead gaps on wide
+/// (3072px+) and steep curve segments.
+#[test]
+fn wide_3072px_and_steep_curve_hit_test_has_zero_dead_gaps() {
+    let model = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.0, SegmentMode::Linear),
+            Knot::new(0.5, 1.0, SegmentMode::Linear),
+            Knot::new(0.55, 0.0, SegmentMode::Linear),
+            Knot::new(1.0, 1.0, SegmentMode::Linear),
+        ],
+        CurveConstraints::default(),
+    );
+    let state = CurveState::<()>::new();
+    let rect = morf::geometry::Rect::new(0.0, 0.0, 3072.0, 400.0);
+    let y_range = model.constraints().y_range;
+    for i in 1..300 {
+        let x = i as f32 / 300.0;
+        let y = model.eval(x);
+        let pt = state.view.to_px(x, y, rect, y_range, state.ruler_height);
+        let hit = state.hit_test(&model, rect, pt);
+        assert!(
+            !matches!(hit, morf_kit_curve::Hit::Ground),
+            "dead gap on 3072px curve at x={x:.4}, y={y:.4}, pt=({:.1}, {:.1})",
+            pt.x,
+            pt.y
+        );
+    }
+}
+
+/// Regression for `L5-04`: cancelling a curve drag via Escape must restore the model and never
+/// emit a spurious `save: true` in either `CurveSurface::points` or `CurveSurface::lane`.
+#[test]
+fn canceled_curve_drag_never_emits_spurious_save() {
+    use morf::prelude::{Button, Input, Key, KeyPress, PointerInput, Size, Vec2, block};
+    use morf_kit_curve::{CurveSurface, PointSpec};
+
+    let rect = morf::geometry::Rect::new(0.0, 0.0, 320.0, 200.0);
+    let initial_knots = vec![
+        Knot::new(0.0, 0.2, SegmentMode::Linear),
+        Knot::new(0.5, 0.5, SegmentMode::Linear),
+        Knot::new(1.0, 0.8, SegmentMode::Linear),
+    ];
+
+    for use_lane in [false, true] {
+        let mut model = CurveModel::new(initial_knots.clone(), CurveConstraints::default());
+        let mut surface = CurveSurface::new(CurveState::<()>::new(), 0);
+        let mut ui = morf::Ui::default();
+        let size = Size::new(rect.w, rect.h);
+
+        let step = |ui: &mut morf::Ui,
+                    surface: &mut CurveSurface<()>,
+                    model: &mut CurveModel<()>,
+                    input: Input| {
+            let at = input
+                .pointer
+                .pos
+                .map(|p| (morf::geometry::Point::new(p.x, p.y), rect));
+            ui.begin_frame(input, size, 1.0 / 60.0);
+            let edited = if use_lane {
+                surface.lane(ui, "cv", model, at)
+            } else {
+                surface.points(
+                    ui,
+                    "cv",
+                    model,
+                    at,
+                    PointSpec {
+                        mode: SegmentMode::Linear,
+                        step: [0.02, 0.02],
+                        next_mode: None,
+                    },
+                )
+            };
+            let esc_consumed = morf_kit::behavior::escape_consumed(ui);
+            let _ = ui.end_frame(block(rect.w, rect.h).id("cv"));
+            (edited, esc_consumed)
+        };
+
+        // Frame 1: seed rect.
+        let (e0, _) = step(&mut ui, &mut surface, &mut model, Input::default());
+        assert!(!e0.changed && !e0.save);
+
+        // Locate middle knot (0.5, 0.5) in px.
+        let knot_pt = surface.state.view.to_px(
+            0.5,
+            0.5,
+            rect,
+            model.constraints().y_range,
+            surface.state.ruler_height,
+        );
+        let start = Vec2::new(knot_pt.x, knot_pt.y);
+        let dragged = Vec2::new(knot_pt.x, knot_pt.y - 45.0);
+
+        // Press and drag knot upward.
+        let _ = step(
+            &mut ui,
+            &mut surface,
+            &mut model,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(start),
+                    down: Button::Primary.into(),
+                    pressed: Button::Primary.into(),
+                    ..PointerInput::default()
+                },
+                ..Input::default()
+            },
+        );
+        let (e_drag, _) = step(
+            &mut ui,
+            &mut surface,
+            &mut model,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(dragged),
+                    down: Button::Primary.into(),
+                    ..PointerInput::default()
+                },
+                ..Input::default()
+            },
+        );
+        assert!(e_drag.changed && !e_drag.save);
+        assert!((model.knots()[1].y - 0.5).abs() > 0.1);
+
+        // Cancel via Escape while still holding pointer -> model restored, save MUST be false!
+        let (e_cancel, esc_consumed) = step(
+            &mut ui,
+            &mut surface,
+            &mut model,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(dragged),
+                    down: Button::Primary.into(),
+                    ..PointerInput::default()
+                },
+                keys: vec![KeyPress {
+                    key: Key::Escape,
+                    mods: Default::default(),
+                }],
+                ..Input::default()
+            },
+        );
+        assert!(
+            !e_cancel.save,
+            "use_lane={use_lane}: Escape cancel must NOT emit save=true"
+        );
+        assert!(
+            esc_consumed,
+            "use_lane={use_lane}: Escape cancel on CurveSurface must consume Escape so enclosing modals stay open"
+        );
+        assert!(
+            (model.knots()[1].y - 0.5).abs() < 1e-4,
+            "use_lane={use_lane}: Escape cancel must restore knot y=0.5, got {}",
+            model.knots()[1].y
+        );
+
+        // Subsequent release frame must also NOT emit save=true.
+        let (e_rel, _) = step(
+            &mut ui,
+            &mut surface,
+            &mut model,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(dragged),
+                    released: Button::Primary.into(),
+                    ..PointerInput::default()
+                },
+                ..Input::default()
+            },
+        );
+        assert!(
+            !e_rel.save,
+            "use_lane={use_lane}: release after canceled drag must NOT emit save=true"
+        );
+    }
+}

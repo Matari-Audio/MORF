@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 
+use crate::knob::Ticks;
 use morf::geometry::{Point, Rect};
 use morf::prelude::{A11y, Align, Color, Cursor, El, IntoEl, Len, block, col, row, spacer, stack};
 use morf::raw::{CanvasKey, Draw, Focus as _, MemoToken, Path, canvas_keyed};
@@ -146,9 +147,9 @@ impl Default for SliderStyle {
     }
 }
 
-/// A slider bound to `v`: a press jumps to the pointer, a drag follows it.
+/// Shared state & memoization driver for linear kit controls.
 #[derive(Debug, Clone)]
-pub struct Slider<'t> {
+struct Driven<'t> {
     t: &'t Tokens,
     memo: MemoToken,
     id: Id,
@@ -156,10 +157,108 @@ pub struct Slider<'t> {
     norm: f64,
     hover: f32,
     focus: bool,
-    style: SliderStyle,
-    polarity: Polarity,
-    modulation: Option<ModSpan>,
-    mod_reach: Option<ModReach>,
+}
+
+impl<'t> Driven<'t> {
+    fn new(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value, axis: Axis, jump: bool) -> Self {
+        let norm = drive(ui, v, axis, jump);
+        let id = v.hit_id();
+        Self {
+            t,
+            memo: ui.memo_token(),
+            hover: morf_kit::hover(ui, t, id),
+            focus: ui.focus_visible(id),
+            said: said(ui, v),
+            id,
+            norm,
+        }
+    }
+
+    fn focus_color(&self) -> Option<Color> {
+        self.focus.then(|| self.t.tone(self.t.chrome.focus_ring))
+    }
+
+    fn memo_el(
+        self,
+        tag: u64,
+        ckey: u64,
+        dim: f32,
+        cursor: Cursor,
+        build: impl FnOnce() -> El,
+    ) -> El {
+        let id = self.id;
+        if self.said.is_some() {
+            return said_as(build(), self.said, "slider").cursor(cursor).id(id);
+        }
+        let slot = CanvasKey::new(tag).of(&id).finish();
+        let mkey = CanvasKey::new(tag).u64(slot).u64(ckey).f32(dim).finish();
+        self.memo.memo(slot, mkey, move || {
+            said_as(build(), None, "slider").cursor(cursor).id(id)
+        })
+    }
+}
+
+fn push_focus_stroke(out: &mut Vec<Draw>, b: morf::Rect, focus_c: Option<Color>, fw: f32) {
+    if let Some(fc) = focus_c {
+        let half = fw * 0.5;
+        out.push(Draw::stroke(
+            fill_rect(
+                b.x + half,
+                b.y + half,
+                (b.w - fw).max(0.0),
+                (b.h - fw).max(0.0),
+            ),
+            solid(fc),
+            stroke(fw, false),
+        ));
+    }
+}
+
+/// Shared rail-appearance builders for [`Slider`] and [`SliderFace`].
+macro_rules! impl_rail_builders {
+    () => {
+        #[must_use]
+        pub fn polarity(mut self, polarity: Polarity) -> Self {
+            self.args.polarity = polarity;
+            self
+        }
+        #[must_use]
+        pub fn bipolar(mut self, on: bool) -> Self {
+            self.args.polarity = if on {
+                Polarity::Bipolar
+            } else {
+                Polarity::Unipolar
+            };
+            self
+        }
+        /// Draws a secondary modulation bar from `norm` to `(norm + delta).clamp(0.0, 1.0)`.
+        #[must_use]
+        pub fn modulation(mut self, delta: f32) -> Self {
+            self.args.modulation = Some(ModSpan::new(delta));
+            self
+        }
+        #[must_use]
+        pub fn mod_span(mut self, span: ModSpan) -> Self {
+            self.args.modulation = Some(span);
+            self
+        }
+        #[must_use]
+        pub fn mod_reach(mut self, reach: ModReach) -> Self {
+            self.args.mod_reach = Some(reach);
+            self
+        }
+        #[must_use]
+        pub fn el(self) -> El {
+            self.into_el()
+        }
+    };
+}
+
+/// A slider bound to `v`: a press jumps to the pointer, a drag follows it.
+#[derive(Debug, Clone)]
+pub struct Slider<'t> {
+    driven: Driven<'t>,
+    args: RailArgs,
 }
 
 pub fn slider<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> Slider<'t> {
@@ -177,25 +276,24 @@ fn linear<'t>(
     v: &mut impl Value,
     style: SliderStyle,
 ) -> Slider<'t> {
-    let norm = drive(ui, v, style.axis, true);
-    let id = v.hit_id();
+    let driven = Driven::new(ui, t, v, style.axis, true);
     let polarity = if v.bipolar() {
         Polarity::Bipolar
     } else {
         Polarity::Unipolar
     };
     Slider {
-        t,
-        memo: ui.memo_token(),
-        hover: morf_kit::hover(ui, t, id),
-        focus: ui.focus_visible(id),
-        said: said(ui, v),
-        id,
-        norm,
-        style,
-        polarity,
-        modulation: None,
-        mod_reach: None,
+        args: RailArgs {
+            style,
+            polarity,
+            origin: None,
+            modulation: None,
+            mod_reach: None,
+            norm: driven.norm as f32,
+            hover: driven.hover,
+            focus: driven.focus,
+        },
+        driven,
     }
 }
 
@@ -215,49 +313,16 @@ impl Slider<'_> {
     /// The look; the axis stays the one the constructor drove.
     #[must_use]
     pub fn style(mut self, style: SliderStyle) -> Self {
-        self.style = SliderStyle {
-            axis: self.style.axis,
+        self.args.style = SliderStyle {
+            axis: self.args.style.axis,
             ..style
         };
         self
     }
-    #[must_use]
-    pub fn polarity(mut self, polarity: Polarity) -> Self {
-        self.polarity = polarity;
-        self
-    }
-    #[must_use]
-    pub fn bipolar(mut self, on: bool) -> Self {
-        self.polarity = if on {
-            Polarity::Bipolar
-        } else {
-            Polarity::Unipolar
-        };
-        self
-    }
-    /// Draws a secondary modulation bar from `norm` to `(norm + delta).clamp(0.0, 1.0)`.
-    #[must_use]
-    pub fn modulation(mut self, delta: f32) -> Self {
-        self.modulation = Some(ModSpan::new(delta));
-        self
-    }
-    #[must_use]
-    pub fn mod_span(mut self, span: ModSpan) -> Self {
-        self.modulation = Some(span);
-        self
-    }
-    #[must_use]
-    pub fn mod_reach(mut self, reach: ModReach) -> Self {
-        self.mod_reach = Some(reach);
-        self
-    }
+    impl_rail_builders!();
     #[must_use]
     pub fn norm(&self) -> f64 {
-        self.norm
-    }
-    #[must_use]
-    pub fn el(self) -> El {
-        self.into_el()
+        self.driven.norm
     }
 }
 
@@ -300,20 +365,7 @@ impl SliderFace<'_> {
         self.args.style = self.args.style.vertical();
         self
     }
-    #[must_use]
-    pub fn polarity(mut self, polarity: Polarity) -> Self {
-        self.args.polarity = polarity;
-        self
-    }
-    #[must_use]
-    pub fn bipolar(mut self, on: bool) -> Self {
-        self.args.polarity = if on {
-            Polarity::Bipolar
-        } else {
-            Polarity::Unipolar
-        };
-        self
-    }
+    impl_rail_builders!();
     /// Explicit fill origin in `0..=1` (e.g. an asymmetric signed range's zero point).
     #[must_use]
     pub fn origin(mut self, origin: f32) -> Self {
@@ -332,28 +384,9 @@ impl SliderFace<'_> {
         self
     }
     #[must_use]
-    pub fn modulation(mut self, delta: f32) -> Self {
-        self.args.modulation = Some(ModSpan::new(delta));
-        self
-    }
-    #[must_use]
-    pub fn mod_span(mut self, span: ModSpan) -> Self {
-        self.args.modulation = Some(span);
-        self
-    }
-    #[must_use]
-    pub fn mod_reach(mut self, reach: ModReach) -> Self {
-        self.args.mod_reach = Some(reach);
-        self
-    }
-    #[must_use]
     pub fn thickness(mut self, px: f32) -> Self {
         self.thickness = Some(px);
         self
-    }
-    #[must_use]
-    pub fn el(self) -> El {
-        self.into_el()
     }
 }
 
@@ -528,8 +561,16 @@ fn rail_canvas(t: &Tokens, a: RailArgs, p: RailPalette, key: u64) -> El {
         t.chrome.gradient_tail.clamp(0.08, 0.9),
     );
     let vertical = s.axis == Axis::Y;
-    let (norm, polarity, origin) = (a.norm, a.polarity, a.origin);
+    let norm = if a.norm.is_finite() {
+        a.norm.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (polarity, origin) = (a.polarity, a.origin);
     canvas_keyed(key, move |r| {
+        if !r.w.is_finite() || !r.h.is_finite() || r.w <= 0.0 || r.h <= 0.0 {
+            return vec![];
+        }
         let cross = if vertical { r.w } else { r.h };
         let th = (cross * s.rail).max(1.0);
         let rail = if vertical {
@@ -617,19 +658,23 @@ fn rail_canvas(t: &Tokens, a: RailArgs, p: RailPalette, key: u64) -> El {
             ));
         }
         if let Some(ink) = p.thumb {
-            let tr = (cross * 0.36).max(3.0);
-            let c = if vertical {
-                Point::new(
-                    r.x + r.w / 2.0,
-                    (rail.y + rail.h * (1.0 - norm)).clamp(rail.y + tr, rail.y + rail.h - tr),
-                )
-            } else {
-                Point::new(
-                    (rail.x + rail.w * norm).clamp(rail.x + tr, rail.x + rail.w - tr),
-                    r.y + r.h / 2.0,
-                )
-            };
-            out.push(Draw::fill(disc(c, tr), solid(ink)));
+            let axis_len = if vertical { rail.h } else { rail.w };
+            if axis_len.is_finite() && axis_len > 0.0 && cross.is_finite() && cross > 0.0 {
+                let tr = (cross * 0.36).max(3.0).min(axis_len * 0.5);
+                let c = if vertical {
+                    let lo_y = rail.y + tr;
+                    let hi_y = (rail.y + rail.h - tr).max(lo_y);
+                    Point::new(
+                        r.x + r.w / 2.0,
+                        (rail.y + rail.h * (1.0 - norm)).clamp(lo_y, hi_y),
+                    )
+                } else {
+                    let lo_x = rail.x + tr;
+                    let hi_x = (rail.x + rail.w - tr).max(lo_x);
+                    Point::new((rail.x + rail.w * norm).clamp(lo_x, hi_x), r.y + r.h / 2.0)
+                };
+                out.push(Draw::fill(disc(c, tr), solid(ink)));
+            }
         }
         if let Some(fc) = p.focus {
             let half = fw * 0.5;
@@ -665,41 +710,19 @@ fn rail(t: &Tokens, a: RailArgs, p: RailPalette, key: u64) -> El {
 
 impl IntoEl for Slider<'_> {
     fn into_el(self) -> El {
-        let (t, norm) = (self.t, self.norm as f32);
-        let args = RailArgs {
-            style: self.style,
-            polarity: self.polarity,
-            origin: None,
-            modulation: self.modulation,
-            mod_reach: self.mod_reach,
-            norm,
-            hover: self.hover,
-            focus: self.focus,
-        };
+        let t = self.driven.t;
+        let args = self.args;
         let pal = resolve_rail(t, &args);
         let rkey = rail_key(t, &args, &pal);
-        let cursor = if self.style.axis == Axis::Y {
+        let cursor = if args.style.axis == Axis::Y {
             Cursor::NsResize
         } else {
             Cursor::EwResize
         };
-        if self.said.is_some() {
-            return said_as(rail(t, args, pal, rkey), self.said, "slider")
-                .cursor(cursor)
-                .id(self.id);
-        }
-        let slot = CanvasKey::new(0x4d53_6c64).of(&self.id).finish();
-        let key = CanvasKey::new(0x4d53_6c64)
-            .u64(rkey)
-            .u64(slot)
-            .f32(t.size.control)
-            .finish();
-        let id = self.id;
-        self.memo.memo(slot, key, move || {
-            said_as(rail(t, args, pal, rkey), None, "slider")
-                .cursor(cursor)
-                .id(id)
-        })
+        self.driven
+            .memo_el(0x4d53_6c64, rkey, t.size.control, cursor, move || {
+                rail(t, args, pal, rkey)
+            })
     }
 }
 
@@ -1030,13 +1053,7 @@ fn fill_rect(x: f32, y: f32, w: f32, h: f32) -> Path {
 /// Press jumps to the pointer x, drag follows, double-click resets to the default, arrows step.
 #[derive(Debug, Clone)]
 pub struct Wedge<'t> {
-    t: &'t Tokens,
-    memo: MemoToken,
-    id: Id,
-    said: Option<(Cow<'static, str>, String)>,
-    norm: f64,
-    hover: f32,
-    focus: bool,
+    driven: Driven<'t>,
     split: Option<f32>,
     track: Tone,
     fill: Tone,
@@ -1045,16 +1062,8 @@ pub struct Wedge<'t> {
 
 /// Builds a horizontal right-triangle gain ramp slider bound to `v`.
 pub fn wedge<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> Wedge<'t> {
-    let norm = drive(ui, v, Axis::X, true);
-    let id = v.hit_id();
     Wedge {
-        t,
-        memo: ui.memo_token(),
-        hover: morf_kit::hover(ui, t, id),
-        focus: ui.focus_visible(id),
-        said: said(ui, v),
-        id,
-        norm,
+        driven: Driven::new(ui, t, v, Axis::X, true),
         split: None,
         track: Tone::Raised,
         fill: Tone::Accent,
@@ -1086,7 +1095,7 @@ impl Wedge<'_> {
     }
     #[must_use]
     pub fn norm(&self) -> f64 {
-        self.norm
+        self.driven.norm
     }
     #[must_use]
     pub fn el(self) -> El {
@@ -1096,19 +1105,21 @@ impl Wedge<'_> {
 
 impl IntoEl for Wedge<'_> {
     fn into_el(self) -> El {
-        let t = self.t;
-        let norm = (self.norm as f32).clamp(0.0, 1.0);
+        let t = self.driven.t;
+        let norm = (self.driven.norm as f32).clamp(0.0, 1.0);
         let track_c = t.tone(Tone::Well).mix(t.tone(self.track), 0.55);
-        let fill_c = t.tone(self.fill).mix(t.tone(Tone::Ink), self.hover * 0.16);
+        let fill_c = t
+            .tone(self.fill)
+            .mix(t.tone(Tone::Ink), self.driven.hover * 0.16);
         let over_c = t
             .tone(self.over)
-            .mix(t.tone(Tone::Ink), 0.12 + self.hover * 0.14);
+            .mix(t.tone(Tone::Ink), 0.12 + self.driven.hover * 0.14);
         let split = self.split;
-        let focus_c = self.focus.then(|| t.tone(t.chrome.focus_ring));
+        let focus_c = self.driven.focus_color();
         let fw = t.chrome.focus_width;
         let ckey = CanvasKey::new(0x7765_6467)
             .f32(norm)
-            .f32(self.hover)
+            .f32(self.driven.hover)
             .u64(u64::from(split.is_some()))
             .f32(split.unwrap_or(0.0))
             .color(track_c)
@@ -1118,58 +1129,40 @@ impl IntoEl for Wedge<'_> {
             .f32(fw)
             .finish();
         let h_default = (t.size.control * 0.62).max(10.0);
-        let build = |id: Id, said: Option<(Cow<'static, str>, String)>| {
-            let el = canvas_keyed(ckey, move |b| {
-                let (x, y, w, h) = (b.x, b.y, b.w, b.h);
-                let bot = y + h;
-                let trap = |a: f32, z: f32| {
-                    let (ax, zx) = (x + a * w, x + z * w);
-                    poly(&[
-                        Point::new(ax, bot),
-                        Point::new(zx, bot),
-                        Point::new(zx, bot - h * z),
-                        Point::new(ax, bot - h * a),
-                    ])
-                };
-                let mut out = vec![Draw::fill(trap(0.0, 1.0), solid(track_c))];
-                if norm > 1e-4 {
-                    if let Some(sp) = split {
-                        let lo = norm.min(sp);
-                        if lo > 1e-4 {
-                            out.push(Draw::fill(trap(0.0, lo), solid(fill_c)));
+        self.driven
+            .memo_el(0x4d57_6467, ckey, h_default, Cursor::EwResize, move || {
+                canvas_keyed(ckey, move |b| {
+                    let (x, y, w, h) = (b.x, b.y, b.w, b.h);
+                    let bot = y + h;
+                    let trap = |a: f32, z: f32| {
+                        let (ax, zx) = (x + a * w, x + z * w);
+                        poly(&[
+                            Point::new(ax, bot),
+                            Point::new(zx, bot),
+                            Point::new(zx, bot - h * z),
+                            Point::new(ax, bot - h * a),
+                        ])
+                    };
+                    let mut out = vec![Draw::fill(trap(0.0, 1.0), solid(track_c))];
+                    if norm > 1e-4 {
+                        if let Some(sp) = split {
+                            let lo = norm.min(sp);
+                            if lo > 1e-4 {
+                                out.push(Draw::fill(trap(0.0, lo), solid(fill_c)));
+                            }
+                            if norm > sp + 1e-4 {
+                                out.push(Draw::fill(trap(sp, norm), solid(over_c)));
+                            }
+                        } else {
+                            out.push(Draw::fill(trap(0.0, norm), solid(fill_c)));
                         }
-                        if norm > sp + 1e-4 {
-                            out.push(Draw::fill(trap(sp, norm), solid(over_c)));
-                        }
-                    } else {
-                        out.push(Draw::fill(trap(0.0, norm), solid(fill_c)));
                     }
-                }
-                if let Some(fc) = focus_c {
-                    let half = fw * 0.5;
-                    out.push(Draw::stroke(
-                        fill_rect(x + half, y + half, (w - fw).max(0.0), (h - fw).max(0.0)),
-                        solid(fc),
-                        stroke(fw, false),
-                    ));
-                }
-                out
+                    push_focus_stroke(&mut out, b, focus_c, fw);
+                    out
+                })
+                .w(Len::Fill)
+                .h(h_default)
             })
-            .w(Len::Fill)
-            .h(h_default);
-            said_as(el, said, "slider").cursor(Cursor::EwResize).id(id)
-        };
-        if self.said.is_some() {
-            return build(self.id, self.said);
-        }
-        let slot = CanvasKey::new(0x4d57_6467).of(&self.id).finish();
-        let mkey = CanvasKey::new(0x4d57_6467)
-            .u64(slot)
-            .u64(ckey)
-            .f32(h_default)
-            .finish();
-        let id = self.id;
-        self.memo.memo(slot, mkey, move || build(id, None))
     }
 }
 
@@ -1179,29 +1172,15 @@ impl IntoEl for Wedge<'_> {
 /// `v.norm()` is in `0..=1` (`0.5` = center, `0.0` = hard left, `1.0` = hard right).
 #[derive(Debug, Clone)]
 pub struct PanWedges<'t> {
-    t: &'t Tokens,
-    memo: MemoToken,
-    id: Id,
-    said: Option<(Cow<'static, str>, String)>,
-    norm: f64,
-    hover: f32,
-    focus: bool,
+    driven: Driven<'t>,
     track: Tone,
     fill: Tone,
 }
 
 /// Builds a dual-triangle center-out stereo panner bound to `v` (`0.5` = center).
 pub fn pan_wedges<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> PanWedges<'t> {
-    let norm = drive(ui, v, Axis::X, true);
-    let id = v.hit_id();
     PanWedges {
-        t,
-        memo: ui.memo_token(),
-        hover: morf_kit::hover(ui, t, id),
-        focus: ui.focus_visible(id),
-        said: said(ui, v),
-        id,
-        norm,
+        driven: Driven::new(ui, t, v, Axis::X, true),
         track: Tone::Raised,
         fill: Tone::Accent,
     }
@@ -1220,7 +1199,7 @@ impl PanWedges<'_> {
     }
     #[must_use]
     pub fn norm(&self) -> f64 {
-        self.norm
+        self.driven.norm
     }
     #[must_use]
     pub fn el(self) -> El {
@@ -1230,17 +1209,19 @@ impl PanWedges<'_> {
 
 impl IntoEl for PanWedges<'_> {
     fn into_el(self) -> El {
-        let t = self.t;
-        let norm = (self.norm as f32).clamp(0.0, 1.0);
+        let t = self.driven.t;
+        let norm = (self.driven.norm as f32).clamp(0.0, 1.0);
         let val = (norm * 2.0 - 1.0).clamp(-1.0, 1.0);
         let track_c = t.tone(Tone::Well).mix(t.tone(self.track), 0.52);
-        let fill_c = t.tone(self.fill).mix(t.tone(Tone::Ink), self.hover * 0.16);
+        let fill_c = t
+            .tone(self.fill)
+            .mix(t.tone(Tone::Ink), self.driven.hover * 0.16);
         let ink_c = t.tone(Tone::Ink);
-        let focus_c = self.focus.then(|| t.tone(t.chrome.focus_ring));
+        let focus_c = self.driven.focus_color();
         let fw = t.chrome.focus_width;
         let ckey = CanvasKey::new(0x7061_6e77)
             .f32(val)
-            .f32(self.hover)
+            .f32(self.driven.hover)
             .color(track_c)
             .color(fill_c)
             .color(ink_c)
@@ -1248,90 +1229,76 @@ impl IntoEl for PanWedges<'_> {
             .f32(fw)
             .finish();
         let h_default = (t.size.control * 0.65).max(12.0);
-        let build = |id: Id, said: Option<(Cow<'static, str>, String)>| {
-            let el = canvas_keyed(ckey, move |b| {
-                let (x, y, w, h) = (b.x, b.y, b.w, b.h);
-                let bot = y + h;
-                let mid = x + w * 0.5;
-                let gap = 1.0_f32;
-                let l_end = (mid - gap * 0.5).max(x);
-                let r_start = (mid + gap * 0.5).min(x + w);
-                let l_span = (l_end - x).max(1e-3);
-                let r_span = ((x + w) - r_start).max(1e-3);
-                let left_y = |px: f32| y + h * (1.0 - ((l_end - px) / l_span).clamp(0.0, 1.0));
-                let right_y = |px: f32| y + h * (1.0 - ((px - r_start) / r_span).clamp(0.0, 1.0));
-                let trap = |x0: f32, x1: f32, y0: f32, y1: f32| {
-                    poly(&[
-                        Point::new(x0, bot),
-                        Point::new(x1, bot),
-                        Point::new(x1, y1),
-                        Point::new(x0, y0),
-                    ])
-                };
-                let mut out = vec![
-                    Draw::fill(trap(x, l_end, left_y(x), left_y(l_end)), solid(track_c)),
-                    Draw::fill(
-                        trap(r_start, x + w, right_y(r_start), right_y(x + w)),
-                        solid(track_c),
-                    ),
-                ];
-                if val < -0.005 {
-                    let px = (x + l_span * (1.0 + val)).clamp(x, l_end);
-                    let py = left_y(px);
-                    out.push(Draw::fill(
-                        trap(px, l_end, py, left_y(l_end)),
-                        solid(fill_c),
-                    ));
-                    out.push(Draw::fill(
-                        fill_rect(px - 0.75, py, 1.5, (bot - py).max(1.0)),
-                        solid(ink_c),
-                    ));
-                } else if val > 0.005 {
-                    let px = (r_start + r_span * val).clamp(r_start, x + w);
-                    let py = right_y(px);
-                    out.push(Draw::fill(
-                        trap(r_start, px, right_y(r_start), py),
-                        solid(fill_c),
-                    ));
-                    out.push(Draw::fill(
-                        fill_rect(px - 0.75, py, 1.5, (bot - py).max(1.0)),
-                        solid(ink_c),
-                    ));
-                } else {
-                    out.push(Draw::fill(
-                        fill_rect(mid - 0.75, y + h * 0.22, 1.5, h * 0.78),
-                        solid(ink_c),
-                    ));
-                }
-                if let Some(fc) = focus_c {
-                    let half = fw * 0.5;
-                    out.push(Draw::stroke(
-                        fill_rect(x + half, y + half, (w - fw).max(0.0), (h - fw).max(0.0)),
-                        solid(fc),
-                        stroke(fw, false),
-                    ));
-                }
-                out
+        self.driven
+            .memo_el(0x4d50_616e, ckey, h_default, Cursor::EwResize, move || {
+                canvas_keyed(ckey, move |b| {
+                    let (x, y, w, h) = (b.x, b.y, b.w, b.h);
+                    let bot = y + h;
+                    let mid = x + w * 0.5;
+                    let gap = 1.0_f32;
+                    let l_end = (mid - gap * 0.5).max(x);
+                    let r_start = (mid + gap * 0.5).min(x + w);
+                    let l_span = (l_end - x).max(1e-3);
+                    let r_span = ((x + w) - r_start).max(1e-3);
+                    let left_y = |px: f32| y + h * (1.0 - ((l_end - px) / l_span).clamp(0.0, 1.0));
+                    let right_y =
+                        |px: f32| y + h * (1.0 - ((px - r_start) / r_span).clamp(0.0, 1.0));
+                    let trap = |x0: f32, x1: f32, y0: f32, y1: f32| {
+                        poly(&[
+                            Point::new(x0, bot),
+                            Point::new(x1, bot),
+                            Point::new(x1, y1),
+                            Point::new(x0, y0),
+                        ])
+                    };
+                    let mut out = vec![
+                        Draw::fill(trap(x, l_end, left_y(x), left_y(l_end)), solid(track_c)),
+                        Draw::fill(
+                            trap(r_start, x + w, right_y(r_start), right_y(x + w)),
+                            solid(track_c),
+                        ),
+                    ];
+                    if val < -0.005 {
+                        let px = (x + l_span * (1.0 + val)).clamp(x, l_end);
+                        let py = left_y(px);
+                        out.push(Draw::fill(
+                            trap(px, l_end, py, left_y(l_end)),
+                            solid(fill_c),
+                        ));
+                        out.push(Draw::fill(
+                            fill_rect(px - 0.75, py, 1.5, (bot - py).max(1.0)),
+                            solid(ink_c),
+                        ));
+                    } else if val > 0.005 {
+                        let px = (r_start + r_span * val).clamp(r_start, x + w);
+                        let py = right_y(px);
+                        out.push(Draw::fill(
+                            trap(r_start, px, right_y(r_start), py),
+                            solid(fill_c),
+                        ));
+                        out.push(Draw::fill(
+                            fill_rect(px - 0.75, py, 1.5, (bot - py).max(1.0)),
+                            solid(ink_c),
+                        ));
+                    } else {
+                        out.push(Draw::fill(
+                            fill_rect(mid - 0.75, y + h * 0.22, 1.5, h * 0.78),
+                            solid(ink_c),
+                        ));
+                    }
+                    push_focus_stroke(&mut out, b, focus_c, fw);
+                    out
+                })
+                .w(Len::Fill)
+                .h(h_default)
             })
-            .w(Len::Fill)
-            .h(h_default);
-            said_as(el, said, "slider").cursor(Cursor::EwResize).id(id)
-        };
-        if self.said.is_some() {
-            return build(self.id, self.said);
-        }
-        let slot = CanvasKey::new(0x4d50_616e).of(&self.id).finish();
-        let mkey = CanvasKey::new(0x4d50_616e)
-            .u64(slot)
-            .u64(ckey)
-            .f32(h_default)
-            .finish();
-        let id = self.id;
-        self.memo.memo(slot, mkey, move || build(id, None))
     }
 }
 
 // ------------------------------------------------------------ fader_meter --
+
+/// Default `-60..+12 dB` reference ticks at `-48`, `-24`, `-12 dB`.
+const DEFAULT_FADER_TICKS: [f32; 3] = [12.0 / 72.0, 36.0 / 72.0, 48.0 / 72.0];
 
 /// Integrated vertical channel fader riding directly over a recessed dual L/R stereo dB gradient
 /// meter (mixer channel strip): active signal below each channel's live peak renders a calibrated
@@ -1339,13 +1306,7 @@ impl IntoEl for PanWedges<'_> {
 /// while unlit headroom stays clean recessed `Well` with dB scale ticks and a crisp fader cap.
 #[derive(Debug, Clone)]
 pub struct FaderMeter<'t> {
-    t: &'t Tokens,
-    memo: MemoToken,
-    id: Id,
-    said: Option<(Cow<'static, str>, String)>,
-    norm: f64,
-    hover: f32,
-    focus: bool,
+    driven: Driven<'t>,
     peaks: [f32; 2],
     peak_hold: [f32; 2],
     clip: [bool; 2],
@@ -1353,7 +1314,7 @@ pub struct FaderMeter<'t> {
     cap_flush: bool,
     show_border: bool,
     zero_at: f32,
-    ticks: Vec<f32>,
+    ticks: Ticks,
 }
 
 /// Builds a vertical fader integrated with a calibrated stereo L/R dB gradient meter.
@@ -1364,16 +1325,8 @@ pub fn fader_meter<'t>(
     v: &mut impl Value,
     peaks: [f32; 2],
 ) -> FaderMeter<'t> {
-    let norm = drive(ui, v, Axis::Y, false);
-    let id = v.hit_id();
     FaderMeter {
-        t,
-        memo: ui.memo_token(),
-        hover: morf_kit::hover(ui, t, id),
-        focus: ui.focus_visible(id),
-        said: said(ui, v),
-        id,
-        norm,
+        driven: Driven::new(ui, t, v, Axis::Y, false),
         peaks: [peaks[0].clamp(0.0, 1.0), peaks[1].clamp(0.0, 1.0)],
         peak_hold: [0.0, 0.0],
         clip: [false, false],
@@ -1382,7 +1335,7 @@ pub fn fader_meter<'t>(
         show_border: true,
         // Default -60..+12 dB mapping: 0 dB sits at 60/72 ≈ 0.833, ticks at -48, -24, -12 dB.
         zero_at: 60.0 / 72.0,
-        ticks: vec![12.0 / 72.0, 36.0 / 72.0, 48.0 / 72.0],
+        ticks: Ticks::new(&DEFAULT_FADER_TICKS, false),
     }
 }
 
@@ -1426,12 +1379,12 @@ impl FaderMeter<'_> {
     /// Replaces the horizontal dB reference ticks (normalised `0..=1`, bottom to top).
     #[must_use]
     pub fn ticks(mut self, ticks: &[f32]) -> Self {
-        self.ticks = ticks.iter().map(|&v| v.clamp(0.0, 1.0)).collect();
+        self.ticks = Ticks::new(ticks, false);
         self
     }
     #[must_use]
     pub fn norm(&self) -> f64 {
-        self.norm
+        self.driven.norm
     }
     #[must_use]
     pub fn el(self) -> El {
@@ -1441,8 +1394,8 @@ impl FaderMeter<'_> {
 
 impl IntoEl for FaderMeter<'_> {
     fn into_el(self) -> El {
-        let t = self.t;
-        let norm = (self.norm as f32).clamp(0.0, 1.0);
+        let t = self.driven.t;
+        let norm = (self.driven.norm as f32).clamp(0.0, 1.0);
         let peaks = self.peaks;
         let peak_hold = self.peak_hold;
         let clip = self.clip;
@@ -1454,199 +1407,180 @@ impl IntoEl for FaderMeter<'_> {
         let well_c = t.tone(Tone::Well);
         let ink_c = t.tone(Tone::Ink);
         let border_c = t.tone(Tone::Hairline);
-        let cap_c = ink_c.mix(Color::from_hex(0xFFFFFF), self.hover * 0.25);
+        let cap_c = ink_c.mix(Color::from_hex(0xFFFFFF), self.driven.hover * 0.25);
         let hair = t.stroke.hairline;
-        let focus_c = self.focus.then(|| t.tone(t.chrome.focus_ring));
+        let focus_c = self.driven.focus_color();
         let fw = t.chrome.focus_width;
-        let mut ck = CanvasKey::new(0x6661_6d74)
-            .f32(norm)
-            .f32(self.hover)
-            .f32(peaks[0])
-            .f32(peaks[1])
-            .f32(peak_hold[0])
-            .f32(peak_hold[1])
-            .bool(clip[0])
-            .bool(clip[1])
-            .bool(mono)
-            .bool(cap_flush)
-            .bool(show_border)
-            .f32(zero_at)
-            .color(well_c)
-            .color(ink_c)
-            .color(border_c)
-            .color(cap_c)
-            .opt_color(focus_c)
-            .f32(fw)
-            .f32(hair)
-            .u64(ticks.len() as u64);
-        for &tk in &ticks {
-            ck = ck.f32(tk);
-        }
-        let ckey = ck.finish();
+        let ckey = ticks
+            .key(
+                CanvasKey::new(0x6661_6d74)
+                    .f32(norm)
+                    .f32(self.driven.hover)
+                    .f32(peaks[0])
+                    .f32(peaks[1])
+                    .f32(peak_hold[0])
+                    .f32(peak_hold[1])
+                    .bool(clip[0])
+                    .bool(clip[1])
+                    .bool(mono)
+                    .bool(cap_flush)
+                    .bool(show_border)
+                    .f32(zero_at)
+                    .color(well_c)
+                    .color(ink_c)
+                    .color(border_c)
+                    .color(cap_c)
+                    .opt_color(focus_c)
+                    .f32(fw)
+                    .f32(hair),
+            )
+            .finish();
         let w_default = (t.size.control * 1.25).max(24.0);
-        let build = move |id: Id, said: Option<(Cow<'static, str>, String)>| {
-            let el = canvas_keyed(ckey, move |b| {
-                let (x, y, w, h) = (b.x, b.y, b.w, b.h);
-                let pad = if cap_flush && !show_border {
-                    1.0_f32
-                } else {
-                    2.0_f32
-                };
-                let gap = 1.5_f32;
-                let inner_h = (h - pad * 2.0).max(1.0);
-                let bottom_y = y + pad + inner_h;
-                let y_at = |u: f32| y + pad + inner_h * (1.0 - u.clamp(0.0, 1.0));
-                let full_inner_w = (w - pad * 2.0).max(2.0);
-                let (bar_w, rx0) = if mono {
-                    (full_inner_w, x + pad)
-                } else {
-                    let bw = ((full_inner_w - gap) * 0.5).max(1.0);
-                    (bw, x + pad + bw + gap)
-                };
-                let lx0 = x + pad;
+        self.driven
+            .memo_el(0x4d46_6d74, ckey, w_default, Cursor::NsResize, move || {
+                canvas_keyed(ckey, move |b| {
+                    let (x, y, w, h) = (b.x, b.y, b.w, b.h);
+                    let pad = if cap_flush && !show_border {
+                        1.0_f32
+                    } else {
+                        2.0_f32
+                    };
+                    let gap = 1.5_f32;
+                    let inner_h = (h - pad * 2.0).max(1.0);
+                    let bottom_y = y + pad + inner_h;
+                    let y_at = |u: f32| y + pad + inner_h * (1.0 - u.clamp(0.0, 1.0));
+                    let full_inner_w = (w - pad * 2.0).max(2.0);
+                    let (bar_w, rx0) = if mono {
+                        (full_inner_w, x + pad)
+                    } else {
+                        let bw = ((full_inner_w - gap) * 0.5).max(1.0);
+                        (bw, x + pad + bw + gap)
+                    };
+                    let lx0 = x + pad;
 
-                // Fixed top-to-bottom calibrated studio dB gradient anchored to full meter height:
-                // crisp crimson strictly above 0 dB -> warm amber (-12..0 dB) -> studio green/teal.
-                let clip_stop = (1.0 - zero_at).clamp(0.05, 0.45);
-                let channels: &[(f32, f32, f32, bool)] = if mono {
-                    &[(lx0, peaks[0], peak_hold[0], clip[0])]
-                } else {
-                    &[
-                        (lx0, peaks[0], peak_hold[0], clip[0]),
-                        (rx0, peaks[1], peak_hold[1], clip[1]),
-                    ]
-                };
-                let grad = channels.iter().any(|&(_, pk, _, _)| pk > 0.001).then(|| {
-                    let amber_mid = (clip_stop + 0.11).min(0.60);
-                    let green_knee = (clip_stop + 0.17).min(0.66);
-                    let green_mid = 0.66_f32.max(clip_stop + 0.24).min(0.86);
-                    linear_stops(
-                        Point::new(x, y + pad),
-                        Point::new(x, bottom_y),
+                    // Fixed top-to-bottom calibrated studio dB gradient anchored to full meter height:
+                    // crisp crimson strictly above 0 dB -> warm amber (-12..0 dB) -> studio green/teal.
+                    let clip_stop = (1.0 - zero_at).clamp(0.05, 0.45);
+                    let channels: &[(f32, f32, f32, bool)] = if mono {
+                        &[(lx0, peaks[0], peak_hold[0], clip[0])]
+                    } else {
                         &[
-                            (0.0, Color::oklch(0.56, 0.15, 22.0)),
-                            (
-                                (clip_stop - 0.008).max(0.01),
-                                Color::oklch(0.59, 0.15, 24.0),
-                            ),
-                            (clip_stop, Color::oklch(0.71, 0.12, 74.0)),
-                            (amber_mid, Color::oklch(0.69, 0.105, 108.0)),
-                            (green_knee, Color::oklch(0.65, 0.10, 152.0)),
-                            (green_mid, Color::oklch(0.60, 0.095, 160.0)),
-                            (1.0, Color::oklch(0.49, 0.08, 168.0)),
-                        ],
-                    )
-                });
+                            (lx0, peaks[0], peak_hold[0], clip[0]),
+                            (rx0, peaks[1], peak_hold[1], clip[1]),
+                        ]
+                    };
+                    let grad = channels.iter().any(|&(_, pk, _, _)| pk > 0.001).then(|| {
+                        let amber_mid = (clip_stop + 0.11).min(0.60);
+                        let green_knee = (clip_stop + 0.17).min(0.66);
+                        let green_mid = 0.66_f32.max(clip_stop + 0.24).min(0.86);
+                        linear_stops(
+                            Point::new(x, y + pad),
+                            Point::new(x, bottom_y),
+                            &[
+                                (0.0, Color::oklch(0.56, 0.15, 22.0)),
+                                (
+                                    (clip_stop - 0.008).max(0.01),
+                                    Color::oklch(0.59, 0.15, 24.0),
+                                ),
+                                (clip_stop, Color::oklch(0.71, 0.12, 74.0)),
+                                (amber_mid, Color::oklch(0.69, 0.105, 108.0)),
+                                (green_knee, Color::oklch(0.65, 0.10, 152.0)),
+                                (green_mid, Color::oklch(0.60, 0.095, 160.0)),
+                                (1.0, Color::oklch(0.49, 0.08, 168.0)),
+                            ],
+                        )
+                    });
 
-                let mut out = vec![Draw::fill(fill_rect(x, y, w, h), solid(well_c))];
+                    let mut out = vec![Draw::fill(fill_rect(x, y, w, h), solid(well_c))];
 
-                // Active lit segment(s) strictly below each channel's live peak; unlit headroom
-                // stays clean recessed `Well` with zero translucent gradient veil.
-                for &(bx, pk, hold, clipped) in channels {
-                    if pk > 0.001
-                        && let Some(ref g) = grad
-                    {
-                        let py = y_at(pk);
-                        let lit_h = (bottom_y - py).max(0.0);
-                        if lit_h > 0.0 {
-                            out.push(Draw::fill(fill_rect(bx, py, bar_w, lit_h), g.clone()));
+                    // Active lit segment(s) strictly below each channel's live peak; unlit headroom
+                    // stays clean recessed `Well` with zero translucent gradient veil.
+                    for &(bx, pk, hold, clipped) in channels {
+                        if pk > 0.001
+                            && let Some(ref g) = grad
+                        {
+                            let py = y_at(pk);
+                            let lit_h = (bottom_y - py).max(0.0);
+                            if lit_h > 0.0 {
+                                out.push(Draw::fill(fill_rect(bx, py, bar_w, lit_h), g.clone()));
+                            }
+                        }
+                        if hold > 0.01 {
+                            let hy = y_at(hold);
+                            out.push(Draw::fill(
+                                fill_rect(bx, (hy - 0.5).max(y + pad), bar_w, 1.0),
+                                solid(ink_c.with_alpha(0.82)),
+                            ));
+                        }
+                        if clipped {
+                            out.push(Draw::fill(
+                                fill_rect(bx, y + pad, bar_w, 2.0_f32.min(inner_h)),
+                                solid(Color::oklch(0.62, 0.16, 22.0)),
+                            ));
                         }
                     }
-                    if hold > 0.01 {
-                        let hy = y_at(hold);
+
+                    // Subtle fader-level sheen below handle so fader level reads on silent channels.
+                    let fy = y_at(norm);
+                    let sheen_h = (bottom_y - fy).max(0.0);
+                    if sheen_h > 0.5 {
                         out.push(Draw::fill(
-                            fill_rect(bx, (hy - 0.5).max(y + pad), bar_w, 1.0),
-                            solid(ink_c.with_alpha(0.82)),
+                            fill_rect(x + pad, fy, full_inner_w, sheen_h),
+                            solid(ink_c.with_alpha(0.06)),
                         ));
                     }
-                    if clipped {
+
+                    // dB scale ticks (-48, -24, -12) and brighter 0 dB unity line.
+                    for &tk in ticks.as_slice() {
+                        let ty = y_at(tk);
                         out.push(Draw::fill(
-                            fill_rect(bx, y + pad, bar_w, 2.0_f32.min(inner_h)),
-                            solid(Color::oklch(0.62, 0.16, 22.0)),
+                            fill_rect(x + pad, ty - 0.5, full_inner_w, 1.0),
+                            solid(ink_c.with_alpha(0.16)),
                         ));
                     }
-                }
-
-                // Subtle fader-level sheen below handle so fader level reads on silent channels.
-                let fy = y_at(norm);
-                let sheen_h = (bottom_y - fy).max(0.0);
-                if sheen_h > 0.5 {
+                    let zy = y_at(zero_at);
                     out.push(Draw::fill(
-                        fill_rect(x + pad, fy, full_inner_w, sheen_h),
-                        solid(ink_c.with_alpha(0.06)),
+                        fill_rect(x + pad, zy - 0.5, full_inner_w, 1.0),
+                        solid(ink_c.with_alpha(0.36)),
                     ));
-                }
 
-                // dB scale ticks (-48, -24, -12) and brighter 0 dB unity line.
-                for &tk in &ticks {
-                    let ty = y_at(tk);
+                    // Outer well hairline border.
+                    if show_border {
+                        out.push(Draw::stroke(
+                            fill_rect(x + 0.5, y + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0)),
+                            solid(border_c),
+                            stroke(hair, false),
+                        ));
+                    }
+
+                    // Crisp white horizontal fader cap riding over the meter.
+                    let cap_half = if cap_flush { 1.5_f32 } else { 2.5_f32 };
+                    let cy = fy.clamp(y + pad + cap_half + 1.0, y + h - pad - cap_half - 1.0);
+                    let (halo_x, halo_w, cap_x, cap_w) = if cap_flush {
+                        (x + pad, full_inner_w, x + pad, full_inner_w)
+                    } else {
+                        (x + 0.5, (w - 1.0).max(1.0), x + 1.0, (w - 2.0).max(1.0))
+                    };
                     out.push(Draw::fill(
-                        fill_rect(x + pad, ty - 0.5, full_inner_w, 1.0),
-                        solid(ink_c.with_alpha(0.16)),
+                        fill_rect(halo_x, cy - cap_half - 1.0, halo_w, cap_half * 2.0 + 2.0),
+                        solid(well_c.with_alpha(0.85)),
                     ));
-                }
-                let zy = y_at(zero_at);
-                out.push(Draw::fill(
-                    fill_rect(x + pad, zy - 0.5, full_inner_w, 1.0),
-                    solid(ink_c.with_alpha(0.36)),
-                ));
-
-                // Outer well hairline border.
-                if show_border {
-                    out.push(Draw::stroke(
-                        fill_rect(x + 0.5, y + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0)),
-                        solid(border_c),
-                        stroke(hair, false),
-                    ));
-                }
-
-                // Crisp white horizontal fader cap riding over the meter.
-                let cap_half = if cap_flush { 1.5_f32 } else { 2.5_f32 };
-                let cy = fy.clamp(y + pad + cap_half + 1.0, y + h - pad - cap_half - 1.0);
-                let (halo_x, halo_w, cap_x, cap_w) = if cap_flush {
-                    (x + pad, full_inner_w, x + pad, full_inner_w)
-                } else {
-                    (x + 0.5, (w - 1.0).max(1.0), x + 1.0, (w - 2.0).max(1.0))
-                };
-                out.push(Draw::fill(
-                    fill_rect(halo_x, cy - cap_half - 1.0, halo_w, cap_half * 2.0 + 2.0),
-                    solid(well_c.with_alpha(0.85)),
-                ));
-                out.push(Draw::fill(
-                    fill_rect(cap_x, cy - cap_half, cap_w, cap_half * 2.0),
-                    solid(cap_c),
-                ));
-                if !cap_flush {
                     out.push(Draw::fill(
-                        fill_rect(x + 2.0, cy - 0.5, (w - 4.0).max(1.0), 1.0),
-                        solid(well_c.with_alpha(0.28)),
+                        fill_rect(cap_x, cy - cap_half, cap_w, cap_half * 2.0),
+                        solid(cap_c),
                     ));
-                }
-                if let Some(fc) = focus_c {
-                    let half = fw * 0.5;
-                    out.push(Draw::stroke(
-                        fill_rect(x + half, y + half, (w - fw).max(0.0), (h - fw).max(0.0)),
-                        solid(fc),
-                        stroke(fw, false),
-                    ));
-                }
-                out
+                    if !cap_flush {
+                        out.push(Draw::fill(
+                            fill_rect(x + 2.0, cy - 0.5, (w - 4.0).max(1.0), 1.0),
+                            solid(well_c.with_alpha(0.28)),
+                        ));
+                    }
+                    push_focus_stroke(&mut out, b, focus_c, fw);
+                    out
+                })
+                .w(w_default)
+                .h(Len::Fill)
             })
-            .w(w_default)
-            .h(Len::Fill);
-            said_as(el, said, "slider").cursor(Cursor::NsResize).id(id)
-        };
-        if self.said.is_some() {
-            return build(self.id, self.said);
-        }
-        let slot = CanvasKey::new(0x4d46_6d74).of(&self.id).finish();
-        let mkey = CanvasKey::new(0x4d46_6d74)
-            .u64(slot)
-            .u64(ckey)
-            .f32(w_default)
-            .finish();
-        let id = self.id;
-        self.memo.memo(slot, mkey, move || build(id, None))
     }
 }
 
@@ -1655,34 +1589,20 @@ impl IntoEl for FaderMeter<'_> {
 /// Compact flat square horizontal bipolar pan bar (`0.5` = centre).
 #[derive(Debug, Clone)]
 pub struct PanBar<'t> {
-    t: &'t Tokens,
-    memo: MemoToken,
-    id: Id,
-    said: Option<(Cow<'static, str>, String)>,
-    norm: f64,
-    hover: f32,
-    focus: bool,
+    driven: Driven<'t>,
 }
 
 /// Builds a compact square horizontal pan bar bound to `v` (`0.5` = centre).
 pub fn pan_bar<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> PanBar<'t> {
-    let norm = drive(ui, v, Axis::X, true);
-    let id = v.hit_id();
     PanBar {
-        t,
-        memo: ui.memo_token(),
-        hover: morf_kit::hover(ui, t, id),
-        focus: ui.focus_visible(id),
-        said: said(ui, v),
-        id,
-        norm,
+        driven: Driven::new(ui, t, v, Axis::X, true),
     }
 }
 
 impl PanBar<'_> {
     #[must_use]
     pub fn norm(&self) -> f64 {
-        self.norm
+        self.driven.norm
     }
     #[must_use]
     pub fn el(self) -> El {
@@ -1692,16 +1612,20 @@ impl PanBar<'_> {
 
 impl IntoEl for PanBar<'_> {
     fn into_el(self) -> El {
-        let t = self.t;
-        let norm = (self.norm as f32).clamp(0.0, 1.0);
+        let t = self.driven.t;
+        let norm = (self.driven.norm as f32).clamp(0.0, 1.0);
         let well_c = t.tone(Tone::Well);
-        let fill_c = t.tone(Tone::Ink).with_alpha(0.22 + self.hover * 0.14);
-        let tick_c = t.tone(Tone::Ink).with_alpha(0.88 + self.hover * 0.12);
-        let focus_c = self.focus.then(|| t.tone(t.chrome.focus_ring));
+        let fill_c = t
+            .tone(Tone::Ink)
+            .with_alpha(0.22 + self.driven.hover * 0.14);
+        let tick_c = t
+            .tone(Tone::Ink)
+            .with_alpha(0.88 + self.driven.hover * 0.12);
+        let focus_c = self.driven.focus_color();
         let fw = t.chrome.focus_width;
         let ckey = CanvasKey::new(0x7061_6e62)
             .f32(norm)
-            .f32(self.hover)
+            .f32(self.driven.hover)
             .color(well_c)
             .color(fill_c)
             .color(tick_c)
@@ -1709,47 +1633,29 @@ impl IntoEl for PanBar<'_> {
             .f32(fw)
             .finish();
         let h_default = (t.size.control * 0.34).max(6.0);
-        let build = move |id: Id, said: Option<(Cow<'static, str>, String)>| {
-            let el = canvas_keyed(ckey, move |b| {
-                let (x, y, w, h) = (b.x, b.y, b.w, b.h);
-                let mid = x + w * 0.5;
-                let px = x + w * norm;
-                let mut out = vec![Draw::fill(fill_rect(x, y, w, h), solid(well_c))];
-                if (norm - 0.5).abs() > 0.005 {
-                    let x0 = mid.min(px);
-                    let sw = (px - mid).abs();
-                    out.push(Draw::fill(
-                        fill_rect(x0, y + 1.0, sw, (h - 2.0).max(1.0)),
-                        solid(fill_c),
-                    ));
-                }
-                let tx = (px - 0.75).clamp(x, (x + w - 1.5).max(x));
-                out.push(Draw::fill(fill_rect(tx, y, 1.5, h), solid(tick_c)));
-                if let Some(fc) = focus_c {
-                    let half = fw * 0.5;
-                    out.push(Draw::stroke(
-                        fill_rect(x + half, y + half, (w - fw).max(0.0), (h - fw).max(0.0)),
-                        solid(fc),
-                        stroke(fw, false),
-                    ));
-                }
-                out
+        self.driven
+            .memo_el(0x4d50_6162, ckey, h_default, Cursor::EwResize, move || {
+                canvas_keyed(ckey, move |b| {
+                    let (x, y, w, h) = (b.x, b.y, b.w, b.h);
+                    let mid = x + w * 0.5;
+                    let px = x + w * norm;
+                    let mut out = vec![Draw::fill(fill_rect(x, y, w, h), solid(well_c))];
+                    if (norm - 0.5).abs() > 0.005 {
+                        let x0 = mid.min(px);
+                        let sw = (px - mid).abs();
+                        out.push(Draw::fill(
+                            fill_rect(x0, y + 1.0, sw, (h - 2.0).max(1.0)),
+                            solid(fill_c),
+                        ));
+                    }
+                    let tx = (px - 0.75).clamp(x, (x + w - 1.5).max(x));
+                    out.push(Draw::fill(fill_rect(tx, y, 1.5, h), solid(tick_c)));
+                    push_focus_stroke(&mut out, b, focus_c, fw);
+                    out
+                })
+                .w(Len::Fill)
+                .h(h_default)
             })
-            .w(Len::Fill)
-            .h(h_default);
-            said_as(el, said, "slider").cursor(Cursor::EwResize).id(id)
-        };
-        if self.said.is_some() {
-            return build(self.id, self.said);
-        }
-        let slot = CanvasKey::new(0x4d50_6162).of(&self.id).finish();
-        let mkey = CanvasKey::new(0x4d50_6162)
-            .u64(slot)
-            .u64(ckey)
-            .f32(h_default)
-            .finish();
-        let id = self.id;
-        self.memo.memo(slot, mkey, move || build(id, None))
     }
 }
 
@@ -1758,34 +1664,20 @@ impl IntoEl for PanBar<'_> {
 /// Compact flat square horizontal fill bar for inline strip send levels.
 #[derive(Debug, Clone)]
 pub struct SendBar<'t> {
-    t: &'t Tokens,
-    memo: MemoToken,
-    id: Id,
-    said: Option<(Cow<'static, str>, String)>,
-    norm: f64,
-    hover: f32,
-    focus: bool,
+    driven: Driven<'t>,
 }
 
 /// Builds a compact square horizontal fill bar bound to `v` (`0..=1`).
 pub fn send_bar<'t>(ui: &mut morf::Ui, t: &'t Tokens, v: &mut impl Value) -> SendBar<'t> {
-    let norm = drive(ui, v, Axis::X, true);
-    let id = v.hit_id();
     SendBar {
-        t,
-        memo: ui.memo_token(),
-        hover: morf_kit::hover(ui, t, id),
-        focus: ui.focus_visible(id),
-        said: said(ui, v),
-        id,
-        norm,
+        driven: Driven::new(ui, t, v, Axis::X, true),
     }
 }
 
 impl SendBar<'_> {
     #[must_use]
     pub fn norm(&self) -> f64 {
-        self.norm
+        self.driven.norm
     }
     #[must_use]
     pub fn el(self) -> El {
@@ -1795,53 +1687,37 @@ impl SendBar<'_> {
 
 impl IntoEl for SendBar<'_> {
     fn into_el(self) -> El {
-        let t = self.t;
-        let norm = (self.norm as f32).clamp(0.0, 1.0);
+        let t = self.driven.t;
+        let norm = (self.driven.norm as f32).clamp(0.0, 1.0);
         let well_c = t.tone(Tone::Well);
-        let fill_c = t.tone(Tone::Ink).with_alpha(0.14 + self.hover * 0.12);
-        let focus_c = self.focus.then(|| t.tone(t.chrome.focus_ring));
+        let fill_c = t
+            .tone(Tone::Ink)
+            .with_alpha(0.14 + self.driven.hover * 0.12);
+        let focus_c = self.driven.focus_color();
         let fw = t.chrome.focus_width;
         let ckey = CanvasKey::new(0x7365_6e64)
             .f32(norm)
-            .f32(self.hover)
+            .f32(self.driven.hover)
             .color(well_c)
             .color(fill_c)
             .opt_color(focus_c)
             .f32(fw)
             .finish();
         let h_default = (t.size.control * 0.55).max(11.0);
-        let build = move |id: Id, said: Option<(Cow<'static, str>, String)>| {
-            let el = canvas_keyed(ckey, move |b| {
-                let (x, y, w, h) = (b.x, b.y, b.w, b.h);
-                let mut out = vec![Draw::fill(fill_rect(x, y, w, h), solid(well_c))];
-                let fw_px = (w * norm).max(0.0);
-                if fw_px > 0.5 {
-                    out.push(Draw::fill(fill_rect(x, y, fw_px, h), solid(fill_c)));
-                }
-                if let Some(fc) = focus_c {
-                    let half = fw * 0.5;
-                    out.push(Draw::stroke(
-                        fill_rect(x + half, y + half, (w - fw).max(0.0), (h - fw).max(0.0)),
-                        solid(fc),
-                        stroke(fw, false),
-                    ));
-                }
-                out
+        self.driven
+            .memo_el(0x4d53_656e, ckey, h_default, Cursor::EwResize, move || {
+                canvas_keyed(ckey, move |b| {
+                    let (x, y, w, h) = (b.x, b.y, b.w, b.h);
+                    let mut out = vec![Draw::fill(fill_rect(x, y, w, h), solid(well_c))];
+                    let fw_px = (w * norm).max(0.0);
+                    if fw_px > 0.5 {
+                        out.push(Draw::fill(fill_rect(x, y, fw_px, h), solid(fill_c)));
+                    }
+                    push_focus_stroke(&mut out, b, focus_c, fw);
+                    out
+                })
+                .w(Len::Fill)
+                .h(h_default)
             })
-            .w(Len::Fill)
-            .h(h_default);
-            said_as(el, said, "slider").cursor(Cursor::EwResize).id(id)
-        };
-        if self.said.is_some() {
-            return build(self.id, self.said);
-        }
-        let slot = CanvasKey::new(0x4d53_656e).of(&self.id).finish();
-        let mkey = CanvasKey::new(0x4d53_656e)
-            .u64(slot)
-            .u64(ckey)
-            .f32(h_default)
-            .finish();
-        let id = self.id;
-        self.memo.memo(slot, mkey, move || build(id, None))
     }
 }

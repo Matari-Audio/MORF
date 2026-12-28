@@ -1,15 +1,20 @@
 #![forbid(unsafe_code)]
 //! Zoomable signal plots and signed waveform thumbnails. Plot coordinates are also usable for input.
 
+use std::any::TypeId;
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 use morf::geometry::{Point, Rect as GeoRect};
 use morf::prelude::{
     A11y, Align, Buttons, Color, Cursor, El, Font, Len, Padding, Rect, block, stack,
 };
-use morf::raw::{CanvasKey, ColorStop, Draw, Gradient, Paint, Path, StrokeStyle, canvas_keyed};
+use morf::raw::{
+    CanvasKey, ColorStop, Draw, Gradient, Paint, Path, StrokeStyle, canvas_keyed, canvas_sized,
+};
 use morf::{DrawFont, DrawText, DrawTextAlign};
 use morf_kit::paint::{solid, stroke};
 
@@ -169,18 +174,26 @@ impl PlotFrame {
         target: Point,
         radius: f32,
     ) -> Option<(usize, f32, Point, f32)> {
-        if points.len() < 2 || radius <= 0.0 {
+        if points.len() < 2
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !target.x.is_finite()
+            || !target.y.is_finite()
+        {
             return None;
         }
-        let mut best_d2 = radius * radius;
-        let mut best: Option<(usize, f32, Point)> = None;
+        let mut best: Option<morf_kit::CurveHit> = None;
         for (j, seg) in points.windows(2).enumerate() {
             let ([t0, v0], [t1, v1]) = (seg[0], seg[1]);
-            if t1 <= t0 {
+            if !t0.is_finite() || !t1.is_finite() || !v0.is_finite() || !v1.is_finite() || t1 <= t0
+            {
                 continue;
             }
             let pa = self.point([t0, v0]);
             let pb = self.point([t1, v1]);
+            if !pa.x.is_finite() || !pb.x.is_finite() {
+                continue;
+            }
             let x_lo = pa.x.min(pb.x);
             let x_hi = pa.x.max(pb.x);
             if target.x < x_lo - radius || target.x > x_hi + radius {
@@ -189,47 +202,43 @@ impl PlotFrame {
             let (ta, tb) = if x_hi - x_lo > 2.6 * radius {
                 let px0 = (target.x - 1.3 * radius).max(x_lo);
                 let px1 = (target.x + 1.3 * radius).min(x_hi);
-                let u0 = self.value_at(Point::new(px0, RULER))[0].clamp(t0, t1);
-                let u1 = self.value_at(Point::new(px1, RULER))[0].clamp(u0, t1);
+                let raw0 = self.value_at(Point::new(px0, RULER))[0];
+                let raw1 = self.value_at(Point::new(px1, RULER))[0];
+                let u0 = if raw0.is_finite() {
+                    raw0.clamp(t0, t1)
+                } else {
+                    t0
+                };
+                let u1 = if raw1.is_finite() {
+                    raw1.clamp(u0, t1)
+                } else {
+                    t1
+                };
                 (u0, u1)
             } else {
                 (t0, t1)
             };
             let wa = self.view.warp(ta);
             let wb = self.view.warp(tb);
-            const STEPS: usize = 48;
-            let mut prev_t = ta;
-            let mut prev_p = self.point([ta, evaluate(ta)]);
-            for k in 1..=STEPS {
-                let s = k as f32 / STEPS as f32;
-                // Smooth endpoint-clustered bijection w'(s) > 0 resolves extreme exponential bends near knots.
-                let w = 0.15 * s + 0.85 * s * s * (3.0 - 2.0 * s);
-                let cur_t = if k == STEPS {
-                    tb
-                } else {
-                    self.view.unwarp(wa + (wb - wa) * w).clamp(ta, tb)
-                };
-                let cur_p = self.point([cur_t, evaluate(cur_t)]);
-                let dx = cur_p.x - prev_p.x;
-                let dy = cur_p.y - prev_p.y;
-                let len2 = dx * dx + dy * dy;
-                let frac = if len2 > 1e-10 {
-                    (((target.x - prev_p.x) * dx + (target.y - prev_p.y) * dy) / len2)
-                        .clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let q = Point::new(prev_p.x + frac * dx, prev_p.y + frac * dy);
-                let d2 = (target.x - q.x).powi(2) + (target.y - q.y).powi(2);
-                if d2 <= best_d2 {
-                    best_d2 = d2;
-                    best = Some((j, prev_t + frac * (cur_t - prev_t), q));
-                }
-                prev_t = cur_t;
-                prev_p = cur_p;
+            let lim = best.map_or(radius, |b| b.distance);
+            if let Some(hit) = morf_kit::closest_on_segment(
+                j,
+                ta,
+                tb,
+                wa,
+                wb,
+                48,
+                |w| self.view.unwarp(w),
+                &evaluate,
+                |t, v| self.point([t, v]),
+                target,
+                lim,
+            ) && best.is_none_or(|b| hit.distance < b.distance)
+            {
+                best = Some(hit);
             }
         }
-        best.map(|(j, t, q)| (j, t, q, best_d2.sqrt()))
+        best.map(|h| (h.segment, h.x, h.closest, h.distance))
     }
 }
 
@@ -982,6 +991,35 @@ fn axes(
 /// ghosts, spectrum/tones, marks, and readouts), independent of the moving playhead.
 #[must_use]
 pub fn signal_plot_trace_key(style: &SignalPlotStyle, p: &Plot, has_waveform: bool) -> u64 {
+    signal_plot_trace_key_inner(style, p, has_waveform, None)
+}
+
+/// Computes the exact trace-layer cache key for [`signal_plot_cached`] using the plot element
+/// `id`, an `evaluator_type` discriminator, and a caller-supplied `curve_revision` so independent
+/// plots sharing a revision counter never collide in the keyed canvas cache.
+#[must_use]
+pub fn signal_plot_trace_key_with_revision(
+    id: &str,
+    evaluator_type: TypeId,
+    style: &SignalPlotStyle,
+    p: &Plot,
+    has_waveform: bool,
+    curve_revision: u64,
+) -> u64 {
+    signal_plot_trace_key_inner(
+        style,
+        p,
+        has_waveform,
+        Some((id, evaluator_type, curve_revision)),
+    )
+}
+
+fn signal_plot_trace_key_inner(
+    style: &SignalPlotStyle,
+    p: &Plot,
+    has_waveform: bool,
+    curve_revision: Option<(&str, TypeId, u64)>,
+) -> u64 {
     let mut k = CanvasKey::new(0x5349_4754)
         .color(style.plot)
         .color(style.panel)
@@ -1039,36 +1077,57 @@ pub fn signal_plot_trace_key(style: &SignalPlotStyle, p: &Plot, has_waveform: bo
         k = k.f32(x).f32(y);
     }
 
-    // Probe `p.evaluate` in warped screen-X space across each visible extended segment (without
-    // allocating a temporary extended-points Vec) so steep attack bends and curvature/tension
-    // edits invalidate the trace key even when knot coordinates stay identical.
-    let visible_time = p.view.time.map(|x| p.view.unwarp(x));
-    let probe_seg = |mut key: CanvasKey, seg_a: f32, seg_b: f32| -> CanvasKey {
-        let a = seg_a.max(visible_time[0]);
-        let b = seg_b.min(visible_time[1]);
-        if a >= b {
-            return key;
+    if let Some((plot_id, evaluator_type, rev)) = curve_revision {
+        let mut type_hasher = DefaultHasher::new();
+        evaluator_type.hash(&mut type_hasher);
+        k = k.u64(1).str(plot_id).u64(type_hasher.finish()).u64(rev);
+    } else {
+        k = k.u64(0);
+        let visible_time = p.view.time.map(|x| p.view.unwarp(x));
+        let probe_seg = |mut key: CanvasKey, seg_a: f32, seg_b: f32| -> CanvasKey {
+            if !seg_a.is_finite() || !seg_b.is_finite() {
+                return key;
+            }
+            let a = seg_a.max(visible_time[0]);
+            let b = seg_b.min(visible_time[1]);
+            if !a.is_finite() || !b.is_finite() || a >= b {
+                return key;
+            }
+            let xa = p.view.warp(a);
+            let xb = p.view.warp(b);
+            const UNIFORM_PROBES: usize = 32;
+            for i in 0..=UNIFORM_PROBES {
+                let frac = i as f32 / UNIFORM_PROBES as f32;
+                let raw = p.view.unwarp(xa + (xb - xa) * frac);
+                if raw.is_finite() {
+                    key = key.f32((p.evaluate)(raw.clamp(a, b)));
+                }
+            }
+            for frac in [0.015_f32, 0.04, 0.96, 0.985] {
+                let raw = p.view.unwarp(xa + (xb - xa) * frac);
+                if raw.is_finite() {
+                    key = key.f32((p.evaluate)(raw.clamp(a, b)));
+                }
+            }
+            key
+        };
+        if p.points.is_empty() {
+            k = probe_seg(k, 0.0, 1.0);
+        } else {
+            if let Some(&first) = p.points.first()
+                && first[0] > 1e-5
+            {
+                k = probe_seg(k, 0.0, first[0]);
+            }
+            for ends in p.points.windows(2) {
+                k = probe_seg(k, ends[0][0], ends[1][0]);
+            }
+            if let Some(&last) = p.points.last()
+                && last[0] < 1.0 - 1e-5
+            {
+                k = probe_seg(k, last[0], 1.0);
+            }
         }
-        let xa = p.view.warp(a);
-        let xb = p.view.warp(b);
-        for frac in [0.0_f32, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
-            let t = p.view.unwarp(xa + (xb - xa) * frac).clamp(a, b);
-            key = key.f32((p.evaluate)(t));
-        }
-        key
-    };
-    if let Some(&first) = p.points.first()
-        && first[0] > 1e-5
-    {
-        k = probe_seg(k, 0.0, first[0]);
-    }
-    for ends in p.points.windows(2) {
-        k = probe_seg(k, ends[0][0], ends[1][0]);
-    }
-    if let Some(&last) = p.points.last()
-        && last[0] < 1.0 - 1e-5
-    {
-        k = probe_seg(k, last[0], 1.0);
     }
 
     k = k.u64(p.marks.selected.len() as u64);
@@ -1180,7 +1239,38 @@ pub fn signal_plot_comet_key(
 
 /// Use pixel sampling within each segment and always include the knots.
 /// The stroke itself is the tagged segment hit area.
-pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
+///
+/// Plots with an opaque `evaluate` curve closure bypass trace-layer caching unless an exact
+/// content revision is supplied via [`signal_plot_cached`], guaranteeing narrow curve features
+/// between coarse probe points can never reuse stale geometry.
+pub fn signal_plot(id: &str, style: SignalPlotStyle, p: Plot) -> El {
+    signal_plot_impl(id, style, p, None)
+}
+
+/// Like [`signal_plot`], enabling exact O(1) trace-layer draw caching keyed by the plot `id`,
+/// `TypeId::of::<Plot>()`, and caller-supplied `curve_revision` (incremented whenever
+/// `p.evaluate`'s underlying curve changes).
+pub fn signal_plot_cached(id: &str, style: SignalPlotStyle, p: Plot, curve_revision: u64) -> El {
+    signal_plot_impl(id, style, p, Some((TypeId::of::<Plot>(), curve_revision)))
+}
+
+/// Like [`signal_plot_cached`], also mixing `TypeId::of::<E>()` into the cache key when multiple
+/// distinct evaluator types can share the same element `id` and revision counter.
+pub fn signal_plot_cached_for<E: 'static>(
+    id: &str,
+    style: SignalPlotStyle,
+    p: Plot,
+    curve_revision: u64,
+) -> El {
+    signal_plot_impl(id, style, p, Some((TypeId::of::<E>(), curve_revision)))
+}
+
+fn signal_plot_impl(
+    id: &str,
+    style: SignalPlotStyle,
+    mut p: Plot,
+    curve_revision: Option<(TypeId, u64)>,
+) -> El {
     let ink = style.accent;
     let cursor = if p.marks.hot_knot.is_some() || p.marks.hot_segment.is_some() {
         Cursor::Grab
@@ -1225,9 +1315,21 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
         p.marks.label.take();
         None
     };
-    let trace_key = signal_plot_trace_key(&style, &p, has_waveform);
+    // Only use `canvas_keyed` when the trace layer has exact content identity: either the caller
+    // supplied an explicit `curve_revision`, or there are no curve points invoking the opaque
+    // `p.evaluate` closure (all inputs are concrete slice/scalar fields).
+    let trace_key = if curve_revision.is_some() || p.points.is_empty() {
+        Some(signal_plot_trace_key_inner(
+            &style,
+            &p,
+            has_waveform,
+            curve_revision.map(|(ty, rev)| (id, ty, rev)),
+        ))
+    } else {
+        None
+    };
     let trace_style = style.clone();
-    let mut trace = canvas_keyed(trace_key, move |size| {
+    let draw_trace = move |size: morf::Rect| {
         let t = &trace_style;
         let f = PlotFrame::new(size, p.view);
         let mut draws = Vec::new();
@@ -1277,6 +1379,10 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
             }
         }
         let visible_time = p.view.time.map(|x| p.view.unwarp(x));
+        let bounds_finite = visible_time[0].is_finite()
+            && visible_time[1].is_finite()
+            && p.view.value[0].is_finite()
+            && p.view.value[1].is_finite();
         let (t_lo, t_hi) = (
             visible_time[0].min(visible_time[1]),
             visible_time[0].max(visible_time[1]),
@@ -1285,167 +1391,205 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
             p.view.value[0].min(p.view.value[1]),
             p.view.value[0].max(p.view.value[1]),
         );
-        for ghost in &p.ghost_curves {
-            if ghost.len() < 2 {
-                continue;
-            }
-            let mut ghost_path = Path::new();
-            let mut started = false;
-            for seg in ghost.windows(2) {
-                let (a_pt, b_pt) = if seg[0][0] <= seg[1][0] {
-                    (seg[0], seg[1])
-                } else {
-                    (seg[1], seg[0])
-                };
-                if b_pt[0] < t_lo || a_pt[0] > t_hi {
-                    started = false;
+        if bounds_finite {
+            for ghost in &p.ghost_curves {
+                if ghost.len() < 2 {
                     continue;
                 }
-                let span = (b_pt[0] - a_pt[0]).max(1e-6);
-                let lerp = |u: f32| {
-                    (a_pt[1] + (b_pt[1] - a_pt[1]) * ((u - a_pt[0]) / span).clamp(0.0, 1.0))
-                        .clamp(v_lo, v_hi)
-                };
-                let ca = a_pt[0].max(t_lo);
-                let cb = b_pt[0].min(t_hi);
-                let pa = f.point([ca, lerp(ca)]);
-                let pb = f.point([cb, lerp(cb)]);
-                if !started {
-                    ghost_path.move_to(pa);
-                    started = true;
-                }
-                if p.view.bend.abs() > 1e-3 && (pb.x - pa.x).abs() > 6.0 {
-                    let sub = ((pb.x - pa.x).abs() / 6.0).ceil() as usize;
-                    let w_ca = p.view.warp(ca);
-                    let w_cb = p.view.warp(cb);
-                    for s in 1..=sub {
-                        let ut = p
-                            .view
-                            .unwarp(w_ca + (w_cb - w_ca) * (s as f32 / sub as f32));
-                        ghost_path.line_to(f.point([ut, lerp(ut)]));
+                let mut ghost_path = Path::new();
+                let mut started = false;
+                for seg in ghost.windows(2) {
+                    if !(seg[0][0].is_finite()
+                        && seg[0][1].is_finite()
+                        && seg[1][0].is_finite()
+                        && seg[1][1].is_finite())
+                    {
+                        started = false;
+                        continue;
                     }
-                } else {
-                    ghost_path.line_to(pb);
+                    let (a_pt, b_pt) = if seg[0][0] <= seg[1][0] {
+                        (seg[0], seg[1])
+                    } else {
+                        (seg[1], seg[0])
+                    };
+                    if b_pt[0] < t_lo || a_pt[0] > t_hi {
+                        started = false;
+                        continue;
+                    }
+                    let span = (b_pt[0] - a_pt[0]).max(1e-6);
+                    let lerp = |u: f32| {
+                        (a_pt[1] + (b_pt[1] - a_pt[1]) * ((u - a_pt[0]) / span).clamp(0.0, 1.0))
+                            .clamp(v_lo, v_hi)
+                    };
+                    let ca = a_pt[0].max(t_lo);
+                    let cb = b_pt[0].min(t_hi);
+                    let pa = f.point([ca, lerp(ca)]);
+                    let pb = f.point([cb, lerp(cb)]);
+                    if !(pa.x.is_finite()
+                        && pa.y.is_finite()
+                        && pb.x.is_finite()
+                        && pb.y.is_finite())
+                    {
+                        started = false;
+                        continue;
+                    }
+                    if !started {
+                        ghost_path.move_to(pa);
+                        started = true;
+                    }
+                    if p.view.bend.abs() > 1e-3 && (pb.x - pa.x).abs() > 6.0 {
+                        let sub = ((pb.x - pa.x).abs() / 6.0).ceil() as usize;
+                        let w_ca = p.view.warp(ca);
+                        let w_cb = p.view.warp(cb);
+                        for s in 1..=sub {
+                            let ut = p
+                                .view
+                                .unwarp(w_ca + (w_cb - w_ca) * (s as f32 / sub as f32));
+                            if ut.is_finite() {
+                                let pt = f.point([ut, lerp(ut)]);
+                                if pt.x.is_finite() && pt.y.is_finite() {
+                                    ghost_path.line_to(pt);
+                                }
+                            }
+                        }
+                    } else {
+                        ghost_path.line_to(pb);
+                    }
+                }
+                if started {
+                    draws.push(Draw::stroke(
+                        ghost_path,
+                        solid(t.ink2.mix(ink, 0.25).with_alpha(0.24)),
+                        StrokeStyle {
+                            dash: vec![4.0, 3.5],
+                            ..stroke(1.15, true)
+                        },
+                    ));
                 }
             }
-            if started {
-                draws.push(Draw::stroke(
-                    ghost_path,
-                    solid(t.ink2.mix(ink, 0.25).with_alpha(0.24)),
-                    StrokeStyle {
-                        dash: vec![4.0, 3.5],
-                        ..stroke(1.15, true)
-                    },
-                ));
-            }
         }
-        // Extend free-floating endpoints horizontally to 0.0 and 1.0 so single-knot or
-        // mid-timeline curves visibly hold flat before the first knot and after the last knot.
-        let mut ext_pts: Vec<[f32; 2]> = Vec::with_capacity(p.points.len() + 2);
-        if let Some(&first) = p.points.first()
-            && first[0] > 1e-5
-        {
-            ext_pts.push([0.0, first[1]]);
+        // Extend free-floating endpoints horizontally to 0.0 and 1.0 without allocating an
+        // extended-points Vec, reusing a thread-local point scratch buffer for curve tessellation.
+        thread_local! {
+            static CURVE_SCRATCH: std::cell::RefCell<Vec<Point>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        ext_pts.extend_from_slice(&p.points);
-        if let Some(&last) = p.points.last()
-            && last[0] < 1.0 - 1e-5
-        {
-            ext_pts.push([1.0, last[1]]);
-        }
-        let mut curve_pts: Vec<Point> = Vec::new();
-        for ends in ext_pts.windows(2) {
-            let a = ends[0][0].max(visible_time[0]);
-            let b = ends[1][0].min(visible_time[1]);
-            if a >= b {
-                continue;
-            }
-            let xa = p.view.warp(a);
-            let xb = p.view.warp(b);
-            let width = (f.point([b, 0.0]).x - f.point([a, 0.0]).x).abs();
-            let steps = if width < 0.5 {
-                1
-            } else {
-                (width * 1.5).ceil().max(8.0) as usize
+        let mut paint_curve = |curve_pts: &mut Vec<Point>| {
+            curve_pts.clear();
+            let mut sample_seg = |seg_a: f32, seg_b: f32| {
+                let a = seg_a.max(visible_time[0]);
+                let b = seg_b.min(visible_time[1]);
+                if a >= b {
+                    return;
+                }
+                let xa = p.view.warp(a);
+                let xb = p.view.warp(b);
+                let width = (f.point([b, 0.0]).x - f.point([a, 0.0]).x).abs();
+                let steps = if width < 0.5 {
+                    1
+                } else {
+                    (width * 1.5).ceil().max(8.0) as usize
+                };
+                let start_i = usize::from(!curve_pts.is_empty());
+                curve_pts.reserve(steps + 1 - start_i);
+                for i in start_i..=steps {
+                    let time = match i {
+                        0 => a,
+                        _ if i == steps => b,
+                        _ => p.view.unwarp(xa + (xb - xa) * i as f32 / steps as f32),
+                    };
+                    curve_pts.push(f.point([time, (p.evaluate)(time)]));
+                }
             };
-            let start_i = usize::from(!curve_pts.is_empty());
-            for i in start_i..=steps {
-                let time = match i {
-                    0 => a,
-                    _ if i == steps => b,
-                    _ => p.view.unwarp(xa + (xb - xa) * i as f32 / steps as f32),
-                };
-                curve_pts.push(f.point([time, (p.evaluate)(time)]));
+            if let Some(&first) = p.points.first()
+                && first[0] > 1e-5
+            {
+                sample_seg(0.0, first[0]);
             }
-        }
-        if curve_pts.len() >= 2 {
-            let base_v = p.baseline.unwrap_or(0.0);
-            let top_y = RULER;
-            let bot_y = RULER + f.height();
-            let base_y = f.point([0.0, base_v]).y.clamp(top_y, bot_y);
-            let mut c_min_y = base_y;
-            let mut c_max_y = base_y;
-            for pt in &curve_pts {
-                let cy = pt.y.clamp(top_y, bot_y);
-                c_min_y = c_min_y.min(cy);
-                c_max_y = c_max_y.max(cy);
+            for ends in p.points.windows(2) {
+                sample_seg(ends[0][0], ends[1][0]);
             }
-            let span_top = c_min_y.min(base_y);
-            let span_bot = c_max_y.max(base_y);
-            if span_bot - span_top > 0.25 {
-                let first_x = curve_pts[0].x;
-                let last_x = curve_pts[curve_pts.len() - 1].x;
-                let area = polyline(
-                    curve_pts
-                        .iter()
-                        .copied()
-                        .chain([Point::new(last_x, base_y), Point::new(first_x, base_y)]),
-                    true,
-                );
-                let (peak_a, base_a) = if has_waveform && p.baseline.is_none() {
-                    (0.13, 0.0)
-                } else {
-                    (0.26, 0.03)
-                };
-                let bf = ((base_y - span_top) / (span_bot - span_top)).clamp(0.0, 1.0);
-                let stops = if bf <= 0.02 {
-                    vec![(0.0, ink.with_alpha(base_a)), (1.0, ink.with_alpha(peak_a))]
-                } else if bf >= 0.98 {
-                    vec![(0.0, ink.with_alpha(peak_a)), (1.0, ink.with_alpha(base_a))]
-                } else {
-                    vec![
-                        (0.0, ink.with_alpha(peak_a)),
-                        (bf, ink.with_alpha(base_a)),
-                        (1.0, ink.with_alpha(peak_a)),
-                    ]
-                };
-                draws.push(Draw::fill(
-                    area,
-                    linear_vec(Point::new(0.0, span_top), Point::new(0.0, span_bot), stops),
-                ));
+            if let Some(&last) = p.points.last()
+                && last[0] < 1.0 - 1e-5
+            {
+                sample_seg(last[0], 1.0);
             }
-            let line_path = polyline(curve_pts, false);
-            let lin = ink.to_linear_rgba();
-            let lum = (0.2126 * lin.r + 0.7152 * lin.g + 0.0722 * lin.b).max(0.10);
-            let glow_k = (0.35 / lum).clamp(0.55, 1.65);
-            draws.push(Draw::stroke(
-                line_path.clone(),
-                solid(t.plot.with_alpha(0.68)),
-                stroke(3.2, true),
-            ));
-            for (w, base_a) in [(6.0, 0.0045), (3.6, 0.0095), (2.2, 0.019)] {
+            if curve_pts.len() >= 2 {
+                let base_v = p.baseline.unwrap_or(0.0);
+                let top_y = RULER;
+                let bot_y = RULER + f.height();
+                let base_y = f.point([0.0, base_v]).y.clamp(top_y, bot_y);
+                let mut c_min_y = base_y;
+                let mut c_max_y = base_y;
+                for pt in curve_pts.iter() {
+                    let cy = pt.y.clamp(top_y, bot_y);
+                    c_min_y = c_min_y.min(cy);
+                    c_max_y = c_max_y.max(cy);
+                }
+                let span_top = c_min_y.min(base_y);
+                let span_bot = c_max_y.max(base_y);
+                if span_bot - span_top > 0.25 {
+                    let first_x = curve_pts[0].x;
+                    let last_x = curve_pts[curve_pts.len() - 1].x;
+                    let area = polyline(
+                        curve_pts
+                            .iter()
+                            .copied()
+                            .chain([Point::new(last_x, base_y), Point::new(first_x, base_y)]),
+                        true,
+                    );
+                    let (peak_a, base_a) = if has_waveform && p.baseline.is_none() {
+                        (0.13, 0.0)
+                    } else {
+                        (0.26, 0.03)
+                    };
+                    let bf = ((base_y - span_top) / (span_bot - span_top)).clamp(0.0, 1.0);
+                    let stops = if bf <= 0.02 {
+                        vec![(0.0, ink.with_alpha(base_a)), (1.0, ink.with_alpha(peak_a))]
+                    } else if bf >= 0.98 {
+                        vec![(0.0, ink.with_alpha(peak_a)), (1.0, ink.with_alpha(base_a))]
+                    } else {
+                        vec![
+                            (0.0, ink.with_alpha(peak_a)),
+                            (bf, ink.with_alpha(base_a)),
+                            (1.0, ink.with_alpha(peak_a)),
+                        ]
+                    };
+                    draws.push(Draw::fill(
+                        area,
+                        linear_vec(Point::new(0.0, span_top), Point::new(0.0, span_bot), stops),
+                    ));
+                }
+                let line_path = polyline(curve_pts.iter().copied(), false);
+                let lin = ink.to_linear_rgba();
+                let lum = (0.2126 * lin.r + 0.7152 * lin.g + 0.0722 * lin.b).max(0.10);
+                let glow_k = (0.35 / lum).clamp(0.55, 1.65);
                 draws.push(Draw::stroke(
                     line_path.clone(),
-                    solid(ink.with_alpha((base_a * glow_k).min(0.055))),
-                    stroke(w, true),
+                    solid(t.plot.with_alpha(0.68)),
+                    stroke(3.2, true),
+                ));
+                for (w, base_a) in [(6.0, 0.0045), (3.6, 0.0095), (2.2, 0.019)] {
+                    draws.push(Draw::stroke(
+                        line_path.clone(),
+                        solid(ink.with_alpha((base_a * glow_k).min(0.055))),
+                        stroke(w, true),
+                    ));
+                }
+                draws.push(Draw::stroke(
+                    line_path,
+                    solid(t.ink1.mix(ink, 0.14).with_alpha(0.95)),
+                    stroke(1.55, true),
                 ));
             }
-            draws.push(Draw::stroke(
-                line_path,
-                solid(t.ink1.mix(ink, 0.14).with_alpha(0.95)),
-                stroke(1.55, true),
-            ));
-        }
+        };
+        CURVE_SCRATCH.with(|cell| {
+            if let Ok(mut buf) = cell.try_borrow_mut() {
+                paint_curve(&mut buf);
+            } else {
+                let mut fallback = Vec::new();
+                paint_curve(&mut fallback);
+            }
+        });
         for (i, &point) in p.points.iter().enumerate() {
             let at = f.point(point);
             if !f.visible(at) {
@@ -1534,7 +1678,19 @@ pub fn signal_plot(id: &str, style: SignalPlotStyle, mut p: Plot) -> El {
             }
         }
         draws
-    })
+    };
+    let mut trace = match trace_key {
+        Some(key) => canvas_keyed(key, draw_trace),
+        None => canvas_sized(move |size: morf::Rect| {
+            let mut draws = draw_trace(Rect::new(0.0, 0.0, size.w, size.h));
+            if size.x != 0.0 || size.y != 0.0 {
+                for draw in &mut draws {
+                    *draw = draw.transform(1.0, 1.0, size.x, size.y);
+                }
+            }
+            draws
+        }),
+    }
     .id(id)
     .cursor(cursor)
     .capture_buttons(Buttons::ALL)

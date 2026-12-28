@@ -130,8 +130,8 @@ fn header_row(
     if heading.is_some() {
         items.push(spacer());
     }
-    items.push(close_btn);
-    row(items).gap(t.space.m).align(Align::Center)
+    items.push(close_btn.shrink(0.0));
+    row(items).gap(t.space.m).align(Align::Center).shrink(0.0)
 }
 
 /// Configuration for [`settings_panel`].
@@ -392,7 +392,7 @@ fn footer_row(t: &Tokens, items: Vec<El>) -> El {
             el
         })
         .collect();
-    row(items).gap(t.space.m).align(Align::Center)
+    row(items).gap(t.space.m).align(Align::Center).shrink(0.0)
 }
 
 /// A label and its control, stacked when the pair needs more room.
@@ -789,7 +789,13 @@ pub fn settings_panel(
             ));
             let show_strip = nav_els.len() > 1;
             if show_strip {
-                pane_items.push(row(nav_els).gap(t.space.xs).wrap().align(Align::Center));
+                pane_items.push(
+                    row(nav_els)
+                        .gap(t.space.xs)
+                        .wrap()
+                        .align(Align::Center)
+                        .shrink(0.0),
+                );
             }
             pane_items.push(scroll_body);
             if !spec.footer.is_empty() {
@@ -1522,5 +1528,64 @@ mod tests {
             card.h < 500.0,
             "compact ModalCard should hug content height when it fits viewport: {card:?}"
         );
+    }
+
+    /// Regression for `board#1210`: when tab content exceeds `max_h`, non-scrolling header/footer
+    /// chrome must stay pinned (`shrink(0.0)`) so `settings.close` (24 px) never shrinks or
+    /// overflows the header in either Sidebar or Tabs layouts.
+    #[test]
+    fn settings_close_stays_full_height_and_unclipped_when_tab_content_exceeds_max_h() {
+        use morf::prelude::block;
+
+        let tokens = Tokens::studio();
+        for layout in [SettingsLayout::Sidebar, SettingsLayout::Tabs] {
+            let mut state = SettingsState::default();
+            let mut bench = Bench::new((720.0, 420.0));
+            bench.frame(Input::default(), &mut |ui| {
+                let mut spec = SettingsSpec::new("settings");
+                spec.layout = layout;
+                spec.show_common_tab = false;
+                spec.version = Some("1.0.0");
+                let rows: Vec<El> = (0..40)
+                    .map(|i| {
+                        settings_row(
+                            &tokens,
+                            &format!("Option {i}"),
+                            block(80.0, tokens.size.control),
+                        )
+                    })
+                    .collect();
+                spec.custom_tabs = vec![
+                    SettingsTab::new(
+                        "tall",
+                        "General",
+                        col(rows).gap(tokens.space.s).align(Align::Stretch),
+                    ),
+                    SettingsTab::new("extra", "Audio", block(80.0, tokens.size.control)),
+                ];
+                spec.footer = vec![block(80.0, tokens.size.control).id("settings.footer.btn")];
+                let panel = settings_panel(ui, &tokens, &mut state, spec);
+                col([panel.el]).center().full()
+            });
+
+            let card = bench.rect("settings");
+            let close = bench.rect("settings.close");
+            let body = bench.rect("settings.body.tall");
+            let footer = bench.rect("settings.footer.btn");
+            assert!(
+                close.h >= tokens.size.control - 0.5,
+                "{layout:?}: settings.close shrank below full control height ({}): close={close:?} card={card:?}",
+                tokens.size.control
+            );
+            assert!(
+                close.y >= card.y - 0.5 && close.y + close.h <= body.y + 0.5,
+                "{layout:?}: settings.close overflowed header into body: close={close:?} body={body:?} card={card:?}"
+            );
+            assert!(
+                footer.h >= tokens.size.control - 0.5
+                    && footer.y + footer.h <= card.y + card.h + 0.5,
+                "{layout:?}: footer shrank or clipped: footer={footer:?} card={card:?}"
+            );
+        }
     }
 }

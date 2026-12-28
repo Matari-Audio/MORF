@@ -1,9 +1,9 @@
 //! Compact top-bar preset switcher (`[<] [Name *] [>] [Save]`) with an anchored category
 //! dropdown menu and inline rename / save-as entry.
 
-use morf::prelude::{El, Id, Key, Ui, stack};
-use morf_kit::behavior::consume_escape;
-use morf_kit::{Tokens, Tone, container};
+use morf::prelude::{Align, El, Id, Key, Ui, stack};
+use morf_kit::behavior::{consume_escape, unconsumed_escape};
+use morf_kit::{Face, Tokens, Tone, Type, container, dot, label};
 use morf_kit_controls::{S2Icon, Variant, button, s2_glyph};
 use morf_kit_entry::{EntryOpts, EntryState, entry};
 use morf_kit_overlay::{MenuItem, action_menu, item, separator, submenu};
@@ -199,6 +199,7 @@ pub fn preset_bar(
     state: &mut PresetBarState,
     spec: PresetBarSpec<'_>,
 ) -> (El, Option<PresetBarAction>) {
+    morf_kit::behavior::prune_orphans(ui);
     let base = Id::of(spec.id);
     let prev_id = base.join("prev");
     let name_id = base.join("name");
@@ -245,7 +246,7 @@ pub fn preset_bar(
         let (cancel_el, cancel_clicked) =
             icon_btn(ui, cancel_id, S2Icon::Close, "Cancel", Tone::Ink);
 
-        let escape = ui.keys().iter().any(|k| k.key == Key::Escape);
+        let escape = unconsumed_escape(ui);
         let outside =
             ui.clicked_outside(&[input_id.as_str(), save_id.as_str(), cancel_id.as_str()]);
         let mut action = None;
@@ -295,15 +296,30 @@ pub fn preset_bar(
     } else {
         current_name
     };
-    let (label, label_tone) = match spec.error {
-        Some(err) => (err.to_owned(), Tone::Danger),
-        None if spec.dirty => (format!("{display_name} *"), Tone::Ink),
-        None => (display_name.to_owned(), Tone::Ink),
+    let mut name_btn = button(ui, t, name_id, "Presets").variant(Variant::Soft);
+    name_btn = match spec.error {
+        Some(err) => name_btn.label(err).tone(Tone::Danger),
+        None if spec.dirty => {
+            let content = container::cells(
+                t,
+                [
+                    label(t, display_name)
+                        .ty(Type::Label)
+                        .face(Face::Body)
+                        .tone(Tone::Ink)
+                        .el()
+                        .lines(1)
+                        .clip()
+                        .min_w(0.0)
+                        .flex(1.0),
+                    dot(t, Tone::Accent).fixed(),
+                ],
+            )
+            .align(Align::Center);
+            name_btn.content(content).tone(Tone::Ink)
+        }
+        None => name_btn.label(display_name).tone(Tone::Ink),
     };
-    let name_btn = button(ui, t, name_id, "Presets")
-        .label(label)
-        .variant(Variant::Soft)
-        .tone(label_tone);
     if name_btn.clicked() {
         state.open = !state.open;
         if state.open && action.is_none() {
@@ -312,7 +328,7 @@ pub fn preset_bar(
     }
     let name_el = name_btn
         .el()
-        .tip("Presets. A star indicates unsaved changes");
+        .tip("Presets. An accent dot indicates unsaved changes");
 
     let (menu_el, picked) = if state.open {
         let rows = build_menu_rows(&spec, active);
@@ -592,5 +608,91 @@ mod tests {
             bench.click(pos, &mut |ui| step(ui, &mut state, &mut last));
         }
         assert!(!state.open, "empty menu with no actions must stay closed");
+    }
+
+    /// Regression for `L5-05`: when the preset naming entry has its context menu open, a single
+    /// `Escape` keystroke must close ONLY the context menu, leaving naming open until a second
+    /// `Escape` cancels naming.
+    #[test]
+    fn escape_dismisses_entry_context_menu_before_preset_naming() {
+        use morf::prelude::{Button, KeyPress, PointerInput};
+
+        let t = Tokens::studio();
+        let items = sample_items();
+        let mut state = PresetBarState::new();
+        state.naming = Some((PresetNaming::New, "Warm Pad".into()));
+        let mut bench = Bench::new((480.0, 220.0));
+        let run = |bench: &mut Bench, input: Input, st: &mut PresetBarState| {
+            bench.frame(input, &mut |ui| {
+                preset_bar(ui, &t, st, make_spec(&items, 0)).0
+            });
+        };
+
+        // Frame 1: mount naming entry and record its rect.
+        let input_id = Id::of("pb").join("input");
+        run(&mut bench, Input::default(), &mut state);
+        let entry_pos = centre(bench.rect(input_id.as_str()));
+
+        // Right-click the naming entry to open its context menu.
+        run(
+            &mut bench,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(entry_pos),
+                    down: Button::Secondary.into(),
+                    pressed: Button::Secondary.into(),
+                    ..PointerInput::default()
+                },
+                ..Input::default()
+            },
+            &mut state,
+        );
+        run(
+            &mut bench,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(entry_pos),
+                    released: Button::Secondary.into(),
+                    ..PointerInput::default()
+                },
+                ..Input::default()
+            },
+            &mut state,
+        );
+        assert!(state.naming.is_some());
+
+        // 1st Escape: closes entry's context menu ONLY; naming stays open!
+        run(
+            &mut bench,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Escape,
+                    mods: Default::default(),
+                }],
+                ..Input::default()
+            },
+            &mut state,
+        );
+        assert!(
+            state.naming.is_some(),
+            "first Escape must dismiss entry context menu only, not cancel preset naming"
+        );
+
+        // 2nd Escape: now cancels preset naming cleanly.
+        run(
+            &mut bench,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Escape,
+                    mods: Default::default(),
+                }],
+                ..Input::default()
+            },
+            &mut state,
+        );
+        assert!(
+            state.naming.is_none(),
+            "second Escape must cancel preset naming"
+        );
     }
 }

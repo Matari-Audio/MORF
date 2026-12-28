@@ -100,6 +100,9 @@ pub fn color_picker_popup(
     let escape = ui.keys().iter().any(|k| k.key == Key::Escape);
     let outside = was_open && ui.clicked_outside(&[anchor, &popup_id]);
     if escape || outside {
+        if escape {
+            morf_kit::behavior::consume_escape(ui);
+        }
         *open = false;
         let st = ui.local::<ColorPickerPopupState>(id);
         st.was_open = false;

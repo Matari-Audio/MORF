@@ -290,6 +290,57 @@ struct BadgeClickGuard {
     suppress_next_click: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DepthDragOutcome {
+    None,
+    Set(f32),
+    Commit(f32),
+}
+
+/// Shared depth-edit reducer for both [`mod_depth_badge`] and [`inline_depth_bar`].
+/// Preserves a release-frame return to the starting depth as `Set` when `current_depth`
+/// differs from the final value, so a no-op delta commit never strands the route at the
+/// previous frame's preview depth while keeping idempotent resets (e.g. Alt-click at `0.0`)
+/// silent.
+fn reduce_depth_drag(
+    edits: &[Edit<f64>],
+    current_depth: f32,
+    polarity: ModPolarity,
+) -> DepthDragOutcome {
+    let mut preview = None;
+    let mut commit = None;
+    let mut noop_commit = None;
+    let mut cancel = None;
+    for edit in edits {
+        match *edit {
+            Edit::Begin { .. } => {}
+            Edit::Preview { value } => preview = Some(norm_to_depth(value, polarity)),
+            Edit::Commit { before, after } => {
+                let d = norm_to_depth(after, polarity);
+                if (after - before).abs() > COMMIT_EPSILON {
+                    commit = Some(d);
+                } else if (d - current_depth).abs() > COMMIT_EPSILON as f32 {
+                    noop_commit = Some(d);
+                }
+            }
+            Edit::Cancel { restore } => cancel = Some(norm_to_depth(restore, polarity)),
+        }
+    }
+    if let Some(d) = commit {
+        DepthDragOutcome::Commit(d)
+    } else if let Some(d) = cancel.or(noop_commit) {
+        DepthDragOutcome::Set(d)
+    } else if let Some(d) = preview {
+        if (d - current_depth).abs() > COMMIT_EPSILON as f32 {
+            DepthDragOutcome::Set(d)
+        } else {
+            DepthDragOutcome::None
+        }
+    } else {
+        DepthDragOutcome::None
+    }
+}
+
 /// Renders a compact circular modulation depth pie badge.
 ///
 /// Supports vertical drag (`-1.0..=1.0` bipolar or `0.0..=1.0` unipolar), `Shift` fine drag,
@@ -312,28 +363,7 @@ pub fn mod_depth_badge(ui: &mut Ui, t: &Tokens, spec: &ModDepthBadge<'_>) -> (El
         .default(default_norm);
     let drag_action = Cx::new(ui).run(id, &drag, &mut norm);
 
-    let mut preview_depth = None;
-    let mut commit_depth = None;
-    let mut cancel_depth = None;
-    let mut saw_commit = false;
-
-    for edit in &drag_action.out {
-        match *edit {
-            Edit::Begin { .. } => {}
-            Edit::Preview { value } => {
-                preview_depth = Some(norm_to_depth(value, spec.polarity));
-            }
-            Edit::Commit { before, after } => {
-                saw_commit = true;
-                if (after - before).abs() > COMMIT_EPSILON {
-                    commit_depth = Some(norm_to_depth(after, spec.polarity));
-                }
-            }
-            Edit::Cancel { restore } => {
-                cancel_depth = Some(norm_to_depth(restore, spec.polarity));
-            }
-        }
-    }
+    let drag_outcome = reduce_depth_drag(&drag_action.out, spec.depth, spec.polarity);
 
     // Only pointer-press resets (double-click or Alt-click) have a trailing release click to
     // suppress; wheel and arrow keys never open a pointer press and must not poison future clicks.
@@ -352,16 +382,15 @@ pub fn mod_depth_badge(ui: &mut Ui, t: &Tokens, spec: &ModDepthBadge<'_>) -> (El
 
     let action = if right_clicked {
         ModBadgeAction::Remove
-    } else if let Some(d) = commit_depth {
-        ModBadgeAction::CommitDepth(d)
-    } else if let Some(d) = cancel_depth {
-        ModBadgeAction::SetDepth(d)
-    } else if !saw_commit && let Some(d) = preview_depth {
-        ModBadgeAction::SetDepth(d)
-    } else if (primary_clicked && !suppressed) || key_inspect {
-        ModBadgeAction::Inspect
     } else {
-        ModBadgeAction::None
+        match drag_outcome {
+            DepthDragOutcome::Commit(d) => ModBadgeAction::CommitDepth(d),
+            DepthDragOutcome::Set(d) => ModBadgeAction::SetDepth(d),
+            DepthDragOutcome::None if (primary_clicked && !suppressed) || key_inspect => {
+                ModBadgeAction::Inspect
+            }
+            DepthDragOutcome::None => ModBadgeAction::None,
+        }
     };
 
     let display_depth = norm_to_depth(norm, spec.polarity);
@@ -1083,40 +1112,17 @@ fn inline_depth_bar(
     let drag = DragValue::horizontal().default(default_norm);
     let drag_action = Cx::new(ui).run(id, &drag, &mut norm);
 
-    let mut preview_depth = None;
-    let mut commit_depth = None;
-    let mut cancel_depth = None;
-    let mut saw_commit = false;
-
-    for edit in &drag_action.out {
-        match *edit {
-            Edit::Begin { .. } => {}
-            Edit::Preview { value } => {
-                preview_depth = Some(norm_to_depth(value, spec.polarity));
-            }
-            Edit::Commit { before, after } => {
-                saw_commit = true;
-                if (after - before).abs() > COMMIT_EPSILON {
-                    commit_depth = Some(norm_to_depth(after, spec.polarity));
-                }
-            }
-            Edit::Cancel { restore } => {
-                cancel_depth = Some(norm_to_depth(restore, spec.polarity));
-            }
+    let changed = match reduce_depth_drag(&drag_action.out, spec.depth, spec.polarity) {
+        DepthDragOutcome::Commit(d) => {
+            actions.push(ModInspectorAction::CommitDepth(spec.id, d));
+            true
         }
-    }
-
-    let mut changed = false;
-    if let Some(d) = commit_depth {
-        changed = true;
-        actions.push(ModInspectorAction::CommitDepth(spec.id, d));
-    } else if let Some(d) = cancel_depth {
-        changed = true;
-        actions.push(ModInspectorAction::SetDepth(spec.id, d));
-    } else if !saw_commit && let Some(d) = preview_depth {
-        changed = true;
-        actions.push(ModInspectorAction::SetDepth(spec.id, d));
-    }
+        DepthDragOutcome::Set(d) => {
+            actions.push(ModInspectorAction::SetDepth(spec.id, d));
+            true
+        }
+        DepthDragOutcome::None => false,
+    };
 
     let display_depth = norm_to_depth(norm, spec.polarity);
     let h = hover(ui, t, id);

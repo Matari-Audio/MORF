@@ -1356,3 +1356,108 @@ fn unipolar_badge_inline_escape_and_port_anchor_edge_cases() {
         .expect("zero-sized rect resolves finitely");
     assert!(z0.x.is_finite() && z0.y.is_finite() && z1.x.is_finite() && z1.y.is_finite());
 }
+
+#[test]
+fn release_frame_return_to_origin_emits_final_set_depth_and_plain_click_still_inspects() {
+    let t = Tokens::studio();
+
+    // 1. mod_depth_badge: dragging away and releasing back at origin on the release frame
+    //    must emit a final SetDepth(origin) rather than dropping the restore on a no-op Commit,
+    //    while a plain click without dragging still emits Inspect.
+    let depth = RefCell::new(0.25_f32);
+    let actions: RefCell<Vec<ModBadgeAction>> = RefCell::new(Vec::new());
+    let mut build_badge = |ui: &mut Ui| {
+        let spec = ModDepthBadge::new("ret-badge", *depth.borrow());
+        let (el, act) = mod_depth_badge(ui, &t, &spec);
+        if let ModBadgeAction::SetDepth(d) | ModBadgeAction::CommitDepth(d) = act {
+            *depth.borrow_mut() = d;
+        }
+        if !matches!(act, ModBadgeAction::None) {
+            actions.borrow_mut().push(act);
+        }
+        row([el]).pad(24.0)
+    };
+    let mut hb = Host::sized((180.0, 180.0), &mut build_badge);
+    let c = hb.centre("ret-badge");
+
+    hb.press(c, &mut build_badge);
+    // Drag up 30 px (within 0..1 unclamped norm: 0.625 -> 0.875, depth 0.25 -> 0.75).
+    hb.go(Vec2::new(c.x, c.y - 30.0), &mut build_badge);
+    assert!(
+        *depth.borrow() > 0.5,
+        "drag away must move depth away from origin, got {}",
+        *depth.borrow()
+    );
+    actions.borrow_mut().clear();
+    hb.release(c, &mut build_badge);
+    assert!(
+        approx(*depth.borrow(), 0.25),
+        "releasing back at origin must restore depth to 0.25, got {}",
+        *depth.borrow()
+    );
+    assert!(
+        matches!(
+            actions.borrow().as_slice(),
+            [ModBadgeAction::SetDepth(d)] if approx(*d, 0.25)
+        ),
+        "release-frame return-to-origin must emit final SetDepth(0.25), got {:?}",
+        actions.borrow()
+    );
+
+    // Plain click (no drag movement) must still open Inspector.
+    hb.wait(1.0, &mut build_badge);
+    actions.borrow_mut().clear();
+    hb.press(c, &mut build_badge);
+    hb.release(c, &mut build_badge);
+    assert!(
+        matches!(actions.borrow().as_slice(), [ModBadgeAction::Inspect]),
+        "plain click on badge must still emit Inspect, got {:?}",
+        actions.borrow()
+    );
+
+    // 2. inline_depth_bar: same release-frame return-to-origin must emit final SetDepth(origin).
+    let row_depth = RefCell::new(0.25_f32);
+    let row_actions: RefCell<Vec<ModInspectorAction>> = RefCell::new(Vec::new());
+    let mut build_row = |ui: &mut Ui| {
+        let spec = sample_row(11, *row_depth.borrow());
+        let (el, acts) = mod_inspector_row_interactive(ui, &t, &spec);
+        for a in &acts {
+            if let ModInspectorAction::SetDepth(_, d) | ModInspectorAction::CommitDepth(_, d) = *a {
+                *row_depth.borrow_mut() = d;
+            }
+        }
+        row_actions.borrow_mut().extend(acts);
+        row([el]).pad(12.0)
+    };
+    let mut hr = Host::sized((420.0, 120.0), &mut build_row);
+    let bar_id = Id::of("mod-route-11").join("depth");
+    let bar_rect = hr.bench.rect(&bar_id);
+    let bar_c = hr.centre(&bar_id);
+
+    hr.press(bar_c, &mut build_row);
+    // Drag right 15% of bar width (unclamped: stays below 1.0 so returning to bar_c hits exact origin).
+    hr.go(
+        Vec2::new(bar_c.x + bar_rect.w * 0.15, bar_c.y),
+        &mut build_row,
+    );
+    assert!(
+        *row_depth.borrow() > 0.45,
+        "drag away on inline bar must advance depth, got {}",
+        *row_depth.borrow()
+    );
+    row_actions.borrow_mut().clear();
+    hr.release(bar_c, &mut build_row);
+    assert!(
+        approx(*row_depth.borrow(), 0.25),
+        "releasing inline bar back at origin must restore depth to 0.25, got {}",
+        *row_depth.borrow()
+    );
+    assert!(
+        matches!(
+            row_actions.borrow().as_slice(),
+            [ModInspectorAction::SetDepth(id, d)] if *id == ModRouteId::new(11) && approx(*d, 0.25)
+        ),
+        "inline bar release-frame return-to-origin must emit SetDepth(0.25), got {:?}",
+        row_actions.borrow()
+    );
+}

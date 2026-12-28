@@ -404,10 +404,11 @@ impl Behavior for DragValue<'_> {
                     || !self.enabled
                     || matches!(
                         event,
-                        Event::Press {
-                            button: Button::Secondary,
-                            ..
-                        }
+                        Event::Blur
+                            | Event::Press {
+                                button: Button::Secondary,
+                                ..
+                            }
                     )) =>
             {
                 s.armed = None;

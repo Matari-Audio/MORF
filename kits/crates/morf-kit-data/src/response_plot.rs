@@ -554,31 +554,44 @@ impl DynamicTraces {
     }
 
     fn draw(&self, r: Rect) -> Vec<Draw> {
+        thread_local! {
+            static SMOOTH_SCRATCH: std::cell::RefCell<Vec<(f32, f32)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        SMOOTH_SCRATCH.with(|cell| {
+            if let Ok(mut buf) = cell.try_borrow_mut() {
+                self.draw_with_scratch(r, &mut buf)
+            } else {
+                let mut fallback = Vec::new();
+                self.draw_with_scratch(r, &mut fallback)
+            }
+        })
+    }
+
+    fn draw_with_scratch(&self, r: Rect, smooth_buf: &mut Vec<(f32, f32)>) -> Vec<Draw> {
         let mut draws = Vec::with_capacity(16);
         let grid_top_y = r.y + self.grid_top_frac * r.h;
         let glow_floor_y = grid_top_y.max(r.y + self.zero * r.h);
 
-        // Reuse one scratch buffer across glow smoothing, primary trace, and secondary trace.
-        let cap = self.reduction.iter().map(Vec::len).max().unwrap_or(0);
-        let mut smooth_buf: Vec<(f32, f32)> = Vec::with_capacity(cap);
+        smooth_buf.clear();
 
         if let Some(ch0) = self.reduction.first()
             && ch0.len() >= 2
         {
             let has_reduction = ch0.iter().any(|&(_, y)| (y as f32) > self.zero + 1e-4);
             if has_reduction && self.glow_layers > 0 {
-                smooth_y_into(ch0, self.glow_soften, &mut smooth_buf);
+                smooth_y_into(ch0, self.glow_soften, smooth_buf);
                 for layer in (1..=self.glow_layers).rev() {
                     let lift = (layer as f32) * self.glow_step_px;
                     draws.push(Draw::fill(
-                        closed_area(&smooth_buf, r, lift, glow_floor_y),
+                        closed_area(smooth_buf, r, lift, glow_floor_y),
                         solid(self.glow_color),
                     ));
                 }
             }
-            smooth_y_into(ch0, self.trace_soften, &mut smooth_buf);
+            smooth_y_into(ch0, self.trace_soften, smooth_buf);
             draws.push(Draw::fill(
-                closed_area(&smooth_buf, r, 0.0, r.y),
+                closed_area(smooth_buf, r, 0.0, r.y),
                 Paint::Gradient(Gradient::linear(
                     Point::new(r.x, r.y + self.zero * r.h),
                     Point::new(r.x, r.y + r.h),
@@ -586,7 +599,7 @@ impl DynamicTraces {
                 )),
             ));
             draws.push(Draw::stroke(
-                open_polyline(&smooth_buf, r),
+                open_polyline(smooth_buf, r),
                 solid(self.edge_color),
                 stroke_style(self.rule_w, true),
             ));
@@ -595,13 +608,13 @@ impl DynamicTraces {
         if let Some(ch1) = self.reduction.get(1)
             && ch1.len() >= 2
         {
-            smooth_y_into(ch1, 0, &mut smooth_buf);
+            smooth_y_into(ch1, 0, smooth_buf);
             draws.push(Draw::fill(
-                closed_area(&smooth_buf, r, 0.0, r.y),
+                closed_area(smooth_buf, r, 0.0, r.y),
                 solid(self.glow_color),
             ));
             draws.push(Draw::stroke(
-                open_polyline(&smooth_buf, r),
+                open_polyline(smooth_buf, r),
                 solid(self.edge_color),
                 stroke_style(self.rule_w, true),
             ));

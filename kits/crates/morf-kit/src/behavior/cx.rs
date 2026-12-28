@@ -18,10 +18,47 @@ use morf::{Edit as Capture, Id, Ui};
 
 use super::router::{self, Turn};
 use super::{
-    Behavior, Dismiss, DismissCause, DragValue, Edit, Event, Flow, Geometry, InlineEditState,
-    Press, PressOut,
+    Behavior, Dismiss, DismissCause, DragValue, DragValueState, Edit, Event, Flow, Geometry,
+    InlineEditState, Press, PressOut,
 };
-use crate::value::Value;
+use crate::value::{BindingKey, Value};
+
+type OrphanCloser = Box<dyn FnOnce()>;
+type ObservedBegin = (Option<BindingKey>, Option<OrphanCloser>);
+
+/// Invokes `v.begin()` while observing any `moose_morf::Params` gestures opened on this thread,
+/// returning the first captured [`BindingKey`] and an owner-backed closer that immediately ends
+/// every observed gesture even if the control unmounts or `Ui` drops.
+#[cfg(feature = "moose")]
+fn observe_value_begin(v: &mut impl Value) -> ObservedBegin {
+    let mut first_key: Option<BindingKey> = None;
+    let mut closers: Vec<OrphanCloser> = Vec::new();
+    moose_morf::with_param_begin_observer(
+        &mut |store_id, param_index, closer| {
+            if first_key.is_none() {
+                first_key = Some(BindingKey::moose(store_id, param_index as u64));
+            }
+            closers.push(closer);
+        },
+        || v.begin(),
+    );
+    let closer = match closers.len() {
+        0 => None,
+        1 => closers.pop(),
+        _ => Some(Box::new(move || {
+            for close in closers {
+                close();
+            }
+        }) as OrphanCloser),
+    };
+    (first_key, closer)
+}
+
+#[cfg(not(feature = "moose"))]
+fn observe_value_begin(v: &mut impl Value) -> ObservedBegin {
+    v.begin();
+    (None, None)
+}
 
 /// The element a behaviour listens on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -230,15 +267,9 @@ impl<'u> Cx<'u> {
             .as_deref()
             .or_else(|| empty_clip_response.then_some(""));
         let g = Geometry::new(ui.rect(target.area).unwrap_or_default());
-        for event in events(
-            ui,
-            &target,
-            &mut slot,
-            turn,
-            turn.escape == Some(key),
-            &text,
-            paste_arg,
-        ) {
+        let had_escape = ui.keys().iter().any(|k| k.key == Key::Escape);
+        let owns_escape = turn.escape == Some(key) && !router::escape_consumed(ui);
+        for event in events(ui, &target, &mut slot, turn, owns_escape, &text, paste_arg) {
             let Flow {
                 out,
                 consumed,
@@ -249,6 +280,9 @@ impl<'u> Cx<'u> {
             if wake {
                 ui.request_frame();
             }
+        }
+        if owns_escape && had_escape && action.consumed {
+            router::consume_escape(ui);
         }
         if let Some(clip) = B::take_clipboard(&mut slot.state) {
             ui.set_clipboard(clip);
@@ -280,21 +314,54 @@ impl<'u> Cx<'u> {
     /// Drags a control's [`Value`], such as a bound plugin param, with whole host gestures. The
     /// value supplies the id, the default and the steps; Escape puts its old value back.
     pub fn value(&mut self, v: &mut impl Value, drag: &DragValue<'_>) -> Action<Edit<f64>> {
+        let id = v.hit_id();
+        let key = (id, TypeId::of::<DragValueState>());
+        // Settle the frame turn and prune disappeared controls first.
+        let _ = router::turn(self.ui);
+        let binding_key = v.binding_key();
+        router::evict_if_binding_changed(self.ui, key, binding_key);
         let action = {
             let snap = |norm, mods| v.snapped(norm, mods);
             let drag = drag.default(v.default_norm()).steps(v.steps()).snap(&snap);
-            self.run(v.hit_id(), &drag, &mut v.norm())
+            self.run(id, &drag, &mut v.norm())
         };
+        let mut opened = false;
+        let mut closed = false;
+        let mut observed_key = None;
+        let mut observed_closer = None;
         for edit in &action.out {
             match *edit {
-                Edit::Begin { .. } => v.begin(),
+                Edit::Begin { .. } => {
+                    let (key_cap, closer_cap) = observe_value_begin(v);
+                    observed_key = key_cap;
+                    observed_closer = closer_cap;
+                    opened = true;
+                    closed = false;
+                }
                 Edit::Preview { value } => v.set(value),
-                Edit::Commit { .. } => v.end(),
+                Edit::Commit { .. } => {
+                    v.end();
+                    closed = true;
+                }
                 Edit::Cancel { restore } => {
                     v.set(restore);
                     v.end();
+                    closed = true;
                 }
             }
+        }
+        if opened && !closed {
+            let reg_key = binding_key.or(observed_key);
+            let reg_closer = observed_closer.or_else(|| v.orphan_closer());
+            router::register_active_edit(
+                self.ui,
+                key,
+                reg_key,
+                reset_slot::<DragValueState>,
+                reg_closer,
+            );
+        } else if closed {
+            router::clear_active_edit(self.ui, key);
         }
         action
     }
@@ -381,7 +448,9 @@ impl<'u> Cx<'u> {
         let turn = router::turn(ui);
         let mut cause = None;
         if *open {
-            let escape = ui.keys().iter().find(|k| k.key == Key::Escape);
+            let escape = (!router::escape_consumed(ui))
+                .then(|| ui.keys().iter().find(|k| k.key == Key::Escape))
+                .flatten();
             let event = if let Some(&press) = escape.filter(|_| turn.escape == Some(key)) {
                 Some(Event::Key { press, ring: false })
             } else {
@@ -410,6 +479,11 @@ impl<'u> Cx<'u> {
             .map(|id| self.ui.rect(*id).unwrap_or_default())
             .collect()
     }
+}
+
+/// Resets a disappeared behaviour slot so remounting the same control id starts clean.
+fn reset_slot<S: Default + 'static>(ui: &mut Ui, id: Id) {
+    *ui.local::<Slot<S>>(id) = Slot::default();
 }
 
 /// This frame's input as events for one element, in the order they must be heard.

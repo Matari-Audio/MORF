@@ -9,7 +9,7 @@ use moose_morf::{Param, Params};
 use morf::prelude::Mods;
 
 use crate::snap::{SnapGrid, SnapMode, SnapSpec, coarse_ticks, snap_norm};
-use crate::value::{Value, Values};
+use crate::value::{BindingKey, Value, Values};
 
 /// One param of a plugin's [`Params`], borrowed for one control call.
 #[derive(Debug)]
@@ -253,5 +253,11 @@ impl<P: Param + Copy> Value for Bound<'_, P> {
     }
     fn end(&mut self) {
         self.params.end(self.p);
+    }
+    fn binding_key(&self) -> Option<BindingKey> {
+        Some(BindingKey::moose(
+            self.params.store_id(),
+            self.p.index() as u64,
+        ))
     }
 }

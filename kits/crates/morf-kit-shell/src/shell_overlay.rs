@@ -184,6 +184,7 @@ pub fn shell_overlay_frame(
     content: El,
     floating: Option<El>,
 ) -> (Option<El>, bool) {
+    morf_kit::behavior::prune_orphans(ui);
     let Some(modal_id) = active.layer_id() else {
         with_layer_host(ui, LayerHost::close_all);
         return (None, false);
@@ -235,6 +236,9 @@ pub fn shell_overlay_frame(
         let mut restore_focus = None;
         if esc_pressed && !esc_consumed {
             let eff = host.apply(LayerEvent::Escape);
+            if eff.closed_id.is_some() {
+                morf_kit::behavior::consume_escape(ui);
+            }
             if eff.closed_id == Some(modal_id) {
                 closed = true;
                 restore_focus = eff.restore_focus;
@@ -366,6 +370,7 @@ impl PluginShellOverlay {
         dismissible: bool,
         build: impl FnOnce(&mut Ui, ShellModal) -> (El, Option<El>, bool),
     ) -> Option<El> {
+        morf_kit::behavior::prune_orphans(ui);
         if !self.state.is_open() {
             with_layer_host(ui, LayerHost::close_all);
             return None;
@@ -823,5 +828,196 @@ mod tests {
             &mut bg_text,
         );
         assert_eq!(ui.focus_key(), Some("bg.entry"));
+    }
+
+    /// Regression for `L5-05`: when a nested `DragValue` inside a shell modal consumes `Escape`
+    /// to cancel the drag, `PluginShellOverlay` must not also dismiss the enclosing modal on the
+    /// same frame.
+    #[test]
+    fn escape_consumed_by_nested_drag_does_not_dismiss_shell_modal() {
+        use morf::prelude::{Button, KeyPress, PointerInput, Vec2};
+        use morf_kit::behavior::{Cx, DragValue};
+
+        let t = Tokens::studio();
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 240.0);
+        let mut overlay = PluginShellOverlay::new();
+        overlay.open(ShellModal::About);
+        let mut val = 0.5_f64;
+
+        let step = |ui: &mut Ui, overlay: &mut PluginShellOverlay, val: &mut f64, input: Input| {
+            ui.begin_frame(input, vp, 1.0 / 60.0);
+            let host = block(400.0, 240.0).id("bg");
+            let modal_el = overlay.render_with(ui, &t, true, |ui, _modal| {
+                let _ = Cx::new(ui).run("modal.drag", &DragValue::knob(), val);
+                let card = modal_card(
+                    &t,
+                    "modal.card",
+                    "Edit",
+                    None,
+                    block(80.0, 80.0).id("modal.drag"),
+                    260.0,
+                    160.0,
+                );
+                (card, None, true)
+            });
+            let mut layers = vec![host];
+            if let Some(m) = modal_el {
+                layers.push(m);
+            }
+            let _ = ui.end_frame(stack(layers).full());
+        };
+
+        step(&mut ui, &mut overlay, &mut val, Input::default());
+        let r = ui.rect("modal.drag").expect("modal.drag rect");
+        let c = Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let moved = Vec2::new(c.x, c.y - 30.0);
+
+        step(
+            &mut ui,
+            &mut overlay,
+            &mut val,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(c),
+                    down: Button::Primary.into(),
+                    pressed: Button::Primary.into(),
+                    ..PointerInput::default()
+                },
+                ..Input::default()
+            },
+        );
+        step(
+            &mut ui,
+            &mut overlay,
+            &mut val,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(moved),
+                    down: Button::Primary.into(),
+                    ..PointerInput::default()
+                },
+                ..Input::default()
+            },
+        );
+        assert!((val - 0.5).abs() > 0.05);
+
+        // 1st Escape: cancels drag and restores val=0.5, keeping the shell modal open.
+        step(
+            &mut ui,
+            &mut overlay,
+            &mut val,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(moved),
+                    down: Button::Primary.into(),
+                    ..PointerInput::default()
+                },
+                keys: vec![KeyPress {
+                    key: Key::Escape,
+                    mods: Default::default(),
+                }],
+                ..Input::default()
+            },
+        );
+        assert!(
+            (val - 0.5).abs() < 1e-6,
+            "drag must restore anchor on Escape"
+        );
+        assert!(
+            overlay.is_open(),
+            "Escape consumed by nested drag must not also close PluginShellOverlay"
+        );
+
+        // Release pointer, then 2nd Escape closes the shell modal.
+        step(
+            &mut ui,
+            &mut overlay,
+            &mut val,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(moved),
+                    released: Button::Primary.into(),
+                    ..PointerInput::default()
+                },
+                ..Input::default()
+            },
+        );
+        step(&mut ui, &mut overlay, &mut val, esc_input());
+        assert!(
+            !overlay.is_open(),
+            "second Escape must close PluginShellOverlay"
+        );
+    }
+
+    /// Regression for `L5-05` (`&Ui` Escape channel): a nested read-only `&Ui` surface (such as
+    /// `CurveSurface`) consuming Escape via `morf_kit::behavior::consume_escape(&*ui)` must keep
+    /// an enclosing dismissible `PluginShellOverlay` open on that frame, and allow the next
+    /// unconsumed Escape to dismiss the modal.
+    #[test]
+    fn escape_consumed_by_shared_ui_surface_keeps_shell_modal_open() {
+        let t = Tokens::studio();
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 240.0);
+        let mut overlay = PluginShellOverlay::new();
+        overlay.open(ShellModal::About);
+        let mut inner_drag_active = true;
+
+        let step = |ui: &mut Ui,
+                    overlay: &mut PluginShellOverlay,
+                    inner_drag_active: &mut bool,
+                    input: Input| {
+            ui.begin_frame(input, vp, 1.0 / 60.0);
+            let host = block(400.0, 240.0).id("bg");
+            let modal_el = overlay.render_with(ui, &t, true, |ui, _modal| {
+                // Simulates CurveSurface(&Ui) consuming Escape to cancel an active curve drag.
+                let ui_ref: &Ui = ui;
+                if *inner_drag_active && morf_kit::behavior::unconsumed_escape(ui_ref) {
+                    *inner_drag_active = false;
+                    morf_kit::behavior::consume_escape(ui_ref);
+                }
+                let card = modal_card(
+                    &t,
+                    "modal.card",
+                    "Curve",
+                    None,
+                    block(120.0, 80.0).id("modal.curve"),
+                    260.0,
+                    160.0,
+                );
+                (card, None, true)
+            });
+            let mut layers = vec![host];
+            if let Some(m) = modal_el {
+                layers.push(m);
+            }
+            let _ = ui.end_frame(stack(layers).full());
+        };
+
+        step(
+            &mut ui,
+            &mut overlay,
+            &mut inner_drag_active,
+            Input::default(),
+        );
+        assert!(overlay.is_open());
+
+        // 1st Escape: consumed by nested &Ui surface -> modal stays open.
+        step(&mut ui, &mut overlay, &mut inner_drag_active, esc_input());
+        assert!(
+            !inner_drag_active,
+            "nested surface must cancel on 1st Escape"
+        );
+        assert!(
+            overlay.is_open(),
+            "enclosing dismissible PluginShellOverlay must stay open when nested &Ui surface consumes Escape"
+        );
+
+        // 2nd Escape: nothing nested consumes it -> modal closes.
+        step(&mut ui, &mut overlay, &mut inner_drag_active, esc_input());
+        assert!(
+            !overlay.is_open(),
+            "2nd unconsumed Escape must close PluginShellOverlay"
+        );
     }
 }

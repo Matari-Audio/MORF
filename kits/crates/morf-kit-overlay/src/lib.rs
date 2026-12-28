@@ -23,7 +23,7 @@ use morf::prelude::{
 };
 use morf::raw::{CanvasKey, Cap, Draw, Path, StrokeStyle, canvas_keyed};
 use morf::{Edit, Ui};
-use morf_kit::behavior::consume_escape;
+use morf_kit::behavior::{consume_escape, unconsumed_escape};
 use morf_kit::paint::{solid, stroke};
 use morf_kit::plane::{self, Emphasis, Ring, Role, State};
 use morf_kit::{Face, Response, Tokens, Tone, Type, activated, ink_text, part_id};
@@ -402,6 +402,87 @@ pub fn popover_frame(
 /// coordinator. While open, `ArrowUp`/`ArrowDown`/`PageUp`/`PageDown`/`Home`/`End` move only the
 /// highlight cursor (and scroll the menu so the highlighted row stays visible) without mutating
 /// `*selected`; `Enter`/`Space` commits and closes; `Escape` reverts and closes.
+/// Shared list/menu keyboard navigation reducer used by both [`select_pinned`] and [`action_menu`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListNavCmd {
+    Move(usize),
+    Confirm,
+    EnterSubmenu,
+    LeaveSubmenu,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ListNavConfig {
+    pub len: usize,
+    pub columns: usize,
+    pub page_rows: usize,
+    pub wrap: bool,
+    pub has_parent: bool,
+}
+
+pub(crate) fn step_list_nav(
+    key: Key,
+    cur: Option<usize>,
+    cfg: ListNavConfig,
+    is_enabled: impl Fn(usize) -> bool,
+) -> Option<ListNavCmd> {
+    let n = cfg.len;
+    if n == 0 {
+        return None;
+    }
+    let cols = cfg.columns.max(1);
+    let step_dir = |from: Option<usize>, forward: bool| -> Option<usize> {
+        if cfg.wrap {
+            let start = match (from, forward) {
+                (Some(i), true) => i + 1,
+                (Some(i), false) => i + n - 1,
+                (None, true) => 0,
+                (None, false) => n - 1,
+            };
+            (0..n)
+                .map(|k| (start + if forward { k } else { n * 2 - k }) % n)
+                .find(|&i| is_enabled(i))
+        } else {
+            let i = from.unwrap_or(0).min(n - 1);
+            let next = if forward {
+                (i + 1).min(n - 1)
+            } else {
+                i.saturating_sub(1)
+            };
+            is_enabled(next).then_some(next)
+        }
+    };
+    let next = match key {
+        Key::Down | Key::Up if cols > 1 && cur.is_some() => {
+            let from = cur?;
+            let to = if key == Key::Down {
+                from.checked_add(cols)
+            } else {
+                from.checked_sub(cols)
+            };
+            Some(to.filter(|&i| i < n && is_enabled(i)).unwrap_or(from))
+        }
+        Key::Left | Key::Right if cols > 1 => step_dir(cur, key == Key::Right),
+        Key::Down => step_dir(cur, true),
+        Key::Up => step_dir(cur, false),
+        Key::PageDown if cfg.page_rows > 0 => {
+            let next = (cur.unwrap_or(0) + cfg.page_rows).min(n - 1);
+            is_enabled(next).then_some(next)
+        }
+        Key::PageUp if cfg.page_rows > 0 => {
+            let next = cur.unwrap_or(0).saturating_sub(cfg.page_rows);
+            is_enabled(next).then_some(next)
+        }
+        Key::Home => (0..n).find(|&i| is_enabled(i)),
+        Key::End => (0..n).rev().find(|&i| is_enabled(i)),
+        Key::Left if cfg.has_parent => return Some(ListNavCmd::LeaveSubmenu),
+        Key::Right => return Some(ListNavCmd::EnterSubmenu),
+        Key::Enter | Key::Space => return Some(ListNavCmd::Confirm),
+        _ => return None,
+    };
+    next.map(ListNavCmd::Move)
+}
+
 /// Option `i` has the id `"{id}:{i}"` and the menu `"{id}:menu"`.
 pub fn select(
     ui: &mut Ui,
@@ -441,7 +522,7 @@ pub fn select_pinned(
         release_active_popup(ui, popup_id);
     } else if open {
         let clicked_opt = (0..options.len()).find(|&i| ui.clicked(part_id(base_id, i)));
-        let escape = ui.keys().iter().any(|k| k.key == Key::Escape);
+        let escape = unconsumed_escape(ui);
         let scrim_pressed = popup_scrim_pressed(ui, popup_id);
         let outside = scrim_pressed || ui.clicked_outside(&[popup_id.as_str()]);
         let trigger_click = ui.clicked(base_id);
@@ -467,38 +548,24 @@ pub fn select_pinned(
                 || focused_opt.is_some();
             if focus_here {
                 highlight = highlight.min(options.len() - 1);
-                let key_len = ui.keys().len();
-                for ki in 0..key_len {
+                let nav_cfg = ListNavConfig {
+                    len: options.len(),
+                    columns: 1,
+                    page_rows,
+                    wrap: false,
+                    has_parent: false,
+                };
+                for ki in 0..ui.keys().len() {
                     let k = ui.keys()[ki];
                     if k.mods.ctrl || k.mods.alt || k.mods.meta {
                         continue;
                     }
-                    match k.key {
-                        Key::Up => {
-                            highlight = highlight.saturating_sub(1);
+                    match step_list_nav(k.key, Some(highlight), nav_cfg, |_| true) {
+                        Some(ListNavCmd::Move(next)) => {
+                            highlight = next;
                             key_moved = true;
                         }
-                        Key::Down => {
-                            highlight = (highlight + 1).min(options.len() - 1);
-                            key_moved = true;
-                        }
-                        Key::PageUp => {
-                            highlight = highlight.saturating_sub(page_rows);
-                            key_moved = true;
-                        }
-                        Key::PageDown => {
-                            highlight = (highlight + page_rows).min(options.len() - 1);
-                            key_moved = true;
-                        }
-                        Key::Home => {
-                            highlight = 0;
-                            key_moved = true;
-                        }
-                        Key::End => {
-                            highlight = options.len() - 1;
-                            key_moved = true;
-                        }
-                        Key::Enter | Key::Space => {
+                        Some(ListNavCmd::Confirm) => {
                             *selected = focused_opt.filter(|_| !key_moved).unwrap_or(highlight);
                             open = false;
                             submitted = true;
