@@ -4435,19 +4435,22 @@ impl<V: View> MorfEditor<V> {
             &mut (),
             |_, _| {},
             |ed, (), dt, fds| on_step(ed, dt, fds),
+            |_, _| None,
         )
     }
 
-    pub(crate) fn run_with_hooks<Ctx, P, S>(
+    pub(crate) fn run_with_hooks<Ctx, P, S, W>(
         &mut self,
         stop: &AtomicBool,
         ctx: &mut Ctx,
         mut before_tick: P,
         mut on_step: S,
+        mut idle_wake_delay: W,
     ) -> Result<(), WindowError>
     where
         P: FnMut(&mut Self, &mut Ctx),
         S: FnMut(&mut Self, &mut Ctx, f64, &mut Vec<i32>) -> bool,
+        W: FnMut(&mut Self, &mut Ctx) -> Option<Duration>,
     {
         let period = Duration::from_secs_f64(self.refresh_interval());
         let mut last = Instant::now();
@@ -4526,7 +4529,13 @@ impl<V: View> MorfEditor<V> {
                     .driver
                     .blink_wait_s()
                     .map(|s| (s * 1000.0).ceil().clamp(1.0, 1000.0) as u32);
-                self.window.wait_many_timeout(&fds, blink);
+                let extra_wake = idle_wake_delay(self, ctx)
+                    .map(|d| d.as_micros().div_ceil(1000).clamp(1, u128::from(u32::MAX)) as u32);
+                let wait_ms = match (blink, extra_wake) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                self.window.wait_many_timeout(&fds, wait_ms);
                 continue;
             }
             let deadline = now + period;
@@ -11330,6 +11339,7 @@ mod tests {
                 stop.store(true, Ordering::Release);
                 false
             },
+            |_, _| None,
         )
         .expect("run_with_hooks");
         let sizes = seen_sizes.lock().unwrap().clone();

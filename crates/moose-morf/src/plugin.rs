@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use moose_core::editor::{Editor, PluginContext, RawWindowHandle, for_test_params};
 use moose_core::local_params::LocalParams;
-use moose_core::prefs::Prefs;
+use moose_core::prefs::{Prefs, PrefsFile};
 use moose_core::undo::{History, StatePart, Step};
 use moose_params::{ParamFlags, ParamValueKind, Params as MooseParams};
 pub use moose_params::{ParamHints, ParamInfo, ParamRange, ParamSnap, ParamUnit};
@@ -1506,6 +1506,31 @@ impl Drop for HostKeyReplyGuard {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct EditorFitSpec {
+    base_min: (u32, u32),
+    max: Option<(u32, u32)>,
+    aspect_ratio: Option<(u32, u32)>,
+}
+
+fn fit_editor_size(
+    size: (u32, u32),
+    min: (u32, u32),
+    max: Option<(u32, u32)>,
+    aspect_ratio: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let eff_min = (min.0.max(1), min.1.max(1));
+    let eff_max = max.map_or((u32::MAX, u32::MAX), |(mw, mh)| {
+        (mw.max(eff_min.0), mh.max(eff_min.1))
+    });
+    let aspect = aspect_ratio.filter(|&(aw, ah)| aw > 0 && ah > 0);
+    if aspect.is_some() {
+        moose_core::editor::fit_size(size.0, size.1, eff_min, eff_max, aspect)
+    } else {
+        clamp_size_to_bounds(size, eff_min, max.map(|_| eff_max), None)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct EditorMailbox {
     stop: AtomicBool,
@@ -1517,6 +1542,8 @@ pub(crate) struct EditorMailbox {
     live_min_rev: AtomicU32,
     applied_bounds_rev: AtomicU32,
     bounds_handle: Option<EditorBoundsHandle>,
+    fit_spec: EditorFitSpec,
+    persisted_size: Option<Arc<PersistedEditorSize>>,
     host_visible: AtomicBool,
     visibility_dirty: AtomicBool,
     dock_reserved: AtomicBool,
@@ -1529,10 +1556,15 @@ pub(crate) struct EditorMailbox {
 impl EditorMailbox {
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn new(size: (u32, u32)) -> Self {
-        Self::new_with_bounds(size, None)
+        Self::new_with_bounds(size, None, EditorFitSpec::default(), None)
     }
 
-    fn new_with_bounds(size: (u32, u32), bounds_handle: Option<EditorBoundsHandle>) -> Self {
+    fn new_with_bounds(
+        size: (u32, u32),
+        bounds_handle: Option<EditorBoundsHandle>,
+        fit_spec: EditorFitSpec,
+        persisted_size: Option<Arc<PersistedEditorSize>>,
+    ) -> Self {
         let init_rev = bounds_handle
             .as_ref()
             .map_or(0, EditorBoundsHandle::revision);
@@ -1545,9 +1577,59 @@ impl EditorMailbox {
             live_min_rev: AtomicU32::new(init_rev),
             applied_bounds_rev: AtomicU32::new(init_rev),
             bounds_handle,
+            fit_spec,
+            persisted_size,
             host_visible: AtomicBool::new(true),
             ..Self::default()
         }
+    }
+
+    fn effective_min_size(&self) -> (u32, u32) {
+        let dyn_min = self
+            .bounds_handle
+            .as_ref()
+            .map_or((0, 0), EditorBoundsHandle::effective_min_size);
+        let base_eff = (
+            self.fit_spec.base_min.0.max(dyn_min.0),
+            self.fit_spec.base_min.1.max(dyn_min.1),
+        );
+        let cur_rev = self
+            .bounds_handle
+            .as_ref()
+            .map_or(0, EditorBoundsHandle::revision);
+        if !self.dock_reserved.load(Ordering::Acquire)
+            && self.live_min_rev.load(Ordering::Acquire) == cur_rev
+            && let Some((lw, lh)) = unpack_size(self.live_min_size.load(Ordering::Acquire))
+        {
+            return (base_eff.0.max(lw), base_eff.1.max(lh));
+        }
+        base_eff
+    }
+
+    fn fit_size(&self, size: (u32, u32)) -> (u32, u32) {
+        fit_editor_size(
+            size,
+            self.effective_min_size(),
+            self.fit_spec.max,
+            self.fit_spec.aspect_ratio,
+        )
+    }
+
+    fn pending_persist_delay(&self, now: Instant) -> Option<Duration> {
+        self.persisted_size
+            .as_deref()
+            .and_then(|prefs| prefs.pending_delay(now))
+    }
+
+    fn flush_persisted_size_if_due(&self, now: Instant) -> bool {
+        let Some(prefs) = &self.persisted_size else {
+            return false;
+        };
+        if !prefs.is_flush_due(now) {
+            return false;
+        }
+        let latest = self.live_size().map(|sz| self.fit_size(sz));
+        prefs.flush_if_due(now, latest)
     }
 
     /// Records a host `set_size()` request, atomically advancing `host_gen` so an in-flight
@@ -1565,15 +1647,32 @@ impl EditorMailbox {
         unpack_size(lock_unpoison(&self.size_state).live)
     }
 
-    /// Atomically publishes the editor's logical size only if no newer host `set_size()` arrived
-    /// since `observed_host_gen`.
-    pub(crate) fn publish_size_if_current(&self, size: (u32, u32), observed_host_gen: u64) -> bool {
+    fn update_live_size_if_current(
+        &self,
+        size: (u32, u32),
+        observed_host_gen: u64,
+    ) -> (bool, bool) {
         let mut s = lock_unpoison(&self.size_state);
         if s.host_gen != observed_host_gen {
-            return false;
+            return (false, false);
         }
-        s.live = pack_size(size.0, size.1);
-        true
+        let packed = pack_size(size.0, size.1);
+        let changed = s.live != packed;
+        s.live = packed;
+        (true, changed)
+    }
+
+    /// Atomically publishes the editor's logical size only if no newer host `set_size()` arrived
+    /// since `observed_host_gen`, scheduling a debounced persist when the fitted size changes.
+    pub(crate) fn publish_size_if_current(&self, size: (u32, u32), observed_host_gen: u64) -> bool {
+        let (accepted, changed) = self.update_live_size_if_current(size, observed_host_gen);
+        if accepted
+            && changed
+            && let Some(prefs) = &self.persisted_size
+        {
+            prefs.note_resized(self.fit_size(size), Instant::now());
+        }
+        accepted
     }
 
     fn take_pending_size(&self) -> (u64, u64) {
@@ -1584,7 +1683,14 @@ impl EditorMailbox {
 
     fn publish_live<V: View>(&self, ed: &MorfEditor<V>, win_count: usize) {
         let observed = self.editor_host_size_gen.load(Ordering::Acquire);
-        let _ = self.publish_size_if_current(ed.logical_size(), observed);
+        let logical = ed.logical_size();
+        let (accepted, changed) = self.update_live_size_if_current(logical, observed);
+        if accepted
+            && changed
+            && let Some(prefs) = &self.persisted_size
+        {
+            prefs.note_resized(self.fit_size(logical), Instant::now());
+        }
         self.live_scale
             .store(ed.window_scale().map_or(0, f64::to_bits), Ordering::Release);
         if ed.window().dock_edge().is_none() {
@@ -2005,6 +2111,7 @@ impl EmbeddedEditor {
             let _ = self.ed.take_user_intent();
         }
         let now_wake = Instant::now();
+        let _ = mailbox.flush_persisted_size_if_due(now_wake);
         let refresh_delay = self.wake_delay();
         let main_delay = self.ed.autonomous_wake_delay(now_wake, refresh_delay);
         let child_delay = if child_active {
@@ -2013,10 +2120,11 @@ impl EmbeddedEditor {
             self.mgr
                 .earliest_autonomous_wake_delay(now_wake, refresh_delay)
         };
-        let wake_delay = match (main_delay, child_delay) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let persist_delay = mailbox.pending_persist_delay(now_wake);
+        let wake_delay = [main_delay, child_delay, persist_delay]
+            .into_iter()
+            .flatten()
+            .min();
         self.sync_child_wake(mailbox, wake_delay);
         if self.ed.close_requested()
             && let Some(cb) = self.on_native_close.take()
@@ -2379,6 +2487,8 @@ impl ActiveEditor {
 
 const EDITOR_SIZE_WIDTH_ID: u32 = 0;
 const EDITOR_SIZE_HEIGHT_ID: u32 = 1;
+const EDITOR_SIZE_WIDTH_KEY: &str = "editor_width";
+const EDITOR_SIZE_HEIGHT_KEY: &str = "editor_height";
 const MAX_PERSISTED_LOGICAL_PX: u32 = 16_384;
 
 #[derive(Default)]
@@ -2429,8 +2539,8 @@ impl moose_params::__private::Sealed for EditorSizePrefs {}
 impl MooseParams for EditorSizePrefs {
     fn param_infos(&self) -> Vec<ParamInfo> {
         vec![
-            Self::info(EDITOR_SIZE_WIDTH_ID, "editor_width"),
-            Self::info(EDITOR_SIZE_HEIGHT_ID, "editor_height"),
+            Self::info(EDITOR_SIZE_WIDTH_ID, EDITOR_SIZE_WIDTH_KEY),
+            Self::info(EDITOR_SIZE_HEIGHT_ID, EDITOR_SIZE_HEIGHT_KEY),
         ]
     }
 
@@ -2506,36 +2616,160 @@ impl MooseParams for EditorSizePrefs {
     }
 }
 
+const PERSISTED_SIZE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct PersistedSizeState {
+    last_saved: Option<(u32, u32)>,
+    opened_size: Option<(u32, u32)>,
+    resized_since_open: bool,
+    pending: Option<(u32, u32)>,
+    flush_at: Option<Instant>,
+}
+
 struct PersistedEditorSize {
     prefs: Prefs<EditorSizePrefs>,
+    state: Mutex<PersistedSizeState>,
+    io_lock: Mutex<()>,
 }
 
 impl PersistedEditorSize {
+    fn from_prefs(prefs: Prefs<EditorSizePrefs>) -> Self {
+        let loaded = prefs.store().params().size();
+        Self {
+            prefs,
+            state: Mutex::new(PersistedSizeState {
+                last_saved: loaded,
+                ..PersistedSizeState::default()
+            }),
+            io_lock: Mutex::new(()),
+        }
+    }
+
     fn open(vendor: &str, plugin: &str) -> Option<Self> {
-        let prefs = Prefs::<EditorSizePrefs>::open(vendor, plugin).ok()?;
-        Some(Self { prefs })
+        Prefs::<EditorSizePrefs>::open(vendor, plugin)
+            .ok()
+            .map(Self::from_prefs)
     }
 
     fn at(path: PathBuf) -> Option<Self> {
-        let prefs = Prefs::<EditorSizePrefs>::at(path).ok()?;
-        Some(Self { prefs })
+        Prefs::<EditorSizePrefs>::at(path)
+            .ok()
+            .map(Self::from_prefs)
     }
 
     fn loaded_size(&self) -> Option<(u32, u32)> {
         self.prefs.store().params().size()
     }
 
-    fn save_size(&self, size: (u32, u32)) {
-        if size.0 == 0 || size.1 == 0 {
+    fn note_opened(&self, opened_fitted: (u32, u32)) {
+        if opened_fitted.0 == 0 || opened_fitted.1 == 0 {
             return;
         }
-        self.prefs
-            .store()
-            .set_plain(EDITOR_SIZE_WIDTH_ID, f64::from(size.0));
-        self.prefs
-            .store()
-            .set_plain(EDITOR_SIZE_HEIGHT_ID, f64::from(size.1));
-        let _ = self.prefs.save();
+        let mut state = lock_unpoison(&self.state);
+        state.opened_size = Some(opened_fitted);
+        state.resized_since_open = false;
+        state.pending = None;
+        state.flush_at = None;
+    }
+
+    fn note_resized(&self, fitted: (u32, u32), now: Instant) -> bool {
+        if fitted.0 == 0 || fitted.1 == 0 {
+            return false;
+        }
+        let mut state = lock_unpoison(&self.state);
+        if !state.resized_since_open && state.opened_size == Some(fitted) {
+            return false;
+        }
+        state.resized_since_open = true;
+        if state.last_saved == Some(fitted) {
+            state.pending = None;
+            state.flush_at = None;
+            return false;
+        }
+        state.pending = Some(fitted);
+        state.flush_at = Some(now + PERSISTED_SIZE_DEBOUNCE);
+        true
+    }
+
+    fn pending_delay(&self, now: Instant) -> Option<Duration> {
+        lock_unpoison(&self.state)
+            .flush_at
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    fn is_flush_due(&self, now: Instant) -> bool {
+        lock_unpoison(&self.state)
+            .flush_at
+            .is_some_and(|deadline| now >= deadline)
+    }
+
+    fn flush_if_due(&self, now: Instant, latest_fitted: Option<(u32, u32)>) -> bool {
+        let target = {
+            let mut state = lock_unpoison(&self.state);
+            let Some(deadline) = state.flush_at else {
+                return false;
+            };
+            if now < deadline {
+                return false;
+            }
+            let target = latest_fitted
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .or(state.pending);
+            state.pending = None;
+            state.flush_at = None;
+            match target {
+                Some(sz) if state.last_saved != Some(sz) => sz,
+                _ => return false,
+            }
+        };
+        self.write_pair_to_disk(target)
+    }
+
+    fn flush_on_close(&self, final_fitted: (u32, u32), explicit_initial_size: bool) -> bool {
+        if final_fitted.0 == 0 || final_fitted.1 == 0 {
+            return false;
+        }
+        let should_write = {
+            let mut state = lock_unpoison(&self.state);
+            state.pending = None;
+            state.flush_at = None;
+            if explicit_initial_size && !state.resized_since_open {
+                false
+            } else {
+                state.last_saved != Some(final_fitted)
+            }
+        };
+        if !should_write {
+            return false;
+        }
+        self.write_pair_to_disk(final_fitted)
+    }
+
+    fn write_pair_to_disk(&self, size: (u32, u32)) -> bool {
+        if size.0 == 0 || size.1 == 0 {
+            return false;
+        }
+        let _io = lock_unpoison(&self.io_lock);
+        if lock_unpoison(&self.state).last_saved == Some(size) {
+            return false;
+        }
+        let Ok(mut file) = PrefsFile::at(self.prefs.path()) else {
+            return false;
+        };
+        // Force both keys into `PrefsFile::changed` so `PrefsFile::save` always replaces
+        // `(editor_width, editor_height)` as an atomic pair rather than merging one unchanged
+        // axis with another instance's newer write on disk.
+        file.set(EDITOR_SIZE_WIDTH_KEY, 0.0_f64);
+        file.set(EDITOR_SIZE_WIDTH_KEY, f64::from(size.0));
+        file.set(EDITOR_SIZE_HEIGHT_KEY, 0.0_f64);
+        file.set(EDITOR_SIZE_HEIGHT_KEY, f64::from(size.1));
+        if file.save().is_ok() {
+            lock_unpoison(&self.state).last_saved = Some(size);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -2546,7 +2780,7 @@ pub struct PluginEditor {
     title: &'static str,
     size: (u32, u32),
     explicit_initial_size: bool,
-    persisted_size: Option<PersistedEditorSize>,
+    persisted_size: Option<Arc<PersistedEditorSize>>,
     min: (u32, u32),
     max: Option<(u32, u32)>,
     aspect_ratio: Option<(u32, u32)>,
@@ -2708,7 +2942,7 @@ impl PluginEditor {
         if !self.explicit_initial_size
             && let Some((pw, ph)) = self
                 .persisted_size
-                .as_ref()
+                .as_deref()
                 .and_then(PersistedEditorSize::loaded_size)
         {
             let (cw, ch) = self.clamp_initial_logical_size(pw, ph);
@@ -2747,8 +2981,9 @@ impl PluginEditor {
     ///
     /// Restores `editor_width` / `editor_height` (clamped through [`morf::HostBounds`] /
     /// [`clamp_size_to_bounds`]) whenever no explicit non-zero [`Self::with_initial_size`] was
-    /// provided, and persists the final clamped logical size **once on close** (chaining any
-    /// [`Self::on_close_size`] hook).
+    /// provided, debounces live resize commits while open so newly added instances inherit the
+    /// settled size without fsyncing per drag pixel, writes `(width, height)` as an atomic pair,
+    /// and flushes any pending/changed size on close (chaining any [`Self::on_close_size`] hook).
     #[must_use]
     pub fn with_persisted_size(self, vendor: &'static str, plugin: &'static str) -> Self {
         self.attach_persisted_size(PersistedEditorSize::open(vendor, plugin))
@@ -2769,7 +3004,7 @@ impl PluginEditor {
             let (cw, ch) = self.clamp_initial_logical_size(w, h);
             let _ = Editor::set_size(&mut self, cw, ch);
         }
-        self.persisted_size = persisted;
+        self.persisted_size = persisted.map(Arc::new);
         self
     }
 
@@ -3313,9 +3548,14 @@ impl PluginEditor {
     ) {
         let ctx_for_close = context.clone();
         context.set_editor_waker(Some(self.wake_slot.waker()));
+        if let Some(prefs) = &self.persisted_size {
+            prefs.note_opened(self.fit_size(opts.editor.size));
+        }
         let mailbox = Arc::new(EditorMailbox::new_with_bounds(
             opts.editor.size,
             Some(opts.editor.bounds_handle.clone()),
+            self.fit_spec(),
+            self.persisted_size.clone(),
         ));
         {
             let mut c = lock_unpoison(&mailbox.cold);
@@ -3366,11 +3606,16 @@ impl PluginEditor {
                                     &mb.stop,
                                     &mut mgr,
                                     |ed, mgr| {
+                                        let _ = mb.flush_persisted_size_if_due(Instant::now());
                                         mb.apply_to(ed, mgr);
                                     },
                                     |ed, mgr, dt, fds| {
-                                        step_windows(ed, mgr, &win_handle, &mb, dt, Some(fds))
+                                        let active =
+                                            step_windows(ed, mgr, &win_handle, &mb, dt, Some(fds));
+                                        let _ = mb.flush_persisted_size_if_due(Instant::now());
+                                        active
                                     },
+                                    |_, _| mb.pending_persist_delay(Instant::now()),
                                 );
                                 let final_sz = ed.clamp_logical_size(ed.logical_size());
                                 let observed_gen = mb.editor_host_size_gen.load(Ordering::Acquire);
@@ -3490,11 +3735,16 @@ impl PluginEditor {
                 return eprintln!("{} editor: {e}", self.title);
             }
         };
+        if let Some(prefs) = &self.persisted_size {
+            prefs.note_opened(self.fit_size(init_size));
+        }
         let (wake, mailbox) = (
             ed.wake_handle(),
             Arc::new(EditorMailbox::new_with_bounds(
                 init_size,
                 Some(self.bounds_handle.clone()),
+                self.fit_spec(),
+                self.persisted_size.clone(),
             )),
         );
         mailbox
@@ -3742,14 +3992,27 @@ impl PluginEditor {
             .is_some_and(|mb| mb.dock_reserved.load(Ordering::Acquire))
     }
 
-    fn fit_size(&self, size: (u32, u32)) -> (u32, u32) {
-        let min = self.min_size();
-        let max = self.max.map(|(mw, mh)| (mw.max(min.0), mh.max(min.1)));
-        if self.aspect_ratio().is_some() {
-            moose_core::editor::fit_logical_size(size.0, size.1, self)
-        } else {
-            clamp_size_to_bounds(size, min, max, None)
+    fn fit_spec(&self) -> EditorFitSpec {
+        EditorFitSpec {
+            base_min: self.min,
+            max: self.max,
+            aspect_ratio: self.aspect_ratio(),
         }
+    }
+
+    fn fit_size(&self, size: (u32, u32)) -> (u32, u32) {
+        fit_editor_size(size, self.min_size(), self.max, self.aspect_ratio())
+    }
+
+    #[cfg(test)]
+    fn flush_persisted_size_if_due_at(&self, now: Instant) -> bool {
+        self.mailbox()
+            .is_some_and(|mb| mb.flush_persisted_size_if_due(now))
+    }
+
+    #[cfg(test)]
+    fn pending_persisted_size_delay_at(&self, now: Instant) -> Option<Duration> {
+        self.mailbox().and_then(|mb| mb.pending_persist_delay(now))
     }
 
     fn send_wayland_prop(
@@ -3826,6 +4089,11 @@ impl Editor for PluginEditor {
         self.size = (w, h);
         if let Some(d) = &self.docking {
             d.shared.note_host_logical_size((w, h));
+        }
+        if self.is_open()
+            && let Some(prefs) = &self.persisted_size
+        {
+            prefs.note_resized(self.fit_size((w, h)), Instant::now());
         }
         self.notify_mailbox(|mb| {
             mb.set_host_size(w, h);
@@ -4119,7 +4387,7 @@ impl Editor for PluginEditor {
         let final_size = self.fit_size(final_size);
         self.size = final_size;
         if let Some(prefs) = &self.persisted_size {
-            prefs.save_size(final_size);
+            prefs.flush_on_close(final_size, self.explicit_initial_size);
         }
         if let Some(hook) = &self.on_close_size {
             hook(final_size);
@@ -5495,17 +5763,19 @@ mod child_window_tests {
 
         let win = NativeWindow::open(ParentWindow::Headless, 800, 500, "persist").expect("open");
         editor.open_embedded_window(Ok(win), empty_test_ctx());
+        assert!(editor.set_size(860, 538));
+        assert!(editor.set_size(940, 588));
         assert!(editor.set_size(1024, 640));
         editor.on_timer();
         assert!(
             !path.exists(),
-            "intermediate resizes while open must NOT write prefs.txt per pixel"
+            "intermediate rapid resizes while open must NOT write prefs.txt per pixel"
         );
 
         editor.close();
         assert!(
             path.exists(),
-            "closing an open editor must persist final clamped logical size once"
+            "closing an open editor must flush pending clamped logical size immediately"
         );
         assert_eq!(
             *lock_unpoison(&hook_sizes),
@@ -5520,6 +5790,229 @@ mod child_window_tests {
             reopened.size(),
             (1024, 640),
             "new editor instance must restore persisted logical size"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn persisted_size_debounces_burst_and_flushes_for_second_instance_while_first_stays_open() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(800.0, 500.0)
+            }
+        }
+
+        let path = unique_temp_prefs_path("live-commit");
+        let _ = std::fs::remove_file(&path);
+        let bounds = morf::HostBounds::new((640, 400), (800, 500))
+            .with_max((1400, 900))
+            .with_aspect_ratio(16, 10);
+
+        let mut editor1 = PluginEditor::from_bounds("PersistLive", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path);
+        let win1 =
+            NativeWindow::open(ParentWindow::Headless, 800, 500, "persist-1").expect("open 1");
+        editor1.open_embedded_window(Ok(win1), empty_test_ctx());
+
+        // Rapid live drag burst must NOT write prefs.txt per pixel.
+        for (w, h) in [(820, 512), (880, 550), (960, 600), (1024, 640)] {
+            assert!(editor1.set_size(w, h));
+        }
+        assert!(editor1.is_open(), "Editor 1 must remain open");
+        assert!(
+            !path.exists(),
+            "rapid drag burst must cause 0 disk writes before debounce settles"
+        );
+        let now = Instant::now();
+        let delay = editor1
+            .pending_persisted_size_delay_at(now)
+            .expect("pending debounce deadline must be scheduled for 0 Hz wake");
+        assert!(
+            delay <= PERSISTED_SIZE_DEBOUNCE,
+            "debounce wake delay must not exceed {PERSISTED_SIZE_DEBOUNCE:?}, got {delay:?}"
+        );
+        assert!(
+            !editor1.flush_persisted_size_if_due_at(now),
+            "flush before debounce deadline must be a no-op"
+        );
+        assert!(!path.exists());
+
+        // Once the quiet period settles while Editor 1 stays open, flush writes once and returns to 0 Hz.
+        let due = now + PERSISTED_SIZE_DEBOUNCE + Duration::from_millis(1);
+        assert!(
+            editor1.flush_persisted_size_if_due_at(due),
+            "due debounce flush must persist latest fitted size"
+        );
+        assert!(
+            editor1.pending_persisted_size_delay_at(due).is_none(),
+            "after flush, pending persist delay must return to None (0 Hz idle)"
+        );
+
+        // Second instance added while Editor 1 is still open must immediately inherit 1024x640.
+        let mut editor2 = PluginEditor::from_bounds("PersistLive", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path);
+        assert_eq!(
+            editor2.size(),
+            (1024, 640),
+            "Editor 2 must inherit Editor 1's debounced size before open()"
+        );
+        let win2 =
+            NativeWindow::open(ParentWindow::Headless, 1024, 640, "persist-2").expect("open 2");
+        editor2.open_embedded_window(Ok(win2), empty_test_ctx());
+        assert_eq!(
+            editor2.size(),
+            (1024, 640),
+            "Editor 2 must open at Editor 1's resized logical dimensions"
+        );
+
+        // Editor 2 resizes to 1200x750 and flushes; closing Editor 1 at its already-saved 1024x640
+        // must deduplicate via `last_saved` and NOT overwrite Editor 2's newer 1200x750 on disk.
+        assert!(editor2.set_size(1200, 750));
+        let due2 = Instant::now() + PERSISTED_SIZE_DEBOUNCE + Duration::from_millis(1);
+        assert!(editor2.flush_persisted_size_if_due_at(due2));
+        editor1.close();
+        let disk = std::fs::read_to_string(&path).expect("read prefs");
+        assert!(
+            disk.contains("editor_width = 1200") && disk.contains("editor_height = 750"),
+            "closing Editor 1 with unchanged last_saved size must not rewrite prefs.txt: {disk:?}"
+        );
+
+        // Embedded/threaded publish_size_if_current also debounces, preserves aspect ratio via
+        // the shared fit function (1120x705 -> 1120x700), and reads latest committed size on flush.
+        editor2.on_timer();
+        if let Some(ActiveEditor::Embedded(slot)) = &editor2.active {
+            let host_gen = slot.mailbox.editor_host_size_gen.load(Ordering::Acquire);
+            assert!(slot.mailbox.publish_size_if_current((1120, 705), host_gen));
+        } else {
+            panic!("expected Embedded active editor");
+        }
+        // Not written synchronously yet; disk still has 1200x750.
+        let before_due = std::fs::read_to_string(&path).expect("read prefs before due");
+        assert!(
+            before_due.contains("editor_width = 1200")
+                && before_due.contains("editor_height = 750"),
+            "publish_size_if_current must debounce rather than fsyncing synchronously: {before_due:?}"
+        );
+        let due3 = Instant::now() + PERSISTED_SIZE_DEBOUNCE + Duration::from_millis(1);
+        assert!(editor2.flush_persisted_size_if_due_at(due3));
+        let editor3 = PluginEditor::from_bounds("PersistLive", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path);
+        assert_eq!(
+            editor3.size(),
+            (1120, 700),
+            "published resize must flush aspect-fitted size once debounce settles"
+        );
+
+        editor2.close();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn persisted_size_one_axis_resize_writes_atomic_pair_across_instances() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(800.0, 500.0)
+            }
+        }
+
+        let path = unique_temp_prefs_path("atomic-pair");
+        std::fs::write(
+            &path,
+            "custom_user_pref = 42\neditor_width = 1000\neditor_height = 625\n",
+        )
+        .expect("seed prefs");
+        let bounds = morf::HostBounds::new((640, 400), (800, 500)).with_max((1400, 900));
+
+        let mut inst_a = PluginEditor::from_bounds("PairTest", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path);
+        let win_a = NativeWindow::open(ParentWindow::Headless, 1000, 625, "pair-a").expect("a");
+        inst_a.open_embedded_window(Ok(win_a), empty_test_ctx());
+
+        let mut inst_b = PluginEditor::from_bounds("PairTest", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path);
+        let win_b = NativeWindow::open(ParentWindow::Headless, 1000, 625, "pair-b").expect("b");
+        inst_b.open_embedded_window(Ok(win_b), empty_test_ctx());
+        assert!(inst_b.set_size(1200, 750));
+        let due_b = Instant::now() + PERSISTED_SIZE_DEBOUNCE + Duration::from_millis(1);
+        assert!(inst_b.flush_persisted_size_if_due_at(due_b));
+
+        // Instance A resizes ONLY height (width stays 1000, matching its initial load):
+        // must write (1000, 700) atomically, NEVER mixed (1200, 700).
+        assert!(inst_a.set_size(1000, 700));
+        let due_a = Instant::now() + PERSISTED_SIZE_DEBOUNCE + Duration::from_millis(1);
+        assert!(inst_a.flush_persisted_size_if_due_at(due_a));
+
+        let disk = std::fs::read_to_string(&path).expect("read prefs");
+        assert!(
+            disk.contains("editor_width = 1000")
+                && disk.contains("editor_height = 700")
+                && disk.contains("custom_user_pref = 42"),
+            "one-axis resize must write atomic (1000, 700) pair without mixing B's width: {disk:?}"
+        );
+
+        let inst_c = PluginEditor::from_bounds("PairTest", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path);
+        assert_eq!(inst_c.size(), (1000, 700));
+
+        inst_a.close();
+        inst_b.close();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn persisted_size_initial_host_attach_echo_does_not_clobber_global_default() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(800.0, 500.0)
+            }
+        }
+
+        let path = unique_temp_prefs_path("attach-echo");
+        std::fs::write(&path, "editor_width = 1000\neditor_height = 625\n").expect("seed prefs");
+        let bounds = morf::HostBounds::new((640, 400), (800, 500)).with_max((1400, 900));
+
+        let mut editor = PluginEditor::from_bounds("AttachEcho", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path)
+            .with_initial_size(900, 560);
+        let win = NativeWindow::open(ParentWindow::Headless, 900, 560, "echo").expect("open");
+        editor.open_embedded_window(Ok(win), empty_test_ctx());
+
+        // Host echoes opening size on initial view attach (e.g. AUv2 gui_set_size): must NOT dirty.
+        assert!(editor.set_size(900, 560));
+        assert!(
+            editor
+                .pending_persisted_size_delay_at(Instant::now())
+                .is_none(),
+            "echoing opening size on attach must not schedule a persistence write"
+        );
+        editor.close();
+
+        let disk = std::fs::read_to_string(&path).expect("read prefs");
+        assert!(
+            disk.contains("editor_width = 1000") && disk.contains("editor_height = 625"),
+            "initial attach echo with with_initial_size must not clobber global default: {disk:?}"
+        );
+
+        // Once the user actually resizes to a new size, persistence commits normally.
+        let mut resized = PluginEditor::from_bounds("AttachEcho", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path)
+            .with_initial_size(900, 560);
+        let win2 = NativeWindow::open(ParentWindow::Headless, 900, 560, "echo-2").expect("open 2");
+        resized.open_embedded_window(Ok(win2), empty_test_ctx());
+        assert!(resized.set_size(1120, 700));
+        let due = Instant::now() + PERSISTED_SIZE_DEBOUNCE + Duration::from_millis(1);
+        assert!(resized.flush_persisted_size_if_due_at(due));
+        resized.close();
+
+        let disk_after = std::fs::read_to_string(&path).expect("read prefs after user resize");
+        assert!(
+            disk_after.contains("editor_width = 1120")
+                && disk_after.contains("editor_height = 700"),
+            "explicit user resize must update persisted default: {disk_after:?}"
         );
 
         let _ = std::fs::remove_file(&path);
