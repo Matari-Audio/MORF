@@ -184,52 +184,45 @@ fn expand(input: TokenStream, is_effect: bool) -> Result<TokenStream, String> {
     if let Some(p) = &file_path {
         let _ = writeln!(out, "const _: &str = ::core::include_str!({p:?});");
     }
-    out.push_str(&if is_effect {
-        morf_shade_compiler::rust_effect(&m, morf_shade_compiler::RT_SRC)
+    let (rust_src, msl_src, hlsl_src) = if is_effect {
+        (
+            morf_shade_compiler::rust_effect(&m, morf_shade_compiler::RT_SRC),
+            morf_shade_compiler::msl_effect(&m),
+            morf_shade_compiler::hlsl_effect(&m),
+        )
     } else {
-        morf_shade_compiler::rust(&m, morf_shade_compiler::RT_SRC)
-    });
+        (
+            morf_shade_compiler::rust(&m, morf_shade_compiler::RT_SRC),
+            morf_shade_compiler::msl(&m),
+            morf_shade_compiler::hlsl(&m),
+        )
+    };
+    out.push_str(&rust_src);
     let _ = write!(out, "const __SPIRV: &[u32] = &[");
     for w in &words {
         let _ = write!(out, "{w:#x},");
     }
+    let _ = writeln!(
+        out,
+        "];\nconst __MSL: &str = {msl_src:?};\nconst __HLSL: &str = {hlsl_src:?};"
+    );
+    out.push_str("const __WGSL: &[(&str, u32, u32)] = &[");
+    for f in &m.params {
+        let _ = write!(out, "({:?}, {}, {}),", f.name, f.offset, f.ty.n());
+    }
+    let _ = write!(
+        out,
+        "];\nconst _: () = ::core::assert!(morf::shader_params_match::<{params}>(__WGSL), \"shader `{name}`: the Rust params struct and the WGSL `struct Params` differ (names, order or types)\");\n"
+    );
+    let id = morf_shade_compiler::id(&src);
     if is_effect {
-        let msl_src = morf_shade_compiler::msl_effect(&m);
-        let hlsl_src = morf_shade_compiler::hlsl_effect(&m);
-        let _ = writeln!(
-            out,
-            "];\nconst __MSL: &str = {msl_src:?};\nconst __HLSL: &str = {hlsl_src:?};"
-        );
-        out.push_str("const __WGSL: &[(&str, u32, u32)] = &[");
-        for f in &m.params {
-            let _ = write!(out, "({:?}, {}, {}),", f.name, f.offset, f.ty.n());
-        }
         let _ = write!(
             out,
-            "];\nconst _: () = ::core::assert!(morf::shader_params_match::<{params}>(__WGSL), \"shader `{name}`: the Rust params struct and the WGSL `struct Params` differ (names, order or types)\");\n"
-        );
-        let _ = write!(
-            out,
-            "morf::ShaderEffect::<{params}>::new(morf::EffectShaderDesc {{ name: {name:?}, id: {:#x}, spirv: __SPIRV, msl: __MSL, hlsl: __HLSL, cpu: __shade, reach: f32::from_bits({:#010x}), reads_time: {} }}, <{params} as morf::ShaderParams>::FIELDS)\n}}",
-            morf_shade_compiler::id(&src),
+            "morf::ShaderEffect::<{params}>::new(morf::EffectShaderDesc {{ name: {name:?}, id: {id:#x}, spirv: __SPIRV, msl: __MSL, hlsl: __HLSL, cpu: __shade, reach: f32::from_bits({:#010x}), reads_time: {} }}, <{params} as morf::ShaderParams>::FIELDS)\n}}",
             reach.to_bits(),
             m.reads_time
         );
     } else {
-        let msl_src = morf_shade_compiler::msl(&m);
-        let hlsl_src = morf_shade_compiler::hlsl(&m);
-        let _ = writeln!(
-            out,
-            "];\nconst __MSL: &str = {msl_src:?};\nconst __HLSL: &str = {hlsl_src:?};"
-        );
-        out.push_str("const __WGSL: &[(&str, u32, u32)] = &[");
-        for f in &m.params {
-            let _ = write!(out, "({:?}, {}, {}),", f.name, f.offset, f.ty.n());
-        }
-        let _ = write!(
-            out,
-            "];\nconst _: () = ::core::assert!(morf::shader_params_match::<{params}>(__WGSL), \"shader `{name}`: the Rust params struct and the WGSL `struct Params` differ (names, order or types)\");\n"
-        );
         let source_path = match &file_path {
             Some(p) => {
                 format!("if ::core::cfg!(debug_assertions) {{ Some({p:?}) }} else {{ None }}")
@@ -238,8 +231,7 @@ fn expand(input: TokenStream, is_effect: bool) -> Result<TokenStream, String> {
         };
         let _ = write!(
             out,
-            "morf::ShaderFill::<{params}>::new(morf::ShaderDesc {{ name: {name:?}, id: {:#x}, spirv: __SPIRV, msl: __MSL, hlsl: __HLSL, cpu: __shade, params: <{params} as morf::ShaderParams>::FIELDS, reads_time: {}, reads_pointer: {}, extended: {}, source_path: {source_path} }})\n}}",
-            morf_shade_compiler::id(&src),
+            "morf::ShaderFill::<{params}>::new(morf::ShaderDesc {{ name: {name:?}, id: {id:#x}, spirv: __SPIRV, msl: __MSL, hlsl: __HLSL, cpu: __shade, params: <{params} as morf::ShaderParams>::FIELDS, reads_time: {}, reads_pointer: {}, extended: {}, source_path: {source_path} }})\n}}",
             m.reads_time,
             m.reads_pointer || decl_pointer,
             m.uses_extended_header()
