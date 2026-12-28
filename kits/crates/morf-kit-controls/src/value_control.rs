@@ -158,6 +158,7 @@ struct Spec<'a> {
     wrap: bool,
     vertical: bool,
     spread: bool,
+    hover_value: bool,
 }
 
 /// Builds a control; see [`value`].
@@ -311,6 +312,11 @@ impl<'a, V: Value> ValueControl<'a, V> {
     /// both always shown. Does not clobber [`Self::floating_readout`] or [`ReadoutMode::FloatingOnDrag`].
     pub fn spread(mut self) -> Self {
         self.spec.spread = true;
+        self
+    }
+    /// Show the value of a centered bar in place of its label on pointer hover.
+    pub fn hover_value(mut self) -> Self {
+        self.spec.hover_value = true;
         self
     }
     pub fn size(mut self, size: ControlSize) -> Self {
@@ -607,6 +613,7 @@ impl<'a, V: Value> ValueControl<'a, V> {
 
         let bar_at_rest_showing_label = self.spec.face == ControlFace::Bar
             && !is_spread
+            && !(self.spec.hover_value && hovered)
             && !dragging
             && edit.is_none()
             && !name.is_empty();
@@ -1502,7 +1509,10 @@ impl Draw<'_, '_> {
         let t = self.t;
         if self.edit.is_some() {
             self.readout_styled(ui, false, Type::Label, ink, TextAlign::Center)
-        } else if self.dragging || self.name.is_empty() {
+        } else if self.dragging
+            || (self.spec.hover_value && ui.hovered(self.id))
+            || self.name.is_empty()
+        {
             let align = self.spec.readout_align.unwrap_or(TextAlign::Center);
             let mut el = ink_text(t, self.text.as_str(), Type::Label, Face::Mono, ink)
                 .lines(1)
@@ -1625,7 +1635,10 @@ impl Draw<'_, '_> {
             }
             if spread {
                 mk = mk.str(&self.name).str(&self.text);
-            } else if self.dragging || self.name.is_empty() {
+            } else if self.dragging
+                || (self.spec.hover_value && ui.hovered(self.id))
+                || self.name.is_empty()
+            {
                 mk = mk.u64(1).str(&self.text);
             } else {
                 mk = mk.u64(0).str(&self.name);

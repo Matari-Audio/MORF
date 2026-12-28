@@ -76,6 +76,11 @@ fn is_active_popup(ui: &mut Ui, popup_id: Id) -> bool {
     ui.local::<ActivePopup>(Id::default()).owner == Some(popup_id)
 }
 
+/// Whether the select owning this trigger currently has its menu open.
+pub fn select_is_open(ui: &mut Ui, trigger: Id) -> bool {
+    ui.local::<PopupState>(trigger).open && is_active_popup(ui, menu_part_id(trigger))
+}
+
 /// Returns the hit-test id of the transparent scrim barrier paired with `popup_id`.
 #[must_use]
 pub fn popup_scrim_id(popup_id: impl Into<Id>) -> Id {
