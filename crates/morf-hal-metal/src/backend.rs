@@ -15,12 +15,12 @@ use morf_hal_core::compute::{
     ComputePipelineId,
 };
 #[cfg(target_os = "macos")]
-use morf_hal_core::effects::{GpuFrameEffects, GpuLayer};
+use morf_hal_core::effects::GpuLayer;
 #[cfg(target_os = "macos")]
 use morf_hal_core::ffi::{
     DispatchStats, DrawCall, FfiExecutor, GpuShader, LayerOrigin, NativeSurface, PipelineId,
     PresentAges, PresentConfig, SurfaceId, dispatch_stream, f16_to_f32, grow_stroke_scratch_extent,
-    scan_stroke_requirements, validate_stroke_window,
+    validate_stroke_window,
 };
 use morf_hal_core::ffi::{
     FfiError, PresentOutcome, RenderPassDesc, ScissorRect, copy_staging, stage_atlas_rows,
@@ -39,9 +39,9 @@ use morf_hal_core::scene3d::{
 };
 #[cfg(target_os = "macos")]
 use morf_hal_core::{
-    AdapterFilter, AdapterInfo, BackdropBarrier, CommandStream, DeviceType, FallbackReason,
-    GpuCommand, HalAsyncErrorWake, HalStageHook, HalWatchdogStage, HardwareSelection, StrokeDraw,
-    atlas_uploads_bytes, with_hal_stage,
+    AdapterFilter, AdapterInfo, BackdropBarrier, DeviceType, FallbackReason, HalAsyncErrorWake,
+    HalStageHook, HalWatchdogStage, HardwareSelection, StrokeDraw, atlas_uploads_bytes,
+    with_hal_stage,
 };
 
 use std::path::PathBuf;
@@ -1047,6 +1047,11 @@ pub unsafe fn stage_atlas_chunk_rows(
     desc: &AtlasTextureDesc,
     chunk: AtlasRowChunk,
 ) -> Result<usize, FfiError> {
+    if dst_ptr.is_null() {
+        return Err(FfiError::Backend("null staging buffer"));
+    }
+    // SAFETY: writable size is guaranteed by the caller.
+    let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, chunk.staged_bytes) };
     let mut staged = 0usize;
     for (local_row, row) in up
         .rows(desc)?
@@ -1054,7 +1059,7 @@ pub unsafe fn stage_atlas_chunk_rows(
         .take(chunk.rect.height as usize)
         .enumerate()
     {
-        copy_staging(dst_ptr, chunk.staged_bytes, local_row * row_bytes, row)?;
+        copy_staging(dst, local_row * row_bytes, row)?;
         staged += row_bytes;
     }
     Ok(staged)
@@ -1823,7 +1828,7 @@ fn bloom_pyramid_dims(viewport: [u32; 2]) -> [[u32; 2]; 3] {
 /// Computes `(bloom_pyramid_dims, present_ext)` for `record_post`: the 3 Dual-Kawase bloom
 /// mip dimensions strictly follow `viewport` (matching `ensure_post(viewport, true)`), while
 /// the final present pass targets the drawable's actual `present_ext`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 #[inline]
 #[must_use]
 fn bloom_and_present_dims(viewport: [u32; 2], present_ext: [u32; 2]) -> ([[u32; 2]; 3], [u32; 2]) {
@@ -1831,49 +1836,13 @@ fn bloom_and_present_dims(viewport: [u32; 2], present_ext: [u32; 2]) -> ([[u32; 
 }
 
 #[cfg(any(target_os = "macos", test))]
-#[inline]
-fn linear_to_srgb_channel(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.003_130_8 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-/// Encodes a premultiplied linear target clear color into the exact RGBA `MTLClearColor` expected
-/// by `post.metal` mode 3 when clearing uncovered live-resize drawable strips.
-#[cfg(any(target_os = "macos", test))]
-#[must_use]
 fn encode_clear_for_metal_output(
     linear: [f32; 4],
     cfg: morf_hal_core::PresentConfig,
     srgb_hw: bool,
     premul: bool,
 ) -> [f32; 4] {
-    let alpha = linear[3].clamp(0.0, 1.0);
-    let mut rgb = [0.0f32; 3];
-    for (dst, &ch) in rgb.iter_mut().zip(&linear[..3]) {
-        let straight = if alpha > 1e-6 {
-            ch.max(0.0) / alpha
-        } else {
-            0.0
-        };
-        let hdr = (straight * cfg.exposure).max(0.0);
-        let mapped = if hdr > 0.95 {
-            let over = hdr - 0.95;
-            (0.95 + 0.05 * (over / (0.05 + over))).clamp(0.0, 1.0)
-        } else {
-            hdr.clamp(0.0, 1.0)
-        };
-        let encoded = if srgb_hw {
-            mapped
-        } else {
-            linear_to_srgb_channel(mapped)
-        };
-        *dst = if premul { encoded * alpha } else { encoded };
-    }
-    [rgb[0], rgb[1], rgb[2], alpha]
+    morf_hal_core::frame::encode_clear_for_output(linear, Some(cfg), srgb_hw, premul)
 }
 
 /// Maps rotating `CAMetalDrawable.texture` pointer identities to stable `PresentAges` image indices (`0..4`).
@@ -1996,6 +1965,7 @@ fn encode_atlas_blit(
 /// (and cross-OS parity tests).
 #[derive(Debug)]
 pub struct MetalPassState {
+    ring_capacity: usize,
     staging_ptr: *mut u8,
     staging_capacity: usize,
     atlas_cursor: usize,
@@ -2020,6 +1990,7 @@ impl MetalPassState {
         Self {
             staging_ptr,
             staging_capacity,
+            ring_capacity: staging_capacity,
             atlas_cursor,
             pass_extent: [0; 2],
             scissor: MTLScissorRect {
@@ -2096,15 +2067,27 @@ impl MetalPassState {
                 .ok_or(FfiError::UploadOutOfBounds {
                     offset,
                     len: bytes.len(),
-                    capacity: self.staging_capacity,
+                    capacity: self.ring_capacity,
                 })?;
-            if end <= self.staging_capacity
+            if end <= self.ring_capacity
                 && core::ptr::eq(bytes.as_ptr(), self.staging_ptr.wrapping_add(offset))
             {
                 return Ok(0);
             }
         }
-        copy_staging(self.staging_ptr, self.staging_capacity, offset, bytes).map(|()| bytes.len())
+        {
+            let capacity = self.ring_capacity;
+            morf_hal_core::ffi::validate_upload(offset, bytes.len(), capacity)?;
+            if self.staging_ptr.is_null() {
+                return Err(FfiError::Backend("null staging buffer"));
+            }
+            // SAFETY: only the validated destination is borrowed. The in-place case returned above.
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(self.staging_ptr.add(offset), bytes.len())
+            };
+            copy_staging(dst, 0, bytes)
+        }
+        .map(|()| bytes.len())
     }
 
     pub fn prepare_atlas_upload<'a, T>(
@@ -2136,7 +2119,26 @@ impl MetalPassState {
         desc: &AtlasTextureDesc,
     ) -> Result<(usize, usize), FfiError> {
         let offset = self.atlas_cursor.next_multiple_of(16);
-        let staged = stage_atlas_rows(self.staging_ptr, staging_end, offset, row_bytes, up, desc)?;
+        let staged = stage_atlas_rows(
+            {
+                let end = staging_end.min(self.staging_capacity);
+                let len = row_bytes
+                    .checked_mul(up.rect.height as usize)
+                    .ok_or(FfiError::Backend("atlas length overflow"))?;
+                if self.staging_ptr.is_null() || offset.checked_add(len).is_none_or(|n| n > end) {
+                    return Err(FfiError::AtlasStagingFull {
+                        required: offset.saturating_add(len),
+                        capacity: end,
+                    });
+                }
+                // SAFETY: borrow only this upload, disjoint from the ring and other in-flight slots.
+                unsafe { core::slice::from_raw_parts_mut(self.staging_ptr.add(offset), len) }
+            },
+            0,
+            row_bytes,
+            up,
+            desc,
+        )?;
         self.atlas_cursor = offset + staged;
         Ok((offset, staged))
     }
@@ -2503,8 +2505,6 @@ pub(crate) mod device {
         }
     }
 
-    const HDR_HOLD: u64 = 30;
-
     type MtlTex = Retained<ProtocolObject<dyn MTLTexture>>;
     type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
 
@@ -2583,13 +2583,14 @@ pub(crate) mod device {
             self.length()
         }
     }
+    use morf_hal_core::frame::{ShaderKey, lookup};
     type MtlLib = Retained<ProtocolObject<dyn MTLLibrary>>;
     type MtlFn = Retained<ProtocolObject<dyn MTLFunction>>;
     type MtlPso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
     type MtlSampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
     type MtlArchive = Retained<ProtocolObject<dyn MTLBinaryArchive>>;
     type MtlCmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
-    type BlendedPipeKey = (u64, MTLPixelFormat, BlendMode, bool, bool, MtlPso);
+    type BlendedPipeKey = (morf_hal_core::frame::PipelineKey<MTLPixelFormat>, MtlPso);
     type GlyphBakeArgs<'a> = (
         &'a ProtocolObject<dyn MTLTexture>,
         &'a ProtocolObject<dyn MTLRenderPipelineState>,
@@ -2715,57 +2716,24 @@ pub(crate) mod device {
 
     /// Full Metal blend attachment descriptor matching all `BlendMode` variants.
     fn metal_blend_att(blend: BlendMode, uncovered: bool) -> MetalBlendAtt {
-        use BlendMode as B;
         use MTLBlendFactor as F;
         use MTLBlendOperation as O;
-        const ALL: MTLColorWriteMask = MTLColorWriteMask::All;
-        const ALPHA: MTLColorWriteMask = MTLColorWriteMask::Alpha;
-        if uncovered {
-            return MetalBlendAtt::sym(true, F::OneMinusDestinationAlpha, F::One, O::Add, ALL);
+        let (en, sc, dc, oc, sa, da, oa, mask) = morf_hal_core::frame::BlendFactors {
+            zero: F::Zero,
+            one: F::One,
+            src_alpha: F::SourceAlpha,
+            inv_src_alpha: F::OneMinusSourceAlpha,
+            inv_dst_alpha: F::OneMinusDestinationAlpha,
+            dst_color: F::DestinationColor,
+            inv_src_color: F::OneMinusSourceColor,
+            add: O::Add,
+            rev_sub: O::ReverseSubtract,
+            rgba: MTLColorWriteMask::All,
+            alpha: MTLColorWriteMask::Alpha,
         }
-        match blend {
-            B::SrcOver | B::Overlay => {
-                MetalBlendAtt::sym(true, F::One, F::OneMinusSourceAlpha, O::Add, ALL)
-            }
-            B::Opaque => MetalBlendAtt::sym(false, F::One, F::Zero, O::Add, ALL),
-            B::Add => MetalBlendAtt::sym(true, F::One, F::One, O::Add, ALL),
-            B::Sub => MetalBlendAtt::new(
-                true,
-                F::One,
-                F::One,
-                O::ReverseSubtract,
-                F::Zero,
-                F::One,
-                O::Add,
-                ALL,
-            ),
-            B::Multiply => MetalBlendAtt::new(
-                true,
-                F::DestinationColor,
-                F::OneMinusSourceAlpha,
-                O::Add,
-                F::Zero,
-                F::One,
-                O::Add,
-                ALL,
-            ),
-            B::Screen => MetalBlendAtt::new(
-                true,
-                F::One,
-                F::OneMinusSourceColor,
-                O::Add,
-                F::One,
-                F::OneMinusSourceAlpha,
-                O::Add,
-                ALL,
-            ),
-            // Mask modes write only bit 0 (`MTLColorWriteMask::Alpha`, bitmask `0x1`).
-            B::MaskAdd => MetalBlendAtt::sym(true, F::One, F::OneMinusSourceAlpha, O::Add, ALPHA),
-            B::MaskRemove => MetalBlendAtt::sym(true, F::One, F::One, O::ReverseSubtract, ALPHA),
-            B::MaskMult => MetalBlendAtt::sym(true, F::Zero, F::SourceAlpha, O::Add, ALL),
-        }
+        .resolve(blend, uncovered);
+        MetalBlendAtt::new(en, sc, dc, oc, sa, da, oa, mask)
     }
-
     #[allow(clippy::too_many_arguments)]
     fn make_pso_att(
         device: &ProtocolObject<dyn MTLDevice>,
@@ -3227,8 +3195,13 @@ pub(crate) mod device {
         ) -> Self {
             let atlas_cursor = ctx.atlas_staging_offset;
             Self {
-                // SAFETY: `staging_ptr` maps `staging_capacity` writable bytes for the executor's lifetime.
-                state: unsafe { MetalPassState::new(staging_ptr, staging_capacity, atlas_cursor) },
+                // SAFETY: the live staging MTLBuffer covers the ring and all per-slot atlas slices.
+                state: MetalPassState {
+                    ring_capacity: staging_capacity,
+                    ..unsafe {
+                        MetalPassState::new(staging_ptr, ctx.staging_buf.length(), atlas_cursor)
+                    }
+                },
                 encoder: None,
                 pending_pass: None,
                 enc_cache: MetalEncoderCache::new(),
@@ -3866,13 +3839,8 @@ pub(crate) mod device {
 
         fn bind_shader(&mut self, slot: Option<u32>, blend: BlendMode) -> Result<(), FfiError> {
             self.state.require_in_pass("BindShader")?;
-            let (pso, pass2) = resolve_shader_binding(
-                self.pipelines,
-                self.blend_pipes,
-                slot,
-                blend,
-                |(s, b, p1, p2)| (*s == slot && *b == blend).then(|| (p1.clone(), p2.clone())),
-            )?;
+            let (pso, pass2) =
+                morf_hal_core::frame::binding(self.pipelines, self.blend_pipes, slot, blend)?;
             self.active_pipe = Some(pso);
             self.active_profile = if slot.is_none() {
                 MetalBindProfile::Quad
@@ -4221,6 +4189,7 @@ pub(crate) mod device {
         shared: Arc<SharedMetalContext>,
         sampler: MtlSampler,
         dummy_tex: MtlTex,
+        zero_tile: Option<MtlTex>,
         binary_archive: Option<MtlArchive>,
         pipeline_cache_path: Option<PathBuf>,
         pipeline_cache_loaded_bytes: usize,
@@ -4238,12 +4207,10 @@ pub(crate) mod device {
         glyph_bake_pipe: Option<MtlPso>,
         post_pipes: [Option<MtlPso>; 3],
         present_pipes: Vec<(MTLPixelFormat, MtlPso)>,
-        shaders: Vec<(u64, MtlLib, MtlFn)>,
-        effect_shaders: Vec<(u64, MtlLib, MtlPso)>,
+        shaders: Vec<(ShaderKey, (MtlLib, MtlFn))>,
+        effect_shaders: Vec<(ShaderKey, (MtlLib, MtlPso))>,
         blended_pipes: Vec<BlendedPipeKey>,
-        frame_pipes: Vec<MtlPso>,
-        frame_blend_pipes: Vec<morf_hal_core::BlendEntry<MtlPso>>,
-        frame_effect_pipes: Vec<MtlPso>,
+        frame_pipes: morf_hal_core::device::FramePipelines<MtlPso>,
         slots: [MetalSlot; FRAMES_IN_FLIGHT],
         fx_pools: [effects::MetalFxPool; FRAMES_IN_FLIGHT],
         active_slot: usize,
@@ -4276,10 +4243,6 @@ pub(crate) mod device {
         hdr_until: u64,
         frames: u64,
         direct: bool,
-        glyph_bake: Option<(u32, u32, bool)>,
-        frame_spec: Option<u32>,
-        damage_tiles: [[u32; 4]; 16],
-        damage_tiles_len: usize,
         last_gpu_frame: u64,
         last_gpu_ns: Option<u64>,
         device_lost: bool,
@@ -4340,6 +4303,7 @@ pub(crate) mod device {
                 shared,
                 sampler,
                 dummy_tex,
+                zero_tile: None,
                 binary_archive,
                 pipeline_cache_path: cache_path,
                 pipeline_cache_loaded_bytes,
@@ -4360,9 +4324,7 @@ pub(crate) mod device {
                 shaders: Vec::new(),
                 effect_shaders: Vec::new(),
                 blended_pipes: Vec::new(),
-                frame_pipes: Vec::new(),
-                frame_blend_pipes: Vec::new(),
-                frame_effect_pipes: Vec::new(),
+                frame_pipes: Default::default(),
                 slots: core::array::from_fn(|_| MetalSlot::default()),
                 fx_pools: core::array::from_fn(|_| effects::MetalFxPool::default()),
                 active_slot: 0,
@@ -4395,10 +4357,6 @@ pub(crate) mod device {
                 hdr_until: 0,
                 frames: 0,
                 direct: false,
-                glyph_bake: None,
-                frame_spec: None,
-                damage_tiles: [[0; 4]; 16],
-                damage_tiles_len: 0,
                 last_gpu_frame: 0,
                 last_gpu_ns: None,
                 device_lost: false,
@@ -4487,7 +4445,7 @@ pub(crate) mod device {
         }
         #[must_use]
         pub fn has_pending_compute(&self) -> bool {
-            self.compute.has_pending()
+            !self.compute.pending.is_empty()
         }
         #[must_use]
         pub const fn last_gpu_ns(&self) -> Option<u64> {
@@ -4528,17 +4486,6 @@ pub(crate) mod device {
                 + self.blended_pipes.len()
                 + self.effect_shaders.len()
         }
-        pub fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
-            self.glyph_bake = bake;
-        }
-        pub fn set_frame_spec(&mut self, has_clip: bool, has_stroke_grad: bool) {
-            self.frame_spec = Some((u32::from(has_clip) << 1) | (u32::from(has_stroke_grad) << 2));
-        }
-        pub fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]) {
-            let n = tiles.len().min(self.damage_tiles.len());
-            self.damage_tiles[..n].copy_from_slice(&tiles[..n]);
-            self.damage_tiles_len = n;
-        }
         pub fn set_present_config(&mut self, config: Option<PresentConfig>) {
             if self.config != config {
                 self.ages.invalidate();
@@ -4558,25 +4505,17 @@ pub(crate) mod device {
                     .map_or(MTLPixelFormat::RGBA8Unorm_sRGB, |s| s.format),
             )
         }
-        fn needs_hdr(&self, hdr_peak: f32, effects: bool) -> bool {
-            let cfg = self
-                .config
-                .or_else(|| self.surface.is_some().then(PresentConfig::default));
-            hdr_peak > 1.0
-                || effects
-                || cfg.is_none_or(|c| {
-                    !c.direct
-                        || (c.exposure - 1.0).abs() > 1e-4
-                        || (c.bloom_intensity > 0.0 && hdr_peak > c.bloom_threshold)
-                })
-        }
-        fn frame_format(&self, hdr: bool, changed: bool) -> MTLPixelFormat {
-            if !changed && let Some((_, fmt, _)) = self.target {
-                return fmt;
-            }
-            match self.ldr_format() {
-                Some(f) if !hdr && self.opaque && self.frames >= self.hdr_until => f,
-                _ => MTLPixelFormat::RGBA16Float,
+        fn target_state(&self) -> morf_hal_core::frame::TargetState<MTLPixelFormat> {
+            morf_hal_core::frame::TargetState {
+                current: self.target.as_ref().map(|t| t.1),
+                direct: self.ldr_format(),
+                hdr: MTLPixelFormat::RGBA16Float,
+                config: self
+                    .config
+                    .or_else(|| self.surface.is_some().then(PresentConfig::default)),
+                opaque: self.opaque,
+                frames: self.frames,
+                hdr_until: self.hdr_until,
             }
         }
         #[must_use]
@@ -4586,15 +4525,10 @@ pub(crate) mod device {
             effects: bool,
             damage: Option<[u32; 4]>,
         ) -> bool {
-            let changed = damage.is_none_or(|d| d[2] > 0 && d[3] > 0);
             self.skipped_covered_draw
                 .requires_full_frame(damage.is_some())
-                || (damage.is_some()
-                    && self.target.as_ref().is_some_and(|(_, fmt, _)| {
-                        *fmt != self.frame_format(self.needs_hdr(hdr_peak, effects), changed)
-                    }))
+                || self.target_state().switches(hdr_peak, effects, damage)
         }
-
         fn retire(&mut self, tex: Retained<ProtocolObject<dyn MTLTexture>>) {
             if self.frames > self.done {
                 self.graveyard.push((self.frames, tex));
@@ -4978,11 +4912,11 @@ pub(crate) mod device {
                     usage,
                 )?;
                 clear_tex_sync(&self.shared.queue, &tex)?;
-                if let Some(pos) = self.atlases.iter().position(|(_, d)| d.id == desc.id) {
-                    let (old, _) = self.atlases.swap_remove(pos);
+                if let Some((old, _)) =
+                    morf_hal_core::atlas::replace_slot(&mut self.atlases, (tex, desc), |s| s.1.id)
+                {
                     self.retire(old);
                 }
-                self.atlases.push((tex, desc));
                 Ok(())
             })
         }
@@ -5044,19 +4978,13 @@ pub(crate) mod device {
             if !self.supports_compute() {
                 return Err(FfiError::Backend("Metal device lacks compute support"));
             }
-            match op {
-                ComputeOp::RegisterPipeline(_)
-                | ComputeOp::DestroyPipeline(_)
-                | ComputeOp::CreateBuffer(_)
-                | ComputeOp::DestroyBuffer(_) => self.apply_compute_management(op),
-                ComputeOp::UploadBuffer(_) | ComputeOp::Dispatch(_) => {
-                    self.compute.push_pending(op)
-                }
+            if let Some(batch) = self.compute.pending.enqueue(op)? {
+                self.execute_compute_ops(batch)?;
             }
+            Ok(())
         }
-
         pub fn clear_queued_compute(&mut self) {
-            self.compute.clear_pending();
+            self.compute.pending.clear();
         }
 
         fn execute_compute_batch_sync(
@@ -5103,6 +5031,7 @@ pub(crate) mod device {
             &mut self,
             ops: Vec<ComputeOp>,
         ) -> Result<Option<u64>, FfiError> {
+            let ops = self.compute.pending.before_management(ops);
             if ops.is_empty() {
                 return Ok(None);
             }
@@ -5677,8 +5606,9 @@ pub(crate) mod device {
             id: u64,
             msl: &str,
         ) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, FfiError> {
-            if let Some((_, _, fs)) = self.shaders.iter().find(|s| s.0 == id) {
-                return Ok(fs.clone());
+            let key = ShaderKey::Fill(id);
+            if let Some((_, fs)) = lookup(&self.shaders, key) {
+                return Ok(fs);
             }
             let lib = with_hal_stage(
                 self.stage_hook.0.as_deref(),
@@ -5687,7 +5617,7 @@ pub(crate) mod device {
             )
             .map_err(|_| FfiError::Backend("custom MSL shader rejected by Metal"))?;
             let fs = lib_fn_spec(&lib, "fs_main", &[])?;
-            self.shaders.push((id, lib, fs.clone()));
+            self.shaders.push((key, (lib, fs.clone())));
             Ok(fs)
         }
 
@@ -5702,14 +5632,24 @@ pub(crate) mod device {
             ldr: bool,
             has_clip: bool,
         ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, FfiError> {
-            let clip = has_clip && shader_id == 0;
-            if shader_id == 0 && blend == BlendMode::SrcOver && !uncovered {
+            let clip = has_clip && msl.is_none();
+            if msl.is_none() && blend == BlendMode::SrcOver && !uncovered {
                 return self.quad_pipe(fmt, quad_spec_flags(ldr, clip));
             }
-            if let Some((_, _, _, _, _, pso)) = self.blended_pipes.iter().find(|p| {
-                p.0 == shader_id && p.1 == fmt && p.2 == blend && p.3 == uncovered && p.4 == clip
-            }) {
-                return Ok(pso.clone());
+            use morf_hal_core::frame::PipelineKey;
+            let key = PipelineKey {
+                shader: if msl.is_some() {
+                    ShaderKey::Fill(shader_id)
+                } else {
+                    ShaderKey::Builtin
+                },
+                format: fmt,
+                blend,
+                uncovered,
+                clip,
+            };
+            if let Some(pipe) = lookup(&self.blended_pipes, key) {
+                return Ok(pipe);
             }
             let (qlib, qvs) = self.ensure_quad_lib()?;
             let fs = match msl {
@@ -5719,34 +5659,8 @@ pub(crate) mod device {
             let pso = self
                 .build_pso_att(&qvs, &fs, fmt, metal_blend_att(blend, uncovered))
                 .map_err(|_| FfiError::Backend("custom Metal blend pipeline failed"))?;
-            self.blended_pipes
-                .push((shader_id, fmt, blend, uncovered, clip, pso.clone()));
+            self.blended_pipes.push((key, pso.clone()));
             Ok(pso)
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn prepare_frame_pipes(
-            &mut self,
-            first: MtlPso,
-            fmt: MTLPixelFormat,
-            ldr: bool,
-            has_clip: bool,
-            stream: &CommandStream<'_>,
-            shaders: &[GpuShader<'_>],
-            out: &mut Vec<MtlPso>,
-            out_blends: &mut Vec<morf_hal_core::BlendEntry<MtlPso>>,
-        ) -> Result<(), FfiError> {
-            out.clear();
-            out.push(first);
-            morf_hal_core::prepare_blends(
-                stream,
-                shaders,
-                out_blends,
-                |shader, blend, uncovered| {
-                    let (id, msl) = shader.map_or((0u64, None), |s| (s.id, Some(s.msl)));
-                    self.blend_pipe(id, msl, fmt, blend, uncovered, ldr, has_clip)
-                },
-            )
         }
 
         fn effect_pipes(
@@ -5760,8 +5674,9 @@ pub(crate) mod device {
             }
             let (_, post_vs, _) = self.ensure_post_lib()?;
             for sh in shaders {
-                if let Some((_, _, pso)) = self.effect_shaders.iter().find(|s| s.0 == sh.id) {
-                    out.push(pso.clone());
+                let key = ShaderKey::Effect(sh.id);
+                if let Some((_, pso)) = lookup(&self.effect_shaders, key) {
+                    out.push(pso);
                     continue;
                 }
                 let lib = with_hal_stage(
@@ -5774,7 +5689,7 @@ pub(crate) mod device {
                 let pso = self
                     .build_pso(&post_vs, &fs, MTLPixelFormat::RGBA16Float, None)
                     .map_err(|_| FfiError::Backend("custom Metal effect pipeline failed"))?;
-                self.effect_shaders.push((sh.id, lib, pso.clone()));
+                self.effect_shaders.push((key, (lib, pso.clone())));
                 out.push(pso);
             }
             Ok(())
@@ -5853,61 +5768,37 @@ pub(crate) mod device {
                 .map_or(&*self.dummy_tex, |(t, _)| &**t)
         }
 
-        #[allow(clippy::too_many_arguments)]
-        pub fn execute(
-            &mut self,
-            stream: &CommandStream<'_>,
-            ssbo: [(usize, usize); 2],
-            record_copies: &[(usize, usize, usize)],
-            atlas: &[AtlasUploadDesc<'_>],
-            clear_color: Option<[f32; 4]>,
-            viewport: [u32; 2],
-            hdr_peak: f32,
-            damage: Option<[u32; 4]>,
-            shaders: &[GpuShader<'_>],
-            fx: &GpuFrameEffects<'_>,
-        ) -> Result<DispatchStats, FfiError> {
-            autoreleasepool(|_| {
-                self.execute_inner(
-                    stream,
-                    ssbo,
-                    record_copies,
-                    atlas,
-                    clear_color,
-                    viewport,
-                    hdr_peak,
-                    damage,
-                    shaders,
-                    fx,
-                )
-            })
-        }
-
-        #[allow(clippy::too_many_arguments)]
+        morf_hal_core::direct_frame_method!(execute);
         fn execute_inner(
             &mut self,
-            stream: &CommandStream<'_>,
-            ssbo: [(usize, usize); 2],
-            record_copies: &[(usize, usize, usize)],
-            atlas: &[AtlasUploadDesc<'_>],
-            clear_color: Option<[f32; 4]>,
-            viewport: [u32; 2],
-            hdr_peak: f32,
-            damage: Option<[u32; 4]>,
-            shaders: &[GpuShader<'_>],
-            fx: &GpuFrameEffects<'_>,
+            frame: &morf_hal_core::FrameExecDesc<'_, '_>,
+            scratch: &mut morf_hal_core::device::FramePipelines<MtlPso>,
         ) -> Result<DispatchStats, FfiError> {
+            let morf_hal_core::FrameExecDesc {
+                stream,
+                ssbo,
+                record_copies,
+                atlas,
+                clear_color,
+                viewport,
+                damage,
+                shaders,
+                fx,
+                glyph_bake,
+                frame_spec,
+                ..
+            } = *frame;
             self.last_error_meta = None;
             self.check_async_cb_error()?;
-            let changed = damage.is_none_or(|d| d[2] > 0 && d[3] > 0);
+            let changed = morf_hal_core::frame::changed(damage);
             let k = self.active_slot % FRAMES_IN_FLIGHT;
             let can_defer_busy = self.surface.is_some()
                 && changed
                 && super::should_skip_covered_encode(
                     !atlas.is_empty(),
                     !record_copies.is_empty(),
-                    self.glyph_bake.is_some(),
-                    self.compute.has_pending(),
+                    glyph_bake.is_some(),
+                    !self.compute.pending.is_empty(),
                 );
             if super::classify_metal_slot_preflight(self.slot_status(k), can_defer_busy)
                 == super::MetalSlotPreflight::DeferBusy
@@ -5938,36 +5829,21 @@ pub(crate) mod device {
                 .max()
                 .unwrap_or(0);
             self.ensure_records(max_records)?;
-            let config = self
-                .config
-                .or_else(|| self.surface.is_some().then(PresentConfig::default));
-            let has_fx = !fx.is_empty()
-                || stream
-                    .commands()
-                    .iter()
-                    .any(|c| matches!(c, GpuCommand::BackdropBlur(_) | GpuCommand::PushLayer(_)));
-            let effects = !shaders.is_empty()
-                || has_fx
-                || stream
-                    .commands()
-                    .iter()
-                    .any(|c| matches!(c, GpuCommand::BindShader(_, _)));
+            let config = self.target_state().config;
+
             if let Some(c) = clear_color {
                 self.last_clear_color = c;
             }
-            if damage.is_none() {
-                self.opaque = clear_color.is_some_and(|c| c[3] >= 1.0);
-            }
-            let hdr = self.needs_hdr(hdr_peak, effects);
-            if hdr && changed {
-                self.hdr_until = self.frames + HDR_HOLD;
-            }
-            let format = self.frame_format(hdr, changed);
-            let bloom =
-                config.is_some_and(|c| c.bloom_intensity > 0.0 && hdr_peak > c.bloom_threshold);
-            if self.switches_target(hdr_peak, effects, damage) {
+            if self
+                .skipped_covered_draw
+                .requires_full_frame(damage.is_some())
+            {
                 return Err(FfiError::NeedsFullFrame);
             }
+            let plan = self.target_state().plan(frame)?;
+            self.opaque = plan.opaque;
+            self.hdr_until = plan.hdr_until;
+            let (has_fx, bloom, format) = (plan.has_fx, plan.bloom, plan.format);
             self.ensure_target(viewport, format, bloom)?;
             let ldr = format != MTLPixelFormat::RGBA16Float;
             self.wait_slot(k)?;
@@ -5975,7 +5851,7 @@ pub(crate) mod device {
                 self.fx_pools[k].reset_frame();
             }
 
-            let stroke_req = scan_stroke_requirements(stream);
+            let stroke_req = plan.strokes;
             let (has_stroke, scratch_need) =
                 (stroke_req.has_stroke, stroke_req.union_scratch_extent);
             if let Some(need) = scratch_need {
@@ -5984,13 +5860,13 @@ pub(crate) mod device {
             // Read staged glyph bake and frame spec without consuming them yet so any fallible
             // setup step (`ensure_glyph_atlas`, PSO creation, `ensure_post`, `commandBuffer()`)
             // leaves them intact for retry/recovery instead of silently dropping pending bakes.
-            let glyph_bake = self.glyph_bake;
+
             let glyph_tex = if glyph_bake.is_some() {
                 Some(self.ensure_glyph_atlas()?)
             } else {
                 self.glyph_atlas.clone()
             };
-            let frame_spec = self.frame_spec.unwrap_or(0);
+
             let has_clip = (frame_spec & 2) != 0;
             let has_stroke_grad = (frame_spec & 4) != 0;
             let first = self.quad_pipe(format, quad_spec_flags(ldr, has_clip))?;
@@ -6013,28 +5889,17 @@ pub(crate) mod device {
                 self.ensure_post_pipes(has_fx)?;
             }
 
-            let mut pipelines = core::mem::take(&mut self.frame_pipes);
-            let mut blend_pipes = core::mem::take(&mut self.frame_blend_pipes);
-            let mut eff_pipes = core::mem::take(&mut self.frame_effect_pipes);
-            let prep = self
-                .prepare_frame_pipes(
-                    first,
-                    format,
-                    ldr,
-                    has_clip,
-                    stream,
-                    shaders,
-                    &mut pipelines,
-                    &mut blend_pipes,
-                )
-                .and_then(|()| self.effect_pipes(fx.effect_shaders, &mut eff_pipes));
-            if let Err(e) = prep {
-                self.frame_pipes = pipelines;
-                self.frame_blend_pipes = blend_pipes;
-                self.frame_effect_pipes = eff_pipes;
-                return Err(e);
-            }
-
+            let pipelines = [first];
+            morf_hal_core::prepare_blends(
+                stream,
+                shaders,
+                &mut scratch.blends,
+                |shader, blend, uncovered| {
+                    let (id, msl) = shader.map_or((0, None), |s| (s.id, Some(s.msl)));
+                    self.blend_pipe(id, msl, format, blend, uncovered, ldr, has_clip)
+                },
+            )?;
+            self.effect_pipes(fx.effect_shaders, &mut scratch.effects)?;
             let mut drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> = None;
             let mut drawable_guard: Option<InFlightDrawableGuard> = None;
             let mut probed_occluded = false;
@@ -6161,7 +6026,7 @@ pub(crate) mod device {
                         let has_atlas = !atlas.is_empty();
                         let has_record_copies = record_copies.iter().any(|&(_, _, l)| l > 0);
                         let has_glyph_bake = glyph_bake.is_some();
-                        let has_pending_compute = self.compute.has_pending();
+                        let has_pending_compute = !self.compute.pending.is_empty();
                         if should_skip_covered_encode(
                             has_atlas,
                             has_record_copies,
@@ -6171,9 +6036,6 @@ pub(crate) mod device {
                             // Latch so the next non-skipped frame repaints the full target instead
                             // of applying partial damage on top of skipped-frame stale pixels.
                             self.skipped_covered_draw.mark_skipped();
-                            self.frame_pipes = pipelines;
-                            self.frame_blend_pipes = blend_pipes;
-                            self.frame_effect_pipes = eff_pipes;
                             return Ok(DispatchStats {
                                 present_outcome,
                                 ..DispatchStats::default()
@@ -6193,20 +6055,14 @@ pub(crate) mod device {
             let Some(cb) = self.shared.queue.commandBuffer() else {
                 self.device_lost = true;
                 SHARED_METAL.invalidate(&self.shared);
-                self.frame_pipes = pipelines;
-                self.frame_blend_pipes = blend_pipes;
-                self.frame_effect_pipes = eff_pipes;
                 return Err(FfiError::Backend("Metal commandBuffer failed"));
             };
-            if self.compute.has_pending() {
-                let ops = self.compute.take_pending();
+            if !self.compute.pending.is_empty() {
+                let ops = self.compute.pending.take();
                 if let Err(e) =
                     self.compute
                         .encode_batch(&self.shared.device, &cb, k, &self.atlases, &ops)
                 {
-                    self.frame_pipes = pipelines;
-                    self.frame_blend_pipes = blend_pipes;
-                    self.frame_effect_pipes = eff_pipes;
                     return Err(e);
                 }
             }
@@ -6228,9 +6084,39 @@ pub(crate) mod device {
                         copy_ext,
                         &[[0, 0, copy_ext[0], copy_ext[1]]],
                     );
-                } else if damage.is_some() || clear_color.is_none() {
+                } else if !plan.pass_clears_target {
                     clear_tex_in_cb(&cb, &tgt_tex)?;
                 }
+            }
+            if !plan.clear_tiles.is_empty() {
+                // Transparent frames always use RGBA16F. Keep one immutable zero source per device.
+                if self.zero_tile.is_none() {
+                    let zero = make_tex(
+                        &self.shared.device,
+                        256,
+                        256,
+                        MTLPixelFormat::RGBA16Float,
+                        true,
+                    )?;
+                    clear_tex_sync(&self.shared.queue, &zero)?;
+                    self.zero_tile = Some(zero);
+                }
+                let zero = self
+                    .zero_tile
+                    .as_deref()
+                    .ok_or(FfiError::Backend("missing zero tile"))?;
+                let blit = cb
+                    .blitCommandEncoder()
+                    .map(ActiveBlitEnc::new)
+                    .ok_or(FfiError::Backend("Metal clear encoder unavailable"))?;
+                for [x, y, w, h] in morf_hal_core::frame::clear_blocks(plan.clear_tiles, viewport) {
+                    // SAFETY: blocks are clipped to both the 256-square source and the target viewport.
+                    unsafe {
+                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+ zero,0,0,MetalOrigin{x:0,y:0,z:0},MetalSize{width:w as usize,height:h as usize,depth:1},&tgt_tex,0,0,MetalOrigin{x:x as usize,y:y as usize,z:0});
+                    }
+                }
+                blit.end();
             }
             // GPU-timeline copy for persistent record uploads (no CPU/GPU race across 3 in-flight frames).
             let staging_buf = self
@@ -6243,9 +6129,6 @@ pub(crate) mod device {
             if !pending_grows.is_empty() || has_record_copies {
                 let Some(blit) = cb.blitCommandEncoder().map(ActiveBlitEnc::new) else {
                     self.pending_record_grows = pending_grows;
-                    self.frame_pipes = pipelines;
-                    self.frame_blend_pipes = blend_pipes;
-                    self.frame_effect_pipes = eff_pipes;
                     return Err(FfiError::Backend("Metal blitCommandEncoder failed"));
                 };
                 for (old_buf, dst_buf, used) in &pending_grows {
@@ -6260,9 +6143,6 @@ pub(crate) mod device {
                     let Some(records_buf) = self.records_buf.as_deref() else {
                         blit.end();
                         self.pending_record_grows = pending_grows;
-                        self.frame_pipes = pipelines;
-                        self.frame_blend_pipes = blend_pipes;
-                        self.frame_effect_pipes = eff_pipes;
                         return Err(FfiError::Backend("Metal records buffer missing"));
                     };
                     for &(src, dst, len) in record_copies {
@@ -6317,7 +6197,7 @@ pub(crate) mod device {
             let mut exec = MetalTypedExecutor::new(
                 &cb,
                 &pipelines,
-                &blend_pipes,
+                &scratch.blends,
                 self.staging.ptr(),
                 self.staging.ring_capacity(),
                 &self.atlases,
@@ -6338,7 +6218,7 @@ pub(crate) mod device {
                         self.post_pipes[1].as_deref(),
                         self.post_pipes[2].as_deref(),
                     ],
-                    effect_pipes: &eff_pipes,
+                    effect_pipes: &scratch.effects,
                     staging_buf: self.staging.buffer().map(|b| &**b),
                     styles_off: ssbo[1].0,
                     sampler: &self.sampler,
@@ -6355,10 +6235,7 @@ pub(crate) mod device {
             let chunk_buffers = exec.take_chunk_buffers();
             drop(exec);
             self.fx_pools[k] = fx_pool;
-            self.frame_pipes = pipelines;
-            self.frame_blend_pipes = blend_pipes;
-            self.frame_effect_pipes = eff_pipes;
-            let damage_tiles_len = core::mem::take(&mut self.damage_tiles_len);
+
             let mut pending_grows = pending_grows;
             let mut stats = match stats {
                 Ok(s) => s,
@@ -6375,44 +6252,16 @@ pub(crate) mod device {
             if let Some(cfg) = config
                 && let Some(ptex) = present_tex.as_deref()
             {
-                if bloom || present_ext != viewport {
-                    self.ages.invalidate();
-                }
-                let mut copy_tiles_buf = [[0u32; 4]; 16];
-                let (area, copy_tiles_n) = if present_ext == viewport {
-                    let frame_rects: Option<&[[u32; 4]]> =
-                        if damage.is_some() && damage_tiles_len > 0 {
-                            Some(&self.damage_tiles[..damage_tiles_len])
-                        } else {
-                            damage.as_ref().map(core::slice::from_ref)
-                        };
-                    let dmg = self.ages.present_rects(present_img_idx, frame_rects);
-                    let bbox = dmg.bbox(present_ext);
-                    let n = if !bloom && (self.surface.is_some() || self.post.presented) {
-                        let rects = dmg.rects();
-                        let count = rects.len().min(copy_tiles_buf.len());
-                        copy_tiles_buf[..count].copy_from_slice(&rects[..count]);
-                        count
-                    } else {
-                        0
-                    };
-                    (bbox, n)
-                } else {
-                    ([0, 0, present_ext[0], present_ext[1]], 0)
-                };
-                let copy_tiles = &copy_tiles_buf[..copy_tiles_n];
+                let region = plan.present(
+                    &mut self.ages,
+                    present_img_idx,
+                    present_ext,
+                    self.surface.is_none() && !self.post.presented,
+                );
+                let area = region.area;
+                let copy_tiles = region.tiles();
                 if ldr && present_ext == viewport {
-                    let fallback = [if area[2] > 0 && area[3] > 0 {
-                        area
-                    } else {
-                        [0, 0, viewport[0], viewport[1]]
-                    }];
-                    let rects: &[[u32; 4]] = if !copy_tiles.is_empty() {
-                        copy_tiles
-                    } else {
-                        &fallback
-                    };
-                    blit_copy_tex_rects(&cb, &tgt_tex, ptex, viewport, rects);
+                    blit_copy_tex_rects(&cb, &tgt_tex, ptex, viewport, region.rects());
                 } else if let Err(e) = self.record_post(
                     &cb,
                     cfg,
@@ -6434,8 +6283,7 @@ pub(crate) mod device {
             }
             // All fallible setup and encoding succeeded: consume staged glyph bake & frame spec,
             // attach a lock-free async completion error handler, then commit/present.
-            self.glyph_bake = None;
-            self.frame_spec = None;
+
             let next_frame_no = self.frames + 1;
             let error_claimed = Arc::new(FrameErrorClaim::new());
             let has_drawable = drawable_guard.is_some();
@@ -6505,7 +6353,7 @@ pub(crate) mod device {
             self.skipped_covered_draw
                 .on_committed_draw(damage.is_none());
             self.direct = ldr;
-            stats.present_outcome = present_outcome;
+            stats.present_outcome = self.ages.commit_outcome(present_outcome);
             Ok(stats)
         }
 
@@ -6523,83 +6371,37 @@ pub(crate) mod device {
             area: [u32; 4],
             copy_tiles: &[[u32; 4]],
         ) -> Result<(), FfiError> {
-            let (bloom_dims, present_ext) = super::bloom_and_present_dims(viewport, ext);
-            let mut bloom_src: Retained<ProtocolObject<dyn MTLTexture>> = self.dummy_tex.clone();
+            let present_ext = ext;
+            let pipe = self.present_pipe(out_fmt)?;
+            let mut bloom_src = &*self.dummy_tex;
             if bloom {
-                // Bloom attachments are allocated from `viewport` (`ensure_post(viewport, true)`),
-                // so bloom passes must always use `viewport` dims (reserving `present_ext` for present only).
-                let dims = bloom_dims;
-                let p0 = self.post_pipes[0]
-                    .clone()
-                    .ok_or(FfiError::Backend("Metal post pipeline 0 missing"))?;
-                let p1 = self.post_pipes[1]
-                    .clone()
-                    .ok_or(FfiError::Backend("Metal post pipeline 1 missing"))?;
-                let bloom_tex = [
-                    self.post.bloom[0]
-                        .clone()
-                        .ok_or(FfiError::Backend("Metal bloom texture 0 missing"))?,
-                    self.post.bloom[1]
-                        .clone()
-                        .ok_or(FfiError::Backend("Metal bloom texture 1 missing"))?,
-                    self.post.bloom[2]
-                        .clone()
-                        .ok_or(FfiError::Backend("Metal bloom texture 2 missing"))?,
-                ];
-                let mut src: &ProtocolObject<dyn MTLTexture> = tgt_tex;
-                for (i, &d) in dims.iter().enumerate() {
-                    let push = [
-                        1.0 / d[0] as f32,
-                        1.0 / d[1] as f32,
-                        if i == 0 { 0.0 } else { 1.0 },
-                        cfg.bloom_threshold,
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                    ];
+                let mut src = tgt_tex;
+                for (level, size, load, push) in
+                    morf_hal_core::frame::bloom_passes(viewport, cfg.bloom_threshold)
+                {
+                    let dst = self.post.bloom[level]
+                        .as_deref()
+                        .ok_or(FfiError::Backend("missing Metal bloom texture"))?;
+                    let pipe = self.post_pipes[usize::from(load)]
+                        .as_deref()
+                        .ok_or(FfiError::Backend("missing Metal bloom pipeline"))?;
                     self.post_pass_rects(
                         cb,
-                        &bloom_tex[i],
-                        d,
-                        &[[0, 0, d[0], d[1]]],
-                        &p0,
+                        dst,
+                        size,
+                        &[[0, 0, size[0], size[1]]],
+                        pipe,
                         src,
                         &self.dummy_tex,
                         push,
-                        false,
+                        load,
                         None,
                     )?;
-                    src = &bloom_tex[i];
+                    src = dst;
                 }
-                for i in (0..2).rev() {
-                    let d = dims[i];
-                    let push = [
-                        1.0 / d[0] as f32,
-                        1.0 / d[1] as f32,
-                        2.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                    ];
-                    self.post_pass_rects(
-                        cb,
-                        &bloom_tex[i],
-                        d,
-                        &[[0, 0, d[0], d[1]]],
-                        &p1,
-                        &bloom_tex[i + 1],
-                        &self.dummy_tex,
-                        push,
-                        true,
-                        None,
-                    )?;
-                }
-                bloom_src = bloom_tex[0].clone();
+                bloom_src = src;
             }
-            let pipe = self.present_pipe(out_fmt)?;
+
             let srgb_hw = out_fmt == MTLPixelFormat::RGBA8Unorm_sRGB
                 || out_fmt == MTLPixelFormat::BGRA8Unorm_sRGB;
             let uv_scale = present_uv_scale(viewport, self.target_cap, present_ext);
@@ -6609,16 +6411,7 @@ pub(crate) mod device {
                 .as_deref()
                 .is_some_and(|p| core::ptr::eq(out_tex, p));
             let premul = !is_post_out && self.surface.as_ref().is_some_and(|s| s.transparent);
-            let push = [
-                uv_scale[0],
-                uv_scale[1],
-                3.0,
-                if premul { 1.0 } else { 0.0 },
-                if bloom { cfg.bloom_intensity } else { 0.0 },
-                cfg.exposure,
-                if cfg.dither { 1.0 / 255.0 } else { 0.0 },
-                if srgb_hw { 0.0 } else { 1.0 },
-            ];
+            let push = cfg.present_push(uv_scale, bloom, premul, srgb_hw);
             let uncovered = present_ext[0] > viewport[0] || present_ext[1] > viewport[1];
             let scissor_bound = [
                 viewport[0].min(present_ext[0]),
@@ -6664,7 +6457,7 @@ pub(crate) mod device {
                 rects,
                 &pipe,
                 tgt_tex,
-                &bloom_src,
+                bloom_src,
                 push,
                 load,
                 clear,
@@ -7037,19 +6830,13 @@ pub(crate) mod device {
             &mut self,
             frame: &morf_hal_core::FrameExecDesc<'_, '_>,
         ) -> Result<DispatchStats, FfiError> {
-            Self::execute(
-                self,
-                frame.stream,
-                frame.ssbo,
-                frame.record_copies,
-                frame.atlas,
-                frame.clear_color,
-                frame.viewport,
-                frame.hdr_peak,
-                frame.damage,
-                frame.shaders,
-                frame.fx,
-            )
+            let mut scratch = core::mem::take(&mut self.frame_pipes);
+            let result = autoreleasepool(|_| self.execute_inner(frame, &mut scratch));
+            self.frame_pipes = scratch;
+            if result.is_err() {
+                self.ages.invalidate();
+            }
+            result
         }
 
         fn read_target_linear(&mut self, viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {

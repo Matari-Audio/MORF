@@ -13,17 +13,15 @@ use morf_hal_core::atlas::{AtlasTextureDesc, AtlasTextureId};
 use morf_hal_core::compute::{
     ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc, ComputeBufferId,
     ComputeCapability, ComputeDispatch, ComputeOp, ComputePipelineDesc, ComputePipelineId,
-    MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS, MAX_COMPUTE_PUSH_BYTES,
-    checked_binding_range, checked_upload_range, validate_declared_binding,
-    validate_dispatch_shape,
+    MAX_COMPUTE_BINDINGS, MAX_COMPUTE_PUSH_BYTES, checked_binding_range, checked_upload_range,
+    validate_declared_binding, validate_dispatch_shape,
 };
 use morf_hal_core::ffi::FfiError;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_BUFFER_DESC,
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device,
-    ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11UnorderedAccessView,
+    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Buffer,
+    ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
@@ -34,7 +32,7 @@ use crate::shared::{
 };
 
 const MAX_D3D11_UAV_SLOTS: usize = 8;
-const MAX_SLOT_DISPATCHES: usize = MAX_COMPUTE_BATCH_DISPATCHES;
+
 const DUMMY_BUF_BYTES: u32 = 16;
 
 const NONE_RTV_1: [Option<ID3D11RenderTargetView>; 1] = [None];
@@ -126,19 +124,10 @@ pub(crate) struct D3d11ComputeState {
     dummy_uav_bufs: [Option<ID3D11Buffer>; MAX_D3D11_UAV_SLOTS],
     dummy_tex_uavs: [Option<ID3D11UnorderedAccessView>; MAX_D3D11_UAV_SLOTS],
     dummy_texs: [Option<ID3D11Texture2D>; MAX_D3D11_UAV_SLOTS],
-    pending: Vec<ComputeOp>,
+    pub(crate) pending: morf_hal_core::compute::ComputeQueue,
 }
 
 impl D3d11ComputeState {
-    #[must_use]
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    pub(crate) fn clear_pending(&mut self) {
-        self.pending.clear();
-    }
-
     #[must_use]
     pub(crate) fn buffer_bytes(&self) -> (usize, usize) {
         let dev: usize = self.buffers.values().map(|b| b.capacity).sum();
@@ -279,39 +268,6 @@ impl D3d11ComputeState {
         self.buffers.remove(&id);
     }
 
-    pub(crate) fn queue_op(&mut self, shared: &SharedD3d11, op: ComputeOp) -> Result<(), FfiError> {
-        match op {
-            ComputeOp::RegisterPipeline(desc) => {
-                self.register_pipeline(shared, desc, CacheFlush::Immediate)
-            }
-            ComputeOp::DestroyPipeline(id) => {
-                self.destroy_pipeline(id);
-                Ok(())
-            }
-            ComputeOp::CreateBuffer(desc) => self.create_buffer(shared.device(), desc),
-            ComputeOp::DestroyBuffer(id) => {
-                self.destroy_buffer(id);
-                Ok(())
-            }
-            ComputeOp::UploadBuffer(_) | ComputeOp::Dispatch(_) => {
-                if matches!(op, ComputeOp::Dispatch(_)) {
-                    let count = self
-                        .pending
-                        .iter()
-                        .filter(|p| matches!(p, ComputeOp::Dispatch(_)))
-                        .count();
-                    if count >= MAX_SLOT_DISPATCHES {
-                        return Err(FfiError::Backend(
-                            "exceeded maximum compute dispatches per frame slot",
-                        ));
-                    }
-                }
-                self.pending.push(op);
-                Ok(())
-            }
-        }
-    }
-
     pub(crate) fn flush_pending(
         &mut self,
         st: &mut SharedState,
@@ -322,7 +278,7 @@ impl D3d11ComputeState {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let ops = core::mem::take(&mut self.pending);
+        let ops = self.pending.take();
         let mut no_shaders = std::collections::VecDeque::new();
         self.execute_ops_locked(st, device, atlases, atlas_uavs, ops, &mut no_shaders)
     }
@@ -563,24 +519,7 @@ impl D3d11ComputeState {
             let cb = self.ensure_push_cb(device)?;
             let mut pad = [0u8; MAX_COMPUTE_PUSH_BYTES];
             pad[..d.push_constants.len()].copy_from_slice(&d.push_constants);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            // SAFETY: `cb` is a live 128-byte `D3D11_USAGE_DYNAMIC` constant buffer under `SharedState` lock.
-            unsafe {
-                dc.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                    .map_err(|e| hr_err("ID3D11DeviceContext::Map(compute_cb)", e))?;
-                if mapped.pData.is_null() {
-                    dc.Unmap(&cb, 0);
-                    return Err(FfiError::Backend(
-                        "ID3D11DeviceContext::Map(compute_cb) returned null",
-                    ));
-                }
-                core::ptr::copy_nonoverlapping(
-                    pad.as_ptr(),
-                    mapped.pData.cast::<u8>(),
-                    MAX_COMPUTE_PUSH_BYTES,
-                );
-                dc.Unmap(&cb, 0);
-            }
+            crate::shared::write_dynamic(dc, &cb, &pad)?;
             Some(cb)
         } else {
             None
@@ -668,24 +607,16 @@ impl D3d11ComputeState {
             bottom: 1,
             back: 1,
         };
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+
         // SAFETY: `staging` is CPU-readable buffer sized `bw`; copies `[left..left + bw]` from `src.buf`.
         unsafe {
             dc.CopySubresourceRegion(&staging, 0, 0, 0, 0, &src.buf, 0, Some(&bx));
-            dc.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| hr_err("ID3D11DeviceContext::Map(compute_readback)", e))?;
         }
-        if mapped.pData.is_null() {
-            // SAFETY: `Map` succeeded; unmap before returning error.
-            unsafe { dc.Unmap(&staging, 0) };
-            return Err(FfiError::Backend(
-                "ID3D11DeviceContext::Map(compute_readback) returned null",
-            ));
-        }
+        let guard = crate::shared::Mapping::new(dc, &staging, D3D11_MAP_READ)?;
+        let mapped = &guard.data;
         // SAFETY: `mapped.pData` maps at least `size` readable bytes.
         let out = unsafe { core::slice::from_raw_parts(mapped.pData.cast::<u8>(), size) }.to_vec();
-        // SAFETY: unmap `staging` before RAII drops it.
-        unsafe { dc.Unmap(&staging, 0) };
+
         Ok(out)
     }
 

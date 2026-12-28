@@ -415,7 +415,21 @@ impl FailedShaderCache {
     }
 }
 
-/// Returns `true` when `err` from custom fill/effect shader compilation is not a device-loss or
+/// FXC reports source rejection as E_FAIL or E_INVALIDARG. Resource creation,
+/// loader errors and memory pressure must be retried.
+#[must_use]
+pub fn shader_source_rejected(err: &morf_hal_core::FfiError) -> bool {
+    let morf_hal_core::FfiError::D3d11 {
+        call: "D3DCompile",
+        hresult,
+    } = err
+    else {
+        return false;
+    };
+    matches!(hresult.cast_unsigned(), 0x8000_4005 | 0x8007_0057)
+}
+
+/// Returns `true` when `err` from custom fill/effect shader compilation is not a device-loss, OOM or
 /// shutdown/poison failure and should be isolated rather than retiring the D3D11 device.
 ///
 /// - Custom **fill** shaders fall back to the pre-baked built-in `quad_pipe` even if
@@ -428,9 +442,10 @@ impl FailedShaderCache {
 pub fn is_non_retiring_custom_shader_error(err: &morf_hal_core::ffi::FfiError) -> bool {
     use morf_hal_core::ffi::FfiError;
     match err {
-        FfiError::D3d11 { hresult, .. } => {
-            classify_d3d11_hresult(*hresult) != GpuErrorClass::DeviceLost
-        }
+        FfiError::D3d11 { hresult, .. } => !matches!(
+            classify_d3d11_hresult(*hresult),
+            GpuErrorClass::DeviceLost | GpuErrorClass::OutOfMemory
+        ),
         FfiError::Backend(msg) => {
             !msg.contains("poisoned")
                 && !msg.contains("shut down")
@@ -2077,6 +2092,18 @@ mod tests {
         ));
 
         // Non-device-lost compile errors are isolated; device-lost / poisoned errors still propagate.
+        assert!(shader_source_rejected(&FfiError::D3d11 {
+            call: "D3DCompile",
+            hresult: 0x8000_4005u32.cast_signed()
+        }));
+        assert!(!shader_source_rejected(&FfiError::D3d11 {
+            call: "D3DCompile",
+            hresult: 0x8007_000eu32.cast_signed()
+        }));
+        assert!(!shader_source_rejected(&FfiError::D3d11 {
+            call: "CreatePixelShader",
+            hresult: 0x8000_4005u32.cast_signed()
+        }));
         assert!(is_non_retiring_custom_shader_error(&FfiError::D3d11 {
             call: "D3DCompile",
             hresult: 0x8000_4005u32 as i32,
@@ -2084,6 +2111,10 @@ mod tests {
         assert!(is_non_retiring_custom_shader_error(&FfiError::Backend(
             "d3dcompiler_47.dll missing from System32"
         )));
+        assert!(!is_non_retiring_custom_shader_error(&FfiError::D3d11 {
+            call: "D3DCompile",
+            hresult: 0x8007_000eu32.cast_signed(),
+        }));
         assert!(!is_non_retiring_custom_shader_error(&FfiError::D3d11 {
             call: "CreatePixelShader",
             hresult: 0x887A_0005u32 as i32,

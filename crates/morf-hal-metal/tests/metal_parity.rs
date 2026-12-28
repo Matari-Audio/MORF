@@ -469,7 +469,7 @@ fn dynamic_atlas_staging_grows_for_40mib_upload_and_preserves_disjoint_slots() {
     {
         // SAFETY: `pool.ptr()` maps `pool.staging_capacity() >= fixed_end` writable bytes.
         let mut state =
-            unsafe { MetalPassState::new(pool.ptr(), pool.ring_capacity(), fixed_start) };
+            unsafe { MetalPassState::new(pool.ptr(), pool.staging_capacity(), fixed_start) };
         assert_eq!(
             state.stage_atlas_upload(fixed_end, (WIDTH * 4) as usize, &upload, &atlas_desc),
             Err(FfiError::AtlasStagingFull {
@@ -523,7 +523,7 @@ fn dynamic_atlas_staging_grows_for_40mib_upload_and_preserves_disjoint_slots() {
     {
         // SAFETY: `pool.ptr()` maps `pool.staging_capacity() >= grown_end` writable bytes.
         let mut state =
-            unsafe { MetalPassState::new(pool.ptr(), pool.ring_capacity(), grown_start) };
+            unsafe { MetalPassState::new(pool.ptr(), pool.staging_capacity(), grown_start) };
         let (offset, staged) = state
             .stage_atlas_upload(grown_end, (WIDTH * 4) as usize, &upload, &atlas_desc)
             .expect("40 MiB upload must succeed after dynamic growth");

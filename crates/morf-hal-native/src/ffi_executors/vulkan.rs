@@ -186,7 +186,90 @@ struct DeviceLossInner {
 #[derive(Debug, Clone, Default)]
 struct DeviceLossGate(Arc<DeviceLossInner>);
 
+fn destroy_unpublished_image(d: &ash::Device, img: VulkanImage) {
+    // SAFETY: each non-null handle belongs to this device, is idle (callers drain the frames in flight
+    // first), and is destroyed once.
+    unsafe {
+        if !img.view.is_null() {
+            d.destroy_image_view(img.view, None);
+        }
+        if !img.image.is_null() {
+            d.destroy_image(img.image, None);
+        }
+        if !img.memory.is_null() {
+            d.free_memory(img.memory, None);
+        }
+    }
+}
+
+fn clear_sampled_image(d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image) {
+    let zero_clear = vk::ClearColorValue { float32: [0.0; 4] };
+    image_barrier(
+        d,
+        cmd,
+        image,
+        [
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        ],
+        [vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE],
+        [
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+        ],
+    );
+    // SAFETY: recording buffer; image in TRANSFER_DST layout; stack colour and range.
+    unsafe {
+        d.cmd_clear_color_image(
+            cmd,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &zero_clear,
+            &[COLOR_RANGE],
+        );
+    }
+    image_barrier(
+        d,
+        cmd,
+        image,
+        [
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        ],
+        [
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::SHADER_READ,
+        ],
+        [
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::VERTEX_SHADER,
+        ],
+    );
+}
+
+/// Owns rollback until initialization succeeds. A timed-out submission still owns its images.
+struct SubmissionGuard<F: FnOnce()> {
+    gate: DeviceLossGate,
+    rollback: Option<F>,
+}
+impl<F: FnOnce()> Drop for SubmissionGuard<F> {
+    fn drop(&mut self) {
+        if !self.gate.should_leak_on_teardown()
+            && let Some(cleanup) = self.rollback.take()
+        {
+            cleanup();
+        }
+    }
+}
+
 impl DeviceLossGate {
+    fn guard_images<F: FnOnce()>(&self, cleanup: F) -> SubmissionGuard<F> {
+        SubmissionGuard {
+            gate: self.clone(),
+            rollback: Some(cleanup),
+        }
+    }
+
     #[inline]
     #[must_use]
     fn is_driver_lost(&self) -> bool {
@@ -267,7 +350,10 @@ impl DeviceLossGate {
                 self.mark_timed_out();
                 Err(vk_err(call, vk::Result::ERROR_DEVICE_LOST))
             }
-            Err(e) => Err(vk_err(call, e)),
+            Err(e) => {
+                self.mark_timed_out();
+                Err(vk_err(call, e))
+            }
         }
     }
 
@@ -509,65 +595,7 @@ fn compute_present_geometry(
     }
 }
 
-#[inline]
-fn linear_to_srgb_channel(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.003_130_8 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-/// Encodes a premultiplied linear target clear color into the exact RGBA clear value expected by
-/// `out` (`record_post` when `cfg.is_some()`, direct opaque LDR `record_copy` when `cfg.is_none()`).
-///
-/// Vulkan clear values are always in RGBA channel order: Vulkan automatically swizzles BGRA
-/// formats and applies hardware linear->sRGB conversion only when `srgb_hw == true`.
-#[must_use]
-fn encode_clear_for_output(
-    linear: [f32; 4],
-    cfg: Option<PresentConfig>,
-    srgb_hw: bool,
-    premul: bool,
-) -> [f32; 4] {
-    if let Some(post_cfg) = cfg {
-        let alpha = linear[3].clamp(0.0, 1.0);
-        let mut rgb = [0.0f32; 3];
-        for (dst, &ch) in rgb.iter_mut().zip(&linear[..3]) {
-            let straight = if alpha > 1e-6 {
-                ch.max(0.0) / alpha
-            } else {
-                0.0
-            };
-            let hdr = (straight * post_cfg.exposure).max(0.0);
-            let mapped = if hdr > 0.95 {
-                let over = hdr - 0.95;
-                (0.95 + 0.05 * (over / (0.05 + over))).clamp(0.0, 1.0)
-            } else {
-                hdr.clamp(0.0, 1.0)
-            };
-            let encoded = if srgb_hw {
-                mapped
-            } else {
-                linear_to_srgb_channel(mapped)
-            };
-            *dst = if premul { encoded * alpha } else { encoded };
-        }
-        [rgb[0], rgb[1], rgb[2], alpha]
-    } else {
-        let mut rgb = [0.0f32; 3];
-        for (dst, &ch) in rgb.iter_mut().zip(&linear[..3]) {
-            let c = ch.clamp(0.0, 1.0);
-            *dst = if srgb_hw {
-                c
-            } else {
-                linear_to_srgb_channel(c)
-            };
-        }
-        [rgb[0], rgb[1], rgb[2], 1.0]
-    }
-}
+use morf_hal_core::frame::encode_clear_for_output;
 
 #[derive(Clone, Copy)]
 enum PostPassMode {
@@ -626,25 +654,7 @@ pub const OUTPUT_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// GPU glyph atlas format (`VK_FORMAT_R16_SFLOAT`).
 const GLYPH_ATLAS_FORMAT: vk::Format = vk::Format::R16_SFLOAT;
 
-/// IEEE half to `f32` (subnormals, infinities and NaN included).
-fn f16_to_f32(h: u16) -> f32 {
-    let (sign, exp, mant) = (
-        u32::from(h >> 15) << 31,
-        u32::from(h >> 10) & 0x1f,
-        u32::from(h) & 0x3ff,
-    );
-    match exp {
-        0 => {
-            f32::from_bits(sign) + if sign == 0 { 1.0 } else { -1.0 } * mant as f32 * 2f32.powi(-24)
-        }
-        31 => f32::from_bits(sign | 0x7f80_0000 | (mant << 13)),
-        _ => f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13)),
-    }
-}
-
-/// Frames a target keeps the HDR format after drawing HDR content, so content that flickers across the HDR
-/// threshold does not switch targets (a full frame each way) every frame.
-const HDR_HOLD: u64 = 30;
+use morf_hal_core::ffi::f16_to_f32;
 
 /// Default per-slot atlas staging capacity in bytes (one disjoint slice per [`FRAMES_IN_FLIGHT`] slot; grows
 /// dynamically on demand when a frame uploads more bytes, e.g. a 4096×4096 RGBA8 image atlas).
@@ -718,6 +728,29 @@ fn vk_err(call: &'static str, result: vk::Result) -> FfiError {
         call,
         result: result.as_raw(),
     }
+}
+
+fn shader_error(
+    rejected: &mut Vec<morf_hal_core::frame::ShaderKey>,
+    key: morf_hal_core::frame::ShaderKey,
+    err: FfiError,
+) -> FfiError {
+    let FfiError::Vulkan { result, .. } = &err else {
+        return err;
+    };
+    match vk::Result::from_raw(*result) {
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY
+        | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+        | vk::Result::ERROR_DEVICE_LOST => return err,
+        vk::Result::ERROR_INVALID_SHADER_NV => {
+            if rejected.len() >= 256 {
+                rejected.remove(0);
+            }
+            rejected.push(key);
+        }
+        _ => {}
+    }
+    FfiError::Backend("custom shader rejected by the driver")
 }
 
 #[inline]
@@ -1662,10 +1695,6 @@ pub struct VulkanDevice {
     stroke_cov_pipe: vk::Pipeline,
     glyph_atlas: VulkanImage,
     glyph_bake_pipe: vk::Pipeline,
-    glyph_bake: Option<(u32, u32, bool)>,
-    frame_spec: u32,
-    damage_tiles: [[u32; 4]; 16],
-    damage_tiles_len: usize,
     adapter: AdapterInfo,
     sampler: vk::Sampler,
     set_layout: vk::DescriptorSetLayout,
@@ -1684,13 +1713,12 @@ pub struct VulkanDevice {
     /// Per-slot pooled RGBA16F layer/effect targets and resettable post descriptor pools.
     fx_pools: [fx::FxPool; FRAMES_IN_FLIGHT],
     /// Custom effect shaders (`post.vert` + user SPIR-V) seen so far; this frame's pipelines by slot.
-    effect_shaders: Vec<(u64, vk::ShaderModule, vk::Pipeline)>,
-    frame_effect_pipes: Vec<vk::Pipeline>,
+    effect_shaders: Vec<(morf_hal_core::frame::ShaderKey, vk::Pipeline)>,
     /// Custom fill shader modules by shader id; graphics pipelines keyed by `(shader_id, format, BlendMode, uncovered_pass, clip)`.
-    shader_modules: Vec<(u64, vk::ShaderModule)>,
-    blended_pipes: Vec<(u64, vk::Format, crate::BlendMode, bool, bool, vk::Pipeline)>,
-    frame_pipes: Vec<vk::Pipeline>,
-    frame_blend_pipes: Vec<morf_hal_core::BlendEntry<vk::Pipeline>>,
+    shader_modules: Vec<(morf_hal_core::frame::ShaderKey, vk::ShaderModule)>,
+    rejected_shaders: Vec<morf_hal_core::frame::ShaderKey>,
+    blended_pipes: Vec<(morf_hal_core::frame::PipelineKey<vk::Format>, vk::Pipeline)>,
+    frame_pipes: morf_hal_core::device::FramePipelines<vk::Pipeline>,
     phys: vk::PhysicalDevice,
     family: u32,
     wsi: Option<ash::khr::surface::Instance>,
@@ -1712,7 +1740,7 @@ pub struct VulkanDevice {
     /// Lazily initialized generic zero-readback GPU compute pipelines, buffers, and per-slot pools.
     compute: Option<compute::VulkanCompute>,
     /// Compute jobs queued to execute at the start of the next graphics command buffer (zero queue stall).
-    pending_compute: Vec<compute::PendingCompute>,
+    pending_compute: morf_hal_core::compute::ComputeQueue,
     /// Hardware `scene3d` capability queried from physical-device limits and format properties.
     #[cfg(feature = "scene3d")]
     scene3d_cap: morf_hal_core::scene3d::Scene3dCapability,
@@ -2037,10 +2065,6 @@ impl VulkanDevice {
             stroke_cov_pipe: vk::Pipeline::null(),
             glyph_atlas: VulkanImage::default(),
             glyph_bake_pipe: vk::Pipeline::null(),
-            glyph_bake: None,
-            frame_spec: 0,
-            damage_tiles: [[0; 4]; 16],
-            damage_tiles_len: 0,
             adapter: AdapterInfo {
                 name: String::new(),
                 vendor_id: 0,
@@ -2062,11 +2086,10 @@ impl VulkanDevice {
             blur: ([0; 2], VulkanImage::default()),
             fx_pools: core::array::from_fn(|_| fx::FxPool::default()),
             effect_shaders: Vec::new(),
-            frame_effect_pipes: Vec::new(),
             shader_modules: Vec::new(),
+            rejected_shaders: Vec::new(),
             blended_pipes: Vec::new(),
-            frame_blend_pipes: Vec::new(),
-            frame_pipes: Vec::new(),
+            frame_pipes: Default::default(),
             phys: vk::PhysicalDevice::null(),
             family: 0,
             wsi,
@@ -2080,7 +2103,7 @@ impl VulkanDevice {
             timer: (vk::QueryPool::null(), 0.0, 0, None),
             compute_cap: crate::ComputeCapability::unsupported(),
             compute: None,
-            pending_compute: Vec::new(),
+            pending_compute: Default::default(),
             #[cfg(feature = "scene3d")]
             scene3d_cap: morf_hal_core::scene3d::Scene3dCapability::unsupported(),
             #[cfg(feature = "scene3d")]
@@ -2405,50 +2428,9 @@ impl VulkanDevice {
             dev.dummies[1].image,
             dev.glyph_atlas.image,
         ];
-        let zero_clear = vk::ClearColorValue { float32: [0.0; 4] };
         dev.submit([vk::Semaphore::null(); 2], |_, d, cmd| {
-            for img in init_imgs {
-                image_barrier(
-                    d,
-                    cmd,
-                    img,
-                    [
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    ],
-                    [vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE],
-                    [
-                        vk::PipelineStageFlags::TOP_OF_PIPE,
-                        vk::PipelineStageFlags::TRANSFER,
-                    ],
-                );
-                // SAFETY: recording buffer; image in TRANSFER_DST layout; stack colour and range.
-                unsafe {
-                    d.cmd_clear_color_image(
-                        cmd,
-                        img,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &zero_clear,
-                        &[COLOR_RANGE],
-                    );
-                }
-                image_barrier(
-                    d,
-                    cmd,
-                    img,
-                    [
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    ],
-                    [
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::AccessFlags::SHADER_READ,
-                    ],
-                    [
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    ],
-                );
+            for image in init_imgs {
+                clear_sampled_image(d, cmd, image);
             }
             Ok(())
         })?;
@@ -2669,22 +2651,6 @@ impl VulkanDevice {
     #[must_use]
     pub fn cached_framebuffer_count(&self) -> usize {
         self.rp_cache.borrow().framebuffer_count()
-    }
-    /// Queues a GPU glyph-atlas bake pass `(first_prim, count, clear_atlas)` for the next [`Self::execute`].
-    pub fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
-        self.glyph_bake = bake;
-    }
-
-    /// Tells the next [`Self::execute`] whether any primitive carries a clip chain (bit 1) or gradient stroke (bit 2).
-    pub fn set_frame_spec(&mut self, has_clip: bool, has_stroke_grad: bool) {
-        self.frame_spec = (u32::from(has_clip) << 1) | (u32::from(has_stroke_grad) << 2);
-    }
-
-    /// Supplies individual partial-damage tiles for multi-rect direct present copies (e.g. L-shaped resize edges).
-    pub fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]) {
-        let n = tiles.len().min(self.damage_tiles.len());
-        self.damage_tiles[..n].copy_from_slice(&tiles[..n]);
-        self.damage_tiles_len = n;
     }
     /// Enables (or with `None` disables) the offscreen post chain; an attached surface always presents.
     pub fn set_present_config(&mut self, config: Option<PresentConfig>) {
@@ -2962,54 +2928,48 @@ impl VulkanDevice {
     ) -> Result<(), FfiError> {
         out.clear();
         for sh in shaders {
-            let (id, words) = (sh.id, sh.spirv);
-            if let Some(&(_, _, pipe)) = self.effect_shaders.iter().find(|s| s.0 == id) {
+            let key = morf_hal_core::frame::ShaderKey::Effect(sh.id);
+            if let Some(pipe) = morf_hal_core::frame::lookup(&self.effect_shaders, key) {
                 out.push(pipe);
                 continue;
             }
-            let d = self.dev()?.clone();
-            let ci = vk::ShaderModuleCreateInfo::default().code(words);
-            let bad = |_| FfiError::Backend("custom effect shader rejected by the driver");
-            // SAFETY: `words` is a word-aligned SPIR-V module that outlives the call.
-            let module = vk_res("vkCreateShaderModule", unsafe {
-                d.create_shader_module(&ci, None)
-            })
-            .map_err(bad)?;
             let post_vert = self.builtin_module(2)?;
-            let pipe = match self.graphics_pipeline(
-                &d,
-                [post_vert, module],
-                self.post_pipe_layout,
-                TARGET_FORMAT,
-                None,
-                0,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    // SAFETY: live unused module on this device.
-                    unsafe { d.destroy_shader_module(module, None) };
-                    return Err(bad(e));
-                }
-            };
-            self.effect_shaders.push((id, module, pipe));
+            let module = self.shader_module(key, sh.spirv)?;
+            let pipe = self
+                .graphics_pipeline(
+                    self.dev()?,
+                    [post_vert, module],
+                    self.post_pipe_layout,
+                    TARGET_FORMAT,
+                    None,
+                    0,
+                )
+                .map_err(|e| shader_error(&mut self.rejected_shaders, key, e))?;
+            self.effect_shaders.push((key, pipe));
             out.push(pipe);
         }
         Ok(())
     }
 
-    fn shader_module(&mut self, id: u64, words: &[u32]) -> Result<vk::ShaderModule, FfiError> {
-        if let Some(&(_, m)) = self.shader_modules.iter().find(|s| s.0 == id) {
-            return Ok(m);
+    fn shader_module(
+        &mut self,
+        key: morf_hal_core::frame::ShaderKey,
+        words: &[u32],
+    ) -> Result<vk::ShaderModule, FfiError> {
+        if self.rejected_shaders.contains(&key) {
+            return Err(FfiError::Backend("custom shader rejected by the driver"));
+        }
+        if let Some(module) = morf_hal_core::frame::lookup(&self.shader_modules, key) {
+            return Ok(module);
         }
         let d = self.dev()?;
         let ci = vk::ShaderModuleCreateInfo::default().code(words);
-        let bad = |_| FfiError::Backend("custom shader rejected by the driver");
         // SAFETY: `words` is a word-aligned SPIR-V module (morf-shade output) that outlives the call.
         let module = vk_res("vkCreateShaderModule", unsafe {
             d.create_shader_module(&ci, None)
         })
-        .map_err(bad)?;
-        self.shader_modules.push((id, module));
+        .map_err(|e| shader_error(&mut self.rejected_shaders, key, e))?;
+        self.shader_modules.push((key, module));
         Ok(module)
     }
 
@@ -3028,18 +2988,27 @@ impl VulkanDevice {
         if shader.is_none() && blend == crate::BlendMode::SrcOver && !uncovered {
             return self.quad_pipe(format, u32::from(ldr) | (u32::from(clip) << 1));
         }
-        if let Some(&(_, _, _, _, _, pipe)) = self.blended_pipes.iter().find(|p| {
-            p.0 == shader_id && p.1 == format && p.2 == blend && p.3 == uncovered && p.4 == clip
-        }) {
+        use morf_hal_core::frame::{PipelineKey, ShaderKey, lookup};
+        let key = PipelineKey {
+            shader: if shader.is_some() {
+                ShaderKey::Fill(shader_id)
+            } else {
+                ShaderKey::Builtin
+            },
+            format,
+            blend,
+            uncovered,
+            clip,
+        };
+        if let Some(pipe) = lookup(&self.blended_pipes, key) {
             return Ok(pipe);
         }
         let vert = self.builtin_module(0)?;
         let frag = match shader {
-            Some((id, w)) => self.shader_module(id, w)?,
+            Some((_, w)) => self.shader_module(key.shader, w)?,
             None => self.builtin_module(1)?,
         };
         let d = self.dev()?.clone();
-        let bad = |_| FfiError::Backend("custom shader rejected by the driver");
         let spec = if shader.is_none() {
             u32::from(ldr) | (u32::from(clip) << 1)
         } else {
@@ -3054,35 +3023,9 @@ impl VulkanDevice {
                 blend_attachment(blend, uncovered),
                 spec,
             )
-            .map_err(bad)?;
-        self.blended_pipes
-            .push((shader_id, format, blend, uncovered, clip, pipe));
+            .map_err(|e| shader_error(&mut self.rejected_shaders, key.shader, e))?;
+        self.blended_pipes.push((key, pipe));
         Ok(pipe)
-    }
-
-    /// Prepares the default quad pipeline and every `(slot, BlendMode)` pipeline `stream` binds, keyed by
-    /// `(shader_id, format, BlendMode)` (plus Visage's `kMultiplyUncovered` pass-2 pipeline for `Multiply`).
-    fn prepare_frame_pipes(
-        &mut self,
-        first: vk::Pipeline,
-        (format, ldr, has_clip): (vk::Format, bool, bool),
-        stream: &crate::CommandStream<'_>,
-        shaders: &[GpuShader<'_>],
-        out: &mut Vec<vk::Pipeline>,
-        out_blends: &mut Vec<morf_hal_core::BlendEntry<vk::Pipeline>>,
-    ) -> Result<(), FfiError> {
-        out.clear();
-        out.push(first);
-        morf_hal_core::prepare_blends(stream, shaders, out_blends, |shader, blend, uncovered| {
-            self.blend_pipe(
-                shader.map(|s| (s.id, s.spirv)),
-                format,
-                blend,
-                uncovered,
-                ldr,
-                has_clip,
-            )
-        })
     }
 
     /// Pipeline over the vertex and fragment `modules` rendering to `format`; `blend` is `(src, dst, op)` for
@@ -3204,86 +3147,56 @@ impl VulkanDevice {
 
         let mut jobs = [None; 7];
         let mut n = 0usize;
-        let mut push = |job: Job| {
-            jobs[n] = Some(job);
+        let mut push = |kind, mods, format, blend, spec| {
+            let layout = if matches!(kind, SlotKind::Post(_)) {
+                self.post_pipe_layout
+            } else {
+                self.layout
+            };
+            jobs[n] = Some(Job {
+                kind,
+                mods,
+                layout,
+                format,
+                render_pass: vk::RenderPass::null(),
+                blend,
+                spec,
+            });
             n += 1;
         };
         if first.is_null() {
-            push(Job {
-                kind: SlotKind::Quad,
-                mods: [0, 1],
-                layout: self.layout,
-                format,
-                render_pass: vk::RenderPass::null(),
-                blend: Some(SRC_OVER),
-                spec: quad_spec,
-            });
+            push(SlotKind::Quad, [0, 1], format, Some(SRC_OVER), quad_spec);
         }
         if need_stroke && stroke_direct.is_null() {
-            push(Job {
-                kind: SlotKind::Stroke,
-                mods: [4, 5],
-                layout: self.layout,
+            push(
+                SlotKind::Stroke,
+                [4, 5],
                 format,
-                render_pass: vk::RenderPass::null(),
-                blend: Some(SRC_OVER),
-                spec: stroke_spec,
-            });
+                Some(SRC_OVER),
+                stroke_spec,
+            );
         }
         if need_stroke_cov && stroke_cov.is_null() {
-            push(Job {
-                kind: SlotKind::StrokeCov,
-                mods: [4, 5],
-                layout: self.layout,
-                format: TARGET_FORMAT,
-                render_pass: vk::RenderPass::null(),
-                blend: Some(MAX_BLEND),
-                spec: 0,
-            });
+            push(
+                SlotKind::StrokeCov,
+                [4, 5],
+                TARGET_FORMAT,
+                Some(MAX_BLEND),
+                0,
+            );
         }
         if need_glyph && self.glyph_bake_pipe.is_null() {
-            push(Job {
-                kind: SlotKind::GlyphBake,
-                mods: [0, 1],
-                layout: self.layout,
-                format: GLYPH_ATLAS_FORMAT,
-                render_pass: vk::RenderPass::null(),
-                blend: None,
-                spec: 0,
-            });
+            push(SlotKind::GlyphBake, [0, 1], GLYPH_ATLAS_FORMAT, None, 0);
         }
-        if (need_bloom || need_fx) && self.post_pipes[0].is_null() {
-            push(Job {
-                kind: SlotKind::Post(0),
-                mods: [2, 3],
-                layout: self.post_pipe_layout,
-                format: TARGET_FORMAT,
-                render_pass: vk::RenderPass::null(),
-                blend: None,
-                spec: 0,
-            });
-        }
-        if (need_bloom || need_fx) && self.post_pipes[1].is_null() {
-            push(Job {
-                kind: SlotKind::Post(1),
-                mods: [2, 3],
-                layout: self.post_pipe_layout,
-                format: TARGET_FORMAT,
-                render_pass: vk::RenderPass::null(),
-                blend: Some(ADDITIVE),
-                spec: 0,
-            });
-        }
-        if need_fx && self.post_pipes[2].is_null() {
-            push(Job {
-                kind: SlotKind::Post(2),
-                mods: [2, 3],
-                layout: self.post_pipe_layout,
-                format: TARGET_FORMAT,
-                render_pass: vk::RenderPass::null(),
-                blend: Some(SRC_OVER),
-                spec: 0,
-            });
+        if need_bloom || need_fx {
+            for (i, blend) in [None, Some(ADDITIVE), Some(SRC_OVER)]
+                .into_iter()
+                .enumerate()
+            {
+                if (i < 2 || need_fx) && self.post_pipes[i].is_null() {
+                    push(SlotKind::Post(i), [2, 3], TARGET_FORMAT, blend, 0);
+                }
+            }
         }
         if n == 0 {
             return Ok((first, stroke_direct, stroke_cov));
@@ -3374,15 +3287,11 @@ impl VulkanDevice {
                 }
             });
         }
-        let mut first_err = None;
-        for res in results[..n].iter().flatten() {
-            if let Err(e) = res
-                && first_err.is_none()
-            {
-                first_err = Some(*e);
-            }
-        }
-        if let Some(err) = first_err {
+        if let Some(err) = results[..n]
+            .iter()
+            .flatten()
+            .find_map(|r| r.as_ref().err().copied())
+        {
             for res in results[..n].iter().flatten() {
                 if let Ok(p) = *res
                     && !p.is_null()
@@ -3452,19 +3361,7 @@ impl VulkanDevice {
         if !img.view.is_null() {
             self.rp_cache.borrow_mut().destroy_view_fbs(d, img.view);
         }
-        // SAFETY: each non-null handle belongs to this device, is idle (callers drain the frames in flight
-        // first), and is destroyed once.
-        unsafe {
-            if !img.view.is_null() {
-                d.destroy_image_view(img.view, None);
-            }
-            if !img.image.is_null() {
-                d.destroy_image(img.image, None);
-            }
-            if !img.memory.is_null() {
-                d.free_memory(img.memory, None);
-            }
-        }
+        destroy_unpublished_image(d, img);
     }
 
     fn image_view(
@@ -3472,12 +3369,13 @@ impl VulkanDevice {
         d: &ash::Device,
         image: vk::Image,
         format: vk::Format,
+        range: vk::ImageSubresourceRange,
     ) -> Result<vk::ImageView, FfiError> {
         let vci = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
-            .subresource_range(COLOR_RANGE);
+            .subresource_range(range);
         // SAFETY: stack create-info for a live image of this device.
         vk_res("vkCreateImageView", unsafe {
             d.create_image_view(&vci, None)
@@ -3542,6 +3440,27 @@ impl VulkanDevice {
         height: u32,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
+        pool: Option<&mut MemoryPool>,
+    ) -> Result<VulkanImage, FfiError> {
+        self.attachment(
+            d,
+            [width, height],
+            format,
+            vk::SampleCountFlags::TYPE_1,
+            usage,
+            COLOR_RANGE,
+            pool,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attachment(
+        &self,
+        d: &ash::Device,
+        [width, height]: [u32; 2],
+        format: vk::Format,
+        samples: vk::SampleCountFlags,
+        usage: vk::ImageUsageFlags,
+        range: vk::ImageSubresourceRange,
         mut pool: Option<&mut MemoryPool>,
     ) -> Result<VulkanImage, FfiError> {
         self.validate_image_extent_2d(width, height)?;
@@ -3557,7 +3476,7 @@ impl VulkanDevice {
                 })
                 .mip_levels(1)
                 .array_layers(1)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(samples)
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(usage)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -3607,7 +3526,7 @@ impl VulkanDevice {
             vk_res("vkBindImageMemory", unsafe {
                 d.bind_image_memory(img.image, img.memory, 0)
             })?;
-            img.view = self.image_view(d, img.image, format)?;
+            img.view = self.image_view(d, img.image, format, range)?;
             Ok(())
         };
         match build() {
@@ -4053,58 +3972,15 @@ impl VulkanDevice {
             format,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | usage,
         )?;
-        let zero_clear = vk::ClearColorValue { float32: [0.0; 4] };
-        let cleared = self.submit([vk::Semaphore::null(); 2], |_, d, cmd| {
-            image_barrier(
-                d,
-                cmd,
-                img.image,
-                [
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                ],
-                [vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE],
-                [
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
-                ],
-            );
-            // SAFETY: recording buffer; image in TRANSFER_DST layout; stack colour and range.
-            unsafe {
-                d.cmd_clear_color_image(
-                    cmd,
-                    img.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &zero_clear,
-                    &[COLOR_RANGE],
-                );
-            }
-            image_barrier(
-                d,
-                cmd,
-                img.image,
-                [
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                ],
-                [
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::SHADER_READ,
-                ],
-                [
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                ],
-            );
+        let mut guard = self
+            .device_loss
+            .guard_images(|| destroy_unpublished_image(&d, img));
+        self.submit([vk::Semaphore::null(); 2], |_, d, cmd| {
+            clear_sampled_image(d, cmd, img.image);
             Ok(())
-        });
-        match cleared {
-            Ok(()) => Ok(img),
-            Err(e) => {
-                self.destroy_image(&d, img);
-                Err(e)
-            }
-        }
+        })?;
+        guard.rollback = None;
+        Ok(img)
     }
 
     /// Creates (or replaces, by id) a zero-cleared sampled atlas image in `SHADER_READ_ONLY_OPTIMAL`.
@@ -4117,11 +3993,11 @@ impl VulkanDevice {
             vk::ImageUsageFlags::empty()
         };
         let img = self.cleared_image(desc.width, desc.height, vk_format(desc.format), extra)?;
-        if let Some(i) = self.atlases.iter().position(|(a, _)| a.id == desc.id) {
-            let (_, old) = self.atlases.swap_remove(i);
+        if let Some((_, old)) =
+            morf_hal_core::atlas::replace_slot(&mut self.atlases, (desc, img), |s| s.0.id)
+        {
             self.retire(old);
         }
-        self.atlases.push((desc, img));
         Ok(())
     }
 
@@ -4442,20 +4318,27 @@ impl VulkanDevice {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn execute_effects(
+    morf_hal_core::direct_frame_method!(execute_effects);
+    fn execute_inner(
         &mut self,
-        stream: &crate::CommandStream<'_>,
-        ssbo: [(usize, usize); 2],
-        record_copies: &[(usize, usize, usize)],
-        atlas: &[AtlasUploadDesc<'_>],
-        clear_color: Option<[f32; 4]>,
-        viewport: [u32; 2],
-        hdr_peak: f32,
-        damage: Option<[u32; 4]>,
-        shaders: &[GpuShader<'_>],
-        fx_desc: &crate::GpuFrameEffects<'_>,
+        frame: &morf_hal_core::FrameExecDesc<'_, '_>,
+        scratch: &mut morf_hal_core::device::FramePipelines<vk::Pipeline>,
     ) -> Result<DispatchStats, FfiError> {
+        let morf_hal_core::FrameExecDesc {
+            stream,
+            ssbo,
+            record_copies,
+            atlas,
+            clear_color,
+            viewport,
+            damage,
+            shaders,
+            fx: fx_desc,
+            glyph_bake,
+            frame_spec,
+            ..
+        } = *frame;
+
         let max_ring = ssbo
             .iter()
             .map(|&(o, l)| o + l)
@@ -4483,29 +4366,10 @@ impl VulkanDevice {
             .max()
             .unwrap_or(0);
         self.ensure_records(max_records.max(256))?;
-        let config = self
-            .config
-            .or_else(|| self.swapchain.is_some().then(PresentConfig::default));
-        let changed = damage.is_none_or(|d| d[2] > 0 && d[3] > 0);
-        // Layers, backdrops, custom shaders, and non-SrcOver blend modes draw on the linear RGBA16F target.
-        let has_fx = !fx_desc.is_empty()
-            || stream.commands().iter().any(|c| {
-                matches!(
-                    c,
-                    crate::GpuCommand::BackdropBlur(_) | crate::GpuCommand::PushLayer(_)
-                )
-            });
-        let effects = !shaders.is_empty()
-            || has_fx
-            || stream
-                .commands()
-                .iter()
-                .any(|c| matches!(c, crate::GpuCommand::BindShader(_, _)));
+        let config = self.target_state().config;
+        let changed = morf_hal_core::frame::changed(damage);
         if let Some(c) = clear_color {
             self.last_clear_color = c;
-        }
-        if damage.is_none() || clear_color.is_some() {
-            self.opaque = clear_color.is_some_and(|c| c[3] >= 1.0);
         }
         // Reconcile any pending proactive swapchain rebuild BEFORE choosing `frame_format` so a
         // conservative fallback (`copy_dst = false`) is already reflected before locking in `ldr`.
@@ -4514,15 +4378,10 @@ impl VulkanDevice {
             self.prepare_swapchain_for_viewport(viewport)?;
             swapchain_prepared = true;
         }
-        let hdr = self.needs_hdr(hdr_peak, effects);
-        if hdr && changed {
-            self.hdr_until = self.frames + HDR_HOLD;
-        }
-        let initial_format = self.frame_format(hdr, changed);
-        let bloom = config.is_some_and(|c| c.bloom_intensity > 0.0 && hdr_peak > c.bloom_threshold);
-        if self.switches_target(hdr_peak, effects, damage) {
-            return Err(FfiError::NeedsFullFrame);
-        }
+        let plan = self.target_state().plan(frame)?;
+        self.opaque = plan.opaque;
+        self.hdr_until = plan.hdr_until;
+        let (has_fx, bloom, initial_format) = (plan.has_fx, plan.bloom, plan.format);
         let k = (self.frames % FRAMES_IN_FLIGHT as u64) as usize;
         self.wait_slot(k)?;
         let Slot {
@@ -4534,7 +4393,7 @@ impl VulkanDevice {
             ..
         } = self.slots[k];
         // Scan strokes once: direct-stroke draws need `stroke_direct`; union strokes also need `stroke_cov` and scratch.
-        let stroke_req = scan_stroke_requirements(stream);
+        let stroke_req = plan.strokes;
         let (has_stroke, blur_need) = (stroke_req.has_stroke, stroke_req.union_scratch_extent);
         if let Some(need) = blur_need {
             self.ensure_blur(need)?;
@@ -4546,20 +4405,10 @@ impl VulkanDevice {
                 self.destroy_image(&d, img);
             }
         }
-        let frame_spec = core::mem::take(&mut self.frame_spec);
+
         let has_clip = (frame_spec & 2) != 0;
         let mut ldr_retry = false;
-        let (
-            ldr,
-            stroke_direct,
-            stroke_cov,
-            pipelines,
-            blend_pipes,
-            eff_pipes,
-            bindings,
-            mut out,
-            mut acquire_guard,
-        ) = loop {
+        let (ldr, stroke_direct, stroke_cov, pipelines, bindings, mut out, mut acquire_guard) = loop {
             let format = if ldr_retry {
                 TARGET_FORMAT
             } else {
@@ -4575,55 +4424,46 @@ impl VulkanDevice {
                 stroke_spec,
                 has_stroke,
                 blur_need.is_some(),
-                self.glyph_bake.is_some(),
+                glyph_bake.is_some(),
                 bloom,
                 has_fx,
             )?;
-            let mut pipelines = core::mem::take(&mut self.frame_pipes);
-            let mut blend_pipes = core::mem::take(&mut self.frame_blend_pipes);
-            let mut eff_pipes = core::mem::take(&mut self.frame_effect_pipes);
-            let prep_res = (|| -> Result<VulkanBindings, FfiError> {
-                self.prepare_frame_pipes(
-                    first,
-                    (format, ldr, has_clip),
-                    stream,
-                    shaders,
-                    &mut pipelines,
-                    &mut blend_pipes,
-                )?;
-                self.effect_pipes(fx_desc.effect_shaders, &mut eff_pipes)?;
-                let bindings = self.update_descriptors(set, ssbo, false)?;
-                if blur_need.is_some() || self.glyph_bake.is_some() {
-                    self.update_descriptors(coverage_set, ssbo, true)?;
+            let pipelines = [first];
+            morf_hal_core::prepare_blends(
+                stream,
+                shaders,
+                &mut scratch.blends,
+                |shader, blend, uncovered| {
+                    self.blend_pipe(
+                        shader.map(|s| (s.id, s.spirv)),
+                        format,
+                        blend,
+                        uncovered,
+                        ldr,
+                        has_clip,
+                    )
+                },
+            )?;
+            self.effect_pipes(fx_desc.effect_shaders, &mut scratch.effects)?;
+            let bindings = self.update_descriptors(set, ssbo, false)?;
+            if blur_need.is_some() || glyph_bake.is_some() {
+                self.update_descriptors(coverage_set, ssbo, true)?;
+            }
+            if config.is_some() && changed {
+                // Prepare offscreen post targets and descriptor sets BEFORE acquiring a swapchain
+                // image so fallible post-chain allocations or descriptor writes never leak an acquire.
+                self.ensure_post(viewport, bloom)?;
+                if self.slots[k].post_generation != self.post.generation {
+                    self.write_post_sets(&post)?;
+                    self.slots[k].post_generation = self.post.generation;
                 }
-                if config.is_some() && changed {
-                    // Prepare offscreen post targets and descriptor sets BEFORE acquiring a swapchain
-                    // image so fallible post-chain allocations or descriptor writes never leak an acquire.
-                    self.ensure_post(viewport, bloom)?;
-                    if self.slots[k].post_generation != self.post.generation {
-                        self.write_post_sets(&post)?;
-                        self.slots[k].post_generation = self.post.generation;
-                    }
-                }
-                Ok(bindings)
-            })();
-            let bindings = match prep_res {
-                Ok(b) => b,
-                Err(e) => {
-                    self.frame_pipes = pipelines;
-                    self.frame_blend_pipes = blend_pipes;
-                    self.frame_effect_pipes = eff_pipes;
-                    return Err(e);
-                }
-            };
+            }
             if !(config.is_some() && changed) {
                 break (
                     ldr,
                     stroke_direct,
                     stroke_cov,
                     pipelines,
-                    blend_pipes,
-                    eff_pipes,
                     bindings,
                     None,
                     None,
@@ -4636,17 +4476,12 @@ impl VulkanDevice {
                         stroke_direct,
                         stroke_cov,
                         pipelines,
-                        blend_pipes,
-                        eff_pipes,
                         bindings,
                         Some(o),
                         g,
                     );
                 }
                 Ok(BeginPresentOutcome::LdrIncompatible) => {
-                    self.frame_pipes = pipelines;
-                    self.frame_blend_pipes = blend_pipes;
-                    self.frame_effect_pipes = eff_pipes;
                     if damage.is_some() {
                         // Partial damage cannot switch target formats mid-frame; let caller re-submit full.
                         return Err(FfiError::NeedsFullFrame);
@@ -4661,9 +4496,6 @@ impl VulkanDevice {
                 }
                 Err(e) => {
                     self.reconcile_aborted_acquire();
-                    self.frame_pipes = pipelines;
-                    self.frame_blend_pipes = blend_pipes;
-                    self.frame_effect_pipes = eff_pipes;
                     return Err(e);
                 }
             }
@@ -4675,9 +4507,6 @@ impl VulkanDevice {
             Err(e) => {
                 drop(acquire_guard);
                 self.reconcile_aborted_acquire();
-                self.frame_pipes = pipelines;
-                self.frame_blend_pipes = blend_pipes;
-                self.frame_effect_pipes = eff_pipes;
                 return Err(e);
             }
         };
@@ -4690,59 +4519,21 @@ impl VulkanDevice {
             .iter()
             .find(|(a, _)| a.id == AtlasTextureId::COLOR_RAMP)
             .map_or(self.dummies[1].view, |(_, img)| img.view);
-        let mut copy_tiles: &[[u32; 4]] = &[];
-        let mut copy_tiles_buf = [[0u32; 4]; 16];
-        let damage_tiles_len = core::mem::take(&mut self.damage_tiles_len);
-        let mut clear_tiles_buf = [[0u32; 4]; 16];
-        let mut clear_tiles_len = 0usize;
-        if !self.opaque
-            && clear_color.is_none()
-            && let Some(bbox) = damage
-        {
-            if has_fx && damage_tiles_len > 1 {
-                if bbox[2] > 0 && bbox[3] > 0 {
-                    clear_tiles_buf[0] = bbox;
-                    clear_tiles_len = 1;
-                }
-            } else if damage_tiles_len > 0 {
-                clear_tiles_buf[..damage_tiles_len]
-                    .copy_from_slice(&self.damage_tiles[..damage_tiles_len]);
-                clear_tiles_len = damage_tiles_len;
-            } else if bbox[2] > 0 && bbox[3] > 0 {
-                clear_tiles_buf[0] = bbox;
-                clear_tiles_len = 1;
-            }
-        }
-        let clear_tiles = &clear_tiles_buf[..clear_tiles_len];
-        if let Some(o) = out.as_mut() {
-            // Bloom spreads light past the damage, and a scaled present maps no rect 1:1: redraw everything.
-            if bloom || o.extent != viewport {
-                self.ages.invalidate();
-            }
+        let clear_tiles = plan.clear_tiles;
+        let region = out.as_mut().map(|o| {
             let image = o
                 .swap
                 .map_or(self.ages.len().saturating_sub(1), |i| i as usize);
-            let frame_rects: Option<&[[u32; 4]]> = if damage.is_some() && damage_tiles_len > 0 {
-                Some(&self.damage_tiles[..damage_tiles_len])
-            } else {
-                damage.as_ref().map(core::slice::from_ref)
-            };
-            if o.extent == viewport {
-                let present_dmg = self.ages.present_rects(image, frame_rects);
-                o.area = present_dmg.bbox(o.extent);
-                if ldr && !bloom {
-                    let rects = present_dmg.rects();
-                    if !rects.is_empty() && (o.swap.is_some() || self.post.presented) {
-                        let n = rects.len().min(copy_tiles_buf.len());
-                        copy_tiles_buf[..n].copy_from_slice(&rects[..n]);
-                        copy_tiles = &copy_tiles_buf[..n];
-                    }
-                }
-            } else {
-                o.area = [0, 0, o.extent[0], o.extent[1]];
-            }
-        }
-        let glyph_bake = self.glyph_bake.take();
+            let region = plan.present(
+                &mut self.ages,
+                image,
+                o.extent,
+                o.swap.is_none() && !self.post.presented,
+            );
+            o.area = region.area;
+            region
+        });
+        let copy_tiles = region.as_ref().map_or(&[][..], |r| r.tiles());
         let (pool, q) = (self.timer.0, 2 * k as u32);
         let mut fx_pool = core::mem::take(&mut self.fx_pools[k]);
         let mut pending_grows = core::mem::take(&mut self.pending_record_grows);
@@ -4761,7 +4552,7 @@ impl VulkanDevice {
                     cache: &dev.rp_cache,
                 };
                 // A full frame with a clear colour clears the new target in its render pass already.
-                if dev.fresh_target && damage.is_none() && clear_color.is_some() {
+                if dev.fresh_target && plan.pass_clears_target {
                     image_barrier(
                         d,
                         cmd,
@@ -4956,7 +4747,7 @@ impl VulkanDevice {
                         scratch_extent: dev.blur.0,
                     });
                 }
-                exec.set_blend_pipes(&blend_pipes);
+                exec.set_blend_pipes(&scratch.blends);
                 if let Some((first, count, clear)) = glyph_bake {
                     // SAFETY: `glyph_atlas` rests in SHADER_READ_ONLY_OPTIMAL and `glyph_bake_pipe` outlives the submit.
                     unsafe {
@@ -4979,7 +4770,7 @@ impl VulkanDevice {
                         post_pipes: dev.post_pipes,
                         post_set_layout: dev.post_set_layout,
                         post_layout: dev.post_pipe_layout,
-                        effect_pipes: &eff_pipes,
+                        effect_pipes: &scratch.effects,
                         sampler: dev.sampler,
                         styles_info,
                         ramp_view,
@@ -5135,9 +4926,6 @@ impl VulkanDevice {
             },
         );
         self.fx_pools[k] = fx_pool;
-        self.frame_pipes = pipelines;
-        self.frame_blend_pipes = blend_pipes;
-        self.frame_effect_pipes = eff_pipes;
         match stats {
             Ok(_) => {
                 self.frames += 1;
@@ -5192,7 +4980,7 @@ impl VulkanDevice {
                 drop(acquire_guard);
                 match self.queue_present(index, sems[1]) {
                     Ok(outcome) => {
-                        st.present_outcome = outcome;
+                        st.present_outcome = self.ages.commit_outcome(outcome);
                     }
                     Err(e) => {
                         if let Some(s) = self.swapchain.as_mut() {
@@ -5209,7 +4997,7 @@ impl VulkanDevice {
                 }
                 drop(acquire_guard);
                 self.post.presented = true;
-                st.present_outcome = outcome;
+                st.present_outcome = self.ages.commit_outcome(outcome);
             }
             // Any error before queue submission leaves `acquire_guard` armed; dropping it sets
             // `acquire_aborted` and `reconcile_aborted_acquire()` dirties the swapchain + ages.
@@ -5468,47 +5256,23 @@ impl VulkanDevice {
         }))
     }
 
-    /// Whether a frame needs the HDR target and the present pass: colours above 1, `effects` (a backdrop blur or a
-    /// custom shader fill), or a present config that is not direct or that tone-maps (exposure) or blooms what this
-    /// frame paints.
-    fn needs_hdr(&self, hdr_peak: f32, effects: bool) -> bool {
-        let config = self
-            .config
-            .or_else(|| self.swapchain.is_some().then(PresentConfig::default));
-        hdr_peak > 1.0
-            || effects
-            || config.is_none_or(|c| {
-                !c.direct
-                    || c.exposure != 1.0
-                    || (c.bloom_intensity > 0.0 && hdr_peak > c.bloom_threshold)
-            })
-    }
-
-    /// The target format of a frame: direct (8-bit, copied) unless it needs the HDR path, the last full frame was
-    /// not opaque, or HDR content was drawn in the last `HDR_HOLD` frames (content that flickers across the
-    /// threshold must not switch targets, a full frame each way, every frame). A frame that changes nothing
-    /// keeps the target it has.
-    fn frame_format(&self, hdr: bool, changed: bool) -> vk::Format {
-        if !changed && self.target.is_some() {
-            return self.target_format;
-        }
-        match self.ldr_format() {
-            Some(f) if !hdr && self.opaque && self.frames >= self.hdr_until => f,
-            _ => TARGET_FORMAT,
+    fn target_state(&self) -> morf_hal_core::frame::TargetState<vk::Format> {
+        morf_hal_core::frame::TargetState {
+            current: self.target.map(|_| self.target_format),
+            direct: self.ldr_format(),
+            hdr: TARGET_FORMAT,
+            config: self
+                .config
+                .or_else(|| self.swapchain.is_some().then(PresentConfig::default)),
+            opaque: self.opaque,
+            frames: self.frames,
+            hdr_until: self.hdr_until,
         }
     }
-
-    /// Whether a frame with `damage` (`None` = full) would switch between the 8-bit and HDR targets. The two share
-    /// no pixels, so such a frame must be drawn in full: [`Self::execute`] refuses it with
-    /// [`FfiError::NeedsFullFrame`].
     #[must_use]
     pub fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
-        let changed = damage.is_none_or(|d| d[2] > 0 && d[3] > 0);
-        damage.is_some()
-            && self.target.is_some()
-            && self.frame_format(self.needs_hdr(hdr_peak, effects), changed) != self.target_format
+        self.target_state().switches(hdr_peak, effects, damage)
     }
-
     /// Whether the last frame drew into the 8-bit target and was copied instead of running the present pass.
     #[must_use]
     pub const fn direct(&self) -> bool {
@@ -6027,61 +5791,41 @@ impl VulkanDevice {
                 [src_stage, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT],
             );
         };
-        let push = |[w, h]: [u32; 2], mode: f32| {
-            [
-                1.0 / w as f32,
-                1.0 / h as f32,
-                mode,
-                cfg.bloom_threshold,
-                cfg.bloom_intensity,
-                cfg.exposure,
-                if cfg.dither { 1.0 / 255.0 } else { 0.0 },
-                if out.srgb_hw { 0.0 } else { 1.0 },
-            ]
-        };
         to_read(target.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
         if bloom {
-            for (level, img) in self.post.bloom.iter().enumerate() {
-                let e = bloom_extent(extent, level);
+            for (set, (level, e, load, push)) in
+                morf_hal_core::frame::bloom_passes(extent, cfg.bloom_threshold).enumerate()
+            {
+                let img = self.post.bloom[level];
+                let layout = if load {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                };
                 to_write(
                     img.image,
-                    vk::ImageLayout::UNDEFINED,
+                    layout,
                     vk::AccessFlags::empty(),
                     vk::PipelineStageFlags::FRAGMENT_SHADER
                         | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                 );
-                self.post_pass(
-                    d,
-                    cmd,
-                    (img.view, TARGET_FORMAT, e, e),
-                    self.post_pipes[0],
-                    sets[level],
-                    push(e, if level == 0 { 0.0 } else { 1.0 }),
-                    PostPassMode::DiscardFull,
-                )?;
-                to_read(img.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-            }
-            for (level, set) in [(1, 3), (0, 4)] {
-                let (img, e) = (self.post.bloom[level], bloom_extent(extent, level));
-                to_write(
-                    img.image,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::AccessFlags::empty(),
-                    vk::PipelineStageFlags::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                );
-                let full_rect = [0, 0, e[0], e[1]];
-                self.post_pass(
-                    d,
-                    cmd,
-                    (img.view, TARGET_FORMAT, e, e),
-                    self.post_pipes[1],
-                    sets[set],
-                    push(e, 2.0),
+                let rect = [0, 0, e[0], e[1]];
+                let mode = if load {
                     PostPassMode::Load {
-                        render_area: full_rect,
-                        scissor: full_rect,
-                    },
+                        render_area: rect,
+                        scissor: rect,
+                    }
+                } else {
+                    PostPassMode::DiscardFull
+                };
+                self.post_pass(
+                    d,
+                    cmd,
+                    (img.view, TARGET_FORMAT, e, e),
+                    self.post_pipes[usize::from(load)],
+                    sets[set],
+                    push,
+                    mode,
                 )?;
                 to_read(img.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
             }
@@ -6109,10 +5853,7 @@ impl VulkanDevice {
         );
         // Sample the target 1:1 via `1.0 / target_cap` so live-resize extent mismatches never stretch.
         let geom = compute_present_geometry(extent, out.extent, self.target_cap);
-        let mut present = push(self.target_cap.map(max1), 3.0);
-        present[0] = geom.inv_target_cap[0];
-        present[1] = geom.inv_target_cap[1];
-        present[3] = if out.premul { 1.0 } else { 0.0 };
+        let present = cfg.present_push(geom.inv_target_cap, bloom, out.premul, out.srgb_hw);
         let pass_mode = if full && geom.uncovered {
             PostPassMode::ClearFull {
                 clear: encode_clear_for_output(
@@ -6815,7 +6556,7 @@ impl VulkanDevice {
                 }
                 staged_images.reserve(images.len());
                 for image in images {
-                    let view = self.image_view(&d, image, fmt.format)?;
+                    let view = self.image_view(&d, image, fmt.format, COLOR_RANGE)?;
                     let done = match self.semaphore(&d) {
                         Ok(sem) => sem,
                         Err(e) => {
@@ -7085,19 +6826,13 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
         &mut self,
         frame: &morf_hal_core::FrameExecDesc<'_, '_>,
     ) -> Result<DispatchStats, FfiError> {
-        Self::execute_effects(
-            self,
-            frame.stream,
-            frame.ssbo,
-            frame.record_copies,
-            frame.atlas,
-            frame.clear_color,
-            frame.viewport,
-            frame.hdr_peak,
-            frame.damage,
-            frame.shaders,
-            frame.fx,
-        )
+        let mut scratch = core::mem::take(&mut self.frame_pipes);
+        let result = self.execute_inner(frame, &mut scratch);
+        self.frame_pipes = scratch;
+        if result.is_err() {
+            self.ages.invalidate();
+        }
+        result
     }
 
     fn read_target_linear(&mut self, _viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
@@ -7173,8 +6908,8 @@ impl Drop for VulkanDevice {
                     .chain(&self.stroke_pipes)
                     .map(|&(_, _, p)| p),
             )
-            .chain(self.blended_pipes.iter().map(|s| s.5))
-            .chain(self.effect_shaders.iter().map(|s| s.2));
+            .chain(self.blended_pipes.iter().map(|s| s.1))
+            .chain(self.effect_shaders.iter().map(|s| s.1));
             if !self.device_loss.is_lost() {
                 self.save_pipeline_cache(&d, true);
                 // SAFETY: every handle below was created on `d`, is destroyed exactly once, and the device is idle.
@@ -7210,7 +6945,6 @@ impl Drop for VulkanDevice {
                     .modules
                     .into_iter()
                     .chain(self.shader_modules.iter().map(|s| s.1))
-                    .chain(self.effect_shaders.iter().map(|s| s.1))
                 {
                     if !m.is_null() {
                         d.destroy_shader_module(m, None);
@@ -7880,12 +7614,25 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
     fn upload_slice(&mut self, offset: usize, bytes: &[u8]) -> Result<usize, FfiError> {
         // Bytes written in place through `VulkanDevice::ring_mut` are already where the GPU reads them.
         if self.staging.ptr.wrapping_add(offset).cast_const() == bytes.as_ptr()
-            && offset + bytes.len() <= self.staging.ring_capacity
+            && offset
+                .checked_add(bytes.len())
+                .is_some_and(|n| n <= self.staging.ring_capacity)
         {
             return Ok(0);
         }
-        copy_staging(self.staging.ptr, self.staging.ring_capacity, offset, bytes)
-            .map(|()| bytes.len())
+        {
+            let capacity = self.staging.ring_capacity;
+            morf_hal_core::ffi::validate_upload(offset, bytes.len(), capacity)?;
+            if self.staging.ptr.is_null() {
+                return Err(FfiError::Backend("null staging buffer"));
+            }
+            // SAFETY: only the validated destination is borrowed. The in-place case returned above.
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(self.staging.ptr.add(offset), bytes.len())
+            };
+            copy_staging(dst, 0, bytes)
+        }
+        .map(|()| bytes.len())
     }
 
     fn upload_atlas_rect(&mut self, up: AtlasUploadDesc<'_>) -> Result<(), FfiError> {
@@ -7901,9 +7648,22 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
         let offset = self.atlas_cursor.next_multiple_of(16);
         self.atlas_cursor = offset
             + stage_atlas_rows(
-                self.staging.ptr,
-                self.staging.capacity,
-                offset,
+                {
+                    let end = self.staging.capacity;
+                    let len = row_bytes
+                        .checked_mul(up.rect.height as usize)
+                        .ok_or(FfiError::Backend("atlas length overflow"))?;
+                    if self.staging.ptr.is_null() || offset.checked_add(len).is_none_or(|n| n > end)
+                    {
+                        return Err(FfiError::AtlasStagingFull {
+                            required: offset.saturating_add(len),
+                            capacity: end,
+                        });
+                    }
+                    // SAFETY: borrow only this upload, disjoint from the ring and other in-flight slots.
+                    unsafe { core::slice::from_raw_parts_mut(self.staging.ptr.add(offset), len) }
+                },
+                0,
                 row_bytes,
                 &up,
                 &desc,
@@ -8225,11 +7985,8 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
         if !self.in_pass {
             return Err(FfiError::CommandOutsideRenderPass("BindShader"));
         }
-        let &(_, _, pipe, pass2) = self
-            .blend_pipes
-            .iter()
-            .find(|e| e.0 == slot && e.1 == blend)
-            .ok_or(FfiError::Backend("shader/blend pipeline missing"))?;
+        let (pipe, pass2) =
+            morf_hal_core::frame::binding(self.pipelines, self.blend_pipes, slot, blend)?;
         self.active_pipe = pipe;
         self.bind_quad(pipe);
         (self.multiply_pass2, self.bound) = (pass2.unwrap_or(vk::Pipeline::null()), true);
@@ -8342,113 +8099,21 @@ fn blend_attachment(
     blend: crate::BlendMode,
     uncovered: bool,
 ) -> vk::PipelineColorBlendAttachmentState {
-    use crate::BlendMode as B;
     use vk::{BlendFactor as F, BlendOp as O, ColorComponentFlags as C};
-    let (en, sc, dc, oc, sa, da, oa, mask) = if uncovered {
-        (
-            true,
-            F::ONE_MINUS_DST_ALPHA,
-            F::ONE,
-            O::ADD,
-            F::ONE_MINUS_DST_ALPHA,
-            F::ONE,
-            O::ADD,
-            C::RGBA,
-        )
-    } else {
-        match blend {
-            B::SrcOver | B::Overlay => (
-                true,
-                F::ONE,
-                F::ONE_MINUS_SRC_ALPHA,
-                O::ADD,
-                F::ONE,
-                F::ONE_MINUS_SRC_ALPHA,
-                O::ADD,
-                C::RGBA,
-            ),
-            B::Opaque => (
-                false,
-                F::ONE,
-                F::ZERO,
-                O::ADD,
-                F::ONE,
-                F::ZERO,
-                O::ADD,
-                C::RGBA,
-            ),
-            B::Add => (
-                true,
-                F::ONE,
-                F::ONE,
-                O::ADD,
-                F::ONE,
-                F::ONE,
-                O::ADD,
-                C::RGBA,
-            ),
-            B::Sub => (
-                true,
-                F::ONE,
-                F::ONE,
-                O::REVERSE_SUBTRACT,
-                F::ZERO,
-                F::ONE,
-                O::ADD,
-                C::RGBA,
-            ),
-            B::Multiply => (
-                true,
-                F::DST_COLOR,
-                F::ONE_MINUS_SRC_ALPHA,
-                O::ADD,
-                F::ZERO,
-                F::ONE,
-                O::ADD,
-                C::RGBA,
-            ),
-            B::Screen => (
-                true,
-                F::ONE,
-                F::ONE_MINUS_SRC_COLOR,
-                O::ADD,
-                F::ONE,
-                F::ONE_MINUS_SRC_ALPHA,
-                O::ADD,
-                C::RGBA,
-            ),
-            B::MaskAdd => (
-                true,
-                F::ONE,
-                F::ONE_MINUS_SRC_ALPHA,
-                O::ADD,
-                F::ONE,
-                F::ONE_MINUS_SRC_ALPHA,
-                O::ADD,
-                C::A,
-            ),
-            B::MaskRemove => (
-                true,
-                F::ONE,
-                F::ONE,
-                O::REVERSE_SUBTRACT,
-                F::ONE,
-                F::ONE,
-                O::REVERSE_SUBTRACT,
-                C::A,
-            ),
-            B::MaskMult => (
-                true,
-                F::ZERO,
-                F::SRC_ALPHA,
-                O::ADD,
-                F::ZERO,
-                F::SRC_ALPHA,
-                O::ADD,
-                C::RGBA,
-            ),
-        }
-    };
+    let (en, sc, dc, oc, sa, da, oa, mask) = morf_hal_core::frame::BlendFactors {
+        zero: F::ZERO,
+        one: F::ONE,
+        src_alpha: F::SRC_ALPHA,
+        inv_src_alpha: F::ONE_MINUS_SRC_ALPHA,
+        inv_dst_alpha: F::ONE_MINUS_DST_ALPHA,
+        dst_color: F::DST_COLOR,
+        inv_src_color: F::ONE_MINUS_SRC_COLOR,
+        add: O::ADD,
+        rev_sub: O::REVERSE_SUBTRACT,
+        rgba: C::RGBA,
+        alpha: C::A,
+    }
+    .resolve(blend, uncovered);
     vk::PipelineColorBlendAttachmentState::default()
         .blend_enable(en)
         .src_color_blend_factor(sc)
@@ -10420,6 +10085,9 @@ mod composite_alpha_tests {
         let enc = crate::CommandEncoder::with_capacity(8);
         let stream = enc.finish().expect("empty stream");
         let exec = FrameExecDesc {
+            glyph_bake: None,
+            frame_spec: 6,
+            damage_tiles: &[],
             stream: &stream,
             ssbo: [(0, 0); 2],
             record_copies: &[],
@@ -10912,5 +10580,52 @@ mod composite_alpha_tests {
             SOFTWARE_FENCE_TIMEOUT_NS
         );
         assert!(acquire_timeout_for_missed(0) < SOFTWARE_FENCE_TIMEOUT_NS);
+    }
+
+    #[test]
+    fn shader_rejection_only_caches_invalid_code_and_preserves_resource_errors() {
+        let key = morf_hal_core::frame::ShaderKey::Fill(42);
+        let mut rejected = Vec::new();
+        for code in [
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_DEVICE_LOST,
+        ] {
+            let err = shader_error(&mut rejected, key, vk_err("vkCreateShaderModule", code));
+            assert!(matches!(err, FfiError::Vulkan { result, .. } if result == code.as_raw()));
+        }
+        for code in [
+            vk::Result::ERROR_UNKNOWN,
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+            vk::Result::ERROR_INVALID_SHADER_NV,
+        ] {
+            assert!(rejected.is_empty());
+            let err = shader_error(
+                &mut rejected,
+                key,
+                vk_err("vkCreateGraphicsPipelines", code),
+            );
+            assert!(matches!(err, FfiError::Backend(_)));
+        }
+        assert_eq!(rejected, [key]);
+    }
+
+    #[test]
+    fn image_rollback_observes_submission_outcome_at_drop() {
+        for (wait, expected) in [
+            (Ok(()), 1),
+            (Err(vk::Result::TIMEOUT), 0),
+            (Err(vk::Result::ERROR_DEVICE_LOST), 1),
+        ] {
+            let gate = DeviceLossGate::default();
+            let mut destroyed = 0;
+            let guard = gate.guard_images(|| destroyed += 1);
+            let _ = gate.check_fence_wait(wait);
+            drop(guard);
+            assert_eq!(destroyed, expected);
+        }
+        let mut published = DeviceLossGate::default().guard_images(|| panic!("published image"));
+        published.rollback = None;
+        drop(published);
     }
 }

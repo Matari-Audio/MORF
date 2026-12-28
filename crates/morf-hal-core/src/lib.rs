@@ -1,7 +1,7 @@
 //! Shared zero-dependency HAL types, command streams, atlas/effect descriptors, and FFI contracts
 //! shared by `morf-hal-native` (Vulkan), `morf-hal-metal` (Metal), and `morf-hal-d3d11` (Direct3D 11).
 
-#![cfg_attr(not(feature = "ffi-staging"), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 pub mod arena;
@@ -11,6 +11,7 @@ pub mod compute;
 pub mod device;
 pub mod effects;
 pub mod ffi;
+pub mod frame;
 pub mod resilience;
 #[cfg(feature = "scene3d")]
 pub mod scene3d;

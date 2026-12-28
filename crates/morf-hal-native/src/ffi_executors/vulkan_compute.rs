@@ -11,8 +11,8 @@ use morf_hal_core::compute::{
     ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc, ComputeBufferId,
     ComputeCapability, ComputeOp, ComputePipelineDesc, ComputePipelineId,
     MAX_COMPUTE_BATCH_DISPATCHES, MAX_COMPUTE_BINDINGS, MAX_COMPUTE_PUSH_BYTES,
-    checked_binding_range, checked_upload_range, is_management_op, run_compute_batches,
-    validate_declared_binding, validate_dispatch_shape,
+    checked_binding_range, checked_upload_range, run_compute_batches, validate_declared_binding,
+    validate_dispatch_shape,
 };
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -301,10 +301,6 @@ impl ComputeSlot {
         self.staging_ptr = null_mut();
     }
 }
-
-/// Queued compute operation awaiting the next graphics command buffer.
-#[derive(Debug)]
-pub(super) struct PendingCompute(ComputeOp);
 
 struct PreparedDispatch {
     pipe: vk::Pipeline,
@@ -814,23 +810,11 @@ impl VulkanDevice {
                 "Vulkan device lacks compute or storage-image support",
             ));
         }
-        if is_management_op(&op) {
-            return self.apply_management_op(op);
+        if let Some(batch) = self.pending_compute.enqueue(op)? {
+            self.execute_compute_ops(batch)?;
         }
-        let dispatch_count = self
-            .pending_compute
-            .iter()
-            .filter(|p| matches!(p.0, ComputeOp::Dispatch(_)))
-            .count();
-        if matches!(op, ComputeOp::Dispatch(_)) && dispatch_count >= MAX_SLOT_DISPATCHES as usize {
-            return Err(FfiError::Backend(
-                "exceeded maximum compute dispatches per frame slot",
-            ));
-        }
-        self.pending_compute.push(PendingCompute(op));
         Ok(())
     }
-
     /// Returns whether queued compute ops are waiting for the next graphics submission.
     pub(crate) fn has_pending_compute(&self) -> bool {
         !self.pending_compute.is_empty()
@@ -849,8 +833,7 @@ impl VulkanDevice {
         if self.pending_compute.is_empty() {
             return Ok(None);
         }
-        let pending = core::mem::take(&mut self.pending_compute);
-        let ops: Vec<ComputeOp> = pending.into_iter().map(|p| p.0).collect();
+        let ops = self.pending_compute.take();
         self.stage_compute_ops(k, &ops).map(Some)
     }
 
@@ -1194,6 +1177,7 @@ impl VulkanDevice {
     /// (for differential oracle tests, standalone utilities, and benchmarks; production `MorfEditor`
     /// frames use [`Self::queue_compute_op`] for zero-stall inline execution).
     pub fn execute_compute_ops(&mut self, ops: Vec<ComputeOp>) -> Result<Option<u64>, FfiError> {
+        let ops = self.pending_compute.before_management(ops);
         if ops.is_empty() {
             return Ok(None);
         }

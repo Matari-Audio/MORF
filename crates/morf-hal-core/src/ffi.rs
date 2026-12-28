@@ -529,23 +529,35 @@ pub struct StrokeStreamSummary {
 /// maximum `[width, height]` extent required by any union stroke coverage window.
 #[must_use]
 pub fn scan_stroke_requirements(stream: &crate::CommandStream<'_>) -> StrokeStreamSummary {
+    scan_commands(stream).0
+}
+
+pub(crate) fn scan_commands(
+    stream: &crate::CommandStream<'_>,
+) -> (StrokeStreamSummary, bool, bool) {
     let mut summary = StrokeStreamSummary::default();
+    let (mut fx, mut blend) = (false, false);
     for cmd in stream.commands() {
-        if let crate::GpuCommand::DrawStroke(s) = cmd {
-            summary.has_stroke = true;
-            if s.union {
-                let w = s.window[2].saturating_sub(s.window[0]);
-                let h = s.window[3].saturating_sub(s.window[1]);
-                if w > 0 && h > 0 {
-                    summary.union_scratch_extent = Some(match summary.union_scratch_extent {
-                        Some([aw, ah]) => [aw.max(w), ah.max(h)],
-                        None => [w, h],
-                    });
+        match cmd {
+            crate::GpuCommand::BackdropBlur(_) | crate::GpuCommand::PushLayer(_) => fx = true,
+            crate::GpuCommand::BindShader(_, _) => blend = true,
+            crate::GpuCommand::DrawStroke(s) => {
+                summary.has_stroke = true;
+                if s.union {
+                    let w = s.window[2].saturating_sub(s.window[0]);
+                    let h = s.window[3].saturating_sub(s.window[1]);
+                    if w > 0 && h > 0 {
+                        summary.union_scratch_extent = Some(match summary.union_scratch_extent {
+                            Some([aw, ah]) => [aw.max(w), ah.max(h)],
+                            None => [w, h],
+                        });
+                    }
                 }
             }
+            _ => {}
         }
     }
-    summary
+    (summary, fx, blend)
 }
 
 /// Computes the monotonic 64 px-bucketed scratch texture extent covering both `current` and
@@ -654,26 +666,10 @@ pub fn validate_scissor_i32(rect: ScissorRect) -> Result<(i32, i32, i32, i32), F
 }
 
 #[cfg(feature = "ffi-staging")]
-#[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 #[inline]
-pub fn copy_staging(
-    staging_ptr: *mut u8,
-    capacity: usize,
-    offset: usize,
-    bytes: &[u8],
-) -> Result<(), FfiError> {
-    if staging_ptr.is_null() {
-        return Err(FfiError::Backend("null staging buffer"));
-    }
-    validate_upload(offset, bytes.len(), capacity)?;
-    if !bytes.is_empty() {
-        // SAFETY: `staging_ptr` is non-null and maps at least `capacity` writable bytes (executor
-        // constructor contract); `offset + len <= capacity` was checked above; `bytes` is a live
-        // Rust slice that cannot alias device-mapped memory.
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), staging_ptr.add(offset), bytes.len())
-        };
-    }
+pub fn copy_staging(staging: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), FfiError> {
+    validate_upload(offset, bytes.len(), staging.len())?;
+    staging[offset..offset + bytes.len()].copy_from_slice(bytes);
     Ok(())
 }
 
@@ -681,13 +677,17 @@ pub fn copy_staging(
 /// Returns the staged byte length. Shared by the Vulkan and D3D12 copy paths.
 #[cfg(feature = "ffi-staging")]
 pub fn stage_atlas_rows(
-    staging_ptr: *mut u8,
-    capacity: usize,
+    staging: &mut [u8],
     offset: usize,
     pitch: usize,
     up: &AtlasUploadDesc<'_>,
     tex: &AtlasTextureDesc,
 ) -> Result<usize, FfiError> {
+    let capacity = staging.len();
+    let row_bytes = up.validate(tex)?;
+    if pitch < row_bytes {
+        return Err(FfiError::Backend("atlas pitch shorter than row"));
+    }
     let total = pitch
         .checked_mul(up.rect.height as usize)
         .ok_or(FfiError::AtlasStagingFull {
@@ -701,7 +701,7 @@ pub fn stage_atlas_rows(
         });
     }
     for (i, row) in up.rows(tex)?.enumerate() {
-        copy_staging(staging_ptr, capacity, offset + i * pitch, row)?;
+        copy_staging(staging, offset + i * pitch, row)?;
     }
     Ok(total)
 }

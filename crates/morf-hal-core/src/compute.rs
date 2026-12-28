@@ -533,6 +533,52 @@ pub const fn is_management_op(op: &ComputeOp) -> bool {
     )
 }
 
+/// Inline uploads and dispatches may wait for the next frame. A management operation
+/// is an ordering barrier, so its synchronous batch must include the older inline work.
+#[derive(Debug, Default)]
+pub struct ComputeQueue {
+    ops: Vec<ComputeOp>,
+    dispatches: usize,
+}
+impl ComputeQueue {
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.ops.clear();
+        self.dispatches = 0;
+    }
+    pub fn take(&mut self) -> Vec<ComputeOp> {
+        self.dispatches = 0;
+        core::mem::take(&mut self.ops)
+    }
+    pub fn enqueue(&mut self, op: ComputeOp) -> Result<Option<Vec<ComputeOp>>, FfiError> {
+        if is_management_op(&op) {
+            let mut ops = self.take();
+            ops.push(op);
+            return Ok(Some(ops));
+        }
+        if matches!(op, ComputeOp::Dispatch(_)) {
+            if self.dispatches >= MAX_COMPUTE_BATCH_DISPATCHES {
+                return Err(FfiError::Backend(
+                    "exceeded maximum compute dispatches per frame slot",
+                ));
+            }
+            self.dispatches += 1;
+        }
+        self.ops.push(op);
+        Ok(None)
+    }
+    pub fn before_management(&mut self, ops: Vec<ComputeOp>) -> Vec<ComputeOp> {
+        if self.is_empty() || !ops.iter().any(is_management_op) {
+            return ops;
+        }
+        let mut queued = self.take();
+        queued.extend(ops);
+        queued
+    }
+}
+
 /// Partitions a synchronous stream of [`ComputeOp`]s into management ops and bounded upload/dispatch
 /// batches, flushing before each management op and before exceeding `max_dispatches_per_batch`.
 ///
@@ -824,6 +870,17 @@ mod tests {
             })
         };
 
+        let mut pending = ComputeQueue::default();
+        assert!(pending.enqueue(mk_disp(1)).unwrap().is_none());
+        let queued = pending
+            .enqueue(ComputeOp::DestroyPipeline(ComputePipelineId(1)))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &queued[..],
+            [ComputeOp::Dispatch(_), ComputeOp::DestroyPipeline(_)]
+        ));
+        assert!(pending.is_empty());
         let ops = vec![
             ComputeOp::CreateBuffer(ComputeBufferDesc {
                 id: ComputeBufferId(1),

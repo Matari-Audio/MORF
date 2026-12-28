@@ -49,7 +49,7 @@ pub trait D3d11CmdSink {
         bx: D3d11Box,
         bytes: &[u8],
         row_pitch: u32,
-    );
+    ) -> Result<(), FfiError>;
 }
 
 #[cfg(target_os = "windows")]
@@ -65,30 +65,12 @@ impl D3d11CmdSink for windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext 
     type Sampler = windows::Win32::Graphics::Direct3D11::ID3D11SamplerState;
 
     fn upload_and_bind_cb(&self, cb: &Self::Buffer, words: [u32; 8]) -> Result<(), FfiError> {
-        use windows::Win32::Graphics::Direct3D11::{
-            D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
-        };
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: `self` is a live `ID3D11DeviceContext` and `cb` is a live 32 B dynamic CB.
+        // SAFETY: words is a contiguous array of initialized u32 values.
+        let bytes =
+            unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(&words)) };
+        crate::shared::write_dynamic(self, cb, bytes)?;
+        // SAFETY: the guard released the mapping before binding.
         unsafe {
-            self.Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                .map_err(|_| FfiError::Backend("ID3D11DeviceContext::Map(CB) failed"))?;
-        }
-        if mapped.pData.is_null() {
-            // SAFETY: `Map` succeeded; unmap before returning error.
-            unsafe { self.Unmap(cb, 0) };
-            return Err(FfiError::Backend(
-                "ID3D11DeviceContext::Map(CB) returned null",
-            ));
-        }
-        // SAFETY: `mapped.pData` points to at least `PUSH_CB_BYTES` (32) writable bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                words.as_ptr().cast::<u8>(),
-                mapped.pData.cast::<u8>(),
-                crate::abi::PUSH_CB_BYTES as usize,
-            );
-            self.Unmap(cb, 0);
             let cbs = [Some(cb.clone())];
             self.VSSetConstantBuffers(0, Some(&cbs));
             self.PSSetConstantBuffers(0, Some(&cbs));
@@ -192,7 +174,33 @@ impl D3d11CmdSink for windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext 
         bx: D3d11Box,
         bytes: &[u8],
         row_pitch: u32,
-    ) {
+    ) -> Result<(), FfiError> {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let mut desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: query the actual destination, independent of caller-provided atlas metadata.
+        unsafe {
+            dst.GetDesc(&mut desc);
+        }
+        let bpp = match desc.Format {
+            DXGI_FORMAT_R8_UNORM => 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R32_FLOAT => 4,
+            DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+            DXGI_FORMAT_R32G32B32A32_FLOAT => 16,
+            _ => return Err(FfiError::Backend("unsupported D3D11 atlas format")),
+        };
+        let row = u64::from(bx.right.saturating_sub(bx.left)) * bpp;
+        let pitch = u64::from(row_pitch);
+        if bx.front != 0
+            || bx.back != 1
+            || row == 0
+            || bx.bottom <= bx.top
+            || bx.right > desc.Width
+            || bx.bottom > desc.Height
+            || row > pitch
+            || u64::from(bx.bottom - bx.top - 1) * pitch + row > bytes.len() as u64
+        {
+            return Err(FfiError::Backend("invalid D3D11 texture upload"));
+        }
         let d3d_box = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
             left: bx.left,
             top: bx.top,
@@ -205,6 +213,7 @@ impl D3d11CmdSink for windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext 
         unsafe {
             self.UpdateSubresource(dst, 0, Some(&d3d_box), bytes.as_ptr().cast(), row_pitch, 0);
         }
+        Ok(())
     }
 }
 
@@ -638,8 +647,7 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
             back: 1,
         };
         self.sink
-            .update_texture_subresource(tex, bx, up.bytes, up.bytes_per_row);
-        Ok(())
+            .update_texture_subresource(tex, bx, up.bytes, up.bytes_per_row)
     }
 
     fn draw_instanced(&mut self, draw: DrawCall) -> Result<(), FfiError> {
@@ -897,23 +905,8 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
         if !self.in_pass {
             return Err(FfiError::CommandOutsideRenderPass("BindShader"));
         }
-        let (pipe, pass2) = if let Some((_, _, p1, p2)) = self
-            .blend_pipes
-            .iter()
-            .find(|e| e.0 == slot && e.1 == blend)
-        {
-            (p1.clone(), p2.clone())
-        } else if blend == BlendMode::SrcOver {
-            (
-                self.pipelines
-                    .get(slot.map_or(0usize, |s| s as usize + 1))
-                    .ok_or(FfiError::Backend("shader slot outside the frame's shaders"))?
-                    .clone(),
-                None,
-            )
-        } else {
-            return Err(FfiError::Backend("shader/blend pipeline missing"));
-        };
+        let (pipe, pass2) =
+            morf_hal_core::frame::binding(self.pipelines, self.blend_pipes, slot, blend)?;
         (self.active_pipe, self.multiply_pass2, self.bound) = (Some(pipe.clone()), pass2, true);
         let ldr =
             self.ctx.as_ref().is_some_and(|c| c.ldr && slot.is_none()) && self.in_root_layer();

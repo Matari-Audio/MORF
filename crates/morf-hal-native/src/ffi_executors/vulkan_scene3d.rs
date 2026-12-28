@@ -1000,64 +1000,6 @@ impl VulkanScene3d {
     }
 }
 
-fn create_attachment_image(
-    dev: &VulkanDevice,
-    d: &ash::Device,
-    extent: [u32; 2],
-    format: vk::Format,
-    samples: vk::SampleCountFlags,
-    usage: vk::ImageUsageFlags,
-    subresource_range: vk::ImageSubresourceRange,
-) -> Result<VulkanImage, FfiError> {
-    dev.validate_image_extent_2d(extent[0], extent[1])?;
-    let mut img = VulkanImage::default();
-    let mut build = || -> Result<(), FfiError> {
-        let ci = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(vk::Extent3D {
-                width: extent[0],
-                height: extent[1],
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(samples)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        // SAFETY: stack create-info on live `d`.
-        img.image = vk_res("vkCreateImage(scene3d)", unsafe {
-            d.create_image(&ci, None)
-        })?;
-        // SAFETY: live image handle on `d`.
-        let req = unsafe { d.get_image_memory_requirements(img.image) };
-        img.memory = dev.allocate(d, req, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-        // SAFETY: fresh image and DEVICE_LOCAL memory sized to `req`.
-        vk_res("vkBindImageMemory(scene3d)", unsafe {
-            d.bind_image_memory(img.image, img.memory, 0)
-        })?;
-        let vci = vk::ImageViewCreateInfo::default()
-            .image(img.image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format)
-            .subresource_range(subresource_range);
-        // SAFETY: stack create-info referencing live image on `d`.
-        img.view = vk_res("vkCreateImageView(scene3d)", unsafe {
-            d.create_image_view(&vci, None)
-        })?;
-        Ok(())
-    };
-    match build() {
-        Ok(()) => Ok(img),
-        Err(e) => {
-            dev.destroy_image(d, img);
-            Err(e)
-        }
-    }
-}
-
 fn spirv_bytes_to_words(bytes: &[u8]) -> Vec<u32> {
     bytes
         .as_chunks::<4>()
@@ -1123,8 +1065,7 @@ impl Scene3dExecutor for VulkanDevice {
         let samples = vk_samples(desc.samples);
 
         // 1× resolved color image registered directly in `self.atlases` for zero-copy 2D compositing.
-        let resolved_img = create_attachment_image(
-            self,
+        let resolved_img = self.attachment(
             &d,
             [desc.width, desc.height],
             vk_fmt,
@@ -1134,173 +1075,126 @@ impl Scene3dExecutor for VulkanDevice {
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST,
             COLOR_RANGE,
+            None,
         )?;
 
-        let mut msaa_color: Option<VulkanImage> = None;
-        let mut depth_image: Option<VulkanImage> = None;
-        let mut framebuffer = vk::Framebuffer::null();
+        let device = &d;
+        let gate = self.device_loss.clone();
+        let guard = |img| gate.guard_images(move || super::destroy_unpublished_image(device, img));
+        let mut resolved_guard = guard(resolved_img);
+        let mut msaa_color = None;
+        let mut depth_image = None;
+        let mut msaa_guard = None;
+        let mut depth_guard = None;
+        if desc.samples == MsaaSamples::X4 {
+            let img = self.attachment(
+                &d,
+                [desc.width, desc.height],
+                vk_fmt,
+                samples,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+                COLOR_RANGE,
+                None,
+            )?;
+            msaa_color = Some(img);
+            msaa_guard = Some(guard(img));
+        }
+        if desc.depth {
+            let img = self.attachment(
+                &d,
+                [desc.width, desc.height],
+                vk::Format::D32_SFLOAT,
+                samples,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                DEPTH_RANGE,
+                None,
+            )?;
+            depth_image = Some(img);
+            depth_guard = Some(guard(img));
+        }
 
-        let build = (|| -> Result<(), FfiError> {
-            if desc.samples == MsaaSamples::X4 {
-                msaa_color = Some(create_attachment_image(
-                    self,
-                    &d,
-                    [desc.width, desc.height],
-                    vk_fmt,
-                    samples,
-                    vk::ImageUsageFlags::COLOR_ATTACHMENT
-                        | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
-                    COLOR_RANGE,
-                )?);
-            }
-            if desc.depth {
-                depth_image = Some(create_attachment_image(
-                    self,
-                    &d,
-                    [desc.width, desc.height],
-                    vk::Format::D32_SFLOAT,
-                    samples,
-                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-                    DEPTH_RANGE,
-                )?);
-            }
-
-            // Initialize image layouts so the atlas is immediately sampleable in `SHADER_READ_ONLY_OPTIMAL`
-            // and MSAA/depth attachments are valid even if the first pass uses `clear_* = None`.
-            let msaa_handle = msaa_color.map(|m| m.image);
-            let depth_handle = depth_image.map(|di| di.image);
-            let zero_clear = vk::ClearColorValue { float32: [0.0; 4] };
-            self.submit([vk::Semaphore::null(); 2], |_, d, cmd| {
+        // Initialize image layouts so the atlas is immediately sampleable in `SHADER_READ_ONLY_OPTIMAL`
+        // and MSAA/depth attachments are valid even if the first pass uses `clear_* = None`.
+        let msaa_handle = msaa_color.map(|m| m.image);
+        let depth_handle = depth_image.map(|di| di.image);
+        self.submit([vk::Semaphore::null(); 2], |_, d, cmd| {
+            clear_sampled_image(d, cmd, resolved_img.image);
+            if let Some(m_img) = msaa_handle {
                 image_barrier(
                     d,
                     cmd,
-                    resolved_img.image,
+                    m_img,
                     [
                         vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     ],
-                    [vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE],
+                    [
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    ],
                     [
                         vk::PipelineStageFlags::TOP_OF_PIPE,
-                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                     ],
                 );
-                // SAFETY: recording command buffer; `resolved_img` is in TRANSFER_DST_OPTIMAL.
+            }
+            if let Some(d_img) = depth_handle {
+                let depth_barrier = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(d_img)
+                    .subresource_range(DEPTH_RANGE);
+                // SAFETY: recording command buffer; live depth image and stack barrier struct.
                 unsafe {
-                    d.cmd_clear_color_image(
+                    d.cmd_pipeline_barrier(
                         cmd,
-                        resolved_img.image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &zero_clear,
-                        &[COLOR_RANGE],
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[depth_barrier],
                     );
                 }
-                image_barrier(
-                    d,
-                    cmd,
-                    resolved_img.image,
-                    [
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    ],
-                    [
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::AccessFlags::SHADER_READ,
-                    ],
-                    [
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::VERTEX_SHADER
-                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    ],
-                );
-                if let Some(m_img) = msaa_handle {
-                    image_barrier(
-                        d,
-                        cmd,
-                        m_img,
-                        [
-                            vk::ImageLayout::UNDEFINED,
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        ],
-                        [
-                            vk::AccessFlags::empty(),
-                            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                        ],
-                        [
-                            vk::PipelineStageFlags::TOP_OF_PIPE,
-                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        ],
-                    );
-                }
-                if let Some(d_img) = depth_handle {
-                    let depth_barrier = vk::ImageMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::empty())
-                        .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
-                        .old_layout(vk::ImageLayout::UNDEFINED)
-                        .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(d_img)
-                        .subresource_range(DEPTH_RANGE);
-                    // SAFETY: recording command buffer; live depth image and stack barrier struct.
-                    unsafe {
-                        d.cmd_pipeline_barrier(
-                            cmd,
-                            vk::PipelineStageFlags::TOP_OF_PIPE,
-                            vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
-                            vk::DependencyFlags::empty(),
-                            &[],
-                            &[],
-                            &[depth_barrier],
-                        );
-                    }
-                }
-                Ok(())
-            })?;
-
-            let s3d = self
-                .scene3d
-                .as_mut()
-                .ok_or(FfiError::Backend("scene3d state not initialized"))?;
-            let compat_rp = s3d.get_or_create_render_pass(
-                &d,
-                RenderPassKey::compatible(desc.color_format, desc.samples, desc.depth),
-            )?;
-
-            let mut fb_views = Vec::with_capacity(3);
-            if let Some(msaa) = msaa_color {
-                fb_views.push(msaa.view);
             }
-            fb_views.push(resolved_img.view);
-            if let Some(depth) = depth_image {
-                fb_views.push(depth.view);
-            }
-            let fbci = vk::FramebufferCreateInfo::default()
-                .render_pass(compat_rp)
-                .attachments(&fb_views)
-                .width(desc.width)
-                .height(desc.height)
-                .layers(1);
-            // SAFETY: stack create-info referencing live compatible render pass and image views.
-            framebuffer = vk_res("vkCreateFramebuffer(scene3d)", unsafe {
-                d.create_framebuffer(&fbci, None)
-            })?;
             Ok(())
-        })();
+        })?;
 
-        if let Err(e) = build {
-            if !framebuffer.is_null() {
-                // SAFETY: freshly created framebuffer on `d`, never submitted.
-                unsafe { d.destroy_framebuffer(framebuffer, None) };
-            }
-            if let Some(msaa) = msaa_color {
-                self.destroy_image(&d, msaa);
-            }
-            if let Some(depth) = depth_image {
-                self.destroy_image(&d, depth);
-            }
-            self.destroy_image(&d, resolved_img);
-            return Err(e);
+        let s3d = self
+            .scene3d
+            .as_mut()
+            .ok_or(FfiError::Backend("scene3d state not initialized"))?;
+        let compat_rp = s3d.get_or_create_render_pass(
+            &d,
+            RenderPassKey::compatible(desc.color_format, desc.samples, desc.depth),
+        )?;
+
+        let mut fb_views = Vec::with_capacity(3);
+        if let Some(msaa) = msaa_color {
+            fb_views.push(msaa.view);
+        }
+        fb_views.push(resolved_img.view);
+        if let Some(depth) = depth_image {
+            fb_views.push(depth.view);
+        }
+        let fbci = vk::FramebufferCreateInfo::default()
+            .render_pass(compat_rp)
+            .attachments(&fb_views)
+            .width(desc.width)
+            .height(desc.height)
+            .layers(1);
+        // SAFETY: stack create-info referencing live compatible render pass and image views.
+        let framebuffer = vk_res("vkCreateFramebuffer(scene3d)", unsafe {
+            d.create_framebuffer(&fbci, None)
+        })?;
+        resolved_guard.rollback = None;
+        for guard in [msaa_guard, depth_guard].into_iter().flatten() {
+            let mut guard = guard;
+            guard.rollback = None;
         }
 
         // Replace any previous target with the same ID cleanly.
@@ -1845,14 +1739,7 @@ impl Scene3dExecutor for VulkanDevice {
                             "scene3d buffer bound to index slot is not MeshBufferUsage::Index",
                         ));
                     }
-                    let end_bytes = (u64::from(draw.first_vertex_or_index)
-                        + u64::from(draw.vertex_or_index_count))
-                    .saturating_mul(u64::from(idx_fmt.byte_size()));
-                    if end_bytes > b.backing.buf.capacity as u64 {
-                        return Err(FfiError::Backend(
-                            "scene3d indexed draw exceeds index buffer bounds",
-                        ));
-                    }
+                    draw.validate_index_range(b.backing.buf.capacity as u64)?;
                     Some((b.backing.buf.buffer, vk_index_type(idx_fmt)))
                 } else {
                     None
