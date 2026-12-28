@@ -19,7 +19,7 @@ pub(super) struct HeadlessState {
     pub(super) focused: bool,
     pub(super) backdrop: crate::Backdrop,
     pub(super) last_stamp: (u32, u32),
-    pub(super) scale: f64,
+    pub(super) scale: super::ScaleState,
     pub(super) dock: Option<crate::shell::DockOptions>,
     pub(super) dock_reserved: bool,
     pub(super) dock_work_area: (i32, i32, u32, u32),
@@ -60,7 +60,7 @@ impl HeadlessState {
             focused: focus,
             backdrop,
             last_stamp: (0, 0),
-            scale: 1.0,
+            scale: super::ScaleState::new(1.0),
             dock: None,
             dock_reserved: false,
             dock_work_area: work_area.unwrap_or((

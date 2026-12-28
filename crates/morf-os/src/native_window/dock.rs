@@ -220,7 +220,7 @@ pub fn x11_dock_geometry_and_strut(
         DockEdge::Top | DockEdge::Bottom => mh,
     };
     let t = scale_dock_thickness_px(logical_thickness, scale).min(span.div_euclid(2).max(1));
-    let rect = x11_edge_rect(edge, t, monitor_rect);
+    let rect = edge_rect(edge, t, monitor_rect);
     let full_orthogonal_span = match edge {
         DockEdge::Left | DockEdge::Right => my_u == 0 && mh == root_h,
         DockEdge::Top | DockEdge::Bottom => mx_u == 0 && mw == root_w,
@@ -270,14 +270,14 @@ pub fn x11_fallback_dock_rect(
         DockEdge::Top | DockEdge::Bottom => mh.max(1),
     };
     let t = scale_dock_thickness_px(logical_thickness, scale).min(span.div_euclid(2).max(1));
-    x11_edge_rect(
+    edge_rect(
         edge,
         t,
         (monitor_rect.0, monitor_rect.1, mw.max(1), mh.max(1)),
     )
 }
 
-fn x11_edge_rect(
+fn edge_rect(
     edge: DockEdge,
     t: u32,
     (mx, my, mw, mh): (i32, i32, u32, u32),
@@ -302,20 +302,27 @@ pub fn win32_appbar_edge_and_rect(
     monitor_rect: (i32, i32, i32, i32),
 ) -> (u32, (i32, i32, i32, i32)) {
     let (l, t, r, b) = monitor_rect;
-    let mw = r.saturating_sub(l).max(1);
-    let mh = b.saturating_sub(t).max(1);
-    let span = match edge {
-        DockEdge::Left | DockEdge::Right => mw,
-        DockEdge::Top | DockEdge::Bottom => mh,
+    let (x, y, w, h) = x11_fallback_dock_rect(
+        edge,
+        logical_thickness,
+        scale,
+        (l, t, r.abs_diff(l), b.abs_diff(t)),
+    );
+    let side = match edge {
+        DockEdge::Left => 0,
+        DockEdge::Top => 1,
+        DockEdge::Right => 2,
+        DockEdge::Bottom => 3,
     };
-    let thick =
-        (scale_dock_thickness_px(logical_thickness, scale) as i32).min((span.max(2) / 2).max(1));
-    match edge {
-        DockEdge::Left => (0, (l, t, l.saturating_add(thick), b)),
-        DockEdge::Top => (1, (l, t, r, t.saturating_add(thick))),
-        DockEdge::Right => (2, (r.saturating_sub(thick), t, r, b)),
-        DockEdge::Bottom => (3, (l, b.saturating_sub(thick), r, b)),
-    }
+    (
+        side,
+        (
+            x,
+            y,
+            x.saturating_add_unsigned(w),
+            y.saturating_add_unsigned(h),
+        ),
+    )
 }
 
 /// Computes AppKit `(x, y, width, height)` in bottom-left screen coordinates from `visibleFrame`.

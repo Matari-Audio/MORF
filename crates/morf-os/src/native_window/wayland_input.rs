@@ -652,7 +652,7 @@ impl KeyRepeatState {
     pub(super) fn time_until_next_ms(&self, now: Instant) -> Option<u32> {
         let held = self.held.as_ref()?;
         let rem = held.next_fire.saturating_duration_since(now);
-        Some(rem.as_millis().min(u128::from(u32::MAX)) as u32)
+        Some(super::ceil_ms(rem))
     }
 
     pub(super) fn fire_due_gated(
@@ -723,6 +723,8 @@ pub(super) struct TextInputState {
     pub(super) last_sent_rect: Option<[i32; 4]>,
     pending_preedit: Option<Option<String>>,
     pending_commit: Option<String>,
+    pub(super) surrounding: Option<(String, usize)>,
+    pub(super) pending_delete: Option<(u32, u32)>,
     active_preedit: bool,
     pub(super) events: Vec<NativeImeEvent>,
 }
@@ -742,6 +744,8 @@ impl TextInputState {
         self.last_sent_rect = None;
         self.pending_preedit = None;
         self.pending_commit = None;
+        self.surrounding = None;
+        self.pending_delete = None;
         if !on_self && std::mem::take(&mut self.active_preedit) {
             self.events.push(NativeImeEvent::Clear);
         }
@@ -761,6 +765,8 @@ impl TextInputState {
     pub(super) fn clear_active_preedit(&mut self) {
         self.pending_preedit = None;
         self.pending_commit = None;
+        self.surrounding = None;
+        self.pending_delete = None;
         if std::mem::take(&mut self.active_preedit) {
             self.events.push(NativeImeEvent::Clear);
         }
@@ -778,6 +784,34 @@ impl TextInputState {
             return;
         }
         self.pending_commit = text.filter(|s| !s.is_empty());
+    }
+
+    pub(super) fn finish_batch(&mut self, queue: &mut NativeInputQueue) {
+        // A delete is relative to the last committed UTF-8 snapshot, never a key count.
+        // text-input-v3 requires applying all edits even when done's serial differs.
+        // Only a future client-state resync would need to compare that serial.
+        if let Some((before, after)) = self.pending_delete.take()
+            && self.enabled
+            && self.focused_on_self
+            && let Some((text, caret)) = self.surrounding.take()
+            && let Some(start) = caret.checked_sub(before as usize)
+            && let Some(left) = text.get(start..caret)
+            && let Some(right) = text.get(caret..caret.saturating_add(after as usize))
+        {
+            let (left, right) = (left.chars().count(), right.chars().count());
+            if left + right <= 256 {
+                if std::mem::take(&mut self.active_preedit) {
+                    self.events.push(NativeImeEvent::Clear);
+                }
+                self.flush_into(queue);
+                queue.ime_delete(left, right);
+            }
+        }
+        if self.pending_commit.is_some() {
+            self.surrounding = None;
+        }
+        self.on_done();
+        self.flush_into(queue);
     }
 
     pub(super) fn on_done(&mut self) {
@@ -822,6 +856,7 @@ macro_rules! listener {
         }
     };
 }
+pub(super) use listener;
 listener!(offer_listener { mime(Ptr, Ptr, *const c_char), source_actions(Ptr, Ptr, u32), action(Ptr, Ptr, u32) });
 listener!(device_listener { data_offer(Ptr, Ptr, Ptr), enter(Ptr, Ptr, u32, Ptr, i32, i32, Ptr), leave(Ptr, Ptr),
     motion(Ptr, Ptr, u32, i32, i32), drop_file(Ptr, Ptr), selection(Ptr, Ptr, Ptr) });

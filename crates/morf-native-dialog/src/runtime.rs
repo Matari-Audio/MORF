@@ -46,10 +46,15 @@ impl std::error::Error for DialogSlotError {}
 /// Non-blocking, idempotent cancellation token for a single dialog job.
 #[derive(Clone, Default)]
 pub struct DialogCancel {
+    shared: Arc<CancelState>,
+}
+
+#[derive(Default)]
+struct CancelState {
     flag: Arc<AtomicBool>,
     #[cfg(all(target_os = "linux", feature = "xdg-portal"))]
-    portal: Arc<Mutex<Option<crate::portal::CancelHandle>>>,
-    hooks: Arc<Mutex<Vec<CancelHook>>>,
+    portal: Mutex<Option<crate::portal::CancelHandle>>,
+    hooks: Mutex<Vec<CancelHook>>,
 }
 
 impl fmt::Debug for DialogCancel {
@@ -70,23 +75,28 @@ impl DialogCancel {
     #[cfg(all(target_os = "linux", feature = "xdg-portal"))]
     pub(crate) fn with_portal(portal: crate::portal::CancelHandle) -> Self {
         Self {
-            flag: Arc::new(AtomicBool::new(false)),
-            portal: Arc::new(Mutex::new(Some(portal))),
-            hooks: Arc::new(Mutex::new(Vec::new())),
+            shared: Arc::new(CancelState {
+                portal: Mutex::new(Some(portal)),
+                ..Default::default()
+            }),
         }
     }
 
     /// Underlying shared cancellation flag for cooperative background reads.
     #[must_use]
     pub fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.flag)
+        Arc::clone(&self.shared.flag)
     }
 
     /// Register a one-shot cleanup hook to run immediately on [`Self::cancel`].
     /// If already cancelled, `hook` executes immediately.
     pub fn on_cancel(&self, hook: impl FnOnce() + Send + 'static) {
-        let mut hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.flag.load(Ordering::Acquire) {
+        let mut hooks = self
+            .shared
+            .hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.shared.flag.load(Ordering::Acquire) {
             drop(hooks);
             hook();
         } else {
@@ -99,8 +109,9 @@ impl DialogCancel {
     pub fn is_cancelled(&self) -> bool {
         #[cfg(all(target_os = "linux", feature = "xdg-portal"))]
         {
-            self.flag.load(Ordering::Acquire)
+            self.shared.flag.load(Ordering::Acquire)
                 || self
+                    .shared
                     .portal
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -109,24 +120,30 @@ impl DialogCancel {
         }
         #[cfg(not(all(target_os = "linux", feature = "xdg-portal")))]
         {
-            self.flag.load(Ordering::Acquire)
+            self.shared.flag.load(Ordering::Acquire)
         }
     }
 
     /// Cancel the dialog immediately. Safe to call repeatedly and from host close callbacks.
     pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Release);
+        self.shared.flag.store(true, Ordering::Release);
         #[cfg(all(target_os = "linux", feature = "xdg-portal"))]
-        if let Some(portal) = self
+        let portal = self
+            .shared
             .portal
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+            .take();
+        #[cfg(all(target_os = "linux", feature = "xdg-portal"))]
+        if let Some(portal) = portal {
             portal.cancel();
         }
         let hooks = {
-            let mut guard = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self
+                .shared
+                .hooks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
         for hook in hooks {
@@ -280,13 +297,12 @@ fn run_linux_subprocess(request: &DialogRequest, cancel: &DialogCancel) -> Optio
     let gate = Arc::new(Mutex::new(Some(child)));
     let kill_gate = Arc::clone(&gate);
     cancel.on_cancel(move || {
-        if let Some(mut child) = kill_gate
+        if let Some(child) = kill_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .as_mut()
         {
             let _ = child.kill();
-            let _ = child.wait();
         }
     });
 
@@ -294,14 +310,15 @@ fn run_linux_subprocess(request: &DialogRequest, cancel: &DialogCancel) -> Optio
     if let Some(mut stdout) = stdout {
         let _ = stdout.read_to_string(&mut output);
     }
-    if cancel.is_cancelled() {
-        return None;
-    }
+    // Only this worker reaps the child, including after a cancellation.
     let mut child = gate.lock().unwrap_or_else(PoisonError::into_inner).take()?;
     let status = match child.wait() {
         Ok(status) => status,
         Err(err) => return Some(Err(err.to_string())),
     };
+    if cancel.is_cancelled() {
+        return None;
+    }
     if !status.success() {
         return Some(Ok(None));
     }
@@ -473,7 +490,8 @@ impl<T> Drop for DialogSlot<T> {
 #[derive(Default)]
 pub struct DialogSession {
     closed: AtomicBool,
-    jobs: Mutex<Vec<(DialogCancel, Weak<AtomicBool>)>>,
+    // The pending result (including into_parts) outlives the worker that sent it.
+    jobs: Mutex<Vec<Weak<CancelState>>>,
 }
 
 impl fmt::Debug for DialogSession {
@@ -500,23 +518,20 @@ impl DialogSession {
     /// Mark the session closed and cancel all active dialogs in it (idempotent).
     pub fn cancel(&self) {
         self.closed.store(true, Ordering::Release);
-        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        for (cancel, flag) in jobs.drain(..) {
-            if let Some(flag) = flag.upgrade() {
-                flag.store(true, Ordering::Release);
-            }
-            cancel.cancel();
+        let jobs = std::mem::take(&mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner));
+        for shared in jobs.into_iter().filter_map(|job| job.upgrade()) {
+            DialogCancel { shared }.cancel();
         }
     }
 
-    fn register(&self, cancel: DialogCancel, flag: &Arc<AtomicBool>) {
+    fn register(&self, cancel: &DialogCancel) {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         if self.is_closed() {
-            flag.store(true, Ordering::Release);
+            drop(jobs);
             cancel.cancel();
         } else {
-            jobs.retain(|(_, weak)| weak.strong_count() > 0);
-            jobs.push((cancel, Arc::downgrade(flag)));
+            jobs.retain(|weak| weak.strong_count() > 0);
+            jobs.push(Arc::downgrade(&cancel.shared));
         }
     }
 }
@@ -721,15 +736,15 @@ impl DialogRuntime {
     /// so plugin teardown cancels and drains it cleanly.
     pub fn register_worker(&self, handle: JoinHandle<()>, cancelled: Arc<AtomicBool>) {
         let cancel = DialogCancel {
-            flag: cancelled,
-            #[cfg(all(target_os = "linux", feature = "xdg-portal"))]
-            portal: Arc::new(Mutex::new(None)),
-            hooks: Arc::new(Mutex::new(Vec::new())),
+            shared: Arc::new(CancelState {
+                flag: cancelled,
+                ..Default::default()
+            }),
         };
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         if workers.closing {
-            cancel.cancel();
             drop(workers);
+            cancel.cancel();
             let _ = handle.join();
             return;
         }
@@ -744,13 +759,14 @@ impl DialogRuntime {
     #[cfg(test)]
     fn register_non_cancelable_worker(&self, handle: JoinHandle<()>, cancelled: Arc<AtomicBool>) {
         let cancel = DialogCancel {
-            flag: cancelled,
-            #[cfg(all(target_os = "linux", feature = "xdg-portal"))]
-            portal: Arc::new(Mutex::new(None)),
-            hooks: Arc::new(Mutex::new(Vec::new())),
+            shared: Arc::new(CancelState {
+                flag: cancelled,
+                ..Default::default()
+            }),
         };
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         if workers.closing {
+            drop(workers);
             cancel.cancel();
             return;
         }
@@ -925,7 +941,7 @@ impl DialogRuntime {
         };
 
         let cancelled = cancel.flag();
-        session.register(cancel.clone(), &cancelled);
+        session.register(&cancel);
         let worker_cancel = cancel.clone();
         let worker_cancelled = Arc::clone(&cancelled);
         let signal = WorkerSignal::new();
@@ -1009,6 +1025,7 @@ impl DialogWindows {
             let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
             windows.retain(|existing| existing.strong_count() > 0);
             if self.closed.load(Ordering::Acquire) {
+                drop(windows);
                 window.close();
             } else {
                 windows.push(Arc::downgrade(&window));
@@ -1020,12 +1037,9 @@ impl DialogWindows {
     /// Close every tracked window and cancel any active portal dialogs.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        for window in self
-            .windows
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-        {
+        let windows =
+            std::mem::take(&mut *self.windows.lock().unwrap_or_else(PoisonError::into_inner));
+        for window in windows {
             if let Some(window) = window.upgrade() {
                 window.close();
             }
@@ -1209,6 +1223,37 @@ mod tests {
         assert!(cancelled.load(Ordering::Acquire));
         assert!(runtime.is_closing());
         let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn session_prunes_finished_jobs_and_unlocks_before_hooks() {
+        let session = Arc::new(DialogSession::new());
+        let finished = DialogCancel::new();
+        let finished_flag = finished.flag();
+        session.register(&finished);
+        drop(finished);
+        let queued = DialogCancel::new();
+        session.register(&queued);
+        let (send, receive) = mpsc::channel();
+        send.send(Ok(42)).unwrap();
+        drop(send);
+        let pending = PendingDialog {
+            receive: Some(receive),
+            cancelled: queued.flag(),
+            cancel: Some(queued),
+        };
+        let active = DialogCancel::new();
+        let reentrant = session.clone();
+        active.on_cancel(move || {
+            assert!(reentrant.jobs.try_lock().is_ok());
+            reentrant.cancel();
+        });
+        session.register(&active);
+        assert_eq!(session.jobs.lock().unwrap().len(), 2);
+        session.cancel();
+        assert!(active.is_cancelled());
+        assert!(!finished_flag.load(Ordering::Acquire));
+        assert_eq!(pending.try_recv(), Err(TryRecvError::Disconnected));
     }
 
     #[test]

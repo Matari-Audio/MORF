@@ -101,6 +101,33 @@ pub struct WindowRequest {
     pub focus: bool,
 }
 
+impl WindowRequest {
+    pub(crate) fn popup_size(&self, work: Option<(i32, i32, u32, u32)>) -> (u32, u32) {
+        clamp_size_to_bounds(
+            self.size,
+            self.min_size,
+            None,
+            work.map(|(_, _, w, h)| (w, h)),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn popup_rect(
+        &self,
+        editor: (i32, i32, u32, u32),
+        work: (i32, i32, u32, u32),
+    ) -> (i32, i32, u32, u32) {
+        let size = self.popup_size(Some(work));
+        let (x, y) = resolve_placement(self.placement, size, editor, work);
+        (x, y, size.0, size.1)
+    }
+}
+
+pub(crate) fn physical_size((w, h): (u32, u32), scale: f64) -> (u32, u32) {
+    let px = |n: u32| (f64::from(n.max(1)) * scale).round().max(1.0) as u32;
+    (px(w), px(h))
+}
+
 /// Receipt returned when a plugin window opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenedWindow {

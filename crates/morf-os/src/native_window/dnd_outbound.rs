@@ -387,7 +387,6 @@ mod linux_impl {
                 res.destroy(mf);
                 return Err(PreviewFailureStage::Attach);
             }
-            win.assign_queue(res.surface);
             res.pool = unsafe {
                 mf(
                     win.shm,
@@ -404,7 +403,6 @@ mod linux_impl {
                 res.destroy(mf);
                 return Err(PreviewFailureStage::Attach);
             }
-            win.assign_queue(res.pool);
             res.buffer = unsafe {
                 mf(
                     res.pool,
@@ -424,7 +422,6 @@ mod linux_impl {
                 res.destroy(mf);
                 return Err(PreviewFailureStage::Attach);
             }
-            win.assign_queue(res.buffer);
             Ok((res, icon))
         }
 
@@ -775,7 +772,6 @@ mod linux_impl {
                     "wl_data_device_manager.create_data_source failed",
                 ));
             }
-            win.assign_queue(source);
 
             let (mut offers, mut c_mimes) = (Vec::new(), Vec::new());
             for offer in files.offers() {

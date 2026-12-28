@@ -768,6 +768,15 @@ pub(crate) struct KeyGate {
 }
 
 impl KeyGate {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub(crate) fn reset_for(&mut self, reason: crate::native_window::ResetReason) -> bool {
+        if !reason.resets_keyboard() {
+            return false;
+        }
+        self.clear_held();
+        true
+    }
+
     /// Creates a gate already configured for an embedded window sitting over a host.
     #[must_use]
     pub(crate) fn new_hosted() -> Self {
