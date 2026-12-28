@@ -148,6 +148,8 @@ pub struct D3d11Device {
     fx_pool: D3d11FxPool,
     frame_pipes: morf_hal_core::device::FramePipelines<D3d11Pipe<ID3D11DeviceContext>>,
     post: D3d11Post,
+    // Includes offscreen rendering, compute dispatch and uploads since the last event fence.
+    pub(crate) pending_gpu_work: bool,
     swapchain: Option<D3d11Swapchain>,
     reattach: Option<ReattachPending>,
     present: PresentState,
@@ -192,6 +194,7 @@ impl D3d11Device {
             fx_pool: D3d11FxPool::default(),
             frame_pipes: Default::default(),
             post: D3d11Post::default(),
+            pending_gpu_work: false,
             swapchain: None,
             reattach: None,
             present: PresentState::new(),
@@ -418,6 +421,7 @@ impl D3d11Device {
             let st = self.shared.lock_state()?;
             // SAFETY: this new atlas has a matching view and is not yet published.
             unsafe { st.dc()?.ClearRenderTargetView(&rtv, &[0.0; 4]) };
+            self.pending_gpu_work = true;
         }
         morf_hal_core::atlas::replace_slot(&mut self.atlases, (tex, srv, desc), |s| s.2.id);
         self.atlas_uavs.retain(|s| s.0 != desc.id);
@@ -465,6 +469,7 @@ impl D3d11Device {
         let shared = Arc::clone(&self.shared);
         let mut precompiled = D3d11ComputeState::precompile_ops(&shared, &ops)?;
         let mut st = shared.lock_state()?;
+        self.pending_gpu_work = true;
         let res = self.compute.execute_ops_locked(
             &mut st,
             shared.device(),
@@ -661,7 +666,12 @@ impl D3d11Device {
 
     pub fn detach_surface(&mut self) {
         self.reattach = None;
-        let _ = self.finish();
+        if !crate::needs_drain(self.swapchain.is_some(), self.pending_gpu_work) {
+            return;
+        }
+        // Detach consumes the drain attempt even on timeout. Drop must not wait another 2 s.
+        let result = self.finish();
+        crate::complete_detach_drain(&mut self.pending_gpu_work, result);
         if let Some(sc) = self.swapchain.take() {
             let dcomp = self
                 .shared
@@ -1622,6 +1632,7 @@ impl D3d11Device {
         let dev = shared.device();
         let mut st = shared.lock_state()?;
         let dc = st.dc()?.clone();
+        self.pending_gpu_work = true;
         self.compute
             .flush_pending(&mut st, dev, &self.atlases, &self.atlas_uavs)?;
         self.upload_frame_buffers(&dc, ssbo, record_copies, max_records)?;
@@ -2118,6 +2129,7 @@ impl D3d11Device {
                 std::thread::sleep(std::time::Duration::from_micros(250));
             }
         }
+        self.pending_gpu_work = false;
         self.shared.drain_debug_messages()
     }
 

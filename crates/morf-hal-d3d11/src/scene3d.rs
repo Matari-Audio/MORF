@@ -886,6 +886,7 @@ impl Scene3dExecutor for D3d11Device {
         let shared = Arc::clone(&self.shared);
         let st = shared.lock_state()?;
         let dc = st.dc()?;
+        self.pending_gpu_work = true;
 
         if buf.usage == MeshBufferUsage::Uniform {
             let off = usize::try_from(upload.offset)
@@ -1072,6 +1073,7 @@ impl Scene3dExecutor for D3d11Device {
 
         let st = shared.lock_state()?;
         let dc = st.dc()?.clone();
+        self.pending_gpu_work = true;
 
         let rtvs = [Some(render_rtv.clone())];
         // SAFETY: unbind any previously bound VS/PS SRVs before binding `render_rtv` so a 1× atlas

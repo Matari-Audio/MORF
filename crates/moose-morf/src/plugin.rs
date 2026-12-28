@@ -1568,7 +1568,7 @@ pub struct PluginWindowManager {
     next_id: u32,
     host_visible: bool,
     windows: Vec<ChildWindow>,
-    events: Vec<PluginWindowEvent>,
+    events: Vec<Result<PluginWindowEvent, WindowId>>,
     diag_session: Option<moose_core::diagnostics::SessionHandle>,
     diag_session_slot: Option<Rc<RefCell<DiagSessionSlot>>>,
 }
@@ -1715,6 +1715,7 @@ impl PluginWindowManager {
                 Box::new(view),
             )
         })?;
+        editor.window_role = crate::editor::WindowRole::Child;
         if let Some(slot) = &self.diag_session_slot {
             editor.set_diag_session_slot(Rc::clone(slot));
         } else if let Some(session) = effective_session {
@@ -1857,6 +1858,15 @@ impl PluginWindowManager {
         }
     }
 
+    fn finish_child(&mut self, id: WindowId, result: Result<(), WindowError>) {
+        self.close(id);
+        self.events.push(
+            result
+                .map(|()| PluginWindowEvent::Closed(id))
+                .map_err(|_| id),
+        );
+    }
+
     /// Pumps and ticks all open plugin windows; removes closed windows and queues lifecycle events.
     /// Returns `(any_ticked, wants_active)` so hosts can re-tick the main editor when a child mutated
     /// shared state without spinning once both windows have settled.
@@ -1869,12 +1879,12 @@ impl PluginWindowManager {
                 Ok(ticked) => {
                     any_ticked |= ticked;
                     if w.editor.close_requested() {
-                        closed.push(w.id);
+                        closed.push((w.id, Ok(())));
                         continue;
                     }
                 }
-                Err(_) => {
-                    closed.push(w.id);
+                Err(error) => {
+                    closed.push((w.id, Err(error)));
                     continue;
                 }
             }
@@ -1882,7 +1892,7 @@ impl PluginWindowManager {
             if sz != w.last_size {
                 w.last_size = sz;
                 self.events
-                    .push(PluginWindowEvent::Resized(w.id, sz.0, sz.1));
+                    .push(Ok(PluginWindowEvent::Resized(w.id, sz.0, sz.1)));
             }
             let has_pending = w.editor.window_mut().has_pending_events();
             let child_session = w.editor.current_diag_session();
@@ -1893,9 +1903,8 @@ impl PluginWindowManager {
                 active = true;
             }
         }
-        for id in closed {
-            self.close(id);
-            self.events.push(PluginWindowEvent::Closed(id));
+        for (id, result) in closed {
+            self.finish_child(id, result);
         }
         (any_ticked, active)
     }
@@ -1929,7 +1938,10 @@ impl PluginWindowManager {
     }
 
     pub fn drain_events(&mut self) -> Vec<PluginWindowEvent> {
-        std::mem::take(&mut self.events)
+        self.events
+            .drain(..)
+            .map(|event| event.unwrap_or_else(PluginWindowEvent::Closed))
+            .collect()
     }
 }
 
@@ -1948,6 +1960,7 @@ enum WindowOp {
 }
 
 struct EditorWindowsInner {
+    hosted_macos: bool,
     caps: WindowCaps,
     intent: Rc<RefCell<Option<UserIntent>>>,
     diag_session: Rc<RefCell<DiagSessionSlot>>,
@@ -1955,7 +1968,7 @@ struct EditorWindowsInner {
     pending_self_resize: Rc<Cell<Option<(u32, u32)>>>,
     open_ids: Vec<WindowId>,
     ops: Vec<WindowOp>,
-    events: Vec<PluginWindowEvent>,
+    events: Vec<Result<PluginWindowEvent, WindowId>>,
 }
 
 /// Editor-thread handle (`!Send`) handed to a [`View`] built with [`PluginEditor::new_with_windows`]
@@ -2003,6 +2016,7 @@ impl EditorWindows {
     pub(crate) fn new_with_dock(caps: WindowCaps, dock: Option<crate::dock::EditorDock>) -> Self {
         Self {
             inner: Rc::new(RefCell::new(EditorWindowsInner {
+                hosted_macos: false,
                 caps,
                 intent: Rc::new(RefCell::new(None)),
                 diag_session: Rc::new(RefCell::new(DiagSessionSlot::new(
@@ -2017,6 +2031,12 @@ impl EditorWindows {
             dock,
         }
     }
+    /// True for an embedded macOS editor, including in-process hosts with native window support.
+    #[must_use]
+    pub fn is_hosted_macos(&self) -> bool {
+        self.inner.borrow().hosted_macos
+    }
+
     /// Binds this window handle (and any child popups opened through it) to `session`.
     pub fn bind_diagnostics_session(&self, session: moose_core::diagnostics::SessionHandle) {
         let slot = self.diag_session_slot();
@@ -2058,6 +2078,12 @@ impl EditorWindows {
         self.inner.borrow().open_ids.contains(&id)
     }
     pub fn drain_events(&self) -> Vec<PluginWindowEvent> {
+        self.drain_window_results()
+            .into_iter()
+            .map(|event| event.unwrap_or_else(PluginWindowEvent::Closed))
+            .collect()
+    }
+    pub(crate) fn drain_window_results(&self) -> Vec<Result<PluginWindowEvent, WindowId>> {
         std::mem::take(&mut self.inner.borrow_mut().events)
     }
     pub fn queue_open<V: View + 'static>(
@@ -2145,7 +2171,7 @@ impl EditorWindows {
         self.sync_events(mgr) || had_ops
     }
     fn sync_events(&self, mgr: &mut PluginWindowManager) -> bool {
-        let drained = mgr.drain_events();
+        let drained = std::mem::take(&mut mgr.events);
         let had_events = !drained.is_empty();
         let mut inner = self.inner.borrow_mut();
         inner.open_ids.clear();
@@ -2746,6 +2772,7 @@ pub(crate) fn build_editor_state(
         clamp_size_to_bounds(cfg.size, eff_min, eff_max, wa)
     };
     let win_handle = EditorWindows::new_with_dock(caps, cfg.dock.clone());
+    win_handle.inner.borrow_mut().hosted_macos = cfg!(target_os = "macos") && !cfg.is_top_level;
     let granted = win.granted_backdrop();
     let wh_for_build = win_handle.clone();
     let host_for_xkb = context.clone();
@@ -2805,6 +2832,9 @@ pub(crate) fn build_editor_state(
     }
     if let Some(us) = user_scale {
         ed.set_user_scale_override(Some(us));
+    }
+    if is_top_level {
+        ed.window_role = crate::editor::WindowRole::TopLevel;
     }
     ed.set_intent_cell(win_handle.intent_cell());
     let diag_slot = win_handle.diag_session_slot();
@@ -5412,6 +5442,41 @@ mod child_window_tests {
         }
         fn wants_frame(&self) -> bool {
             false
+        }
+    }
+
+    #[test]
+    fn popup_tick_failure_falls_back_without_dismissing_the_dialog() {
+        for failed in [false, true] {
+            let owner = NativeWindow::open(ParentWindow::Headless, 200, 120, "Owner").unwrap();
+            let wins = EditorWindows::headless(owner.window_caps());
+            assert!(!wins.is_hosted_macos());
+            let mut mgr = PluginWindowManager::new(owner.window_caps());
+            let mut host = crate::PopupWindowHost::new(true);
+            assert!(host.sync(
+                &wins,
+                &[(1, crate::PopupWindowSpec::new("Card", (120, 80)))],
+                |_| Box::new(ChildSettingView {
+                    setting: Rc::new(Cell::new(0)),
+                    builds: Rc::new(Cell::new(0))
+                })
+            ));
+            wins.flush_into(&mut mgr, &owner);
+            host.poll(&wins);
+            let id = mgr.windows[0].id;
+            mgr.finish_child(
+                id,
+                if failed {
+                    Err(WindowError::PresentFailed)
+                } else {
+                    Ok(())
+                },
+            );
+            assert!(wins.sync_from(&mut mgr));
+            assert!(host.poll(&wins));
+            assert_eq!(host.take_failed(), if failed { vec![1] } else { vec![] });
+            assert_eq!(host.take_closed(), if failed { vec![] } else { vec![1] });
+            assert_eq!(host.is_native_active(), !failed);
         }
     }
 

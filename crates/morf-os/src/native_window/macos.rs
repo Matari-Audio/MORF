@@ -3529,6 +3529,9 @@ impl AppKitWindow {
                     activation_policy_prohibited,
                     parent_window_class,
                     Some(process_name.as_str()),
+                    &objc2_foundation::NSBundle::mainBundle()
+                        .bundlePath()
+                        .to_string(),
                 )
             });
             if out_of_process {

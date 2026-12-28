@@ -51,6 +51,46 @@ pub const fn builtin_dxbc(shader: BuiltinShader) -> &'static [u8] {
     }
 }
 
+#[cfg(any(test, all(target_os = "windows", feature = "d3d11-ffi")))]
+fn needs_drain(swapchain: bool, pending_work: bool) -> bool {
+    swapchain || pending_work
+}
+
+#[cfg(any(test, all(target_os = "windows", feature = "d3d11-ffi")))]
+fn flush_for_report<T>(debug: Option<&T>) -> bool {
+    debug.is_some()
+}
+
+#[cfg(any(test, all(target_os = "windows", feature = "d3d11-ffi")))]
+fn complete_detach_drain(pending: &mut bool, result: Result<(), morf_hal_core::ffi::FfiError>) {
+    *pending = false;
+    if let Err(error) = result {
+        eprintln!("D3D11 detach fence failed: {error:?}");
+    }
+}
+
+#[test]
+fn timeout_during_detach_does_not_repeat_the_wait_on_drop() {
+    let mut pending = true;
+    assert!(needs_drain(true, pending));
+    complete_detach_drain(
+        &mut pending,
+        Err(morf_hal_core::ffi::FfiError::Backend(
+            "D3D11 event wait timed out",
+        )),
+    );
+    assert!(!needs_drain(false, pending));
+}
+
+#[test]
+fn teardown_only_drains_live_work_and_flushes_again_for_debug_reports() {
+    assert!(!flush_for_report::<()>(None));
+    assert!(flush_for_report(Some(&())));
+    assert!(!needs_drain(false, false));
+    assert!(needs_drain(false, true));
+    assert!(needs_drain(true, false));
+}
+
 pub mod abi;
 pub mod cache;
 #[cfg(any(all(target_os = "windows", feature = "d3d11-ffi"), test))]

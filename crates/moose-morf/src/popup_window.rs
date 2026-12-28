@@ -198,6 +198,7 @@ pub struct PopupWindowHost<K> {
     entries: Vec<Entry<K>>,
     orphaned: Vec<OpenReply>,
     closed: Vec<K>,
+    failed: Vec<K>,
     pending_raise: Vec<K>,
     key_revisions: Vec<(K, u64)>,
 }
@@ -239,6 +240,7 @@ impl<K> PopupWindowHost<K> {
             entries: Vec::new(),
             orphaned: Vec::new(),
             closed: Vec::new(),
+            failed: Vec::new(),
             pending_raise: Vec::new(),
             key_revisions: Vec::new(),
         }
@@ -303,6 +305,11 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
         if !self.pending_raise.contains(&key) {
             self.pending_raise.push(key);
         }
+    }
+
+    /// Drains keys whose native child tick failed. The host switches to embedded rendering.
+    pub fn take_failed(&mut self) -> Vec<K> {
+        std::mem::take(&mut self.failed)
     }
 
     /// Drains keys of popup windows closed by the user/OS since the last call.
@@ -430,15 +437,28 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
 
         // Drain OS lifecycle events (title-bar / WM close).
         let mut newly_closed = Vec::new();
-        for ev in wins.drain_events() {
-            if let PluginWindowEvent::Closed(id) = ev
-                && let Some(pos) = self
-                    .entries
-                    .iter()
-                    .position(|e| matches!(e.state, EntryState::Open { id: eid, .. } if eid == id))
+        for event in wins.drain_window_results() {
+            let (Ok(PluginWindowEvent::Closed(id)) | Err(id)) = event else {
+                continue;
+            };
+            if let Some(pos) = self
+                .entries
+                .iter()
+                .position(|e| matches!(e.state, EntryState::Open { id: eid, .. } if eid == id))
             {
-                newly_closed.push(self.entries.remove(pos).key);
+                let key = self.entries.remove(pos).key;
+                if event.is_err() {
+                    self.failed.push(key);
+                    self.refused = true;
+                } else {
+                    newly_closed.push(key);
+                }
             }
+        }
+
+        if self.refused {
+            self.close_all(wins);
+            changed = true;
         }
 
         // Defensive check: remove any Open entry whose native window is no longer live.

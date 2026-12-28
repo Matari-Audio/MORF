@@ -1748,7 +1748,7 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
                     .mac_pending_diag_session
                     .take()
             {
-                active.ed.set_diag_session(Some(session));
+                active.ed.bind_diagnostics_session(session);
             }
             if shared_step.mac_simulate_close.swap(false, Ordering::AcqRel) {
                 let _ = active.ed.handle_event(morf_os::NativeEvent::CloseRequested);

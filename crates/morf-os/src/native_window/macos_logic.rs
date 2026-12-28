@@ -641,15 +641,21 @@ pub(super) fn is_out_of_process_macos_host(
     activation_policy_prohibited: bool,
     parent_window_class: Option<&str>,
     process_name: Option<&str>,
+    bundle_path: &str,
 ) -> bool {
     if !hosted {
         return false;
     }
-    if activation_policy_prohibited {
+    if activation_policy_prohibited
+        || std::path::Path::new(bundle_path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("appex"))
+    {
         return true;
     }
     if parent_window_class.is_some_and(|cls| {
-        contains_ascii_case_insensitive(cls, "viewservice")
+        contains_ascii_case_insensitive(cls, "nsservicewindow")
+            || contains_ascii_case_insensitive(cls, "viewservice")
             || contains_ascii_case_insensitive(cls, "remoteview")
             || contains_ascii_case_insensitive(cls, "auhosting")
             || contains_ascii_case_insensitive(cls, "tuinswindow")
@@ -1226,20 +1232,45 @@ mod tests {
     }
 
     #[test]
+    fn extension_and_service_hosts() {
+        let path = "/App.app/PlugIns/Filter.appex/";
+        assert!(is_out_of_process_macos_host(true, false, None, None, path));
+        assert!(!is_out_of_process_macos_host(
+            false, false, None, None, path
+        ));
+        assert!(!is_out_of_process_macos_host(
+            true,
+            false,
+            None,
+            None,
+            "/Filter.appex/Host.app"
+        ));
+        assert!(is_out_of_process_macos_host(
+            true,
+            false,
+            Some("NSServiceWindow"),
+            None,
+            ""
+        ));
+    }
+
+    #[test]
     fn out_of_process_macos_host_rejects_standalone_even_with_host_signals() {
         assert!(!is_out_of_process_macos_host(
             false,
             true,
             Some("_NSViewServiceWindow"),
             Some("AUHostingServiceXPC_arrow"),
+            "",
         ));
         assert!(!is_out_of_process_macos_host(
             false,
             false,
             Some("NSRemoteView"),
             Some("AUHostingService"),
+            "",
         ));
-        assert!(!is_out_of_process_macos_host(false, false, None, None));
+        assert!(!is_out_of_process_macos_host(false, false, None, None, ""));
     }
 
     #[test]
@@ -1254,7 +1285,7 @@ mod tests {
             (None, None),
         ] {
             assert!(
-                !is_out_of_process_macos_host(true, false, window_class, process_name),
+                !is_out_of_process_macos_host(true, false, window_class, process_name, ""),
                 "in-process host ({window_class:?}, {process_name:?}) must keep native top-level windows enabled"
             );
         }
@@ -1268,6 +1299,7 @@ mod tests {
             true,
             Some("_NSViewServiceWindow"),
             Some("AUHostingServiceXPC_arrow"),
+            "",
         ));
 
         // Activation policy Prohibited alone.
@@ -1276,8 +1308,9 @@ mod tests {
             true,
             Some("NSWindow"),
             Some("Logic Pro"),
+            "",
         ));
-        assert!(is_out_of_process_macos_host(true, true, None, None));
+        assert!(is_out_of_process_macos_host(true, true, None, None, ""));
 
         // Parent window class signals independently (case-insensitive).
         for cls in [
@@ -1290,7 +1323,7 @@ mod tests {
             "Custom_ViewService_Bridge",
         ] {
             assert!(
-                is_out_of_process_macos_host(true, false, Some(cls), Some("Host")),
+                is_out_of_process_macos_host(true, false, Some(cls), Some("Host"), ""),
                 "parent window class {cls:?} must trigger out-of-process fallback"
             );
         }
@@ -1302,7 +1335,7 @@ mod tests {
             "auhostingservice-arm64",
         ] {
             assert!(
-                is_out_of_process_macos_host(true, false, Some("NSWindow"), Some(proc_name)),
+                is_out_of_process_macos_host(true, false, Some("NSWindow"), Some(proc_name), ""),
                 "process name {proc_name:?} must trigger out-of-process fallback"
             );
         }

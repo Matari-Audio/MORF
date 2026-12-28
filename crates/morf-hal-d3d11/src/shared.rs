@@ -945,7 +945,7 @@ impl SharedState {
 
     /// Flushes the immediate context and drops every COM object held by `SharedState` before
     /// `ID3D11Debug::ReportLiveDeviceObjects` runs. Backing DLL handles drop afterward.
-    fn shutdown_com(&mut self) {
+    fn shutdown_com(&mut self, report_live_objects: bool) {
         if let Some(dc) = self.dc.as_ref() {
             // SAFETY: clear pipeline bindings and flush before releasing all child objects.
             unsafe {
@@ -966,7 +966,9 @@ impl SharedState {
         self.sampler = None;
         self.rasterizer = None;
         self.dcomp_dev = None;
-        if let Some(dc) = self.dc.take() {
+        if let Some(dc) = self.dc.take()
+            && report_live_objects
+        {
             // SAFETY: second flush drains deferred destruction queue before `ReportLiveDeviceObjects`.
             unsafe { dc.Flush() };
         }
@@ -1929,7 +1931,7 @@ impl Drop for SharedD3d11 {
         self.state
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
-            .shutdown_com();
+            .shutdown_com(crate::flush_for_report(self.debug.as_ref()));
         let _ = self.drain_debug_messages();
         // Hold `DXGI_LIFECYCLE_LOCK` across `ReportLiveDeviceObjects`, final COM release, and
         // `report_dxgi_live_objects_locked` so teardown never races a concurrent

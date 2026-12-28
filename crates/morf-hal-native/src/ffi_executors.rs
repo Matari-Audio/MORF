@@ -1073,7 +1073,7 @@ impl GpuPresenter {
     }
 
     /// Installs a lock-free wake callback triggered when an asynchronous GPU command buffer
-    /// completes with an error while the editor is idle.
+    /// fails or the first eligible drawable completes. Check the HAL error latch on wake.
     pub fn set_async_error_wake(&mut self, wake: Option<crate::HalAsyncErrorWake>) {
         self.async_error_wake = DebugAsyncWake(wake.clone());
         if let Some(dev) = self.gpu_device_mut() {
@@ -1087,6 +1087,11 @@ impl GpuPresenter {
     pub fn has_pending_async_error(&self) -> bool {
         self.gpu_device()
             .is_some_and(GpuDevice::has_pending_async_error)
+    }
+
+    /// Total submitted drawables and covered probes on the current surface, when tracked.
+    pub fn drawable_submissions(&self) -> Option<(u64, u64)> {
+        self.gpu_device().and_then(GpuDevice::drawable_submissions)
     }
 
     /// Monotonic count of GPU-completed, non-occluded presented frames on asynchronous-present

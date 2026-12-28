@@ -59,7 +59,7 @@ pub fn with_hal_stage<R>(
 }
 
 /// Optional lock-free wake callback invoked from asynchronous GPU completion threads (e.g. Metal
-/// `addCompletedHandler:`) when an error is recorded on an otherwise idle editor.
+/// `addCompletedHandler:`) on error or first eligible presentation.
 pub type HalAsyncErrorWake = Arc<dyn Fn() + Send + Sync>;
 
 /// Per-frame submission arguments passed to [`GpuDevice::execute_frame`].
@@ -347,13 +347,18 @@ pub trait GpuDevice {
     }
 
     /// Installs an optional lock-free wake callback triggered if an async GPU command buffer
-    /// completes with an error while the editor is idle.
+    /// fails or the first eligible drawable completes. Check the HAL error latch on wake.
     fn set_async_error_wake(&mut self, _wake: Option<HalAsyncErrorWake>) {}
 
     /// Returns `true` when an asynchronous GPU command buffer error is latched and awaiting
     /// recovery on the next frame/tick.
     fn has_pending_async_error(&self) -> bool {
         false
+    }
+
+    /// Total submitted drawables and covered probes on the current surface, when tracked.
+    fn drawable_submissions(&self) -> Option<(u64, u64)> {
+        None
     }
 
     /// Returns the monotonic count of non-occluded, GPU-completed presented frames when the
