@@ -222,4 +222,38 @@ mod harnesses {
             set.check_invariants();
         }
     }
+
+    /// P6: Elevation-ladder clamping invariants over arbitrary raw IEEE-754 bit patterns
+    /// (including `NaN` and `±inf`): every rung stays finite and bounded within the legal
+    /// corridor, ordered monotonically in the theme's polarity, and separated by at least the
+    /// feasible step (modulo 1-ULP IEEE-754 rounding).
+    #[cfg(not(kani_standalone))]
+    #[kani::proof]
+    fn proof_elevation_ladder_clamping_invariants() {
+        let raw = [
+            f32::from_bits(kani::any()),
+            f32::from_bits(kani::any()),
+            f32::from_bits(kani::any()),
+            f32::from_bits(kani::any()),
+            f32::from_bits(kani::any()),
+        ];
+        let light: bool = kani::any();
+        let (lo, hi) = if light {
+            (0.70_f32, 0.985_f32)
+        } else {
+            (0.06_f32, 0.42_f32)
+        };
+        let min_step = crate::tokens::SAFE_LADDER_STEP;
+        let out = crate::tokens::clamp_ladder_lightness(raw, min_step, lo, hi, light);
+
+        for &l in &out {
+            assert!(l.is_finite());
+            assert!(l >= lo && l <= hi);
+        }
+        let toward_ink = if light { -1.0_f32 } else { 1.0_f32 };
+        for pair in out.windows(2) {
+            let gap = (pair[1] - pair[0]) * toward_ink;
+            assert!(gap.is_finite() && gap >= crate::tokens::MIN_ELEVATION_STEP);
+        }
+    }
 }
