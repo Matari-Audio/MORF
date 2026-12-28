@@ -114,7 +114,7 @@ pub mod prelude {
 use std::time::{Duration, Instant};
 
 use morf::Ui;
-use morf::prelude::{Align, El, Key, Len, block, col, row};
+use morf::prelude::{Align, El, Key, col, row};
 use morf_kit::{Face, Tokens, Tone, Type, container, ink_text};
 
 /// Shared 1.5-second clipboard confirmation latch stored directly on surface state.
@@ -174,18 +174,12 @@ pub(crate) fn escape_pressed(ui: &Ui) -> bool {
     ui.keys().iter().any(|k| k.key == Key::Escape)
 }
 
-pub(crate) fn vrule(t: &Tokens) -> El {
-    block(t.stroke.hairline, Len::Fill)
-        .fill(t.tone(Tone::Hairline))
-        .fixed()
-}
-
 /// The opaque sheet under Settings and About.
 pub(crate) fn sheet(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
     let s = t.chrome.panel;
     let el = morf_kit::plate(t.tone(Tone::Overlay), children)
-        .gap(t.space.s)
-        .pad(t.space.m)
+        .gap(t.space.l)
+        .pad(t.space.xl)
         .radius(s.radius);
     match s.border {
         Some(b) if s.border_width > 0.0 => el.stroke(t.tone(b), s.border_width),
@@ -202,23 +196,22 @@ pub(crate) fn part(t: &Tokens, title: &str, body: El) -> El {
 
 /// Rows of one [`part`].
 pub(crate) fn rows(t: &Tokens, rows: impl IntoIterator<Item = El>) -> El {
-    col(rows).gap(t.rhythm().pair).align(Align::Stretch)
+    col(rows).gap(t.space.xs).align(Align::Stretch)
 }
 
-/// The [`part`]s of a surface, set apart by more than what is in them.
-pub(crate) fn parts(t: &Tokens, parts: impl IntoIterator<Item = El>) -> El {
-    col(parts).gap(t.rhythm().group).align(Align::Stretch)
-}
+const PRIVACY_LABEL: &str = "Anonymous diagnostics";
 
 pub(crate) fn shell_row(t: &Tokens, label: &str, control: El) -> El {
     row([
         ink_text(t, label, Type::Label, Face::Body, t.tone(Tone::Ink))
-            .lines(1)
-            .min_w(0.0)
-            .grow(1.0),
+            .wrap_text()
+            .reserve(PRIVACY_LABEL)
+            .min_w(0.0),
         control,
     ])
-    .gap(t.rhythm().group)
+    .gap(t.space.m)
+    .wrap()
+    .line_gap(t.space.xs)
     .align(Align::Center)
     .min_h(t.size.control)
 }

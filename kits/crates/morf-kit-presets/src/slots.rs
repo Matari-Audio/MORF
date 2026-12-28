@@ -14,6 +14,76 @@ use morf_kit_overlay::chevron;
 
 use crate::model::{PresetDetailModel, PresetEntry, PreviewState};
 
+/// A browser with fixed search and actions. Supply plain rows, including any
+/// empty state. The kit owns the scroll region and keeps its ID stable across filters.
+#[derive(Debug)]
+#[must_use]
+pub struct PresetPicker {
+    list: Id,
+    search: El,
+    filters: Option<El>,
+    results: Vec<El>,
+    footer: Option<El>,
+}
+
+impl PresetPicker {
+    pub fn new(list: impl Into<Id>, search: El, results: impl IntoIterator<Item = El>) -> Self {
+        Self {
+            list: list.into(),
+            search,
+            filters: None,
+            results: results.into_iter().collect(),
+            footer: None,
+        }
+    }
+
+    pub fn filters(mut self, filters: El) -> Self {
+        self.filters = Some(filters);
+        self
+    }
+
+    pub fn footer(mut self, actions: El) -> Self {
+        self.footer = Some(actions);
+        self
+    }
+
+    /// Place inside a bounded host or pin to a trigger. The frame never exceeds the viewport.
+    pub fn show(self, ui: &Ui, t: &Tokens) -> El {
+        let size = ui.viewport().layout_size();
+        let available = |extent: f32| (extent - t.space.l * 2.0).max(0.0);
+        let mut items = vec![self.search.fixed()];
+        if let Some(filters) = self.filters {
+            items.push(
+                row([filters.fixed()])
+                    .scroll_x()
+                    .fixed()
+                    .id(self.list.join("filters")),
+            );
+        }
+        items.push(
+            col(self.results)
+                .gap(t.space.xxs)
+                .align(Align::Stretch)
+                .pad((0.0, t.space.l, 0.0, 0.0))
+                .scroll_y()
+                .id(self.list)
+                .grow(1.0)
+                .min_h(0.0),
+        );
+        if let Some(footer) = self.footer {
+            items.extend([morf_kit::rule(t), footer.fixed()]);
+        }
+        container::popover(t, items)
+            .pad(t.space.l)
+            .gap(t.space.m)
+            .w(Len::Pct(100.0))
+            .max_w(available(size.w).min(t.text.body * 32.0))
+            .max_h(available(size.h).min(t.text.body * 36.0))
+            .min_w(0.0)
+            .min_h(0.0)
+    }
+}
+
 /// Events emitted by [`header_bar`] in one frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderBarEvents {
@@ -113,20 +183,21 @@ pub fn header_bar(ui: &mut Ui, t: &Tokens, spec: HeaderBarSpec<'_>) -> (El, Head
     let next = next_btn.clicked();
 
     let trigger_hovered = ui.hovered(spec.trigger_id);
-    let shown_name = if spec.dirty {
-        format!("{} *", spec.preset_name)
-    } else {
-        spec.preset_name.to_owned()
-    };
-    let name_parts = [
-        label(t, shown_name)
-            .ty(Type::Caption)
-            .face(Face::Head)
-            .tone(if spec.dirty { Tone::Accent } else { Tone::Ink })
+    let mut name_parts = vec![
+        label(t, spec.preset_name)
+            .ty(Type::Label)
+            .face(Face::Body)
+            .tone(Tone::Ink)
             .el()
+            .lines(1)
             .clip()
-            .grow(1.0)
-            .basis(0.0),
+            .min_w(0.0)
+            .flex(1.0),
+    ];
+    if spec.dirty {
+        name_parts.push(morf_kit::dot(t, Tone::Accent).fixed());
+    }
+    name_parts.push(
         chevron(
             spec.open,
             if spec.open {
@@ -134,8 +205,9 @@ pub fn header_bar(ui: &mut Ui, t: &Tokens, spec: HeaderBarSpec<'_>) -> (El, Head
             } else {
                 t.color.dim
             },
-        ),
-    ];
+        )
+        .fixed(),
+    );
 
     let trigger_skin = if spec.open {
         Skin::control(Emphasis::Tonal).state(State::SELECTED)
@@ -145,7 +217,8 @@ pub fn header_bar(ui: &mut Ui, t: &Tokens, spec: HeaderBarSpec<'_>) -> (El, Head
     let trigger_el = trigger_skin
         .apply(
             t,
-            container::strip_nowrap(t, name_parts)
+            container::cells(t, name_parts)
+                .align(Align::Center)
                 .h(t.size.control)
                 .pad(Padding::xy(t.space.s, 0.0)),
         )
@@ -229,7 +302,7 @@ pub fn header_bar(ui: &mut Ui, t: &Tokens, spec: HeaderBarSpec<'_>) -> (El, Head
         parts.push(ab_btn.el());
     }
 
-    let mut bar = container::strip_nowrap(t, parts).shrink(0.0);
+    let mut bar = container::cells(t, parts).align(Align::Center).min_w(0.0);
     if let Some(w) = spec.width {
         bar = bar.w(w);
     }
@@ -417,6 +490,8 @@ pub fn preset_row(ui: &mut Ui, t: &Tokens, spec: PresetRowSpec<'_>) -> (El, Pres
             .face(if spec.active { Face::Head } else { Face::Body })
             .tone(if spec.active { Tone::Accent } else { Tone::Ink })
             .el()
+            .lines(1)
+            .min_w(0.0)
             .clip()
             .grow(1.0)
             .basis(0.0),
@@ -428,7 +503,10 @@ pub fn preset_row(ui: &mut Ui, t: &Tokens, spec: PresetRowSpec<'_>) -> (El, Pres
                 .ty(Type::Micro)
                 .tone(Tone::Dim)
                 .el()
-                .shrink(0.0),
+                .lines(1)
+                .max_w(t.text.body * 8.0)
+                .clip()
+                .tip(spec.meta_badge),
         );
     }
 
@@ -484,7 +562,8 @@ pub fn preset_row(ui: &mut Ui, t: &Tokens, spec: PresetRowSpec<'_>) -> (El, Pres
         );
         apply_surface(row_body, &surf)
     } else {
-        let sel = spec.active || spec.highlighted;
+        // Loaded state uses heading ink. Keep keyboard focus distinct while auditioning.
+        let sel = spec.highlighted;
         Skin::control(if sel {
             Emphasis::Tonal
         } else {
@@ -496,6 +575,7 @@ pub fn preset_row(ui: &mut Ui, t: &Tokens, spec: PresetRowSpec<'_>) -> (El, Pres
     }
     .clip()
     .w(Len::Fill)
+    .tip(spec.name)
     .control(A11y::new(spec.name, "option"))
     .id(spec.row_id);
 

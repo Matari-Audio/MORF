@@ -24,7 +24,7 @@ impl ShellHost {
     };
 }
 
-/// Default native popup window size for a two-column About modal (with changelog).
+/// Default native popup window size for a full About modal (with changelog).
 pub const ABOUT_WINDOW: (u32, u32) = (680, 460);
 
 /// Compact native popup window size for a single-column About modal (no changelog).

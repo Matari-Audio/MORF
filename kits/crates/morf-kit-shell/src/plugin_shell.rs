@@ -234,7 +234,7 @@ impl<'a> ShellBar<'a> {
                 action = Some(ShellAction::Presets);
             }
             let ink = name.ink();
-            let label = ink_text(t, preset.name, Type::Label, Face::Body, ink)
+            let label = ink_text(t, &preset.name, Type::Label, Face::Body, ink)
                 .lines(1)
                 .min_w(0.0)
                 .shrink(1.0);
@@ -244,7 +244,13 @@ impl<'a> ShellBar<'a> {
             }
             face.push(symbol(t, Symbol::Down, ink).fixed());
             let face = row(face).gap(gap).align(Align::Center).min_w(0.0);
-            let preset_btn = name.content(face).el().min_w(0.0).shrink(1.0).clip();
+            let preset_btn = name
+                .content(face)
+                .el()
+                .min_w(0.0)
+                .shrink(1.0)
+                .clip()
+                .tip(preset.name);
             vec![prev.fixed(), preset_btn, next.fixed()]
         } else {
             Vec::new()
@@ -262,6 +268,7 @@ impl<'a> ShellBar<'a> {
             end.push(ab.el);
         }
         if let Some(can) = self.history {
+            let mut history = Vec::with_capacity(2);
             for (part, mark, name, on, does) in [
                 ("undo", Symbol::Undo, "Undo", can.undo, ShellAction::Undo),
                 ("redo", Symbol::Redo, "Redo", can.redo, ShellAction::Redo),
@@ -270,13 +277,17 @@ impl<'a> ShellBar<'a> {
                 if hit {
                     action = Some(does);
                 }
-                end.push(el);
+                history.push(el);
             }
+            end.push(row(history).gap(gap).align(Align::Center));
         }
-        end.extend(self.trailing);
+        if !self.trailing.is_empty() {
+            end.push(row(self.trailing).gap(gap).align(Align::Center));
+        }
+        let mut utilities = Vec::new();
         if let Some(bypassed) = self.bypass {
             let mut on = Inverted(bypassed);
-            end.push(power_button(ui, t, id.join("power"), "Power", &mut on).0);
+            utilities.push(power_button(ui, t, id.join("power"), "Power", &mut on).0);
         } else if let Some(mut bypassed) = self.bypass_value {
             let pid = bypassed.hit_id();
             let is_bypassed = flip(ui, &mut bypassed);
@@ -298,7 +309,7 @@ impl<'a> ShellBar<'a> {
                 |buf| buf.push_str(if active { "Active" } else { "Bypassed" }),
                 None,
             );
-            end.push(btn.el());
+            utilities.push(btn.el());
         }
         if self.help {
             let help_id = id.join("help");
@@ -311,7 +322,7 @@ impl<'a> ShellBar<'a> {
             if help_btn.clicked() {
                 action = Some(ShellAction::Help);
             }
-            end.push(help_btn.el().tip("Help (?)"));
+            utilities.push(help_btn.el().tip("Help (?)"));
         }
         if self.settings {
             let part = id.join("settings");
@@ -324,7 +335,10 @@ impl<'a> ShellBar<'a> {
             if settings_btn.clicked() {
                 action = Some(ShellAction::Settings);
             }
-            end.push(settings_btn.el().tip("Settings"));
+            utilities.push(settings_btn.el().tip("Settings"));
+        }
+        if !utilities.is_empty() {
+            end.push(row(utilities).gap(gap).align(Align::Center));
         }
         if action.is_some() {
             // The app answers after this bar was built, so it shows its answer on the next frame.
@@ -332,7 +346,7 @@ impl<'a> ShellBar<'a> {
         }
 
         let start = row(start_els)
-            .gap(gap)
+            .gap(t.space.m)
             .align(Align::Center)
             .fixed()
             .id("bar::start");
@@ -342,7 +356,7 @@ impl<'a> ShellBar<'a> {
             .min_w(0.0)
             .id("bar::middle");
         let end = row(end)
-            .gap(gap)
+            .gap(t.space.m)
             .align(Align::Center)
             .fixed()
             .id("bar::end");

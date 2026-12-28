@@ -13,7 +13,7 @@ use morf_kit_controls::{Variant, button, close_btn, toggle};
 
 use morf_kit::behavior::{consume_escape, escape_consumed};
 
-use crate::{escape_pressed, part, parts, rows, shell_row};
+use crate::{escape_pressed, part, rows, shell_row};
 
 /// Structural layout for [`settings_panel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -110,8 +110,16 @@ fn format_version_tag(version: &str) -> Option<String> {
     }
 }
 
-fn header_row(t: &Tokens, id: &str, heading: &str, version: Option<&str>, close_btn: El) -> El {
-    let mut items = vec![ink_text(t, heading, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1)];
+fn header_row(
+    t: &Tokens,
+    id: &str,
+    heading: Option<&str>,
+    version: Option<&str>,
+    close_btn: El,
+) -> El {
+    let mut items = vec![heading.map_or_else(spacer, |title| {
+        ink_text(t, title, Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1)
+    })];
     if let Some(ver) = version.and_then(format_version_tag) {
         items.push(
             ink_text(t, ver, Type::Caption, Face::Mono, t.tone(Tone::Dim))
@@ -119,22 +127,11 @@ fn header_row(t: &Tokens, id: &str, heading: &str, version: Option<&str>, close_
                 .id(format!("{id}.version")),
         );
     }
-    items.push(spacer());
-    items.push(close_btn);
-    row(items).gap(t.space.s).align(Align::Center)
-}
-
-fn utility_row(t: &Tokens, id: &str, version: Option<&str>, close_btn: El) -> El {
-    let mut items = vec![spacer()];
-    if let Some(ver) = version.and_then(format_version_tag) {
-        items.push(
-            ink_text(t, ver, Type::Caption, Face::Mono, t.tone(Tone::Dim))
-                .lines(1)
-                .id(format!("{id}.version")),
-        );
+    if heading.is_some() {
+        items.push(spacer());
     }
     items.push(close_btn);
-    row(items).gap(t.space.s).align(Align::Center)
+    row(items).gap(t.space.m).align(Align::Center)
 }
 
 /// Configuration for [`settings_panel`].
@@ -144,7 +141,7 @@ pub struct SettingsSpec<'a> {
     pub title: &'a str,
     /// Optional compact version label displayed beside the header title (e.g. `"1.3.3"` -> `"v1.3.3"`).
     pub version: Option<&'a str>,
-    /// Optional explicit panel width in logical pixels (defaults to `560 px` for `Sidebar`, `420 px` for `Tabs`).
+    /// Optional width override. By default the panel follows its content and available space.
     pub width: Option<f32>,
     pub layout: SettingsLayout,
     /// When `true` in [`SettingsLayout::Sidebar`], welds the active sidebar tab flush onto the
@@ -192,6 +189,15 @@ impl<'a> SettingsSpec<'a> {
         }
     }
 
+    /// Horizontal navigation for several short pages. A single page needs no strip.
+    #[must_use]
+    pub fn tabs(id: &'a str) -> Self {
+        Self {
+            layout: SettingsLayout::Tabs,
+            ..Self::new(id)
+        }
+    }
+
     /// Ends the footer with the way to Diagnostics and About, inside a [`crate::Shell`].
     #[must_use]
     pub const fn links(mut self) -> Self {
@@ -203,6 +209,35 @@ impl<'a> SettingsSpec<'a> {
     #[must_use]
     pub fn section(mut self, title: &'a str, rows: impl IntoIterator<Item = El>) -> Self {
         self.sections.push((title, rows.into_iter().collect()));
+        self
+    }
+
+    /// The General tab aligns these fields with every other section, including
+    /// Interface and Privacy. A pair stacks when the pane is too narrow.
+    #[must_use]
+    pub fn fields(
+        self,
+        t: &Tokens,
+        title: &'a str,
+        fields: impl IntoIterator<Item = (&'a str, El)>,
+    ) -> Self {
+        self.section(
+            title,
+            fields
+                .into_iter()
+                .map(|(label, control)| shell_row(t, label, control)),
+        )
+    }
+
+    /// Adds a page whose controls are only built when selected.
+    #[must_use]
+    pub fn tab(
+        mut self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        build: impl FnOnce(&mut Ui, &Tokens) -> El + 'a,
+    ) -> Self {
+        self.custom_tabs.push(SettingsTab::lazy(id, label, build));
         self
     }
 
@@ -344,7 +379,7 @@ pub fn diagnostics_opt_out_row(
         default_on,
     );
     let toggled = hit.then_some(*enabled);
-    (shell_row(t, "Anonymous diagnostics", toggle_el), toggled)
+    (shell_row(t, crate::PRIVACY_LABEL, toggle_el), toggled)
 }
 
 fn footer_row(t: &Tokens, items: Vec<El>) -> El {
@@ -357,10 +392,10 @@ fn footer_row(t: &Tokens, items: Vec<El>) -> El {
             el
         })
         .collect();
-    row(items).gap(t.space.s).align(Align::Center)
+    row(items).gap(t.space.m).align(Align::Center)
 }
 
-/// A setting: its name, and its control at the far end.
+/// A label and its control, stacked when the pair needs more room.
 #[must_use]
 pub fn settings_row(t: &Tokens, label: &str, control: El) -> El {
     shell_row(t, label, control)
@@ -387,12 +422,48 @@ struct CommonTab {
     diagnostics_toggled: Option<bool>,
 }
 
+/// Only rows made by `shell_row` reserve the common privacy label. Leave unrelated
+/// plugin content (including custom controls with their own reserves) alone.
+fn align_fields<'a>(t: &Tokens, rows: impl Iterator<Item = &'a mut El>) {
+    let fallback = morf::Font::system_ui();
+    let face = t.fonts.body.as_ref().unwrap_or(&fallback);
+    let mut labels = Vec::new();
+    let mut widest = crate::PRIVACY_LABEL;
+    let mut width = face.measure(widest, t.text.label, &[]).w;
+    for row in rows {
+        let [label, _] = row.children.as_mut_slice() else {
+            continue;
+        };
+        let morf::prelude::ElKind::Text(text) = &label.kind else {
+            continue;
+        };
+        let Some(reserve) = label.rare.as_mut().and_then(|r| r.reserve.as_mut()) else {
+            continue;
+        };
+        if reserve != crate::PRIVACY_LABEL {
+            continue;
+        }
+        let measured = face.measure(text.as_str(), t.text.label, &[]).w;
+        if measured > width {
+            width = measured;
+            widest = text.as_str();
+        }
+        labels.push(reserve);
+    }
+    for sample in labels {
+        if sample != widest {
+            sample.clear();
+            sample.push_str(widest);
+        }
+    }
+}
+
 fn build_common_tab(
     ui: &mut Ui,
     t: &Tokens,
     id: &str,
     state: &mut SettingsState,
-    sections: Vec<(&str, Vec<El>)>,
+    mut sections: Vec<(&str, Vec<El>)>,
 ) -> CommonTab {
     let mut changed = false;
     let choices = &state.common.ui_scale_choices;
@@ -484,23 +555,35 @@ fn build_common_tab(
     );
 
     let diag_id = format!("{id}.common.diagnostics");
-    let (diag_row, diag_toggled) =
+    let (mut diag_row, diag_toggled) =
         diagnostics_opt_out_row(ui, t, &diag_id, &mut state.common.diagnostics_opt_in);
     changed |= motion_hit || tips_hit || diag_toggled.is_some();
 
     // A plugin whose size is set elsewhere offers no scales.
     let scale =
         (!state.common.ui_scale_choices.is_empty()).then(|| shell_row(t, "UI scale", scale_el));
-    let interface = scale.into_iter().chain([motion, tips]);
+    let mut interface: Vec<_> = scale.into_iter().chain([motion, tips]).collect();
+    align_fields(
+        t,
+        interface
+            .iter_mut()
+            .chain(sections.iter_mut().flat_map(|(_, rows)| rows))
+            .chain([&mut diag_row]),
+    );
     let own = sections
         .into_iter()
         .map(|(title, own)| part(t, title, rows(t, own)));
-    let el = parts(
-        t,
-        std::iter::once(part(t, "Interface", rows(t, interface)))
-            .chain(own)
-            .chain([part(t, "Privacy", diag_row)]),
-    );
+    let groups = std::iter::once(part(t, "Interface", rows(t, interface)))
+        .chain(own)
+        .chain([part(t, "Privacy", diag_row)]);
+    let el = col(groups.enumerate().flat_map(|(i, group)| {
+        (i > 0)
+            .then(|| morf_kit::rule(t).w(Len::Fit))
+            .into_iter()
+            .chain([group])
+    }))
+    .gap(t.space.l)
+    .align(Align::Stretch);
     CommonTab {
         el,
         floating,
@@ -637,19 +720,9 @@ pub fn settings_panel(
     let mut pane_items: Vec<El> = Vec::new();
     match spec.layout {
         SettingsLayout::Sidebar => {
-            // Avoid repeating the highlighted sidebar tab title as a duplicate giant header.
-            // Keep the full heading only when a single tab is present.
-            if tab_count > 1 {
-                pane_items.push(utility_row(t, spec.id, spec.version, close_btn));
-            } else {
-                pane_items.push(header_row(
-                    t,
-                    spec.id,
-                    &active_label,
-                    spec.version,
-                    close_btn,
-                ));
-            }
+            // For multiple tabs the active navigation item already supplies the title.
+            let heading = (tab_count == 1).then_some(active_label.as_str());
+            pane_items.push(header_row(t, spec.id, heading, spec.version, close_btn));
             pane_items.push(scroll_body);
             if !spec.footer.is_empty() {
                 pane_items.push(footer_row(t, spec.footer));
@@ -657,10 +730,11 @@ pub fn settings_panel(
             let mut sidebar = col(nav_els)
                 .gap(t.space.xxs)
                 .align(Align::Stretch)
-                .w(t.text.body * 11.0)
-                .fixed();
+                .scroll_y()
+                .min_h(0.0)
+                .id(format!("{}.nav", spec.id));
             let mut content = col(pane_items)
-                .gap(t.space.s)
+                .gap(t.space.l)
                 .align(Align::Stretch)
                 .min_w(0.0)
                 .min_h(0.0)
@@ -669,30 +743,28 @@ pub fn settings_panel(
                 .id(format!("{}.content", spec.id));
             if is_welded_sidebar {
                 sidebar = sidebar.pad((t.space.m, 0.0, t.space.m, t.space.s));
-                content = content.fill(t.tone(Tone::Surface)).pad(t.space.l);
+                content = content.fill(t.tone(Tone::Surface)).pad(t.space.xl);
             }
             let seam_gap = if is_welded_sidebar { 0.0 } else { t.space.m };
-            let grid_el = grid(2, [sidebar, content])
-                .grid_tracks([GridTrack::Px(t.text.body * 11.0), GridTrack::Fr(1.0)])
-                .gap(seam_gap)
-                .align(Align::Stretch)
-                .min_h(0.0)
-                .grow(1.0);
-            let el = if is_welded_sidebar {
-                sheet(t, [grid_el])
-                    .fill(t.tone(Tone::Canvas))
-                    .pad(0.0)
-                    .clip()
+            // A requested width gives the second track a definite wrapping constraint.
+            // In a floating sheet, a fractional track would claim the whole viewport.
+            let panes = if spec.width.is_some() {
+                grid(2, [sidebar, content]).grid_tracks([GridTrack::Auto, GridTrack::Fr(1.0)])
             } else {
-                // A grid, not a row: what wraps in a tab is measured in the width it gets.
-                sheet(t, [grid_el])
+                row([sidebar.fixed(), content])
+            }
+            .gap(seam_gap)
+            .align(Align::Stretch)
+            .min_h(0.0)
+            .grow(1.0);
+            let el = if is_welded_sidebar {
+                sheet(t, [panes]).fill(t.tone(Tone::Canvas)).pad(0.0).clip()
+            } else {
+                sheet(t, [panes])
             };
             let el = match spec.width {
                 Some(w) => el.w(w).max_w(w),
-                None => el
-                    .w(Len::Pct(100.0))
-                    .h(Len::Pct(100.0))
-                    .max_w(t.text.body * 52.0),
+                None => el.max_w(t.text.body * 52.0),
             }
             .max_h(t.text.body * 42.0)
             .min_w(0.0)
@@ -708,10 +780,16 @@ pub fn settings_panel(
             }
         }
         SettingsLayout::Tabs | SettingsLayout::ModalCard => {
-            pane_items.push(header_row(t, spec.id, spec.title, spec.version, close_btn));
-            let show_strip = matches!(spec.layout, SettingsLayout::Tabs) || nav_els.len() > 1;
+            pane_items.push(header_row(
+                t,
+                spec.id,
+                Some(spec.title),
+                spec.version,
+                close_btn,
+            ));
+            let show_strip = nav_els.len() > 1;
             if show_strip {
-                pane_items.push(row(nav_els).gap(t.space.xs).align(Align::Center));
+                pane_items.push(row(nav_els).gap(t.space.xs).wrap().align(Align::Center));
             }
             pane_items.push(scroll_body);
             if !spec.footer.is_empty() {
@@ -750,6 +828,54 @@ mod tests {
     use morf::prelude::{Input, Key, stack};
     use morf_kit::container;
     use morf_kit::testing::{Bench, centre};
+
+    #[test]
+    fn fields_share_a_column_and_lazy_tabs_wait_for_selection() {
+        let t = Tokens::studio();
+        let mut state = SettingsState::default();
+        let mut bench = Bench::new((720.0, 560.0));
+        let mut view = |ui: &mut Ui| {
+            let control = |id| morf::prelude::block(t.size.control, t.size.control).id(id);
+            let spec = SettingsSpec::new("prefs")
+                .fields(
+                    &t,
+                    "Audio",
+                    [
+                        ("Mode", control("mode")),
+                        ("Render audio on export", control("render")),
+                    ],
+                )
+                .fields(
+                    &t,
+                    "Output",
+                    [(
+                        "Use maximum quality for offline rendering",
+                        control("quality"),
+                    )],
+                )
+                .tab("more", "More", |_, _| control("advanced"));
+            settings_panel(ui, &t, &mut state, spec).el
+        };
+        bench.frame(Input::default(), &mut view);
+        let x = bench.rect("quality").x;
+        for id in [
+            "mode",
+            "render",
+            "prefs.common.scale",
+            "prefs.common.reduced_motion",
+            "prefs.common.tooltips",
+            "prefs.common.diagnostics",
+        ] {
+            assert!(
+                (bench.rect(id).x - x).abs() < 0.5,
+                "{id} should start at {x}, got {:?}",
+                bench.rect(id)
+            );
+        }
+        assert!(bench.ui.rect("advanced").is_none());
+        bench.click(centre(bench.rect("prefs.tab.more")), &mut view);
+        assert!(bench.rect("advanced").w > 0.0);
+    }
 
     /// What wraps in a tab makes the panel taller; it does not push the end under the fold.
     #[test]
@@ -1236,6 +1362,7 @@ mod tests {
             1,
             "multi-tab Sidebar must not repeat active tab title as a duplicate header: {texts:?}"
         );
+        assert!(!texts.iter().any(|s| s == "Settings"));
         assert!(texts.iter().any(|s| s == "v2.1.0"));
         fn has_close_a11y(el: &El) -> bool {
             if el
@@ -1284,8 +1411,13 @@ mod tests {
                 .push(SettingsTab::new("audio", "Audio", col([])));
             let out = settings_panel(ui, &tokens, &mut welded_state, spec);
             welded_root = Some(out.el.clone());
-            out.el
+            col([out.el]).center().full()
         });
+        let panel = bench.rect("ws");
+        assert!(
+            panel.w < bench.size.0 && panel.h < bench.size.1,
+            "short settings should hug their content: {panel:?}"
+        );
         let tab_r = bench.rect("ws.tab.common");
         let content_r = bench.rect("ws.content");
         assert!(

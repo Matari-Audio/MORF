@@ -41,14 +41,13 @@ pub fn wordmark(t: &Tokens, name: &str) -> El {
     container::strip_nowrap(t, [logo(t, t.size.icon), line, name]).pass_through()
 }
 
-/// The name of the plugin set large, with the small house mark beside it: the head of [`about`].
+/// The product name sits next to the version. The house mark belongs to the publisher.
 pub(crate) fn nameplate(t: &Tokens, name: &str) -> El {
-    let text = ink_text(t, name, Type::Title, Face::Brand, t.tone(Tone::Ink))
+    ink_text(t, name, Type::Title, Face::Brand, t.tone(Tone::Ink))
         .text_size(t.text.title * 1.6)
         .axes(&[("opsz", 144.0)])
-        .lines(1)
-        .min_w(0.0);
-    container::strip_nowrap(t, [text, logo(t, t.size.icon)])
+        .wrap_text()
+        .min_w(0.0)
 }
 
 /// The colours of `theme` in `plugin` as its user left them, in the user's own folder.
@@ -82,8 +81,15 @@ pub fn title(ui: &mut Ui, t: &Tokens, id: &str, name: &str) -> (El, bool) {
     (b.el().fixed(), hit)
 }
 
-/// The About box of the plugin `name`: what it is, its page, support and the community. Give it a
-/// changelog, and that fills the other half.
+/// A complete product surface. A logo replaces the nameplate and each link joins the footer.
+/// An empty summary omits the description.
+///
+/// ```
+/// use morf_kit_shell::matari;
+/// let page = matari::about("Example", "1.0", "")
+///     .link("Manual", "https://example.org/manual")
+///     .changelog("## 1.0\n- First release");
+/// ```
 pub fn about(name: &str, version: &str, summary: &str) -> AboutModal {
     let slug = name.to_ascii_lowercase().replace(' ', "-");
     about_with(name, version, summary, |page| {
@@ -111,10 +117,10 @@ pub fn about_unlisted(name: &str, version: &str, summary: &str) -> AboutModal {
 pub fn about_with(
     name: &str,
     version: &str,
-    _summary: &str,
+    summary: &str,
     url: impl Fn(Page) -> String,
 ) -> AboutModal {
-    AboutModal::new(name, version, "")
+    AboutModal::new(name, version, summary)
         .nameplate()
         .target(format!(
             "{} {}",
@@ -146,13 +152,14 @@ mod tests {
             let out = about(
                 "TEST TONE",
                 "1.0.0",
-                "Verbose marketing summary that must not render.",
+                "A tone generator for checking signal paths.",
             )
             .show(ui, &t, &mut state);
             opened = out.open_url;
             col([out.el]).center().full()
         };
         bench.frame(Input::default(), &mut build);
+        assert!(bench.rect("about.summary").h > 0.0);
         let card = bench.rect("about");
         assert!(card.w < 420.0 && card.h < 260.0, "{card:?}");
         bench.click(centre(bench.rect("about.link.1")), &mut build);
@@ -164,19 +171,26 @@ mod tests {
     #[test]
     fn a_long_fact_makes_room_for_itself() {
         let t = Tokens::default();
-        let copy_y = |formats: &str| {
+        let layout = |formats: &str| {
             let mut state = AboutState::default();
-            let mut bench = Bench::new((1000.0, 700.0));
-            bench.frame(Input::default(), &mut |ui: &mut Ui| {
-                let about = about("TEST TONE", "1.0.0", "A tone.").formats(formats);
-                let out = about
+            let mut bench = Bench::new((320.0, 540.0));
+            let mut view = |ui: &mut Ui| {
+                let out = about("TEST TONE", "1.0.0", "")
+                    .formats(formats)
                     .changelog("## 1.0.0\n\n- New")
                     .show(ui, &t, &mut state);
                 col([out.el]).center().full()
-            });
-            bench.rect("about.copy").y - bench.rect("about").y
+            };
+            bench.frame(Input::default(), &mut view);
+            assert!(bench.ui.rect("about.metadata").is_none());
+            bench.click(centre(bench.rect("about.details")), &mut view);
+            let metadata = bench.rect("about.metadata");
+            let copy = bench.rect("about.copy");
+            assert!(metadata.y + metadata.h <= copy.y);
+            (metadata.h, copy.y - bench.rect("about").y)
         };
-        let long = "CLAP · VST3 · AUv2 · AAX · Standalone";
-        assert!(copy_y(long) > copy_y("CLAP"));
+        let long = layout("CLAP · VST3 · AUv2 · AAX · Standalone · Audio Unit Extension");
+        let short = layout("CLAP");
+        assert!(long.0 > short.0 && long.1 > short.1, "{long:?} {short:?}");
     }
 }

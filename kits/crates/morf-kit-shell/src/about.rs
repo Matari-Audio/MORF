@@ -1,4 +1,4 @@
-//! About modal surface: two-column build info + cached O(releases) scrollable changelog,
+//! About modal surface: product identity, expandable build info + cached O(releases) scrollable changelog,
 //! optional brand attribution, external links, and a unified 1.5s [`CopyFlash`] clipboard latch.
 
 use std::rc::Rc;
@@ -13,7 +13,7 @@ use morf_kit_controls::{Variant, button, close_btn};
 
 use morf_kit::behavior::escape_consumed;
 
-use crate::{CopyFlash, escape_pressed, vrule};
+use crate::{CopyFlash, escape_pressed};
 
 /// Build metadata displayed in the About modal and formatted for clipboard copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -243,6 +243,29 @@ fn strip_markdown(s: &str) -> String {
         .to_owned()
 }
 
+/// Keep social shortcuts compact while retaining the link's accessible name and tooltip.
+fn social_mark(url: &str) -> Option<&'static morf::raw::SvgDocument> {
+    use morf::raw::SvgDocument;
+    use std::sync::LazyLock;
+    static DISCORD: LazyLock<SvgDocument> = LazyLock::new(|| {
+        SvgDocument::parse(include_str!("../assets/discord.svg")).expect("bundled Discord mark")
+    });
+    static X: LazyLock<SvgDocument> = LazyLock::new(|| {
+        SvgDocument::parse(r#"<svg viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M2 2 H8 L13 9 L19 2 H22 L14.3 10.7 L22 22 H16 L10.5 14 L3.5 22 H1 L9.3 12.4 Z M5 3.6 L17 20.4 H19 L7 3.6 Z"/></svg>"#).expect("X mark")
+    });
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    let host = host.as_str();
+    match host.strip_prefix("www.").unwrap_or(host) {
+        "discord.gg" | "discord.com" => Some(&DISCORD),
+        "x.com" | "twitter.com" => Some(&X),
+        _ => None,
+    }
+}
+
 /// Configuration for [`about_modal`].
 #[derive(Debug)]
 pub struct AboutSpec<'a> {
@@ -282,7 +305,7 @@ impl<'a> AboutSpec<'a> {
     }
 }
 
-/// Owned builder for a standard two-column About modal, rendered with [`AboutModal::show`].
+/// Owned builder for a standard About modal, rendered with [`AboutModal::show`].
 #[derive(Debug)]
 #[must_use]
 pub struct AboutModal {
@@ -318,12 +341,12 @@ impl AboutModal {
         }
     }
 
-    /// Returns `true` when this About modal has non-empty changelog markdown to display.
+    /// Returns `true` when this About modal has release notes to display.
     #[must_use]
     pub fn has_changelog(&self) -> bool {
         self.changelog_md
             .as_deref()
-            .is_some_and(|md| !md.is_empty())
+            .is_some_and(|md| !parse_changelog_cached(md).is_empty())
     }
 
     /// Overrides the modal element id (defaults to `"about"`).
@@ -405,13 +428,13 @@ impl AboutModal {
         self
     }
 
-    /// Sets an optional logo element rendered above the heading.
+    /// Replaces the standard nameplate. The kit still supplies version, details and actions.
     pub fn logo(mut self, el: El) -> Self {
         self.logo = Some(Box::new(el));
         self
     }
 
-    /// Heads the card with the name set large beside the house mark, unless there is a [`Self::logo`].
+    /// Use the house mark and product name unless the product supplies its own logo.
     pub(crate) const fn nameplate(mut self) -> Self {
         self.nameplate = true;
         self
@@ -419,9 +442,9 @@ impl AboutModal {
 
     /// Renders this About modal by delegating to [`about_modal`].
     pub fn show(self, ui: &mut Ui, t: &Tokens, state: &mut AboutState) -> AboutOutput {
-        let nameplate = self.nameplate && self.logo.is_none();
+        let brand_mark = self.nameplate && self.logo.is_none();
         let nameplate =
-            nameplate.then(|| Box::new(crate::matari::nameplate(t, &self.build.app_name)));
+            brand_mark.then(|| Box::new(crate::matari::nameplate(t, &self.build.app_name)));
         let spec = AboutSpec {
             id: &self.id,
             build: &self.build,
@@ -432,7 +455,7 @@ impl AboutModal {
             links: &self.links,
             logo: self.logo.or(nameplate),
         };
-        about_modal(ui, t, state, spec)
+        render_about(ui, t, state, spec, brand_mark)
     }
 }
 
@@ -440,6 +463,7 @@ impl AboutModal {
 #[derive(Debug, Clone, Default)]
 pub struct AboutState {
     flash: CopyFlash,
+    details: bool,
 }
 
 impl AboutState {
@@ -551,6 +575,7 @@ fn parse_changelog_cached(md: &str) -> Rc<[CachedRelease]> {
     }
     raw_releases
         .into_iter()
+        .filter(|(_, lines)| !lines.is_empty())
         .enumerate()
         .map(|(idx, (heading, lines))| {
             let mut links = Vec::new();
@@ -598,13 +623,23 @@ pub struct AboutOutput {
     pub open_url: Option<String>,
 }
 
-/// Renders a two-column About modal: build metadata, optional brand credit, links and a 1.5s
-/// `"Copied"` latch on the left; an O(releases) scrollable changelog on the right.
+/// Renders a single-column About modal: build metadata, optional brand credit, links and a 1.5s
+/// `"Copied"` latch. The identity and release history share one scroll region.
 pub fn about_modal(
     ui: &mut Ui,
     t: &Tokens,
     state: &mut AboutState,
     spec: AboutSpec<'_>,
+) -> AboutOutput {
+    render_about(ui, t, state, spec, false)
+}
+
+fn render_about(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut AboutState,
+    spec: AboutSpec<'_>,
+    brand_mark: bool,
 ) -> AboutOutput {
     let close_id = format!("{}.close", spec.id);
     let copy_id = format!("{}.copy", spec.id);
@@ -613,85 +648,138 @@ pub fn about_modal(
 
     let mut open_url: Option<String> = None;
 
-    // Left column: identity + build facts + optional brand + links + copy button.
-    let mut left_items: Vec<El> = Vec::new();
-    let has_logo = spec.logo.is_some();
-    if let Some(logo) = spec.logo {
-        left_items.push(*logo);
+    let mut header = Vec::new();
+    if brand_mark {
+        header.push(crate::matari::logo(t, t.size.icon));
     }
-    if !has_logo && !spec.build.app_name.is_empty() {
-        left_items.push(container::item_heading(
-            t,
-            &spec.build.app_name,
-            spec.summary.unwrap_or_default(),
-        ));
-    } else if let Some(summary) = spec.summary.filter(|s| !s.is_empty()) {
-        left_items.push(
-            ink_text(t, summary, Type::Caption, Face::Body, t.tone(Tone::Dim))
-                .wrap_text()
-                .w(Len::Pct(100.0))
-                .min_w(0.0),
-        );
-    }
-
-    let mut fact_rows: Vec<El> = Vec::new();
-    let facts = [
-        ("Version", Some(spec.build.version.as_str())),
-        ("Commit", spec.build.revision.as_deref()),
-        ("Built", spec.build.built_at.as_deref()),
-        ("Target", spec.build.target.as_deref()),
-        ("Formats", spec.build.formats.as_deref()),
-        ("Edition", spec.build.edition.as_deref()),
-    ];
-    for (label, value) in facts {
-        let Some(val) = value.filter(|s| !s.trim().is_empty()) else {
-            continue;
-        };
-        fact_rows.push(ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1));
-        fact_rows.push(
-            ink_text(t, val, Type::Caption, Face::Mono, t.tone(Tone::Ink))
-                .wrap_text()
-                .min_w(0.0),
-        );
-    }
-
-    // A grid, not rows: a value that wraps is measured in the width it gets.
-    left_items.push(
-        grid(2, fact_rows)
-            .grid_tracks([GridTrack::Px(t.text.body * 5.0), GridTrack::Fr(1.0)])
-            .gap(t.space.s)
-            .line_gap(t.space.xs)
-            .align(Align::Start),
-    );
-
     if let Some(brand) = spec.brand {
-        let mut brand_col: Vec<El> = Vec::new();
-        if let Some(url) = brand.url.as_deref().filter(|s| !s.is_empty()) {
-            let brand_id = format!("{}.brand", spec.id);
-            let b = button(ui, t, &brand_id, &brand.name)
+        if let Some(url) = brand.url.as_deref().filter(|url| !url.is_empty()) {
+            let link = button(ui, t, format!("{}.brand", spec.id), &brand.name)
                 .label(&brand.name)
                 .variant(Variant::Ghost)
-                .tone(Tone::Accent)
+                .tone(Tone::Ink)
                 .inline()
                 .role("link");
-            if b.clicked() {
+            if link.clicked() {
                 open_url = Some(url.to_owned());
             }
-            brand_col.push(b.el());
+            header.push(link.el().fixed());
         } else {
-            brand_col.push(
-                ink_text(t, &brand.name, Type::Label, Face::Head, t.tone(Tone::Ink)).lines(1),
-            );
+            header.push(ink_text(
+                t,
+                &brand.name,
+                Type::Label,
+                Face::Head,
+                t.tone(Tone::Ink),
+            ));
         }
         if let Some(tagline) = brand.tagline.as_deref().filter(|s| !s.is_empty()) {
-            brand_col.push(
+            header.push(
                 ink_text(t, tagline, Type::Caption, Face::Body, t.tone(Tone::Dim))
                     .wrap_text()
-                    .w(Len::Pct(100.0))
                     .min_w(0.0),
             );
         }
-        left_items.push(col(brand_col).gap(t.space.xxs).align(Align::Start));
+    } else {
+        header.push(ink_text(
+            t,
+            "About",
+            Type::Label,
+            Face::Head,
+            t.tone(Tone::Dim),
+        ));
+    }
+    header.extend([spacer(), close_el.fixed()]);
+    let header = row(header).gap(t.space.m).align(Align::Center).fixed();
+
+    let name = spec.logo.map_or_else(
+        || {
+            ink_text(
+                t,
+                &spec.build.app_name,
+                Type::Title,
+                Face::Head,
+                t.tone(Tone::Ink),
+            )
+            .wrap_text()
+        },
+        |logo| *logo,
+    );
+    let mut identity = vec![name.min_w(0.0)];
+    if !spec.build.version.trim().is_empty() {
+        identity.push(
+            ink_text(
+                t,
+                &spec.build.version,
+                Type::Label,
+                Face::Mono,
+                t.tone(Tone::Dim),
+            )
+            .wrap_text()
+            .min_w(0.0)
+            .id(format!("{}.version", spec.id)),
+        );
+    }
+    let mut body = vec![
+        row(identity)
+            .wrap()
+            .gap(t.space.l)
+            .line_gap(t.space.xs)
+            .align(Align::Center),
+    ];
+    if let Some(summary) = spec.summary.filter(|s| !s.is_empty()) {
+        body.push(
+            ink_text(t, summary, Type::Body, Face::Body, t.tone(Tone::Dim))
+                .id(format!("{}.summary", spec.id))
+                .wrap_text()
+                .min_w(0.0),
+        );
+    }
+
+    let facts = [
+        ("Edition", spec.build.edition.as_deref()),
+        ("Formats", spec.build.formats.as_deref()),
+        ("Target", spec.build.target.as_deref()),
+        ("Built", spec.build.built_at.as_deref()),
+        ("Commit", spec.build.revision.as_deref()),
+    ];
+    let mut facts = facts
+        .into_iter()
+        .filter_map(|(label, value)| value.filter(|s| !s.trim().is_empty()).map(|v| (label, v)))
+        .peekable();
+    if facts.peek().is_some() {
+        let details_id = format!("{}.details", spec.id);
+        if activated(ui, &details_id) {
+            state.details = !state.details;
+        }
+        let details = button(ui, t, details_id, "Build details")
+            .label(if state.details {
+                "−  Build details"
+            } else {
+                "+  Build details"
+            })
+            .variant(Variant::Ghost)
+            .tone(Tone::Ink)
+            .inline();
+        body.push(row([details.el()]));
+        if state.details {
+            let cells = facts.flat_map(|(label, value)| {
+                [
+                    ink_text(t, label, Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1),
+                    ink_text(t, value, Type::Caption, Face::Mono, t.tone(Tone::Ink))
+                        .wrap_text()
+                        .min_w(0.0),
+                ]
+            });
+            body.push(
+                grid(2, cells)
+                    .grid_tracks([GridTrack::Auto, GridTrack::Fr(1.0)])
+                    .gap(t.space.l)
+                    .line_gap(t.space.xs)
+                    .align(Align::Start)
+                    .id(format!("{}.metadata", spec.id)),
+            );
+        }
     }
 
     let mut copy_text: Option<String> = None;
@@ -706,88 +794,92 @@ pub fn about_modal(
     let copy_b = button(ui, t, &copy_id, copy_label)
         .label(copy_label)
         .variant(Variant::Soft)
-        .tone(if copied { Tone::Success } else { Tone::Accent });
+        .tone(if copied { Tone::Success } else { Tone::Ink });
 
     let mut links: Vec<El> = Vec::new();
     for (idx, link) in spec.links.iter().enumerate() {
         let lid = format!("{}.link.{idx}", spec.id);
         let b = button(ui, t, &lid, &link.label)
-            .label(&link.label)
             .variant(Variant::Ghost)
-            .tone(Tone::Accent)
+            .tone(Tone::Ink)
             .inline()
             .role("link");
+        let b = if let Some(mark) = social_mark(&link.url) {
+            b.picture(t.size.control, |t, ink| {
+                let side = t.size.icon;
+                let key = morf::raw::CanvasKey::new(0x736f636c)
+                    .str(&link.url)
+                    .color(ink)
+                    .f32(side)
+                    .finish();
+                morf::raw::canvas_keyed(key, move |r| {
+                    let h = r.w * mark.view_box.h / mark.view_box.w;
+                    let target = morf::geometry::Rect::new(r.x, r.y + (r.h - h) * 0.5, r.w, h);
+                    mark.to_draw_list(target, ink.to_linear_rgba().to_array())
+                })
+                .size(side, side)
+            })
+        } else {
+            b.label(&link.label)
+        };
         if b.clicked() {
             open_url = Some(link.url.clone());
         }
-        // The dot stays with the link before it when the links wrap.
-        let dot = (idx + 1 < spec.links.len())
-            .then(|| ink_text(t, "·", Type::Caption, Face::Body, t.tone(Tone::Dim)).lines(1));
-        links.push(
-            row(std::iter::once(b.el()).chain(dot))
-                .gap(t.space.xs)
-                .align(Align::Center)
-                .fixed(),
-        );
+        links.push(b.el().min_h(t.size.control).fixed().tip(&link.label));
     }
-    let links = row(links).gap(t.space.xs).wrap().min_w(0.0).grow(1.0);
-    let footer_row = row([links, copy_b.el().fixed()])
+    let links = container::strip(t, links)
+        .min_w(0.0)
+        .grow(1.0)
+        .line_gap(t.space.xs);
+    let footer = grid(2, [links, copy_b.el().fixed()])
+        .grid_tracks([GridTrack::Fr(1.0), GridTrack::Auto])
         .gap(t.space.l)
-        .align(Align::Center);
-    left_items.push(
-        col([rule(t), footer_row])
-            .gap(t.space.m)
-            .align(Align::Stretch),
-    );
+        .align(Align::Center)
+        .fixed();
 
-    let changelog = spec.changelog_md.filter(|md| !md.is_empty());
-    // A small window scrolls to the links instead of cutting them off.
-    let mut left = col([col(left_items).gap(t.space.l).align(Align::Stretch)])
+    let changelog = spec
+        .changelog_md
+        .map(|md| {
+            ui.local::<ChangelogCache>(format!("{}.changelog", spec.id))
+                .get_or_parse(md)
+        })
+        .filter(|entries| !entries.is_empty());
+    if let Some(entries) = &changelog {
+        body.push(rule(t));
+        body.push(changelog_column(
+            ui,
+            t,
+            spec.id,
+            entries,
+            spec.full_changelog_url,
+            &mut open_url,
+        ));
+    }
+    let scroll_id = if changelog.is_some() {
+        "changelog"
+    } else {
+        "facts"
+    };
+    let body = col(body)
+        .gap(t.space.l)
         .align(Align::Stretch)
+        .pad((0.0, t.space.l, 0.0, 0.0))
         .scroll_y()
-        .id(format!("{}.facts", spec.id))
-        .min_h(0.0);
-    let body = if let Some(md) = changelog {
-        left = left.w(t.text.body * 20.0).fixed();
-        let log = changelog_column(ui, t, spec.id, md, spec.full_changelog_url, &mut open_url);
-        row([left, vrule(t), log])
-            .gap(t.space.l)
-            .align(Align::Stretch)
-            .min_h(0.0)
-            .grow(1.0)
-    } else {
-        left.max_w(t.text.body * 28.0)
-    };
-
-    let header = row([
-        ink_text(t, "About", Type::Title, Face::Head, t.tone(Tone::Ink)).lines(1),
-        spacer(),
-        close_el,
-    ])
-    .gap(t.space.s)
-    .align(Align::Center);
-
-    let (max_w, max_h) = if changelog.is_some() {
-        (t.text.body * 56.0, t.text.body * 38.0)
-    } else {
-        (t.text.body * 30.0, t.text.body * 26.0)
-    };
-    let el = sheet(t, [header, body])
-        .gap(t.space.l)
-        .pad(t.space.xl)
-        .max_w(max_w)
-        .max_h(max_h)
+        .min_h(0.0)
+        .grow(1.0)
+        .id(format!("{}.{scroll_id}", spec.id));
+    let el = sheet(t, [header, body, rule(t).fixed(), footer])
         .min_w(0.0)
         .min_h(0.0)
         .elevation(Elevation::Floating)
         .a11y(A11y::new("About", "dialog"))
         .id(spec.id);
-    // Short facts hug their text. A changelog takes the width there is, up to the maximum:
-    // without this the card keeps its full width and leaves a small window.
     let el = if changelog.is_some() {
         el.w(Len::Pct(100.0))
+            .max_w(t.text.body * 42.0)
+            .max_h(t.text.body * 34.0)
     } else {
-        el
+        el.max_w(t.text.body * 30.0).max_h(t.text.body * 26.0)
     };
 
     AboutOutput {
@@ -803,12 +895,12 @@ fn changelog_column(
     ui: &mut Ui,
     t: &Tokens,
     id: &str,
-    md: &str,
+    entries: &[CachedRelease],
     full_url: Option<&str>,
     open_url: &mut Option<String>,
 ) -> El {
     let mut head = vec![
-        ink_text(t, "Changelog", Type::Label, Face::Head, t.tone(Tone::Ink)).lines(1),
+        ink_text(t, "What’s new", Type::Label, Face::Head, t.tone(Tone::Ink)).lines(1),
         spacer(),
     ];
     if let Some(url) = full_url.filter(|s| !s.is_empty()) {
@@ -824,8 +916,6 @@ fn changelog_column(
         }
         head.push(b.el());
     }
-    let log_id = format!("{id}.changelog");
-    let entries = ui.local::<ChangelogCache>(&log_id).get_or_parse(md);
     let mut link_idx = 0usize;
     let releases: Vec<El> = entries
         .iter()
@@ -880,19 +970,13 @@ fn changelog_column(
         })
         .collect();
     let releases = col(releases).gap(t.space.l).align(Align::Stretch);
-    let log = col([releases])
-        .align(Align::Stretch)
-        .pad((0.0, t.space.l, 0.0, 0.0))
-        .scroll_y()
-        .id(log_id)
-        .min_h(0.0)
-        .grow(1.0);
-    col([row(head).gap(t.space.s).align(Align::Center), log])
-        .gap(t.space.m)
-        .align(Align::Stretch)
-        .min_w(0.0)
-        .min_h(0.0)
-        .grow(1.0)
+    col([
+        row(head).gap(t.space.s).align(Align::Center).wrap(),
+        releases,
+    ])
+    .gap(t.space.m)
+    .align(Align::Stretch)
+    .min_w(0.0)
 }
 
 #[cfg(test)]
@@ -1118,6 +1202,81 @@ Preamble text
         assert!(link.w > 0.0 && link.h > 0.0);
         bench.click(centre(link), &mut build);
         assert_eq!(opened.as_deref(), Some("https://example.org/notes"));
+    }
+
+    #[test]
+    fn empty_release_headings_keep_the_compact_layout() {
+        let t = Tokens::studio();
+        let mut state = AboutState::default();
+        let mut bench = Bench::new((720.0, 480.0));
+        for (md, expected) in [
+            ("## Unreleased", false),
+            ("## 1.0\n- New", true),
+            ("## Unreleased\n## 1.0", false),
+        ] {
+            bench.frame(Input::default(), &mut |ui| {
+                let page = crate::matari::about("Example", "1.0", "").changelog(md);
+                assert_eq!(page.has_changelog(), expected);
+                col([page.show(ui, &t, &mut state).el]).center().full()
+            });
+            assert_eq!(bench.ui.rect("about.changelog").is_some(), expected);
+            assert_eq!(bench.ui.rect("about.changelog.full").is_some(), expected);
+            assert_eq!(bench.ui.rect("about.facts").is_some(), !expected);
+        }
+    }
+
+    #[test]
+    fn social_links_keep_their_destination_and_hit_area() {
+        let t = Tokens::studio();
+        let mut state = AboutState::default();
+        let mut bench = Bench::new((380.0, 260.0));
+        bench.ui.set_accessibility(true);
+        let mut destination = None;
+        let mut view = |ui: &mut Ui| {
+            let out = crate::matari::about("Example", "1.0", "")
+                .link("X", "https://x.com/example")
+                .show(ui, &t, &mut state);
+            destination = out.open_url;
+            col([out.el]).center().full()
+        };
+        bench.frame(Input::default(), &mut view);
+        let x = bench.rect("about.link.3");
+        assert!(x.w >= t.size.control && x.h >= t.size.control);
+        bench.click(centre(x), &mut view);
+        assert_eq!(destination.as_deref(), Some("https://x.com/example"));
+        assert!(social_mark("https://x.com.example.org/").is_none());
+        assert!(social_mark("HTTPS://WWW.X.COM?from=app").is_some());
+        assert!(social_mark("https://Discord.GG#invite").is_some());
+    }
+
+    #[test]
+    fn small_about_keeps_custom_brand_links_and_actions_reachable() {
+        let t = Tokens::studio();
+        let mut state = AboutState::default();
+        let mut bench = Bench::new((320.0, 220.0));
+        let mut opened = None;
+        let mut view = |ui: &mut Ui| {
+            let out = crate::matari::about("Example", "1.0", "")
+                .logo(crate::matari::logo(&t, t.size.control).id("custom"))
+                .link("Report a bug", "https://example.org/report")
+                .changelog("## Unreleased\n## 1.0\n- Fixed a bug.\n".repeat(8))
+                .show(ui, &t, &mut state);
+            opened = out.open_url;
+            col([out.el]).center().full()
+        };
+        bench.frame(Input::default(), &mut view);
+        assert!(bench.rect("custom").w > 0.0);
+        let notes = bench.rect("about.changelog");
+        assert!(notes.w > 240.0 && notes.h > 0.0, "{notes:?}");
+        for id in ["about.link.3", "about.close", "about.copy", "about.version"] {
+            let r = bench.rect(id);
+            assert!(
+                r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 320.0 && r.y + r.h <= 220.0,
+                "{id} {r:?}"
+            );
+        }
+        bench.click(centre(bench.rect("about.link.3")), &mut view);
+        assert_eq!(opened.as_deref(), Some("https://example.org/report"));
     }
 
     #[test]
