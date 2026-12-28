@@ -20,17 +20,56 @@ pub use model::{
 };
 pub use slots::{
     CategoryPill, DetailAction, FooterBarEvents, HeaderBarEvents, HeaderBarSpec, InlineFormEvents,
-    InlineNameFormSpec, PresetRowEvents, PresetRowSpec, SearchBarEvents, category_pills,
-    empty_state, footer_bar, header_bar, inline_name_form, preset_detail_pane, preset_row,
-    search_bar,
+    InlineNameFormSpec, PresetPicker, PresetRowEvents, PresetRowSpec, SearchBarEvents,
+    category_pills, empty_state, footer_bar, header_bar, inline_name_form, preset_detail_pane,
+    preset_row, search_bar,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use morf::prelude::{Input, Ui};
+    use morf::prelude::{Input, Ui, col};
     use morf_kit::Tokens;
     use morf_kit::testing::{Bench, centre};
+
+    #[test]
+    fn picker_keeps_search_and_actions_outside_scrolling_results() {
+        let t = Tokens::studio();
+        for (w, h) in [(320.0, 220.0), (760.0, 540.0)] {
+            let mut bench = Bench::new((w, h));
+            let mut query = String::new();
+            let mut keep = false;
+            let mut view = |ui: &mut Ui| {
+                let (search, _) = search_bar(ui, &t, "search", &mut query, "Search");
+                let (footer, event) = footer_bar(ui, &t, "save", "cancel", "keep");
+                keep |= event.keep;
+                let rows = (0..80).map(|i| morf_kit::label(&t, format!("Preset {i}")).el());
+                let filters = morf_kit::label(&t, "Factory · User · Favorites")
+                    .el()
+                    .id("shelves");
+                let picker = PresetPicker::new("results", search, rows)
+                    .filters(filters)
+                    .footer(footer)
+                    .show(ui, &t);
+                col([picker]).center().full()
+            };
+            bench.frame(Input::default(), &mut view);
+            let (search, list, action) = (
+                bench.rect("search"),
+                bench.rect("results"),
+                bench.rect("keep"),
+            );
+            let filters = bench.rect("shelves");
+            assert!(search.y >= 0.0 && search.y + search.h <= filters.y);
+            assert!(filters.h > 0.0 && filters.y + filters.h <= list.y && list.h > 0.0);
+            assert!(
+                list.y + list.h <= action.y && action.y + action.h <= h && action.x + action.w <= w,
+                "{list:?} {action:?}"
+            );
+            bench.click(centre(action), &mut view);
+            assert!(keep);
+        }
+    }
 
     fn sample_presets() -> Vec<PresetEntry> {
         vec![
