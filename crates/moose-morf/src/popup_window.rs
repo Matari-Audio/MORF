@@ -14,8 +14,8 @@ use std::rc::Rc;
 use morf::host::View;
 use morf::{El, Ui};
 use morf_os::{
-    Backdrop, OpenedWindow, Placement, PluginWindowEvent, UserIntent, WindowId, WindowRefused,
-    WindowRequest, clamp_size_to_bounds,
+    Backdrop, FloatingWindowRole, OpenedWindow, Placement, PluginWindowEvent, UserIntent, WindowId,
+    WindowRefused, WindowRequest, clamp_size_to_bounds,
 };
 
 use crate::editor::{DiagSessionSlot, with_diag_session_slot};
@@ -201,6 +201,7 @@ pub struct PopupWindowHost<K> {
     failed: Vec<K>,
     pending_raise: Vec<K>,
     key_revisions: Vec<(K, u64)>,
+    key_roles: Vec<(K, FloatingWindowRole)>,
 }
 
 impl<K: Debug> Debug for PopupWindowHost<K> {
@@ -243,6 +244,7 @@ impl<K> PopupWindowHost<K> {
             failed: Vec::new(),
             pending_raise: Vec::new(),
             key_revisions: Vec::new(),
+            key_roles: Vec::new(),
         }
     }
 
@@ -251,6 +253,19 @@ impl<K> PopupWindowHost<K> {
     #[must_use]
     pub const fn is_native_active(&self) -> bool {
         self.enabled && !self.refused
+    }
+
+    /// Records an explicit semantic [`FloatingWindowRole`] for popup `key` so diagnostics and
+    /// `ui_health_v1` attribute that child window without sniffing localized title strings.
+    pub fn set_window_role(&mut self, key: K, role: FloatingWindowRole)
+    where
+        K: PartialEq,
+    {
+        if let Some((_, existing)) = self.key_roles.iter_mut().find(|(k, _)| *k == key) {
+            *existing = role;
+        } else {
+            self.key_roles.push((key, role));
+        }
     }
 
     /// Enables or disables native floating popups. Disabling closes open native popups on the next
@@ -586,7 +601,12 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
                 dropped_unexpectedly: Rc::clone(&dropped_unexpectedly),
                 diag_session,
             };
-            let reply = wins.queue_open(req, next_intent(), wrapped);
+            let role = self
+                .key_roles
+                .iter()
+                .find(|(k, _)| *k == *key)
+                .map_or(FloatingWindowRole::Popup, |(_, role)| *role);
+            let reply = wins.queue_open_with_role(req, role, next_intent(), wrapped);
             let initial_content_revision = self
                 .key_revisions
                 .iter()

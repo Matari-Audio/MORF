@@ -89,6 +89,25 @@ pub enum Placement {
     At { x: i32, y: i32 },
 }
 
+/// Semantic role of a plugin-owned top-level floating window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FloatingWindowRole {
+    /// Generic floating popup, utility, or modal window.
+    #[default]
+    Popup,
+    /// Settings or preferences window.
+    Settings,
+    /// About or version information window.
+    About,
+    /// Diagnostics inspection window.
+    Diagnostics,
+    /// License or activation window.
+    License,
+    /// Inspector or tool utility window.
+    Inspector,
+}
+
 /// Parameters for opening a plugin-owned top-level window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowRequest {

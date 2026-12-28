@@ -207,6 +207,20 @@ pub struct HitTarget {
     pub scrolls: bool,
 }
 
+/// Result of probing the topmost primary-button hit entry at a layout coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrimaryHitProbe {
+    pub id: Id,
+    pub interactive: bool,
+    pub disabled: bool,
+    /// True when the control declares an already-selected/checked idempotent state
+    /// (`Tab`, `Radio`, or `Option` with a selected/checked value), so clicking it again is an
+    /// intentional no-op rather than a dead click.
+    pub already_selected: bool,
+    /// Resting visual/a11y content hash of this hit entry's emitted commands.
+    pub visual_hash: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HitEntry {
     id: Id,
@@ -215,6 +229,8 @@ pub(crate) struct HitEntry {
     cursor: Cursor,
     tip: Option<std::sync::Arc<str>>,
     disabled: bool,
+    already_selected: bool,
+    visual_hash: u64,
     overlay_order: u32,
     scrollbar: Option<ScrollbarHit>,
     capture_buttons: Option<Buttons>,
@@ -353,6 +369,7 @@ pub struct Ui {
     caret_blink_epoch_s: f64,
     dismissed_dialogs: Vec<Id>,
     text_buf: String,
+    text_edit_consumed: std::cell::Cell<bool>,
     tooltip_ctrl: TooltipController,
     tooltip_deadline_s: Option<f64>,
     tooltip_last_clock_s: f64,
@@ -904,6 +921,7 @@ impl Ui {
             caret_blink_epoch_s: 0.0,
             dismissed_dialogs: Vec::new(),
             text_buf: String::new(),
+            text_edit_consumed: std::cell::Cell::new(false),
             tooltip_ctrl: TooltipController::new(),
             tooltip_deadline_s: None,
             tooltip_last_clock_s: 0.0,
@@ -1346,6 +1364,99 @@ impl Ui {
     #[must_use]
     pub fn has_pointer_pos_consumer(&self) -> bool {
         self.pointer_pos_read.get()
+    }
+    /// Returns `true` while any pointer capture (active control, scrollbar thumb, resize grip,
+    /// or held button receiver) is currently latched in this [`Ui`].
+    #[inline]
+    #[must_use]
+    pub fn has_pointer_capture(&self) -> bool {
+        self.active.is_some()
+            || self.active_scrollbar.is_some()
+            || self.grip_drag.is_some()
+            || self.held_by.iter().any(Option::is_some)
+    }
+    /// Returns `true` while an interactive window resize grip drag is active.
+    #[inline]
+    #[must_use]
+    pub const fn is_grip_dragging(&self) -> bool {
+        self.grip_drag.is_some()
+    }
+    /// Number of active overlay layers (popups, menus, modals) built in the latest frame.
+    #[inline]
+    #[must_use]
+    pub fn overlay_count(&self) -> u32 {
+        u32::try_from(self.overlay_rects.len()).unwrap_or(u32::MAX)
+    }
+    /// Probes the topmost named/scrollbar hit entry at `p` for primary-button interaction
+    /// without mutating runtime state or recording layout reads.
+    ///
+    /// Unlike internal dispatch hit-testing, a disabled topmost entry is reported with
+    /// `disabled: true` instead of falling through to an ancestor beneath it.
+    #[must_use]
+    pub fn probe_primary_hit(&self, p: Vec2) -> Option<PrimaryHitProbe> {
+        let min_order = self.top_overlay_order(p, Some(Button::Primary));
+        let top = self.hit_entries.iter().rev().find(|e| {
+            (e.id.is_named() || e.scrollbar.is_some())
+                && e.overlay_order >= min_order
+                && !e.pass_through_buttons.contains(Button::Primary)
+                && e.contains(p)
+        })?;
+        if top.disabled {
+            let id = if top.id.is_named() {
+                top.id
+            } else {
+                top.scrollbar.map_or(top.id, |sb| sb.scroll_id)
+            };
+            return Some(PrimaryHitProbe {
+                id,
+                interactive: false,
+                disabled: true,
+                already_selected: top.already_selected,
+                visual_hash: top.visual_hash,
+            });
+        }
+        let recv = self.receiver(top);
+        let id = if recv.id.is_named() {
+            recv.id
+        } else {
+            recv.scrollbar.map_or(recv.id, |sb| sb.scroll_id)
+        };
+        if !id.is_named() {
+            return None;
+        }
+        let interactive = !recv.disabled
+            && (recv.takes_input
+                || recv.scrollbar.is_some()
+                || self.listening.borrow().contains(&id)
+                || self.focus_order.contains(&id));
+        Some(PrimaryHitProbe {
+            id,
+            interactive,
+            disabled: recv.disabled,
+            already_selected: recv.already_selected,
+            visual_hash: recv.visual_hash,
+        })
+    }
+    /// Iterates `(id, visual_hash)` for every named hit entry in the latest frame (topmost last).
+    pub fn hit_visual_hashes(&self) -> impl DoubleEndedIterator<Item = (Id, u64)> + '_ {
+        self.hit_entries
+            .iter()
+            .filter(|e| e.id.is_named())
+            .map(|e| (e.id, e.visual_hash))
+    }
+    /// True if a double-click or triple-click was classified during the latest frame.
+    #[inline]
+    #[must_use]
+    pub fn had_multi_click(&self) -> bool {
+        !self.double_clicked_ids.is_empty() || !self.triple_clicked_ids.is_empty()
+    }
+    /// True if the focused text control actually consumed typed text or an explicit paste edit
+    /// during the latest build (`take_text` or `take_paste`). Generic clipboard reads
+    /// (`take_clipboard` / `take_clipboard_response`) do NOT set this flag.
+    #[inline]
+    #[must_use]
+    pub fn text_edit_consumed(&self) -> bool {
+        self.text_edit_consumed.get()
     }
     #[inline]
     pub(crate) fn has_active_interaction(&self) -> bool {
@@ -2396,6 +2507,12 @@ impl Ui {
     pub const fn focused_id(&self) -> Option<Id> {
         self.focused
     }
+    /// True when `id` is registered as keyboard-focusable in the latest frame's focus order.
+    #[inline]
+    #[must_use]
+    pub fn is_focusable(&self, id: Id) -> bool {
+        self.focus_order.contains(&id)
+    }
     /// Whether `id` holds the focus and got it from the keyboard or [`Ui::focus`], not a click: whether to draw its ring.
     #[inline]
     pub fn focus_visible(&self, id: impl Into<Id>) -> bool {
@@ -2654,6 +2771,7 @@ impl Ui {
         self.triple_clicked_ids.clear();
         self.dismissed_dialogs.clear();
         self.text_buf.clear();
+        self.text_edit_consumed.set(false);
         self.animating_requested = false;
         self.pointer_pos_read.set(false);
         // `key_events` is canonical whenever populated; `keys` is always derived from it so the
@@ -3969,7 +4087,15 @@ impl Ui {
             .as_deref()
             .map_or(rect, |p| to_core(p.bounds()));
         let el_cursor = el.rare.as_ref().and_then(|r| r.cursor);
-        let push_hit = |ctx: &mut EmitCtx, id: Id, cursor: Cursor, el: &mut El| {
+        let already_selected = el.a11y.as_deref().is_some_and(|a| {
+            matches!(a.role, A11yRole::Tab | A11yRole::Radio | A11yRole::Option)
+                && a.value.as_deref().is_some_and(|v| {
+                    v.eq_ignore_ascii_case("selected")
+                        || v.eq_ignore_ascii_case("checked")
+                        || v.eq_ignore_ascii_case("true")
+                })
+        });
+        let push_hit = |ctx: &mut EmitCtx, id: Id, cursor: Cursor, el: &mut El| -> Option<usize> {
             let capture_buttons = el.rare.as_deref().and_then(|r| r.capture_buttons);
             let hit_rect = eff_clip.map_or(shape_rect, |c| intersect_core(shape_rect, c));
             if hit_rect.w > 0.0 && hit_rect.h > 0.0 {
@@ -3978,21 +4104,29 @@ impl Ui {
                 } else {
                     el.tip.as_deref().map(std::sync::Arc::<str>::from)
                 };
-                ctx.hits(is_overlay).push(HitEntry {
+                let hits = ctx.hits(is_overlay);
+                let idx = hits.len();
+                hits.push(HitEntry {
                     id,
                     rect: hit_rect,
                     path: outline_path.clone(),
                     cursor,
                     tip,
                     disabled: is_disabled,
+                    already_selected,
+                    visual_hash: 0,
                     overlay_order: order,
                     scrollbar: None,
                     capture_buttons,
                     pass_through_buttons,
                     takes_input: el.focusable || el_cursor.is_some() || capture_buttons.is_some(),
                 });
+                Some(idx)
+            } else {
+                None
             }
         };
+        let mut pushed_hit_idx = None;
         let (scroll_x, scroll_y) = el.resolved_scroll_axes();
         if let Some(id) = el.id {
             ctx.curr.rects.push((id, rect));
@@ -4033,7 +4167,7 @@ impl Ui {
                         | ElKind::GeometryLane(_)
                 );
             if !el.pass_through && interactive {
-                push_hit(
+                pushed_hit_idx = push_hit(
                     ctx,
                     id,
                     el_cursor.unwrap_or(if el.focusable {
@@ -4047,7 +4181,7 @@ impl Ui {
         } else if !el.pass_through
             && let Some(cursor) = el_cursor
         {
-            push_hit(ctx, Id::default(), cursor, el);
+            pushed_hit_idx = push_hit(ctx, Id::default(), cursor, el);
         }
         if self.accessibility
             && let (Some(id), Some(a)) = (el.id, &el.a11y)
@@ -4898,6 +5032,8 @@ impl Ui {
                             cursor: Cursor::Pointer,
                             tip: None,
                             disabled: is_disabled,
+                            already_selected: false,
+                            visual_hash: 0,
                             overlay_order: order,
                             scrollbar: Some(ScrollbarHit {
                                 scroll_id: id,
@@ -4969,6 +5105,32 @@ impl Ui {
             || ctx.overlay.hits.len() > ov_hit0
             || self.overlay_rects.len() > ov_rect0;
         let cmd_len = ctx.curr.cmds.len() - start;
+
+        if let Some(hit_idx) = pushed_hit_idx {
+            let mut vh = crate::draw_hash::Mix64::new();
+            vh.u32(u32::from(is_disabled) | (u32::from(already_selected) << 1));
+            if let Some(entry) = ctx.hits(is_overlay).get(hit_idx) {
+                vh.rect(entry.rect);
+            }
+            if let Some(a) = el.a11y.as_deref() {
+                vh.bytes(a.name.as_bytes());
+                vh.bytes(a.role.as_str().as_bytes());
+                if let Some(v) = a.value.as_deref() {
+                    vh.bytes(v.as_bytes());
+                }
+            }
+            let cmd_slice = if is_overlay {
+                &ctx.overlay.cmds[ov_cmd0..]
+            } else {
+                &ctx.curr.cmds[start..]
+            };
+            for cmd in cmd_slice {
+                vh.u64(crate::renderer::hash_cmd(cmd));
+            }
+            if let Some(entry) = ctx.hits(is_overlay).get_mut(hit_idx) {
+                entry.visual_hash = vh.finish();
+            }
+        }
 
         if let Some(gslot) = group_slot
             && !has_overlay
@@ -5204,13 +5366,21 @@ impl Ui {
     }
     /// Take this frame's typed text (keys and IME commits) when `id` holds the focus. Exactly once.
     pub fn take_text(&mut self, id: impl Into<Id>) -> Option<String> {
-        (self.focused == Some(id.into()) && !self.text_buf.is_empty())
-            .then(|| std::mem::take(&mut self.text_buf))
+        let taken = (self.focused == Some(id.into()) && !self.text_buf.is_empty())
+            .then(|| std::mem::take(&mut self.text_buf));
+        if taken.is_some() && self.focus_is_text() {
+            self.text_edit_consumed.set(true);
+        }
+        taken
     }
     /// Take this frame's paste (the host's paste event). Exactly once.
     #[inline]
     pub fn take_paste(&mut self) -> Option<String> {
-        self.paste_text.take()
+        let taken = self.paste_text.take();
+        if taken.as_deref().is_some_and(|s| !s.is_empty()) && self.focus_is_text() {
+            self.text_edit_consumed.set(true);
+        }
+        taken
     }
     /// The clipboard text the host offered with this frame's input (from Ctrl/Cmd+V or an
     /// on-demand [`Self::request_clipboard`] response).

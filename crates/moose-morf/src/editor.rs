@@ -80,20 +80,37 @@ impl HalStageHook for WatchdogStageHook {
 #[derive(Debug, Default)]
 pub(crate) struct DiagSessionSlot {
     session: Option<moose_core::diagnostics::SessionHandle>,
+    /// True ONLY when `session` was explicitly bound via `bind_diagnostics_session` (or
+    /// propagated from an explicitly bound parent/TLS scope), NEVER when implicitly captured
+    /// from `moose_core::diagnostics::current_session()` (`PROCESS_ACTIVE_SESSION` fallback).
+    explicit: bool,
     generation: u64,
 }
 
 impl DiagSessionSlot {
-    pub(crate) fn new(session: Option<moose_core::diagnostics::SessionHandle>) -> Self {
+    pub(crate) fn new_implicit(session: Option<moose_core::diagnostics::SessionHandle>) -> Self {
         let generation = u64::from(session.is_some());
         Self {
             session,
+            explicit: false,
             generation,
+        }
+    }
+
+    pub(crate) fn new_explicit(session: moose_core::diagnostics::SessionHandle) -> Self {
+        Self {
+            session: Some(session),
+            explicit: true,
+            generation: 1,
         }
     }
 
     pub(crate) fn get(&self) -> Option<moose_core::diagnostics::SessionHandle> {
         self.session.clone()
+    }
+
+    pub(crate) fn explicit_get(&self) -> Option<moose_core::diagnostics::SessionHandle> {
+        self.explicit.then(|| self.session.clone()).flatten()
     }
 
     pub(crate) const fn generation(&self) -> u64 {
@@ -102,17 +119,60 @@ impl DiagSessionSlot {
 
     pub(crate) fn set(&mut self, session: moose_core::diagnostics::SessionHandle) {
         self.session = Some(session);
+        self.explicit = true;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn set_implicit(&mut self, session: moose_core::diagnostics::SessionHandle) {
+        if !self.explicit {
+            self.session = Some(session);
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 }
 
-/// Runs `f` with `session` bound as the thread-local active diagnostics session when `Some`.
+thread_local! {
+    static EXPLICIT_DIAG_SESSION: RefCell<Option<moose_core::diagnostics::SessionHandle>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) fn explicit_tls_diag_session() -> Option<moose_core::diagnostics::SessionHandle> {
+    EXPLICIT_DIAG_SESSION.with(|slot| slot.borrow().clone())
+}
+
+/// Runs `f` with `session` bound as the thread-local active diagnostics session when `Some`,
+/// WITHOUT marking it as an explicit `ui_health_v1` binding (prevents implicit
+/// `PROCESS_ACTIVE_SESSION` promotion).
 pub(crate) fn with_opt_diag_session<R>(
     session: Option<&moose_core::diagnostics::SessionHandle>,
     f: impl FnOnce() -> R,
 ) -> R {
     match session {
         Some(s) => moose_core::diagnostics::with_active_session(s, f),
+        None => f(),
+    }
+}
+
+/// Runs `f` with `session` explicitly bound for both `moose_core::diagnostics` and `ui_health_v1`.
+pub(crate) fn with_explicit_ui_health_session<R>(
+    session: Option<&moose_core::diagnostics::SessionHandle>,
+    f: impl FnOnce() -> R,
+) -> R {
+    match session {
+        Some(s) => {
+            struct Restore(Option<moose_core::diagnostics::SessionHandle>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let prev = self.0.take();
+                    EXPLICIT_DIAG_SESSION.with(|slot| {
+                        *slot.borrow_mut() = prev;
+                    });
+                }
+            }
+            let prev = EXPLICIT_DIAG_SESSION.with(|slot| slot.borrow_mut().replace(s.clone()));
+            let _restore = Restore(prev);
+            moose_core::diagnostics::with_active_session(s, f)
+        }
         None => f(),
     }
 }
@@ -381,6 +441,7 @@ impl<P: ParamIndex> TypedBridge<P> {
     /// Owner-scoped variant of [`Self::begin_edit`]: emits `ParamEdit::Begin(param)` only when
     /// `param` transitions from `0 -> 1` active holders.
     pub(crate) fn begin_edit_owned(&self, param: P, owner: u64) {
+        crate::ui_health::record_editor_action_ack();
         let mut state = self.lock_edits();
         if Self::acquire_holder_locked(&mut state, param, owner) {
             state.queue.push_back(ParamEdit::Begin(param));
@@ -390,6 +451,7 @@ impl<P: ParamIndex> TypedBridge<P> {
     /// Owner-scoped variant of [`Self::end_edit`]: emits `ParamEdit::End(param)` only when the
     /// last active holder of `param` releases it.
     pub(crate) fn end_edit_owned(&self, param: P, owner: u64) {
+        crate::ui_health::record_editor_action_ack();
         let mut state = self.lock_edits();
         if Self::release_holder_locked(&mut state, param, owner) {
             state.queue.push_back(ParamEdit::End(param));
@@ -409,6 +471,7 @@ impl<P: ParamIndex> TypedBridge<P> {
         }
         let canon = if val == 0.0 { 0.0 } else { val };
         if self.bridge.set_param_if_changed(param.index(), canon) {
+            crate::ui_health::record_editor_action_ack();
             self.lock_edits()
                 .queue
                 .push_back(ParamEdit::Set(param, canon));
@@ -1179,12 +1242,23 @@ enum ClipboardPurpose {
     ClipboardRead,
 }
 
+const MAX_STALE_CLIPBOARD_JOBS: usize = 4;
+
 #[derive(Debug)]
 struct ActiveClipboardSlot {
     token: u64,
     focus_epoch: u64,
     target_focus: Option<morf::Id>,
+    started_at_ms: u64,
+    timeout_reported: bool,
     job: morf_os::native_window::ClipboardJob,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PumpSummary {
+    needs_expose: bool,
+    had_input_events: bool,
+    poll_pause: Duration,
 }
 
 const fn map_cpu_alpha_mode(
@@ -1271,7 +1345,7 @@ pub struct MorfEditor<V: View> {
     input: morf::InputState,
     pending_paste_slot: Option<ActiveClipboardSlot>,
     pending_read_slot: Option<ActiveClipboardSlot>,
-    stale_clipboard_jobs: Vec<morf_os::native_window::ClipboardJob>,
+    stale_clipboard_jobs: VecDeque<morf_os::native_window::ClipboardJob>,
     next_clipboard_token: u64,
     focus_epoch: u64,
     last_logical_focus: Option<morf::Id>,
@@ -1312,6 +1386,10 @@ pub struct MorfEditor<V: View> {
     dnd: DragCoordinator,
     pace: ResizePace,
     diag_session: Option<moose_core::diagnostics::SessionHandle>,
+    /// Explicitly bound diagnostics session for `ui_health_v1` emission (populated strictly from
+    /// active explicit TLS or `bind_diagnostics_session` / `set_diag_session_slot`, NEVER from
+    /// `PROCESS_ACTIVE_SESSION`).
+    ui_health_session: Option<moose_core::diagnostics::SessionHandle>,
     diag_session_slot: Option<Rc<RefCell<DiagSessionSlot>>>,
     diag_session_gen: u64,
     /// Watchdog probe over frame and event handling (`hang` report if one is stuck).
@@ -1341,6 +1419,20 @@ pub struct MorfEditor<V: View> {
     async_gpu_error_pending: AtomicBool,
     never_visible_reported: bool,
     reported_encode_fallbacks: u8,
+    /// Boxed: keeps `MorfEditor` stack frames compact (`<= 2 KiB` heap, zero per-frame allocs).
+    ui_health: Box<crate::ui_health::UiHealthMonitor>,
+    /// Per-editor action acknowledgment counter scoped strictly to this editor (and its windows).
+    action_scope: crate::ui_health::EditorActionScope,
+    expected_viewport_size: [u32; 2],
+    explicitly_hidden: bool,
+    pending_user_focus_intent: bool,
+    deferred_click_focus_rejection_ms: Option<u64>,
+    #[cfg(test)]
+    ui_health_clock_ms: Option<u64>,
+    #[cfg(test)]
+    ui_health_frame_ms_override: Option<u64>,
+    #[cfg(test)]
+    ui_health_test_sink: Option<Rc<RefCell<Vec<moose_core::diagnostics::UiHealthRecord>>>>,
     #[cfg(feature = "hot-reload")]
     hot_reload: ShaderHotReloader,
 }
@@ -2104,7 +2196,11 @@ impl<V: View> MorfEditor<V> {
             moose_core::diagnostics::Milestone::WindowCreateOk,
             &format!("{granted:?}"),
         );
-        Self::from_window(window, width, height, scale, granted, view)
+        let route = crate::ui_health::route_for_parent(parent);
+        Self::from_window(window, width, height, scale, granted, view).map(|mut editor| {
+            editor.set_ui_health_identity(moose_core::diagnostics::UiWindowRole::Main, route, 0);
+            editor
+        })
     }
 
     /// Wraps an already-opened [`NativeWindow`] (such as a nested Wayland or plugin top-level window).
@@ -2361,6 +2457,10 @@ impl<V: View> MorfEditor<V> {
             )
         };
         // Probe the open itself too: a slow driver or shader compile here freezes the host.
+        // Capture `ui_health_session` strictly from explicit TLS BEFORE entering
+        // `with_opt_diag_session(active_diag)` so a fresh unbound editor NEVER silently inherits
+        // `PROCESS_ACTIVE_SESSION` for `ui_health_v1` emission.
+        let ui_health_session = explicit_tls_diag_session();
         let diag_session = moose_core::diagnostics::current_session();
         let active_diag = diag_session.clone();
         with_opt_diag_session(active_diag.as_ref(), || {
@@ -2684,7 +2784,7 @@ impl<V: View> MorfEditor<V> {
                 input: morf::InputState::default(),
                 pending_paste_slot: None,
                 pending_read_slot: None,
-                stale_clipboard_jobs: Vec::new(),
+                stale_clipboard_jobs: VecDeque::new(),
                 next_clipboard_token: 0,
                 focus_epoch: 0,
                 last_logical_focus: None,
@@ -2717,6 +2817,7 @@ impl<V: View> MorfEditor<V> {
                 dnd: DragCoordinator::new(),
                 pace: ResizePace::default(),
                 diag_session,
+                ui_health_session,
                 diag_session_slot: None,
                 diag_session_gen: 0,
                 ui_probe,
@@ -2741,6 +2842,21 @@ impl<V: View> MorfEditor<V> {
                 async_gpu_error_pending: AtomicBool::new(false),
                 never_visible_reported: false,
                 reported_encode_fallbacks: 0,
+                ui_health: Box::new(crate::ui_health::UiHealthMonitor::new(
+                    crate::ui_health::UiHealthContext::default(),
+                    [width, height],
+                )),
+                action_scope: crate::ui_health::EditorActionScope::default(),
+                expected_viewport_size: [width, height],
+                explicitly_hidden: false,
+                pending_user_focus_intent: false,
+                deferred_click_focus_rejection_ms: None,
+                #[cfg(test)]
+                ui_health_clock_ms: None,
+                #[cfg(test)]
+                ui_health_frame_ms_override: None,
+                #[cfg(test)]
+                ui_health_test_sink: None,
                 #[cfg(feature = "hot-reload")]
                 hot_reload: ShaderHotReloader::new(),
             };
@@ -2766,8 +2882,8 @@ impl<V: View> MorfEditor<V> {
     }
 
     /// Explicitly binds this editor and its UI watchdog probe to `session`, ensuring UI stall
-    /// reports, view builds, and child popup windows attribute strictly to the owning plugin
-    /// instance.
+    /// reports, `ui_health_v1` reports, view builds, and child popup windows attribute strictly to
+    /// the owning plugin instance. Resets transient `ui_health_v1` detector state on bind/rebind.
     pub fn bind_diagnostics_session(&mut self, session: moose_core::diagnostics::SessionHandle) {
         self.ui_probe.bind_session(&session);
         if let Some(slot) = &self.diag_session_slot {
@@ -2775,21 +2891,170 @@ impl<V: View> MorfEditor<V> {
             guard.set(session.clone());
             self.diag_session_gen = guard.generation();
         }
+        self.diag_session = Some(session.clone());
+        self.ui_health_session = Some(session);
+        self.ui_health.reset_transient_state();
+    }
+
+    pub(crate) fn bind_implicit_diagnostics_session(
+        &mut self,
+        session: moose_core::diagnostics::SessionHandle,
+    ) {
+        self.ui_probe.bind_session(&session);
+        if let Some(slot) = &self.diag_session_slot {
+            let mut guard = slot.borrow_mut();
+            guard.set_implicit(session.clone());
+            self.diag_session_gen = guard.generation();
+        }
         self.diag_session = Some(session);
     }
 
     pub(crate) fn set_diag_session_slot(&mut self, slot: Rc<RefCell<DiagSessionSlot>>) {
         {
-            let mut guard = slot.borrow_mut();
+            let guard = slot.borrow();
             if let Some(session) = guard.get() {
                 self.ui_probe.bind_session(&session);
                 self.diag_session = Some(session);
-            } else if let Some(session) = &self.diag_session {
-                guard.set(session.clone());
+                let next_explicit = guard.explicit_get();
+                if next_explicit.is_some() || self.ui_health_session.is_some() {
+                    self.ui_health_session = next_explicit;
+                    self.ui_health.reset_transient_state();
+                }
+            } else {
+                // Incoming slot has no bound session: clear any stale explicit `ui_health_session`
+                // rather than leaking this editor's prior session into an unbound slot.
+                self.diag_session = None;
+                if self.ui_health_session.take().is_some() {
+                    self.ui_health.reset_transient_state();
+                }
             }
             self.diag_session_gen = guard.generation();
         }
         self.diag_session_slot = Some(slot);
+    }
+
+    pub(crate) fn action_scope(&self) -> crate::ui_health::EditorActionScope {
+        self.action_scope.clone()
+    }
+
+    pub(crate) fn set_ui_health_identity(
+        &mut self,
+        window_role: moose_core::diagnostics::UiWindowRole,
+        route: moose_core::diagnostics::UiSurfaceRoute,
+        window_ordinal: u16,
+    ) {
+        self.ui_health
+            .set_identity(window_role, route, window_ordinal);
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn ui_health_context(&self) -> crate::ui_health::UiHealthContext {
+        self.ui_health.context()
+    }
+
+    fn ui_health_now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(ms) = self.ui_health_clock_ms {
+            return ms;
+        }
+        u64::try_from(self.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ui_health_clock_ms(&mut self, now_ms: Option<u64>) {
+        self.ui_health_clock_ms = now_ms;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ui_health_frame_ms_override(&mut self, frame_ms: Option<u64>) {
+        self.ui_health_frame_ms_override = frame_ms;
+    }
+
+    /// Installs an in-memory test capture sink for `ui_health_v1` records emitted while an
+    /// explicit `ui_health_session` is bound. Used by regression tests so single-process
+    /// `cargo test` runs do not exhaust `moose_core`'s `UI_HEALTH_PROCESS_CAP` (6/process) while
+    /// the dedicated `ui_health_e2e_*` tests exercise the full `SessionHandle` disk pipeline.
+    #[cfg(test)]
+    pub(crate) fn set_ui_health_test_sink(
+        &mut self,
+        sink: Rc<RefCell<Vec<moose_core::diagnostics::UiHealthRecord>>>,
+    ) {
+        self.ui_health_test_sink = Some(sink);
+    }
+
+    /// Emits a `ui_health_v1` record strictly through this editor's explicitly bound
+    /// [`SessionHandle`]. Never falls back to any process-global diagnostics session.
+    fn emit_ui_health(&self, record: moose_core::diagnostics::UiHealthRecord) {
+        if let Some(session) = &self.ui_health_session {
+            #[cfg(test)]
+            if let Some(sink) = &self.ui_health_test_sink {
+                sink.borrow_mut().push(record);
+                return;
+            }
+            let _ = session.record_ui_health(record);
+        }
+    }
+
+    fn to_ui_layout_pos(&self, host_logical: Vec2) -> Vec2 {
+        let z = self.driver.zoom();
+        if z.is_finite() && z > 0.0 && (z - 1.0).abs() > 1e-9 {
+            let inv = (1.0 / z) as f32;
+            Vec2::new(host_logical.x * inv, host_logical.y * inv)
+        } else {
+            host_logical
+        }
+    }
+
+    fn current_occlusion_bits_u32(&self) -> u32 {
+        self.reported_surface_visibility().map_or(0, |vis| {
+            u32::try_from(vis.occlusion_bits).unwrap_or(u32::MAX)
+        })
+    }
+
+    fn ui_health_action_snapshot(&self) -> crate::ui_health::ActionSnapshot {
+        let ui = self.driver.ui();
+        // Only treat focus transfers onto genuinely focusable or text-input controls as observable
+        // focus acknowledgments; MORF's pointer press mechanically records `focused = Some(id)` on
+        // any non-focusable hit target, which must not mask a dead click on click #1.
+        let logical_focus_token = ui
+            .focused_id()
+            .filter(|&id| ui.focus_is_text() || ui.is_focusable(id))
+            .and_then(|id| self.ui_health.target_token(id));
+        crate::ui_health::ActionSnapshot {
+            logical_focus_token,
+            overlay_count: ui.overlay_count(),
+            scene_hash: self.renderer.last_scene_hash(),
+            scroll_gen: ui.scroll_gen(),
+            editor_action_epoch: self.action_scope.epoch(),
+        }
+    }
+
+    fn sample_ui_health_viewport(&mut self, now_ms: u64) {
+        let reported_vis = self.reported_surface_visibility();
+        let actual_size =
+            reported_vis.map_or([self.width, self.height], |vis| [vis.view_w, vis.view_h]);
+        let attached_window =
+            reported_vis.map_or(self.raw_surface_handle().is_some(), |vis| vis.has_window);
+        // Require an authoritative non-hidden visibility snapshot (uninitialized X11 windows
+        // report `view_hidden = true` until `MapNotify`/`VisibilityNotify`).
+        let authoritatively_visible = reported_vis.is_some_and(|vis| !vis.view_hidden);
+        let occluded = self.reported_surface_occluded() || !self.window.surface_ready();
+        let occlusion_bits = reported_vis.map_or(0, |vis| {
+            u32::try_from(vis.occlusion_bits).unwrap_or(u32::MAX)
+        });
+        let sample = crate::ui_health::ViewportSample {
+            expected_size: self.expected_viewport_size,
+            actual_size,
+            attached_window,
+            visible: !self.explicitly_hidden && authoritatively_visible,
+            minimized_or_occluded: occluded,
+            resizing: self.pace.owed || self.driver.ui().is_grip_dragging(),
+            closing: self.close_requested,
+            occlusion_bits,
+        };
+        if let Some(rec) = self.ui_health.on_viewport_sample(now_ms, sample) {
+            self.emit_ui_health(rec);
+        }
     }
 
     pub(crate) fn current_diag_session(&self) -> Option<moose_core::diagnostics::SessionHandle> {
@@ -2804,19 +3069,23 @@ impl<V: View> MorfEditor<V> {
 
     fn sync_diag_session(&mut self) -> Option<moose_core::diagnostics::SessionHandle> {
         if let Some(slot) = &self.diag_session_slot {
-            let (generation, next_session) = {
+            let (generation, next_session, next_explicit) = {
                 let guard = slot.borrow();
                 let generation = guard.generation();
-                let next = (generation != self.diag_session_gen)
-                    .then(|| guard.get())
-                    .flatten();
-                (generation, next)
+                let changed = generation != self.diag_session_gen;
+                let next = changed.then(|| guard.get()).flatten();
+                let next_explicit = changed.then(|| guard.explicit_get()).flatten();
+                (generation, next, next_explicit)
             };
             if generation != self.diag_session_gen {
                 self.diag_session_gen = generation;
                 if let Some(session) = next_session {
                     self.ui_probe.bind_session(&session);
                     self.diag_session = Some(session);
+                }
+                if next_explicit.is_some() || self.ui_health_session.is_some() {
+                    self.ui_health_session = next_explicit;
+                    self.ui_health.reset_transient_state();
                 }
             }
         }
@@ -2938,15 +3207,15 @@ impl<V: View> MorfEditor<V> {
             }
         }
         // Some platforms run the whole drag inside this call. That is the user, not a hang.
-        let probe = self.ui_probe.clone();
-        let _suspended = probe.suspend();
-        if let Some((paths, preview)) = self.driver.ui_mut().take_frame_file_drag()
-            && let Err(e) = self.window.start_file_drag(paths, preview)
-        {
-            self.driver
-                .push_input(self.input.outbound_drag(morf::OutboundDragEvent::Finished(
-                    morf::OutboundDragOutcome::Failed(e),
-                )));
+        if let Some((paths, preview)) = self.driver.ui_mut().take_frame_file_drag() {
+            let probe = self.ui_probe.clone();
+            let _suspended = probe.suspend();
+            let _modal_suspended = crate::ui_health::suspend_ui_health_modal_wait();
+            if let Err(e) = self.window.start_file_drag(paths, preview) {
+                self.driver.push_input(self.input.outbound_drag(
+                    morf::OutboundDragEvent::Finished(morf::OutboundDragOutcome::Failed(e)),
+                ));
+            }
         }
     }
 
@@ -3020,6 +3289,15 @@ impl<V: View> MorfEditor<V> {
         self.release_focus_to_parent();
     }
 
+    fn push_stale_clipboard_job(&mut self, job: morf_os::native_window::ClipboardJob) {
+        self.stale_clipboard_jobs
+            .retain(|existing| matches!(existing.try_poll(), morf_os::ClipboardPoll::Pending));
+        while self.stale_clipboard_jobs.len() >= MAX_STALE_CLIPBOARD_JOBS {
+            let _ = self.stale_clipboard_jobs.pop_front();
+        }
+        self.stale_clipboard_jobs.push_back(job);
+    }
+
     fn invalidate_pending_clipboard(&mut self) {
         for slot in [
             self.pending_paste_slot.take(),
@@ -3028,8 +3306,8 @@ impl<V: View> MorfEditor<V> {
         .into_iter()
         .flatten()
         {
-            if slot.job.try_result().is_none() {
-                self.stale_clipboard_jobs.push(slot.job);
+            if matches!(slot.job.try_poll(), morf_os::ClipboardPoll::Pending) {
+                self.push_stale_clipboard_job(slot.job);
             }
         }
     }
@@ -3046,14 +3324,36 @@ impl<V: View> MorfEditor<V> {
             self.focus_epoch = self.focus_epoch.wrapping_add(1);
             self.focus_requested = false;
             self.invalidate_pending_clipboard();
+            self.ui_health
+                .on_logical_focus_changed(current, self.driver.ui().focus_is_text());
         }
     }
 
+    #[cfg(test)]
     fn request_keyboard_focus(&mut self) {
+        self.request_keyboard_focus_with_intent(false);
+    }
+
+    fn request_keyboard_focus_with_intent(&mut self, user_intent: bool) {
         self.self_releasing_focus = false;
         if !self.focus_requested {
-            self.keyboard_focused = self.window.request_focus(true).unwrap_or(false);
+            let res = self.window.request_focus(true);
+            self.keyboard_focused = res.unwrap_or(false);
             self.focus_requested = !self.keyboard_focused;
+            if let Some(granted) = res {
+                let now_ms = self.ui_health_now_ms();
+                let logical_focus = self.driver.ui().focused_id();
+                let focus_is_text = self.driver.ui().focus_is_text();
+                if let Some(rec) = self.ui_health.on_focus_request_result(
+                    now_ms,
+                    logical_focus,
+                    focus_is_text,
+                    user_intent,
+                    granted,
+                ) {
+                    self.emit_ui_health(rec);
+                }
+            }
         }
     }
 
@@ -3071,28 +3371,57 @@ impl<V: View> MorfEditor<V> {
         {
             self.focus_retry_used_epoch = Some(self.focus_epoch);
             self.focus_requested = false;
-            self.request_keyboard_focus();
+            self.request_keyboard_focus_with_intent(false);
         }
     }
 
     fn sync_keyboard_focus(&mut self, cached_view_claims: Option<bool>) {
         self.sync_logical_focus_epoch();
-        let must_kb = self.driver.ui().focus_is_text() || self.driver.ui().has_visible_focus();
+        let focus_is_text = self.driver.ui().focus_is_text();
+        if let Some(rejected_at_ms) = self.deferred_click_focus_rejection_ms.take() {
+            // The click's `PointerDown` already made the single OS `request_focus(true)` attempt
+            // and was rejected; keep `focus_requested = true` even if logical focus changed to a
+            // newly clicked text field so we do not issue a duplicate OS focus request on the same
+            // click.
+            if !self.keyboard_focused {
+                self.focus_requested = true;
+            }
+            if focus_is_text
+                && !self.keyboard_focused
+                && let Some(rec) = self.ui_health.on_focus_request_result(
+                    rejected_at_ms,
+                    self.driver.ui().focused_id(),
+                    true,
+                    true,
+                    false,
+                )
+            {
+                self.emit_ui_health(rec);
+            }
+        }
+        let must_kb = focus_is_text || self.driver.ui().has_visible_focus();
         let keep_kb = must_kb
             || (self.keyboard_focused
                 && cached_view_claims.unwrap_or_else(|| self.driver.view_claims_any_key()));
         if must_kb && !self.keyboard_focused {
-            self.request_keyboard_focus();
+            let user_intent = std::mem::take(&mut self.pending_user_focus_intent);
+            self.request_keyboard_focus_with_intent(user_intent);
         } else if !keep_kb {
             self.focus_requested = false;
+            self.pending_user_focus_intent = false;
             if self.keyboard_focused && self.input.buttons.is_empty() {
                 self.release_focus_to_parent();
             }
+        } else {
+            self.pending_user_focus_intent = false;
         }
     }
 
     fn write_clipboard(&mut self, text: &str, write: impl FnOnce(&mut NativeWindow, &str) -> bool) {
         let written = write(&mut self.window, text);
+        if let Some(rec) = self.ui_health.on_clipboard_write_result(written) {
+            self.emit_ui_health(rec);
+        }
         self.driver.ui_mut().acknowledge_clipboard_write(written);
         self.driver.mark_dirty();
     }
@@ -3117,19 +3446,28 @@ impl<V: View> MorfEditor<V> {
             return None;
         }
         if let Some(old) = slot_ref.take()
-            && old.job.try_result().is_none()
+            && matches!(old.job.try_poll(), morf_os::ClipboardPoll::Pending)
         {
-            self.stale_clipboard_jobs.push(old.job);
+            self.push_stale_clipboard_job(old.job);
         }
         match self.window.request_clipboard() {
             morf_os::native_window::ClipboardResponse::Ready(text) => Some(text),
+            morf_os::native_window::ClipboardResponse::Failed => {
+                let now_ms = self.ui_health_now_ms();
+                if let Some(rec) = self.ui_health.on_clipboard_read_error(now_ms) {
+                    self.emit_ui_health(rec);
+                }
+                Some(None)
+            }
             morf_os::native_window::ClipboardResponse::Pending(job) => {
-                self.next_clipboard_token = self.next_clipboard_token.wrapping_add(1);
+                self.next_clipboard_token = self.next_clipboard_token.wrapping_add(1).max(1);
                 let token = self.next_clipboard_token;
                 let active = ActiveClipboardSlot {
                     token,
                     focus_epoch,
                     target_focus,
+                    started_at_ms: self.ui_health_now_ms(),
+                    timeout_reported: false,
                     job,
                 };
                 match purpose {
@@ -3144,44 +3482,97 @@ impl<V: View> MorfEditor<V> {
     /// Delivers completed asynchronous clipboard jobs only when no unexecuted driver inputs are
     /// pending (preventing a queued `Tab`/click/`Enter` in the same drain from shifting focus
     /// before delivery) and only when the monotonic token's `(focus_epoch, target_focus)` still match.
+    ///
+    /// Diagnostic `>= 2_000 ms` timeout observation is strictly non-destructive: a slow job is
+    /// recorded once for `ui_health_v1` while remaining armed so a late-arriving paste still
+    /// delivers cleanly.
     fn deliver_ready_clipboard_jobs(&mut self) -> bool {
         self.stale_clipboard_jobs
-            .retain(|job| job.try_result().is_none());
+            .retain(|job| matches!(job.try_poll(), morf_os::ClipboardPoll::Pending));
         if self.driver.has_pending_inputs() {
             return false;
         }
         self.sync_logical_focus_epoch();
         let current_focus = self.driver.ui().focused_id();
+        let now_ms = self.ui_health_now_ms();
         let mut delivered = false;
-        if let Some(text) = self
-            .pending_paste_slot
-            .as_ref()
-            .and_then(|slot| slot.job.try_result())
-        {
-            let slot = self.pending_paste_slot.take().expect("checked is_some");
-            if slot.token > 0
+        if let Some(mut slot) = self.pending_paste_slot.take() {
+            let valid = slot.token > 0
                 && slot.focus_epoch == self.focus_epoch
                 && slot.target_focus == current_focus
-                && !self.close_requested
-                && let Some(value) = text
-            {
-                self.driver.push_input(self.input.paste(value));
-                delivered = true;
+                && !self.close_requested;
+            match slot.job.try_poll() {
+                morf_os::ClipboardPoll::Ready(text) => {
+                    if valid && let Some(value) = text {
+                        self.driver.push_input(self.input.paste(value));
+                        delivered = true;
+                    }
+                }
+                morf_os::ClipboardPoll::Failed => {
+                    if valid
+                        && !slot.timeout_reported
+                        && let Some(rec) = self.ui_health.on_clipboard_read_error(now_ms)
+                    {
+                        self.emit_ui_health(rec);
+                    }
+                }
+                morf_os::ClipboardPoll::Pending => {
+                    if !valid {
+                        self.push_stale_clipboard_job(slot.job);
+                    } else {
+                        if !slot.timeout_reported
+                            && now_ms.saturating_sub(slot.started_at_ms)
+                                >= crate::ui_health::ASYNC_CLIPBOARD_READ_TIMEOUT_MS
+                        {
+                            slot.timeout_reported = true;
+                            if let Some(rec) = self.ui_health.on_clipboard_read_error(now_ms) {
+                                self.emit_ui_health(rec);
+                            }
+                        }
+                        self.pending_paste_slot = Some(slot);
+                    }
+                }
             }
         }
-        if let Some(text) = self
-            .pending_read_slot
-            .as_ref()
-            .and_then(|slot| slot.job.try_result())
-        {
-            let slot = self.pending_read_slot.take().expect("checked is_some");
-            if slot.token > 0
+        if let Some(mut slot) = self.pending_read_slot.take() {
+            let valid = slot.token > 0
                 && slot.focus_epoch == self.focus_epoch
                 && slot.target_focus == current_focus
-                && !self.close_requested
-            {
-                self.driver.push_input(self.input.clipboard(text));
-                delivered = true;
+                && !self.close_requested;
+            match slot.job.try_poll() {
+                morf_os::ClipboardPoll::Ready(text) => {
+                    if valid {
+                        self.driver.push_input(self.input.clipboard(text));
+                        delivered = true;
+                    }
+                }
+                morf_os::ClipboardPoll::Failed => {
+                    if valid {
+                        self.driver.push_input(self.input.clipboard(None));
+                        delivered = true;
+                        if !slot.timeout_reported
+                            && let Some(rec) = self.ui_health.on_clipboard_read_error(now_ms)
+                        {
+                            self.emit_ui_health(rec);
+                        }
+                    }
+                }
+                morf_os::ClipboardPoll::Pending => {
+                    if !valid {
+                        self.push_stale_clipboard_job(slot.job);
+                    } else {
+                        if !slot.timeout_reported
+                            && now_ms.saturating_sub(slot.started_at_ms)
+                                >= crate::ui_health::ASYNC_CLIPBOARD_READ_TIMEOUT_MS
+                        {
+                            slot.timeout_reported = true;
+                            if let Some(rec) = self.ui_health.on_clipboard_read_error(now_ms) {
+                                self.emit_ui_health(rec);
+                            }
+                        }
+                        self.pending_read_slot = Some(slot);
+                    }
+                }
             }
         }
         delivered
@@ -3263,6 +3654,7 @@ impl<V: View> MorfEditor<V> {
             NativeEvent::ScaleChanged(_) => {}
             NativeEvent::PointerMove(x, y, mods) => {
                 let pos = self.to_logical_pos(x, y);
+                self.ui_health.on_pointer_move([pos.x, pos.y]);
                 self.driver
                     .push_input(self.input.moved(pos, map_mods(mods)));
             }
@@ -3271,18 +3663,63 @@ impl<V: View> MorfEditor<V> {
                     return Ok(false);
                 };
                 let down = matches!(ev, NativeEvent::PointerDown(..));
-                if down && !self.keyboard_focused {
-                    // Explicit user click permits at most one deliberate user-initiated focus
-                    // attempt per click (without resetting the automatic-retry epoch cap).
-                    self.focus_requested = false;
-                    if self.driver.view_claims_any_key() {
-                        self.request_keyboard_focus();
+                let pos = self.to_logical_pos(x, y);
+                let ui_pos = self.to_ui_layout_pos(pos);
+                let now_ms = self.ui_health_now_ms();
+                let had_buttons = !self.input.buttons.is_empty();
+                if down {
+                    let snapshot = self.ui_health_action_snapshot();
+                    if mapped == Button::Primary {
+                        let hit = self.driver.ui().probe_primary_hit(ui_pos);
+                        let has_capture = self.driver.ui().has_pointer_capture();
+                        let occ = self.current_occlusion_bits_u32();
+                        let background_animating = self.last_animating
+                            || self.driver.last_view_wants_frame()
+                            || self.driver.last_view_changed();
+                        self.ui_health.on_primary_down(
+                            [pos.x, pos.y],
+                            hit,
+                            has_capture,
+                            background_animating,
+                            snapshot,
+                            occ,
+                        );
+                    } else {
+                        self.ui_health.on_non_primary_down();
                     }
+                    self.pending_user_focus_intent = true;
+                    self.deferred_click_focus_rejection_ms = None;
+                    if !self.keyboard_focused {
+                        // Explicit user click permits at most one deliberate user-initiated focus
+                        // attempt per click (without resetting the automatic-retry epoch cap).
+                        self.focus_requested = false;
+                        if self.driver.view_claims_any_key() {
+                            // Always defer rejection attribution until `sync_keyboard_focus` runs
+                            // AFTER `Driver::advance` resolves post-click logical focus (so
+                            // clicking field B while field A was previously focused attributes to
+                            // B, never prematurely to A).
+                            self.pending_user_focus_intent = false;
+                            self.self_releasing_focus = false;
+                            let res = self.window.request_focus(true);
+                            self.keyboard_focused = res.unwrap_or(false);
+                            self.focus_requested = !self.keyboard_focused;
+                            if res == Some(false) {
+                                self.deferred_click_focus_rejection_ms = Some(now_ms);
+                            }
+                        }
+                    }
+                } else if mapped == Button::Primary {
+                    let hit = self.driver.ui().probe_primary_hit(ui_pos);
+                    let snapshot = self.ui_health_action_snapshot();
+                    self.ui_health
+                        .on_primary_up(now_ms, [pos.x, pos.y], hit, snapshot);
                 }
                 self.record_intent();
-                let pos = self.to_logical_pos(x, y);
                 self.driver
                     .push_input(self.input.button(mapped, down, pos, map_mods(mods)));
+                if !down && had_buttons && self.input.buttons.is_empty() {
+                    self.ui_health.on_cancel_or_buttons_clear(now_ms);
+                }
             }
             NativeEvent::PointerEnter => self.driver.push_input(self.input.entered()),
             NativeEvent::PointerLeave => {
@@ -3292,6 +3729,8 @@ impl<V: View> MorfEditor<V> {
                 self.driver.push_input(self.input.left());
             }
             NativeEvent::PointerCancel => {
+                let now_ms = self.ui_health_now_ms();
+                self.ui_health.on_cancel_or_buttons_clear(now_ms);
                 self.driver.push_input(self.input.cancel_pointer());
                 self.clear_inbound_drag_if_active();
                 self.clear_ime_if_active();
@@ -3334,6 +3773,7 @@ impl<V: View> MorfEditor<V> {
                 } else {
                     if mapped_key == Some(Key::Tab) {
                         self.invalidate_pending_clipboard();
+                        self.pending_user_focus_intent = true;
                     }
                     let mut async_paste_pending = false;
                     let paste_clip = if is_paste_shortcut(mapped_key, m) {
@@ -3425,10 +3865,12 @@ impl<V: View> MorfEditor<V> {
                     .outbound_drag(morf::runtime::map_os_outbound_drag(ev)),
             ),
             NativeEvent::FocusChanged(true) => {
-                (self.keyboard_focused, self.self_releasing_focus) = (true, false)
+                (self.keyboard_focused, self.self_releasing_focus) = (true, false);
+                self.ui_health.on_focus_state_reset();
             }
             NativeEvent::FocusChanged(false) if std::mem::take(&mut self.self_releasing_focus) => {
                 self.keyboard_focused = false;
+                self.ui_health.on_focus_state_reset();
                 self.clear_ime_if_active();
                 if self.input.buttons.is_empty() {
                     self.sync_mods(Mods::default());
@@ -3440,12 +3882,17 @@ impl<V: View> MorfEditor<V> {
             // it ate every click (and every double-click). Only a focus loss with no button held cancels.
             NativeEvent::FocusChanged(false) if !self.input.buttons.is_empty() => {
                 self.keyboard_focused = false;
+                self.ui_health.on_focus_state_reset();
                 self.clear_ime_if_active();
                 self.sync_mods(Mods::default());
             }
             NativeEvent::FocusChanged(false) => {
+                let now_ms = self.ui_health_now_ms();
                 (self.keyboard_focused, self.input.buttons, self.input.mods) =
                     (false, Buttons::default(), Mods::default());
+                self.ui_health.on_focus_state_reset();
+                self.ui_health.on_tree_or_focus_invalidation(false);
+                self.ui_health.on_cancel_or_buttons_clear(now_ms);
                 self.clear_ime_if_active();
                 self.clear_inbound_drag_if_active();
                 if self.driver.has_pending_inputs() {
@@ -3464,6 +3911,7 @@ impl<V: View> MorfEditor<V> {
                     .find(|&n| access_id(n) == id);
                 if let Some(target) = target {
                     ui.focus(target);
+                    self.pending_user_focus_intent = true;
                     self.sync_logical_focus_epoch();
                     self.driver.mark_dirty();
                 }
@@ -3477,6 +3925,7 @@ impl<V: View> MorfEditor<V> {
                 if self.driver.request_close() {
                     self.close_requested = true;
                     self.invalidate_pending_clipboard();
+                    self.ui_health.on_tree_or_focus_invalidation(true);
                 }
             }
         }
@@ -3552,14 +4001,17 @@ impl<V: View> MorfEditor<V> {
     /// Handles every queued window event in exact causal arrival order without rendering;
     /// returns whether an `Expose` arrived.
     fn pump(&mut self) -> Result<bool, WindowError> {
-        self.pump_with(|window, events| window.poll_events(events))
+        Ok(self
+            .pump_with(|window, events| window.poll_events(events))?
+            .needs_expose)
     }
 
     fn pump_with(
         &mut self,
         poll: impl FnOnce(&mut NativeWindow, &mut Vec<NativeEvent>),
-    ) -> Result<bool, WindowError> {
+    ) -> Result<PumpSummary, WindowError> {
         self.events.clear();
+        let poll_start = Instant::now();
         {
             // On Windows top-level / floating windows, `poll_events` can enter Win32's internal
             // modal move/size/menu loop inside `DispatchMessageW` until pointer release. Suspend
@@ -3567,9 +4019,28 @@ impl<V: View> MorfEditor<V> {
             let _suspended = self.ui_probe.suspend();
             poll(&mut self.window, &mut self.events);
         }
+        let poll_pause = poll_start.elapsed();
         let mut needs_expose = false;
+        let mut had_input_events = false;
         let drained = std::mem::take(&mut self.events);
         for ev in drained {
+            if matches!(
+                ev,
+                NativeEvent::PointerMove(..)
+                    | NativeEvent::PointerDown(..)
+                    | NativeEvent::PointerUp(..)
+                    | NativeEvent::PointerCancel
+                    | NativeEvent::Wheel(..)
+                    | NativeEvent::Scroll { .. }
+                    | NativeEvent::KeyDown { .. }
+                    | NativeEvent::KeyUp { .. }
+                    | NativeEvent::Ime(..)
+                    | NativeEvent::FileDrop(..)
+                    | NativeEvent::OutboundDrag(..)
+                    | NativeEvent::FocusControl(..)
+            ) {
+                had_input_events = true;
+            }
             if matches!(ev, NativeEvent::Expose) {
                 needs_expose = true;
             } else {
@@ -3577,7 +4048,11 @@ impl<V: View> MorfEditor<V> {
             }
         }
         let _ = self.deliver_ready_clipboard_jobs();
-        Ok(needs_expose)
+        Ok(PumpSummary {
+            needs_expose,
+            had_input_events,
+            poll_pause,
+        })
     }
 
     pub fn tick(&mut self, dt: f64) -> Result<bool, WindowError> {
@@ -3607,15 +4082,21 @@ impl<V: View> MorfEditor<V> {
         let probe = self.ui_probe.clone();
         probe.register_current_thread();
         let _busy = probe.enter();
+        let _action_scope = self.action_scope.enter();
+        crate::ui_health::begin_tick_modal_tracking();
         let frame_start = Instant::now();
-        let needs_expose = {
+        let pump_summary = {
             let _stage = probe.enter_static_stage(WatchdogStage::UiEvents);
             self.pump_with(poll)?
         };
+        let needs_expose = pump_summary.needs_expose;
+        let had_input_events = pump_summary.had_input_events;
+        let poll_pause = pump_summary.poll_pause;
         let surface_ready = self.window.surface_ready();
         let newly_ready = surface_ready && self.deferred_present_until_ready;
         if newly_ready {
             self.deferred_present_until_ready = false;
+            self.ui_health.bump_surface_epoch();
             self.gpu_force_full = true;
             if !self.gpu_policy.is_cpu_locked()
                 && !self.gpu_target()
@@ -3673,6 +4154,18 @@ impl<V: View> MorfEditor<V> {
             || async_gpu_error
             || retry_unseen
             || retry_busy;
+        let had_pending_inputs = self.driver.has_pending_inputs();
+        let had_active_interaction =
+            self.driver.ui().has_pointer_capture() || !self.input.buttons.is_empty();
+        let was_animating = self.last_animating;
+        let pre_advance_now_ms = self.ui_health_now_ms();
+        if self.ui_health.needs_followup_full_build(
+            pre_advance_now_ms,
+            self.input.buttons.is_empty(),
+            self.driver.ui().has_pointer_capture(),
+        ) {
+            self.driver.mark_dirty();
+        }
         // With a swapchain the GPU draws and the CPU pass only diffs for damage. After a CPU-presented frame the
         // pixmap stays current with incremental renders, so a scene that keeps falling back never repaints in full.
         let gpu_draws =
@@ -3705,11 +4198,12 @@ impl<V: View> MorfEditor<V> {
                 let _stage = probe.enter_static_stage(WatchdogStage::UiRender);
                 push_bounded_frame_edits(frame_edits, frame.edits);
                 #[allow(unused_mut)]
-                let (mut animating, clipboard, request_clipboard, ime) = (
+                let (mut animating, clipboard, request_clipboard, ime, has_file_drag) = (
                     frame.animating,
                     frame.clipboard,
                     frame.request_clipboard,
                     frame.ime,
+                    frame.file_drag.is_some(),
                 );
                 #[cfg(feature = "hot-reload")]
                 {
@@ -3733,7 +4227,14 @@ impl<V: View> MorfEditor<V> {
                         *cpu_rasterize_count += 1;
                     }
                 }
-                Some((animating, clipboard, request_clipboard, ime, eff_f32))
+                Some((
+                    animating,
+                    clipboard,
+                    request_clipboard,
+                    ime,
+                    eff_f32,
+                    has_file_drag,
+                ))
             }),
         );
         #[cfg(feature = "hot-reload")]
@@ -3741,8 +4242,12 @@ impl<V: View> MorfEditor<V> {
             self.gpu_state = GpuState::NeedsFull;
             self.gpu_force_full = true;
         }
-        if let Some((animating, clipboard, request_clipboard, ime, eff_scale)) = advanced {
+        let now_ms = self.ui_health_now_ms();
+        if let Some((animating, clipboard, request_clipboard, ime, eff_scale, has_file_drag)) =
+            advanced
+        {
             let mut cpu_rasterized = !gpu_draws;
+            let mut resized_in_frame = false;
             self.sync_window_min_size(self.scale);
             // Only one side may size a window. Once the host does, the view asks it to grow instead.
             let (min_w, min_h) = self.bounded_min_size();
@@ -3752,6 +4257,7 @@ impl<V: View> MorfEditor<V> {
                 if (w, h) != (self.width, self.height) {
                     self.resize(w, h, self.scale);
                     cpu_rasterized = false;
+                    resized_in_frame = true;
                 }
             }
             self.last_animating = animating;
@@ -3770,6 +4276,55 @@ impl<V: View> MorfEditor<V> {
             self.sync_frame_os(ime);
             self.eff_scale = eff_scale;
             self.sync_access();
+
+            let full_build = self.driver.last_advance_full_build();
+            if self.driver.last_advance_text_edit_consumed() {
+                self.ui_health.on_text_edit_accepted();
+            }
+
+            let snapshot = self.ui_health_action_snapshot();
+            let signals = crate::ui_health::FrameSignals {
+                full_build,
+                multi_click: self.driver.last_advance_multi_click(),
+                view_changed: self.driver.last_view_changed(),
+                clipboard_intent: clipboard.is_some() || request_clipboard,
+                file_drag_intent: has_file_drag,
+                close_requested: self.close_requested,
+                resize_requested: resized_in_frame,
+                animation_started: !was_animating && animating,
+                scene_diff_non_empty: !self.renderer.last_damage_rects().is_empty(),
+            };
+            let ui_ref = self.driver.ui();
+            let token_salt = self.ui_health.token_salt();
+            if let Some(rec) = self
+                .ui_health
+                .on_frame_processed(now_ms, snapshot, signals, |tok| {
+                    ui_ref
+                        .hit_visual_hashes()
+                        .rev()
+                        .find(|&(id, _)| {
+                            crate::ui_health::UiHealthMonitor::token_for_salt(token_salt, id)
+                                == Some(tok)
+                        })
+                        .map(|(_, hash)| hash)
+                })
+            {
+                self.emit_ui_health(rec);
+            }
+            let drained = !self.driver.has_pending_inputs();
+            let native_buttons_clear = self.input.buttons.is_empty();
+            let has_capture = self.driver.ui().has_pointer_capture();
+            if let Some(rec) = self.ui_health.on_cancel_watch_step(
+                now_ms,
+                drained,
+                full_build,
+                native_buttons_clear,
+                has_capture,
+            ) {
+                self.emit_ui_health(rec);
+            }
+            self.sample_ui_health_viewport(now_ms);
+
             if !surface_ready {
                 self.deferred_present_until_ready = true;
                 self.gpu_force_full = true;
@@ -3788,11 +4343,59 @@ impl<V: View> MorfEditor<V> {
             )? {
                 return Ok(false);
             }
-            probe.record_frame_duration(frame_start.elapsed());
+            let frame_elapsed = frame_start.elapsed();
+            probe.record_frame_duration(frame_elapsed);
+            let active_interaction =
+                had_input_events || had_pending_inputs || had_active_interaction;
+            let modal_or_os_pause = crate::ui_health::take_tick_modal_suspended()
+                || poll_pause >= Duration::from_millis(50);
+            let active_elapsed = frame_elapsed.saturating_sub(poll_pause);
+            #[cfg(test)]
+            let frame_ms = self
+                .ui_health_frame_ms_override
+                .take()
+                .unwrap_or_else(|| u64::try_from(active_elapsed.as_millis()).unwrap_or(u64::MAX));
+            #[cfg(not(test))]
+            let frame_ms = u64::try_from(active_elapsed.as_millis()).unwrap_or(u64::MAX);
+            if let Some(rec) = self.ui_health.on_active_frame_timing(
+                now_ms,
+                frame_ms,
+                active_interaction,
+                modal_or_os_pause,
+            ) {
+                self.emit_ui_health(rec);
+            }
             return Ok(true);
         }
         self.last_animating = false;
         self.sync_keyboard_focus(None);
+        let snapshot = self.ui_health_action_snapshot();
+        let ui_ref = self.driver.ui();
+        let token_salt = self.ui_health.token_salt();
+        if let Some(rec) = self.ui_health.on_idle_tick(now_ms, snapshot, |tok| {
+            ui_ref
+                .hit_visual_hashes()
+                .rev()
+                .find(|&(id, _)| {
+                    crate::ui_health::UiHealthMonitor::token_for_salt(token_salt, id) == Some(tok)
+                })
+                .map(|(_, hash)| hash)
+        }) {
+            self.emit_ui_health(rec);
+        }
+        let drained = !self.driver.has_pending_inputs();
+        let native_buttons_clear = self.input.buttons.is_empty();
+        let has_capture = self.driver.ui().has_pointer_capture();
+        if let Some(rec) = self.ui_health.on_cancel_watch_step(
+            now_ms,
+            drained,
+            false,
+            native_buttons_clear,
+            has_capture,
+        ) {
+            self.emit_ui_health(rec);
+        }
+        self.sample_ui_health_viewport(now_ms);
         if needs_expose {
             if !surface_ready {
                 self.deferred_present_until_ready = true;
@@ -3879,6 +4482,7 @@ impl<V: View> MorfEditor<V> {
             self.present_cpu_after_detach_inner(cpu_already_rasterized)?;
         }
         let present_outcome = gpu_presented.then(|| self.gpu.last_present_outcome());
+        self.ui_health.record_frame_submit();
         self.record_frame_present_milestones(gpu_presented, present_outcome);
         Ok(true)
     }
@@ -4044,6 +4648,7 @@ impl<V: View> MorfEditor<V> {
             return;
         }
         self.shown_frames = self.shown_frames.saturating_add(count);
+        self.ui_health.record_frame_completions(count);
         if let Some(counter) = &self.present_counter {
             counter.fetch_add(u64::from(count), Ordering::Release);
         }
@@ -4369,6 +4974,7 @@ impl<V: View> MorfEditor<V> {
         if self.gpu_surface_attached {
             self.gpu.detach_surface();
             self.gpu_surface_attached = false;
+            self.ui_health.bump_surface_epoch();
             self.busy_backoff = None;
             self.busy_retry = false;
             self.busy_streak = 0;
@@ -4609,6 +5215,7 @@ impl<V: View> MorfEditor<V> {
                 self.gpu_reattach_attempts = 0;
                 self.gpu_surface_attached = true;
                 self.gpu_surface_needs_reattach = false;
+                self.ui_health.bump_surface_epoch();
                 self.gpu_state = GpuState::NeedsFull;
                 self.gpu_force_full = true;
                 self.busy_backoff = None;
@@ -4682,6 +5289,8 @@ impl<V: View> MorfEditor<V> {
             Some(RawSurfaceHandle::Wayland { .. })
         );
         if !visible {
+            self.explicitly_hidden = true;
+            self.ui_health.reset_transient_state();
             if is_wayland && self.gpu_surface_attached {
                 self.detach_surface_inner("wayland_set_visible_false", false);
                 if !self.gpu_policy.is_cpu_locked() {
@@ -4692,6 +5301,10 @@ impl<V: View> MorfEditor<V> {
             }
             self.window.set_visible(false);
         } else {
+            let was_hidden = std::mem::replace(&mut self.explicitly_hidden, false);
+            if was_hidden {
+                self.ui_health.bump_surface_epoch();
+            }
             self.window.set_visible(true);
             self.maybe_retry_keyboard_focus();
             if is_wayland {
@@ -4816,6 +5429,15 @@ impl<V: View> MorfEditor<V> {
         }
         let scale = clamp_scale(scale, self.scale);
         let phys_changed = phys_w != self.phys_width || phys_h != self.phys_height;
+        let logical_changed = logical_w != self.width || logical_h != self.height;
+        if logical_w >= crate::ui_health::EXPECTED_VIEWPORT_MIN_PT
+            && logical_h >= crate::ui_health::EXPECTED_VIEWPORT_MIN_PT
+        {
+            self.expected_viewport_size = [logical_w, logical_h];
+        }
+        if logical_changed || phys_changed {
+            self.ui_health.on_tree_or_focus_invalidation(true);
+        }
         self.pace.owed |= (logical_w, logical_h, phys_w, phys_h)
             != (self.width, self.height, self.phys_width, self.phys_height)
             || scale != self.scale;
@@ -4954,6 +5576,7 @@ impl<V: View> MorfEditor<V> {
                     )?;
                     if woke
                         || self.with_diag_session(|this| this.driver.wants_frame())
+                        || self.ui_health_followup_due()
                         || self.pace.owed
                         || self.pace.deferred_expose
                         || self.has_async_gpu_error_pending()
@@ -5061,6 +5684,30 @@ impl<V: View> MorfEditor<V> {
             || self.has_async_gpu_error_pending()
     }
 
+    fn ui_health_followup_due(&self) -> bool {
+        self.ui_health.needs_followup_full_build(
+            self.ui_health_now_ms(),
+            self.input.buttons.is_empty(),
+            self.driver.ui().has_pointer_capture(),
+        )
+    }
+
+    fn ui_health_wake_delay(&self, refresh_delay: Duration) -> Option<Duration> {
+        self.ui_health
+            .next_wake_delay_ms(
+                self.ui_health_now_ms(),
+                self.input.buttons.is_empty(),
+                self.driver.ui().has_pointer_capture(),
+            )
+            .map(|ms| {
+                if ms == 0 {
+                    refresh_delay
+                } else {
+                    Duration::from_millis(ms)
+                }
+            })
+    }
+
     /// Computes the next autonomous wake delay for embedded/timerless hosts.
     ///
     /// Returns `None` when idle (0 Hz sleep), the remaining backoff interval when occluded/hidden
@@ -5109,7 +5756,8 @@ impl<V: View> MorfEditor<V> {
             .first_visible_recheck
             .filter(|_| !detached)
             .map(|at| at.saturating_duration_since(now));
-        blink.into_iter().chain(first).min()
+        let ui_health = self.ui_health_wake_delay(refresh_delay);
+        blink.into_iter().chain(first).chain(ui_health).min()
     }
 
     /// True when the editor wants a VSync-paced frame (active animation, deferred resize, or dirty/input frame).
@@ -5119,6 +5767,7 @@ impl<V: View> MorfEditor<V> {
         self.last_animating
             || self.pace.owed
             || self.redraw_owed()
+            || self.ui_health_followup_due()
             || (self.deferred_present_until_ready && self.window.surface_ready())
             || self.driver.ui().is_animating()
             || self.with_diag_session(|this| this.driver.wants_frame())
@@ -13508,5 +14157,1829 @@ mod tests {
             "an explicit user click must NOT re-arm automatic retries in the same focus epoch"
         );
         ed.close();
+    }
+
+    static NEXT_UI_HEALTH_TEST_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct IdleTestView;
+    impl View for IdleTestView {
+        fn build(&mut self, _ui: &mut Ui) -> morf::El {
+            block(160.0, 80.0)
+        }
+    }
+
+    #[test]
+    fn ui_health_e2e_dead_click_with_negative_controls_and_zero_pii_leak() {
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, UiHealthDetector, UiSurfaceRoute, UiWindowRole,
+            sanitize_ui_health_stage, sanitize_ui_health_token, take_pending_crash_reports_in,
+        };
+
+        let _lock = DIAG_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "morf_ui_health_dead_click_{}_{}",
+            std::process::id(),
+            NEXT_UI_HEALTH_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        #[derive(Default)]
+        struct ButtonsView {
+            toggled: bool,
+        }
+        impl View for ButtonsView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if ui.clicked("working_toggle_btn") {
+                    self.toggled = !self.toggled;
+                }
+                let good_bg = if self.toggled {
+                    Color::from_rgb8(50, 200, 80)
+                } else {
+                    Color::from_rgb8(80, 80, 80)
+                };
+                morf::col![
+                    block(120.0, 32.0)
+                        .id("secret_dead_btn_pii")
+                        .cursor(morf::prelude::Cursor::Pointer)
+                        .fill(Color::from_rgb8(100, 100, 100)),
+                    block(120.0, 32.0)
+                        .id("working_toggle_btn")
+                        .cursor(morf::prelude::Cursor::Pointer)
+                        .fill(good_bg),
+                    block(120.0, 32.0)
+                        .id("disabled_btn")
+                        .cursor(morf::prelude::Cursor::Pointer)
+                        .disabled()
+                        .fill(Color::from_rgb8(50, 50, 50)),
+                ]
+            }
+        }
+
+        let plugin_id = "com.matari.test.ui_health.dead_click";
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: "UiHealthDeadClick".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Clap,
+                host_name: "TestHost".to_owned(),
+            },
+        );
+
+        let mut ed = open_ed(240, 140, 1.0, ButtonsView::default());
+        ed.set_ui_health_identity(UiWindowRole::Main, UiSurfaceRoute::Embedded, 0);
+        ed.bind_diagnostics_session(guard.handle());
+        ed.set_ui_health_clock_ms(Some(0));
+        let _ = ed.tick(0.0).expect("initial build");
+
+        let m0 = NativeMods::default();
+        let center = |ed: &MorfEditor<ButtonsView>, id: &str| {
+            let r = ed.driver().ui().rect(id).expect("button rect");
+            (r.x + r.w * 0.5, r.y + r.h * 0.5)
+        };
+        let (dx, dy) = center(&ed, "secret_dead_btn_pii");
+        let (gx, gy) = center(&ed, "working_toggle_btn");
+        let (dis_x, dis_y) = center(&ed, "disabled_btn");
+
+        // Negative control 1: working button clicks produce scene diffs -> zero DeadClick reports.
+        let mut t = 100u64;
+        for _ in 0..4 {
+            ed.set_ui_health_clock_ms(Some(t));
+            ed.window_mut()
+                .push_event(NativeEvent::PointerDown(NativeButton::Primary, gx, gy, m0));
+            ed.window_mut()
+                .push_event(NativeEvent::PointerUp(NativeButton::Primary, gx, gy, m0));
+            let _ = ed.tick(1.0 / 60.0).expect("working click");
+            t += 600;
+            ed.set_ui_health_clock_ms(Some(t));
+            let _ = ed.tick(0.6).expect("working settle");
+            t += 100;
+        }
+
+        // Negative control 2: disabled button clicks -> zero DeadClick reports.
+        for _ in 0..4 {
+            ed.set_ui_health_clock_ms(Some(t));
+            ed.window_mut().push_event(NativeEvent::PointerDown(
+                NativeButton::Primary,
+                dis_x,
+                dis_y,
+                m0,
+            ));
+            ed.window_mut().push_event(NativeEvent::PointerUp(
+                NativeButton::Primary,
+                dis_x,
+                dis_y,
+                m0,
+            ));
+            let _ = ed.tick(1.0 / 60.0).expect("disabled click");
+            t += 300;
+            ed.set_ui_health_clock_ms(Some(t));
+            let _ = ed.tick(1.0 / 60.0).expect("disabled settle");
+            t += 100;
+        }
+
+        // Negative control 3: drags (> 4 px) on dead button -> zero DeadClick reports.
+        for _ in 0..4 {
+            ed.set_ui_health_clock_ms(Some(t));
+            ed.window_mut()
+                .push_event(NativeEvent::PointerDown(NativeButton::Primary, dx, dy, m0));
+            ed.window_mut()
+                .push_event(NativeEvent::PointerMove(dx + 12.0, dy, m0));
+            ed.window_mut()
+                .push_event(NativeEvent::PointerUp(NativeButton::Primary, dx, dy, m0));
+            let _ = ed.tick(1.0 / 60.0).expect("drag on dead btn");
+            t += 300;
+            ed.set_ui_health_clock_ms(Some(t));
+            let _ = ed.tick(1.0 / 60.0).expect("drag settle");
+            t += 100;
+        }
+
+        assert!(
+            take_pending_crash_reports_in(&dir, plugin_id)
+                .into_iter()
+                .all(|r| r.report.kind != ReportKind::UiHealth),
+            "negative controls must emit zero ui_health reports"
+        );
+
+        // Positive case: 3 clean primary click pairs on dead button within 8s -> emits DeadClick.
+        // Space ticks by 0.6s on settle so ui.clock_s() treats them as separate single clicks
+        // (not a rapid double-click sequence).
+        for _ in 0..3 {
+            ed.set_ui_health_clock_ms(Some(t));
+            ed.window_mut()
+                .push_event(NativeEvent::PointerDown(NativeButton::Primary, dx, dy, m0));
+            ed.window_mut()
+                .push_event(NativeEvent::PointerUp(NativeButton::Primary, dx, dy, m0));
+            let _ = ed.tick(1.0 / 60.0).expect("dead click");
+            t += 600;
+            ed.set_ui_health_clock_ms(Some(t));
+            let _ = ed.tick(0.6).expect("dead click settle");
+            t += 100;
+        }
+
+        let reports = take_pending_crash_reports_in(&dir, plugin_id);
+        let ui_health_reports: Vec<_> = reports
+            .iter()
+            .filter(|r| r.report.kind == ReportKind::UiHealth)
+            .collect();
+        assert_eq!(
+            ui_health_reports.len(),
+            1,
+            "3 unmatched clean clicks on dead button must emit exactly 1 UiHealth report"
+        );
+        let pending = ui_health_reports[0];
+        let rec = pending
+            .report
+            .ui_health
+            .as_ref()
+            .expect("ui_health payload present");
+        assert_eq!(rec.detector, UiHealthDetector::DeadClick);
+        assert_eq!(rec.stage, "ui.health.dead_click");
+        assert_eq!(rec.reason, "unmatched_primary_click");
+        assert_eq!(rec.evidence_class, "input_action_gap");
+        assert_eq!(rec.window_role, UiWindowRole::Main);
+        assert_eq!(rec.route, UiSurfaceRoute::Embedded);
+        assert_eq!(sanitize_ui_health_stage(&rec.stage), rec.stage);
+        assert_eq!(sanitize_ui_health_token(&rec.reason), rec.reason);
+        assert_eq!(
+            sanitize_ui_health_token(&rec.evidence_class),
+            rec.evidence_class
+        );
+        assert!(rec.primary_downs >= 3);
+        assert!(rec.primary_hits >= 3);
+        assert!(rec.action_acks >= 4);
+        let raw_json = pending.report.to_json();
+        assert!(!raw_json.contains("secret_dead_btn_pii"));
+        assert!(!raw_json.contains("working_toggle_btn"));
+
+        // Negative control 4 (S1): a fresh unbound editor opened while another SessionGuard is
+        // alive in-process must NEVER inherit PROCESS_ACTIVE_SESSION or emit ui_health records.
+        let mut unbound = open_ed(200, 100, 1.0, IdleTestView);
+        unbound.write_clipboard("secret_unbound_clip", |_, _| false);
+        assert!(
+            take_pending_crash_reports_in(&dir, plugin_id)
+                .into_iter()
+                .all(|r| r.report.kind != ReportKind::UiHealth),
+            "fresh unbound MorfEditor must never emit via PROCESS_ACTIVE_SESSION fallback"
+        );
+
+        ed.close();
+        unbound.close();
+        drop(guard);
+    }
+
+    #[test]
+    fn ui_health_e2e_clipboard_write_and_async_read_failures() {
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, UiHealthDetector, UiSurfaceRoute, UiWindowRole,
+            take_pending_crash_reports_in,
+        };
+
+        let _lock = DIAG_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "morf_ui_health_clipboard_{}_{}",
+            std::process::id(),
+            NEXT_UI_HEALTH_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        #[derive(Default)]
+        struct ClipView {
+            copy_once: bool,
+            read_once: bool,
+        }
+        impl View for ClipView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if std::mem::take(&mut self.copy_once) {
+                    ui.set_clipboard("super_secret_clipboard_payload_1234");
+                }
+                if std::mem::take(&mut self.read_once) {
+                    ui.request_clipboard();
+                }
+                let _ = ui.take_clipboard_response();
+                block(160.0, 80.0).id("clip_root").focusable()
+            }
+        }
+
+        let plugin_id = "com.matari.test.ui_health.clipboard";
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: "UiHealthClipboard".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Vst3,
+                host_name: "TestHost".to_owned(),
+            },
+        );
+
+        let mut ed = open_ed(160, 80, 1.0, ClipView::default());
+        ed.set_ui_health_identity(UiWindowRole::Main, UiSurfaceRoute::Embedded, 0);
+        ed.bind_diagnostics_session(guard.handle());
+        ed.set_ui_health_clock_ms(Some(0));
+        let _ = ed.tick(0.0).expect("initial build");
+
+        // 1. Real clipboard_set() == false emits immediately with zero payload leakage.
+        ed.window_mut()
+            .set_headless_clipboard_set_result(Some(false));
+        ed.driver.view_mut().copy_once = true;
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("copy failure tick");
+
+        let reports = take_pending_crash_reports_in(&dir, plugin_id);
+        let write_rep = reports
+            .iter()
+            .find(|r| {
+                r.report.kind == ReportKind::UiHealth
+                    && r.report.ui_health.as_ref().is_some_and(|u| {
+                        u.detector == UiHealthDetector::ClipboardOrDialogSilentFailure
+                            && u.reason == "clipboard_write_failed"
+                    })
+            })
+            .expect("clipboard_set() == false must emit ClipboardOrDialogSilentFailure");
+        let rec = write_rep.report.ui_health.as_ref().expect("ui_health");
+        assert_eq!(rec.stage, "ui.health.clipboard");
+        assert_eq!(rec.evidence_class, "os_clipboard_result");
+        assert!(
+            !write_rep
+                .report
+                .to_json()
+                .contains("super_secret_clipboard_payload_1234")
+        );
+
+        // 2. Normal empty async clipboard (Ready(None)) & superseded focus must NOT emit.
+        for i in 0..3u64 {
+            ed.set_ui_health_clock_ms(Some(1_000 + i * 200));
+            let (tx, rx) = std::sync::mpsc::channel();
+            ed.window_mut().set_headless_pending_clipboard(Some(rx));
+            ed.driver.view_mut().read_once = true;
+            ed.driver.mark_dirty();
+            let _ = ed.tick(1.0 / 60.0).expect("request empty clipboard");
+            tx.send(None).expect("send normal empty clipboard");
+            let _ = ed.tick(1.0 / 60.0).expect("deliver empty clipboard");
+        }
+        // Superseded focus before disconnect must NOT emit.
+        for i in 0..3u64 {
+            ed.set_ui_health_clock_ms(Some(3_000 + i * 200));
+            let (tx, rx) = std::sync::mpsc::channel();
+            ed.window_mut().set_headless_pending_clipboard(Some(rx));
+            ed.driver.view_mut().read_once = true;
+            ed.driver.mark_dirty();
+            let _ = ed.tick(1.0 / 60.0).expect("request before focus change");
+            ed.window_mut().push_event(NativeEvent::FocusChanged(false));
+            let _ = ed.tick(1.0 / 60.0).expect("focus change invalidates job");
+            drop(tx);
+            let _ = ed.tick(1.0 / 60.0).expect("post-invalidate tick");
+        }
+        assert!(
+            take_pending_crash_reports_in(&dir, plugin_id)
+                .into_iter()
+                .all(|r| r.report.kind != ReportKind::UiHealth),
+            "normal empty clipboard and superseded focus must emit zero reports"
+        );
+
+        // 3. Two non-empty-error async clipboard read failures (disconnect + timeout) within 30s -> emit.
+        ed.set_ui_health_clock_ms(Some(5_000));
+        let (tx_err, rx_err) = std::sync::mpsc::channel();
+        ed.window_mut().set_headless_pending_clipboard(Some(rx_err));
+        ed.driver.view_mut().read_once = true;
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("async read 1");
+        drop(tx_err); // worker disconnected without response
+        let _ = ed.tick(1.0 / 60.0).expect("poll disconnect 1");
+
+        ed.set_ui_health_clock_ms(Some(6_000));
+        let (_tx_hang, rx_hang) = std::sync::mpsc::channel();
+        ed.window_mut()
+            .set_headless_pending_clipboard(Some(rx_hang));
+        ed.driver.view_mut().read_once = true;
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("async read 2");
+        ed.set_ui_health_clock_ms(Some(8_500)); // > 2000ms timeout
+        let _ = ed.tick(1.0 / 60.0).expect("poll timeout 2");
+
+        let read_reports = take_pending_crash_reports_in(&dir, plugin_id);
+        let read_rep = read_reports
+            .iter()
+            .find(|r| {
+                r.report.kind == ReportKind::UiHealth
+                    && r.report.ui_health.as_ref().is_some_and(|u| {
+                        u.detector == UiHealthDetector::ClipboardOrDialogSilentFailure
+                            && u.reason == "clipboard_read_failed"
+                    })
+            })
+            .expect("2 async clipboard read failures/timeouts in 30s must emit");
+        assert_eq!(
+            read_rep.report.ui_health.as_ref().expect("ui_health").stage,
+            "ui.health.clipboard"
+        );
+
+        ed.close();
+        drop(guard);
+    }
+
+    #[test]
+    fn ui_health_e2e_focus_request_rejected_loop_and_child_window_identity() {
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, UiHealthDetector, UiSurfaceRoute, UiWindowRole,
+            take_pending_crash_reports_in,
+        };
+
+        let _lock = DIAG_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "morf_ui_health_focus_{}_{}",
+            std::process::id(),
+            NEXT_UI_HEALTH_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let plugin_id = "com.matari.test.ui_health.focus";
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: "UiHealthFocus".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Au,
+                host_name: "TestHost".to_owned(),
+            },
+        );
+
+        let mut ed = open_ed(240, 100, 1.0, TextEditView::default());
+        ed.set_ui_health_identity(UiWindowRole::Main, UiSurfaceRoute::Embedded, 0);
+        ed.bind_diagnostics_session(guard.handle());
+        ed.set_ui_health_clock_ms(Some(0));
+        let _ = ed.tick(0.0).expect("initial build");
+
+        let r = ed
+            .driver()
+            .ui()
+            .rect("preset_name")
+            .expect("preset_name rect");
+        let (px, py) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let m0 = NativeMods::default();
+
+        // Negative control: single rejection that succeeds on retry emits ZERO reports.
+        ed.window_mut()
+            .set_headless_focus_request_result(Some(false));
+        ed.set_ui_health_clock_ms(Some(100));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, px, py, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, px, py, m0));
+        let _ = ed.tick(1.0 / 60.0).expect("click 1 rejected");
+        ed.window_mut()
+            .set_headless_focus_request_result(Some(true));
+        ed.window_mut().push_event(NativeEvent::Expose);
+        let _ = ed.tick(1.0 / 60.0).expect("retry succeeded");
+        assert!(
+            take_pending_crash_reports_in(&dir, plugin_id)
+                .into_iter()
+                .all(|r| r.report.kind != ReportKind::UiHealth),
+            "single rejection followed by retry success must emit zero reports"
+        );
+
+        // Positive case: 2 rejected explicit user focus clicks within 5s with zero accepted edits -> emit.
+        ed.release_focus_to_parent();
+        ed.window_mut()
+            .set_headless_focus_request_result(Some(false));
+        ed.set_ui_health_clock_ms(Some(1_000));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, px, py, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, px, py, m0));
+        let _ = ed.tick(1.0 / 60.0).expect("user focus click 1");
+
+        ed.set_ui_health_clock_ms(Some(1_800));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, px, py, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, px, py, m0));
+        let _ = ed.tick(1.0 / 60.0).expect("user focus click 2");
+
+        let reports = take_pending_crash_reports_in(&dir, plugin_id);
+        let focus_rep = reports
+            .iter()
+            .find(|r| {
+                r.report.kind == ReportKind::UiHealth
+                    && r.report.ui_health.as_ref().is_some_and(|u| {
+                        u.detector == UiHealthDetector::FocusRequestRejectedLoop
+                            && u.reason == "focus_request_rejected"
+                    })
+            })
+            .expect("2 rejected user focus clicks on text field within 5s must emit");
+        let rec = focus_rep.report.ui_health.as_ref().expect("ui_health");
+        assert_eq!(rec.stage, "ui.health.focus");
+        assert_eq!(rec.evidence_class, "native_responder_gap");
+        assert!(!focus_rep.report.to_json().contains("preset_name"));
+
+        // Verify child window manager stamps explicit FloatingWindowRole (NOT title sniffing),
+        // NativeChild route, and ordinal.
+        let mut mgr = crate::PluginWindowManager::new(morf_os::WindowCaps {
+            windows: true,
+            ..morf_os::WindowCaps::default()
+        });
+        mgr.bind_diagnostics_session(guard.handle());
+        // Localized German title + explicit FloatingWindowRole::Settings -> UiWindowRole::Settings.
+        let req_settings = morf_os::WindowRequest {
+            title: "Einstellungen".to_owned(),
+            size: (320, 240),
+            min_size: (200, 160),
+            resizable: true,
+            backdrop: Backdrop::Opaque,
+            placement: morf_os::Placement::Centered,
+            focus: true,
+        };
+        let opened_settings = mgr
+            .open_with_view_role(
+                ed.window(),
+                req_settings,
+                morf_os::FloatingWindowRole::Settings,
+                UserIntent::from_input(1, 1),
+                IdleTestView,
+            )
+            .expect("open child settings window");
+        assert_eq!(opened_settings.id.get(), 1);
+        let child_ctx = mgr
+            .child_ui_health_context(opened_settings.id)
+            .expect("child ui_health context");
+        assert_eq!(child_ctx.window_role, UiWindowRole::Settings);
+        assert_eq!(child_ctx.route, UiSurfaceRoute::NativeChild);
+        assert_eq!(child_ctx.window_ordinal, 1);
+        assert!(child_ctx.surface_epoch >= 1);
+
+        // English "Audio Settings" title without explicit role -> defaults to Popup (no sniffing!).
+        let req_default = morf_os::WindowRequest {
+            title: "Audio Settings".to_owned(),
+            size: (320, 240),
+            min_size: (200, 160),
+            resizable: true,
+            backdrop: Backdrop::Opaque,
+            placement: morf_os::Placement::Centered,
+            focus: true,
+        };
+        let opened_default = mgr
+            .open_with_view(
+                ed.window(),
+                req_default,
+                UserIntent::from_input(2, 2),
+                IdleTestView,
+            )
+            .expect("open default popup child");
+        let default_ctx = mgr
+            .child_ui_health_context(opened_default.id)
+            .expect("default popup context");
+        assert_eq!(default_ctx.window_role, UiWindowRole::Popup);
+        assert_eq!(default_ctx.window_ordinal, 2);
+
+        // Explicit Inspector role maps cleanly to UiWindowRole::Popup.
+        let req_inspector = morf_os::WindowRequest {
+            title: "Inspector".to_owned(),
+            size: (320, 240),
+            min_size: (200, 160),
+            resizable: true,
+            backdrop: Backdrop::Opaque,
+            placement: morf_os::Placement::Centered,
+            focus: true,
+        };
+        let opened_inspector = mgr
+            .open_with_view_role(
+                ed.window(),
+                req_inspector,
+                morf_os::FloatingWindowRole::Inspector,
+                UserIntent::from_input(3, 3),
+                IdleTestView,
+            )
+            .expect("open inspector child");
+        assert_eq!(
+            mgr.child_ui_health_context(opened_inspector.id)
+                .expect("inspector context")
+                .window_role,
+            UiWindowRole::Popup
+        );
+        mgr.close_all();
+
+        ed.close();
+        drop(guard);
+    }
+
+    #[test]
+    fn ui_health_e2e_tiny_viewport_and_frame_stall() {
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, UiHealthDetector, UiSurfaceRoute, UiWindowRole,
+            take_pending_crash_reports_in,
+        };
+
+        let _lock = DIAG_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "morf_ui_health_vp_stall_{}_{}",
+            std::process::id(),
+            NEXT_UI_HEALTH_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let plugin_id = "com.matari.test.ui_health.vp_stall";
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: "UiHealthVpStall".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Standalone,
+                host_name: "TestHost".to_owned(),
+            },
+        );
+
+        let mut ed = open_ed(800, 500, 1.0, IdleTestView);
+        ed.set_ui_health_identity(UiWindowRole::Main, UiSurfaceRoute::Standalone, 0);
+        ed.bind_diagnostics_session(guard.handle());
+        ed.set_ui_health_clock_ms(Some(0));
+        let _ = ed.tick(0.0).expect("initial build");
+
+        // Tiny viewport while explicitly hidden must NOT emit.
+        let tiny_vis = morf_os::WindowVisibilitySnapshot {
+            view_hidden: false,
+            has_window: true,
+            occlusion_bits: 0x2,
+            view_w: 1,
+            view_h: 500,
+            layer_w: 1,
+            layer_h: 500,
+            drawable_w: 1,
+            drawable_h: 500,
+        };
+        ed.window_mut()
+            .set_headless_visibility_snapshot(Some(tiny_vis));
+        ed.set_visible(false);
+        for ts in [1_000u64, 2_500, 4_500] {
+            ed.set_ui_health_clock_ms(Some(ts));
+            let _ = ed.tick(1.0 / 60.0).expect("hidden tick");
+        }
+        assert!(
+            take_pending_crash_reports_in(&dir, plugin_id)
+                .into_iter()
+                .all(|r| r.report.kind != ReportKind::UiHealth),
+            "explicitly hidden tiny viewport must emit zero reports"
+        );
+
+        // Visible eligible tiny viewport across >= 3 snapshots spanning >= 3_000 ms -> emits!
+        ed.set_visible(true);
+        for ts in [10_000u64, 11_500, 13_200] {
+            ed.set_ui_health_clock_ms(Some(ts));
+            let _ = ed.tick(1.0 / 60.0).expect("visible tiny tick");
+        }
+        let vp_reports = take_pending_crash_reports_in(&dir, plugin_id);
+        let vp_rep = vp_reports
+            .iter()
+            .find(|r| {
+                r.report.kind == ReportKind::UiHealth
+                    && r.report.ui_health.as_ref().is_some_and(|u| {
+                        u.detector == UiHealthDetector::StuckZeroOrTinyViewport
+                            && u.reason == "tiny_viewport_while_visible"
+                    })
+            })
+            .expect("visible tiny viewport across 3 snapshots / 3s must emit");
+        let vp_rec = vp_rep.report.ui_health.as_ref().expect("ui_health");
+        assert_eq!(vp_rec.expected_size, [800, 500]);
+        assert_eq!(vp_rec.actual_size, [1, 500]);
+        assert_eq!(vp_rec.route, UiSurfaceRoute::Standalone);
+        assert!(vp_rec.surface_epoch >= 2);
+
+        // Restore normal viewport and test MainThreadFrameStall on active interaction tick.
+        ed.window_mut().set_headless_visibility_snapshot(None);
+        ed.set_ui_health_clock_ms(Some(20_000));
+        ed.set_ui_health_frame_ms_override(Some(2_400));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerMove(20.0, 20.0, NativeMods::default()));
+        ed.driver.mark_dirty();
+        let _ = ed.tick(1.0 / 60.0).expect("stalled active tick");
+
+        let stall_reports = take_pending_crash_reports_in(&dir, plugin_id);
+        let stall_rep = stall_reports
+            .iter()
+            .find(|r| {
+                r.report.kind == ReportKind::UiHealth
+                    && r.report.ui_health.as_ref().is_some_and(|u| {
+                        u.detector == UiHealthDetector::MainThreadFrameStall
+                            && u.reason == "frame_budget_exceeded"
+                    })
+            })
+            .expect("2400ms active frame must emit MainThreadFrameStall");
+        let stall_rec = stall_rep.report.ui_health.as_ref().expect("ui_health");
+        assert_eq!(stall_rec.stage, "ui.health.frame_stall");
+        assert_eq!(stall_rec.evidence_class, "frame_timing_histogram");
+        assert_eq!(stall_rec.stall_bins[9], 1);
+
+        ed.close();
+        drop(guard);
+    }
+
+    #[test]
+    fn ui_health_jester_regressions_session_rebind_two_editor_isolation_and_dead_click_edge_cases()
+    {
+        use moose_core::diagnostics::{
+            SessionGuard, SessionInfo, UiHealthDetector, UiSurfaceRoute, UiWindowRole,
+        };
+
+        let _lock = DIAG_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "morf_ui_health_jester_d1_{}_{}",
+            std::process::id(),
+            NEXT_UI_HEALTH_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let make_session = |id: &str| {
+            SessionGuard::begin_in(
+                &dir,
+                SessionInfo {
+                    plugin_id: id.to_owned(),
+                    plugin_name: id.to_owned(),
+                    plugin_version: "0.1.0".to_owned(),
+                    git_sha: "0000000".to_owned(),
+                    format: moose_core::HostFormat::Clap,
+                    host_name: "TestHost".to_owned(),
+                },
+            )
+        };
+        let id_a = "com.matari.test.ui_health.jester.a";
+        let id_b = "com.matari.test.ui_health.jester.b";
+        let guard_a = make_session(id_a);
+        let guard_b = make_session(id_b);
+
+        // Animated meter + dead button + already-selected tab + double-click target.
+        struct AnimatedMeterDeadClickView {
+            frame: u32,
+        }
+        impl View for AnimatedMeterDeadClickView {
+            fn wants_frame(&self) -> bool {
+                true
+            }
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                self.frame = self.frame.wrapping_add(1);
+                let meter_w = 10.0 + ((self.frame % 40) as f32) * 2.0;
+                morf::col![
+                    block(120.0, 28.0)
+                        .id("dead_beside_meter")
+                        .cursor(morf::prelude::Cursor::Pointer)
+                        .fill(Color::from_rgb8(90, 90, 90)),
+                    block(120.0, 28.0)
+                        .id("selected_tab_btn")
+                        .control(morf::A11y::new("General", morf::A11yRole::Tab).value("selected"))
+                        .fill(Color::from_rgb8(70, 120, 200)),
+                    // Continuously mutating unrelated named animated control (NOT even A11yRole::Meter)
+                    // elsewhere in the tree — must NOT mask a dead click on `dead_beside_meter`!
+                    block(meter_w, 16.0)
+                        .id("unrelated_animated_named_badge")
+                        .fill(Color::from_rgb8(40, 220, 80)),
+                ]
+            }
+        }
+
+        // Editor B mutates URL / action scope every build to prove D1.1 two-editor isolation.
+        struct NoisyEditorBView {
+            trigger: bool,
+        }
+        impl View for NoisyEditorBView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                if std::mem::take(&mut self.trigger) {
+                    crate::kit::open_url("https://example.com");
+                    crate::ui_health::record_editor_action_ack();
+                }
+                block(120.0, 40.0).id("ed_b_btn")
+            }
+        }
+
+        let sink_a = Rc::new(RefCell::new(Vec::new()));
+        let mut ed_a = open_ed(240, 120, 1.0, AnimatedMeterDeadClickView { frame: 0 });
+        ed_a.set_ui_health_identity(UiWindowRole::Main, UiSurfaceRoute::Embedded, 0);
+        ed_a.bind_diagnostics_session(guard_a.handle());
+        ed_a.set_ui_health_test_sink(Rc::clone(&sink_a));
+        ed_a.set_ui_health_clock_ms(Some(0));
+        let _ = ed_a.tick(0.0).expect("init ed_a");
+
+        let sink_b = Rc::new(RefCell::new(Vec::new()));
+        let mut ed_b = open_ed(160, 80, 1.0, NoisyEditorBView { trigger: false });
+        ed_b.set_ui_health_identity(UiWindowRole::Main, UiSurfaceRoute::Embedded, 0);
+        ed_b.bind_diagnostics_session(guard_b.handle());
+        ed_b.set_ui_health_test_sink(Rc::clone(&sink_b));
+        ed_b.set_ui_health_clock_ms(Some(0));
+        let _ = ed_b.tick(0.0).expect("init ed_b");
+
+        let m0 = NativeMods::default();
+        let rect_center = |r: morf::Rect| (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let (dx, dy) = rect_center(
+            ed_a.driver()
+                .ui()
+                .rect("dead_beside_meter")
+                .expect("dead rect"),
+        );
+        let (tx, ty) = rect_center(
+            ed_a.driver()
+                .ui()
+                .rect("selected_tab_btn")
+                .expect("tab rect"),
+        );
+
+        // D1.2 negative control: repeated clicks on already-selected tab emit ZERO DeadClick.
+        let mut t = 100u64;
+        for _ in 0..4 {
+            ed_a.set_ui_health_clock_ms(Some(t));
+            ed_a.window_mut().push_event(NativeEvent::PointerDown(
+                NativeButton::Primary,
+                tx,
+                ty,
+                m0,
+            ));
+            ed_a.window_mut()
+                .push_event(NativeEvent::PointerUp(NativeButton::Primary, tx, ty, m0));
+            let _ = ed_a.tick(1.0 / 60.0).expect("tab click");
+            t += 300;
+            ed_a.set_ui_health_clock_ms(Some(t));
+            let _ = ed_a.tick(1.0 / 60.0).expect("tab settle");
+            t += 300;
+        }
+        // D1.2 negative control: double-click sequences at 350 ms (inside 500 ms window, before
+        // 550 ms settle) on dead button are excluded cleanly without premature click-1 settlement.
+        for _ in 0..4 {
+            ed_a.set_ui_health_clock_ms(Some(t));
+            ed_a.window_mut().push_event(NativeEvent::PointerDown(
+                NativeButton::Primary,
+                dx,
+                dy,
+                m0,
+            ));
+            ed_a.window_mut()
+                .push_event(NativeEvent::PointerUp(NativeButton::Primary, dx, dy, m0));
+            let _ = ed_a.tick(1.0 / 60.0).expect("dbl 1");
+            t += 350;
+            ed_a.set_ui_health_clock_ms(Some(t));
+            ed_a.window_mut().push_event(NativeEvent::PointerDown(
+                NativeButton::Primary,
+                dx,
+                dy,
+                m0,
+            ));
+            ed_a.window_mut()
+                .push_event(NativeEvent::PointerUp(NativeButton::Primary, dx, dy, m0));
+            let _ = ed_a.tick(1.0 / 60.0).expect("dbl 2");
+            t += 700;
+            ed_a.set_ui_health_clock_ms(Some(t));
+            let _ = ed_a.tick(0.6).expect("dbl settle");
+            t += 700;
+        }
+        assert!(
+            sink_a.borrow().is_empty(),
+            "already-selected tab clicks and 350 ms double-clicks must emit zero DeadClick"
+        );
+
+        // S1.1: accumulate 2 dead clicks under session A, rebind to session B, then 1 more click
+        // must NOT fire into session B (state reset on rebind!).
+        for _ in 0..2 {
+            ed_a.set_ui_health_clock_ms(Some(t));
+            ed_a.window_mut().push_event(NativeEvent::PointerDown(
+                NativeButton::Primary,
+                dx,
+                dy,
+                m0,
+            ));
+            ed_a.window_mut()
+                .push_event(NativeEvent::PointerUp(NativeButton::Primary, dx, dy, m0));
+            let _ = ed_a.tick(0.6).expect("pre-rebind click");
+            t += 600;
+            ed_a.set_ui_health_clock_ms(Some(t));
+            let _ = ed_a.tick(0.6).expect("pre-rebind settle");
+            t += 600;
+        }
+        ed_a.bind_diagnostics_session(guard_b.handle());
+        ed_a.set_ui_health_clock_ms(Some(t));
+        ed_a.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, dx, dy, m0));
+        ed_a.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, dx, dy, m0));
+        let _ = ed_a.tick(0.6).expect("post-rebind click 1");
+        t += 600;
+        ed_a.set_ui_health_clock_ms(Some(t));
+        let _ = ed_a.tick(0.6).expect("post-rebind settle 1");
+        assert!(
+            sink_a.borrow().is_empty() && sink_b.borrow().is_empty(),
+            "session rebind must reset prior dead-click history"
+        );
+
+        // D1.1 + D1.2 positive: rebind back to A; while Editor B fires URL/param/window acks
+        // AND Editor A's unrelated animated named badge mutates every frame, 3 clean clicks on
+        // dead_beside_meter MUST still emit DeadClick to session A!
+        ed_a.bind_diagnostics_session(guard_a.handle());
+        t += 600;
+        for _ in 0..3 {
+            ed_a.set_ui_health_clock_ms(Some(t));
+            ed_a.window_mut().push_event(NativeEvent::PointerDown(
+                NativeButton::Primary,
+                dx,
+                dy,
+                m0,
+            ));
+            ed_a.window_mut()
+                .push_event(NativeEvent::PointerUp(NativeButton::Primary, dx, dy, m0));
+            let _ = ed_a.tick(0.6).expect("dead click beside meter");
+            // Editor B performs actions between Editor A's click and settlement!
+            ed_b.driver.view_mut().trigger = true;
+            ed_b.driver.mark_dirty();
+            let _ = ed_b.tick(1.0 / 60.0).expect("editor B action");
+            t += 600;
+            ed_a.set_ui_health_clock_ms(Some(t));
+            let _ = ed_a.tick(0.6).expect("dead click settle beside meter");
+            t += 600;
+        }
+        assert!(
+            sink_a
+                .borrow()
+                .iter()
+                .any(|u| u.detector == UiHealthDetector::DeadClick),
+            "Editor A must still detect DeadClick beside animating meter despite Editor B activity"
+        );
+
+        ed_a.close();
+        ed_b.close();
+        drop(guard_b);
+        drop(guard_a);
+    }
+
+    #[test]
+    fn ui_health_jester_regressions_focus_unfocused_click_unconsumed_edit_and_late_clipboard() {
+        use moose_core::diagnostics::{
+            SessionGuard, SessionInfo, UiHealthDetector, UiSurfaceRoute, UiWindowRole,
+        };
+
+        let _lock = DIAG_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "morf_ui_health_jester_d2_d3_{}_{}",
+            std::process::id(),
+            NEXT_UI_HEALTH_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let plugin_id = "com.matari.test.ui_health.jester.d2d3";
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: "JesterD2D3".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Vst3,
+                host_name: "TestHost".to_owned(),
+            },
+        );
+
+        // Text field that ignores typed keys when `consume_edits == false`, and collects pastes.
+        #[derive(Default)]
+        struct TextBoxView {
+            consume_edits: bool,
+            pastes: Vec<String>,
+        }
+        impl View for TextBoxView {
+            fn claims_key(&self, _key: &morf::Key, _mods: morf::Mods) -> bool {
+                // Intentionally claims keys BEFORE logical focus lands (tests D2 pre-focus click!).
+                true
+            }
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if self.consume_edits {
+                    let _ = ui.take_text("search_box");
+                }
+                if let Some(p) = ui.take_paste() {
+                    self.pastes.push(p);
+                }
+                block(160.0, 32.0)
+                    .id("search_box")
+                    .control(morf::A11y::new("Search", morf::A11yRole::TextBox))
+                    .fill(Color::from_rgb8(40, 40, 40))
+            }
+        }
+
+        let sink = Rc::new(RefCell::new(Vec::new()));
+        let mut ed = open_ed(200, 80, 1.0, TextBoxView::default());
+        ed.set_ui_health_identity(UiWindowRole::Main, UiSurfaceRoute::Embedded, 0);
+        ed.bind_diagnostics_session(guard.handle());
+        ed.set_ui_health_test_sink(Rc::clone(&sink));
+        ed.window_mut()
+            .set_headless_focus_request_result(Some(false));
+        ed.set_ui_health_clock_ms(Some(0));
+        let _ = ed.tick(0.0).expect("initial build (unfocused)");
+        assert_eq!(ed.driver().ui().focused_id(), None);
+
+        let r = ed.driver().ui().rect("search_box").expect("box rect");
+        let (bx, by) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let m0 = NativeMods::default();
+
+        // D2: Click #1 on UNFOCUSED text field while view claims keys -> rejection #1 must be
+        // attributed AFTER logical focus lands on `search_box`!
+        ed.set_ui_health_clock_ms(Some(100));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, bx, by, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, bx, by, m0));
+        let _ = ed
+            .tick(1.0 / 60.0)
+            .expect("click 1 on unfocused text field");
+        assert!(ed.driver().ui().focus_is_text());
+
+        // D2: Push a KeyDown that the broken widget IGNORES (never calls take_text) -> must NOT
+        // falsely acknowledge an accepted edit!
+        ed.set_ui_health_clock_ms(Some(300));
+        ed.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Char('a'),
+            code: None,
+            text: "a".into(),
+            mods: m0,
+            repeat: false,
+        });
+        let _ = ed.tick(1.0 / 60.0).expect("unconsumed key tick");
+
+        // D2: Click #2 within 5s -> MUST emit FocusRequestRejectedLoop!
+        ed.set_ui_health_clock_ms(Some(800));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, bx, by, m0));
+        ed.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, bx, by, m0));
+        let _ = ed.tick(1.0 / 60.0).expect("click 2 on text field");
+        assert!(
+            sink.borrow()
+                .iter()
+                .any(|u| u.detector == UiHealthDetector::FocusRequestRejectedLoop),
+            "unfocused click #1 + unconsumed key + click #2 must emit FocusRequestRejectedLoop"
+        );
+
+        // D3: Non-destructive 2s timeout observation — a slow paste past 2_000 ms reports timeout
+        // once, stays armed, and STILL delivers when the OS clipboard responds late!
+        let cmd = NativeMods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..NativeMods::default()
+        };
+        let (tx_late, rx_late) = std::sync::mpsc::channel();
+        ed.window_mut()
+            .set_headless_pending_clipboard_result(Some(rx_late));
+        ed.set_ui_health_clock_ms(Some(10_000));
+        ed.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Char('v'),
+            code: None,
+            text: "v".into(),
+            mods: cmd,
+            repeat: false,
+        });
+        let _ = ed.tick(1.0 / 60.0).expect("start slow paste");
+        ed.set_ui_health_clock_ms(Some(12_500)); // >= 2_000 ms diagnostic timeout
+        let _ = ed
+            .tick(1.0 / 60.0)
+            .expect("observe timeout non-destructively");
+        // Now the slow OS clipboard completes late -> MUST still deliver!
+        tx_late
+            .send(morf_os::ClipboardReadResult::Ready(Some(
+                "LATE_PASTE_OK".into(),
+            )))
+            .expect("send late paste");
+        ed.set_ui_health_clock_ms(Some(12_600));
+        let _ = ed.tick(1.0 / 60.0).expect("deliver late paste");
+        assert_eq!(
+            ed.driver().view().pastes,
+            vec!["LATE_PASTE_OK"],
+            "diagnostic 2s timeout observation must NOT discard a late-succeeding paste"
+        );
+
+        // D3: Typed native ClipboardReadResult::Failed emits after 2 failures within 30s
+        // (1 from timeout above + 1 typed Failed right now -> emits!).
+        let (tx_fail, rx_fail) = std::sync::mpsc::channel();
+        ed.window_mut()
+            .set_headless_pending_clipboard_result(Some(rx_fail));
+        ed.set_ui_health_clock_ms(Some(13_000));
+        ed.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Char('v'),
+            code: None,
+            text: "v".into(),
+            mods: cmd,
+            repeat: false,
+        });
+        let _ = ed.tick(1.0 / 60.0).expect("start failing paste");
+        tx_fail
+            .send(morf_os::ClipboardReadResult::Failed)
+            .expect("send typed failure");
+        let _ = ed.tick(1.0 / 60.0).expect("poll typed failure");
+        assert!(
+            sink.borrow().iter().any(|u| {
+                u.detector == UiHealthDetector::ClipboardOrDialogSilentFailure
+                    && u.reason == "clipboard_read_failed"
+            }),
+            "timeout + typed ClipboardReadResult::Failed within 30s must emit"
+        );
+
+        // D3: Bound stale_clipboard_jobs to <= MAX_STALE_CLIPBOARD_JOBS (4).
+        let mut kept_senders = Vec::new();
+        for i in 0..10 {
+            let (tx, rx) = std::sync::mpsc::channel::<morf_os::ClipboardReadResult>();
+            kept_senders.push(tx);
+            ed.push_stale_clipboard_job(morf_os::ClipboardJob::from_result_receiver(rx));
+            assert!(
+                ed.stale_clipboard_jobs.len() <= MAX_STALE_CLIPBOARD_JOBS,
+                "stale_clipboard_jobs exceeded cap on push {i}"
+            );
+        }
+        assert_eq!(ed.stale_clipboard_jobs.len(), MAX_STALE_CLIPBOARD_JOBS);
+
+        ed.close();
+        drop(kept_senders);
+        drop(guard);
+    }
+
+    #[test]
+    fn ui_health_jester_regressions_hidpi_viewport_passive_anim_modal_wait_and_cancel_builds() {
+        use moose_core::diagnostics::{
+            SessionGuard, SessionInfo, UiHealthDetector, UiSurfaceRoute, UiWindowRole,
+        };
+
+        let _lock = DIAG_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "morf_ui_health_jester_d4_d5_d6_{}_{}",
+            std::process::id(),
+            NEXT_UI_HEALTH_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let plugin_id = "com.matari.test.ui_health.jester.d456";
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: "JesterD456".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Standalone,
+                host_name: "TestHost".to_owned(),
+            },
+        );
+
+        // D4: 2x HiDPI tiny viewport — expected 400x300 pt, resized to physical 4x4 px = logical 2x2 pt!
+        let sink = Rc::new(RefCell::new(Vec::new()));
+        let mut ed_hidpi = open_ed(400, 300, 2.0, IdleTestView);
+        ed_hidpi.set_ui_health_identity(UiWindowRole::Main, UiSurfaceRoute::Standalone, 0);
+        ed_hidpi.bind_diagnostics_session(guard.handle());
+        ed_hidpi.set_ui_health_test_sink(Rc::clone(&sink));
+        ed_hidpi.set_ui_health_clock_ms(Some(0));
+        let _ = ed_hidpi.tick(0.0).expect("init 2x hidpi");
+        // Shrink native window to physical 4x4 px at 2x scale (= logical 2x2 pt).
+        ed_hidpi.window_mut().resize(4, 4);
+        let vis = ed_hidpi
+            .window()
+            .surface_visibility_snapshot()
+            .expect("headless snapshot");
+        assert_eq!(
+            (vis.view_w, vis.view_h),
+            (2, 2),
+            "4x4 px at 2x = 2x2 logical pt"
+        );
+        assert_eq!((vis.drawable_w, vis.drawable_h), (4, 4));
+        for ts in [1_000u64, 2_600, 4_200] {
+            ed_hidpi.set_ui_health_clock_ms(Some(ts));
+            let _ = ed_hidpi.tick(1.0 / 60.0).expect("hidpi tiny tick");
+        }
+        {
+            let vp_reports = sink.borrow();
+            let vp_rec = vp_reports
+                .iter()
+                .find(|u| u.detector == UiHealthDetector::StuckZeroOrTinyViewport)
+                .expect(
+                    "physical 4x4 px at 2x scale (= logical 2x2 pt) must emit StuckZeroOrTinyViewport",
+                );
+            assert_eq!(vp_rec.expected_size, [400, 300]);
+            assert_eq!(vp_rec.actual_size, [2, 2]);
+        }
+        sink.borrow_mut().clear();
+        ed_hidpi.close();
+
+        // D4 negative control: attached window with expected_size < 64x64 must NOT emit.
+        let mut small_ed = open_ed(32, 32, 1.0, IdleTestView);
+        small_ed.bind_diagnostics_session(guard.handle());
+        small_ed.set_ui_health_test_sink(Rc::clone(&sink));
+        small_ed.window_mut().resize(1, 1);
+        for ts in [1_000u64, 2_600, 4_200] {
+            small_ed.set_ui_health_clock_ms(Some(ts));
+            let _ = small_ed.tick(1.0 / 60.0).expect("small expected tick");
+        }
+        assert!(
+            sink.borrow().is_empty(),
+            "expected_size < 64x64 must NOT bypass 64x64 floor even when attached"
+        );
+        small_ed.close();
+
+        // D5: Passive animation (no user input) and modal-suspended active tick must NOT emit.
+        struct PassiveAndModalView {
+            enter_modal: bool,
+        }
+        impl View for PassiveAndModalView {
+            fn wants_frame(&self) -> bool {
+                true
+            }
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                if std::mem::take(&mut self.enter_modal) {
+                    let _modal_guard = crate::suspend_ui_health_modal_wait();
+                }
+                block(200.0, 120.0).id("passive_root")
+            }
+        }
+        let mut ed_stall = open_ed(200, 120, 1.0, PassiveAndModalView { enter_modal: false });
+        ed_stall.bind_diagnostics_session(guard.handle());
+        ed_stall.set_ui_health_test_sink(Rc::clone(&sink));
+        ed_stall.set_ui_health_clock_ms(Some(0));
+        let _ = ed_stall.tick(0.0).expect("init stall ed");
+
+        // Passive animation only (no user input) + 2_500 ms frame -> ZERO stall emission!
+        ed_stall.set_ui_health_clock_ms(Some(1_000));
+        ed_stall.set_ui_health_frame_ms_override(Some(2_500));
+        let _ = ed_stall.tick(1.0 / 60.0).expect("passive anim slow tick");
+
+        // Active user input WITH blocking modal wait guard + 2_500 ms frame -> ZERO stall emission!
+        ed_stall.set_ui_health_clock_ms(Some(2_000));
+        ed_stall.set_ui_health_frame_ms_override(Some(2_500));
+        ed_stall.driver.view_mut().enter_modal = true;
+        ed_stall.window_mut().push_event(NativeEvent::PointerMove(
+            20.0,
+            20.0,
+            NativeMods::default(),
+        ));
+        let _ = ed_stall
+            .tick(1.0 / 60.0)
+            .expect("modal suspended active tick");
+
+        assert!(
+            sink.borrow().is_empty(),
+            "passive animation and modal-suspended ticks must emit zero MainThreadFrameStall"
+        );
+        ed_stall.close();
+
+        // D6.1: Geometry-lane-only frames (full_build == false) do NOT count toward cancel watch,
+        // while a static surviving capture requests a genuine 2nd full build once >= 250 ms elapses.
+        let mut mon = crate::ui_health::UiHealthMonitor::new(
+            crate::ui_health::UiHealthContext::default(),
+            [400, 300],
+        );
+        mon.on_cancel_or_buttons_clear(1_000);
+        // 1 genuine full build.
+        assert!(
+            mon.on_cancel_watch_step(1_016, true, true, true, true)
+                .is_none()
+        );
+        // 5 geometry-lane-only frames (`built == false`) spanning > 250 ms must NOT emit!
+        for step in 1..=5u64 {
+            assert!(
+                mon.on_cancel_watch_step(1_016 + step * 100, true, false, true, true)
+                    .is_none(),
+                "geometry-lane-only frame must not count as a genuine full build"
+            );
+        }
+        assert!(
+            mon.needs_followup_full_build(1_600, true, true),
+            "static surviving capture must schedule a genuine 2nd full build"
+        );
+        let rec = mon
+            .on_cancel_watch_step(1_600, true, true, true, true)
+            .expect("2nd genuine full build >= 250ms after cancel must emit");
+        assert_eq!(rec.detector, UiHealthDetector::TouchOrPointerCancelStuck);
+
+        drop(guard);
+    }
+
+    #[test]
+    fn ui_health_round2_regressions_wake_deadlines_field_b_focus_eviction_and_drag_modal_suspend() {
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, UiHealthDetector, UiSurfaceRoute, UiWindowRole,
+            take_pending_crash_reports_in,
+        };
+
+        let _lock = DIAG_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "morf_ui_health_r2_{}_{}",
+            std::process::id(),
+            NEXT_UI_HEALTH_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let plugin_id = "com.matari.test.ui_health.round2";
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: "UiHealthR2".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Clap,
+                host_name: "TestHost".to_owned(),
+            },
+        );
+        let refresh = Duration::from_millis(16);
+        let m0 = NativeMods::default();
+
+        // 1. S1: Unbound PluginEditor opened while another SessionGuard is alive in-process
+        // (`PROCESS_ACTIVE_SESSION` active) MUST NOT inherit `PROCESS_ACTIVE_SESSION` for ui_health_v1!
+        {
+            use moose_core::Editor as _;
+            let mut plugin_ed = crate::plugin::PluginEditor::new(
+                "UnboundPluginS1",
+                (200, 120),
+                (100, 80),
+                |_ctx| IdleTestView,
+            );
+            let win = NativeWindow::open(ParentWindow::Headless, 200, 120, "UnboundPluginS1")
+                .expect("headless win");
+            let ctx = moose_core::editor::for_test_params(Arc::new(
+                moose_params::DynamicParams::<0>::new(),
+            ));
+            plugin_ed.open_embedded_window(Ok(win), ctx);
+            // Trigger an immediate clipboard write failure on the unbound editor's underlying MorfEditor.
+            let ran = plugin_ed.with_active_embedded_editor_for_test(|ed| {
+                ed.write_clipboard("secret_unbound_plugin_clip", |_, _| false);
+            });
+            assert!(ran.is_some(), "embedded editor should be active");
+            plugin_ed.close();
+            assert!(
+                take_pending_crash_reports_in(&dir, plugin_id)
+                    .into_iter()
+                    .all(|r| r.report.kind != ReportKind::UiHealth),
+                "unbound PluginEditor must NEVER promote PROCESS_ACTIVE_SESSION into ui_health_v1"
+            );
+
+            // S1 non-sticky explicit ownership: reusing an explicitly bound `PluginWindowManager`
+            // with an implicit `EditorWindows` slot MUST clear stale explicit ownership on both
+            // existing and newly opened popups so neither emits `ui_health_v1` to either session!
+            let plugin_id_a = "com.matari.test.ui_health.round3.s1_mgr_a";
+            let guard_a = SessionGuard::begin_in(
+                &dir,
+                SessionInfo {
+                    plugin_id: plugin_id_a.to_owned(),
+                    plugin_name: "MgrExplicitA".to_owned(),
+                    plugin_version: "0.1.0".to_owned(),
+                    git_sha: "0000000".to_owned(),
+                    format: moose_core::HostFormat::Clap,
+                    host_name: "TestHost".to_owned(),
+                },
+            );
+            let owner = NativeWindow::open(ParentWindow::Headless, 200, 120, "OwnerS1")
+                .expect("owner headless");
+            let full_caps = morf_os::WindowCaps {
+                windows: true,
+                ..morf_os::WindowCaps::default()
+            };
+            let mut mgr = crate::plugin::PluginWindowManager::new(full_caps);
+            mgr.bind_diagnostics_session(guard_a.handle());
+            let mut owner_ed = open_ed(200, 120, 1.0, IdleTestView);
+            owner_ed
+                .handle_event(NativeEvent::PointerDown(
+                    NativeButton::Primary,
+                    10.0,
+                    10.0,
+                    m0,
+                ))
+                .expect("intent down");
+            let intent_a = owner_ed.take_user_intent().expect("intent A");
+            let req = morf_os::WindowRequest {
+                title: "ExistingChild".to_owned(),
+                size: (180, 100),
+                min_size: (100, 80),
+                resizable: true,
+                backdrop: morf_os::Backdrop::Opaque,
+                placement: morf_os::Placement::Centered,
+                focus: false,
+            };
+            let existing_id = mgr
+                .open_with_view_role(
+                    &owner,
+                    req.clone(),
+                    morf_os::FloatingWindowRole::Settings,
+                    intent_a,
+                    IdleTestView,
+                )
+                .expect("open explicit child")
+                .id;
+            // Create a fresh implicit `EditorWindows` while `guard_b` (`PROCESS_ACTIVE_SESSION`)
+            // is active (no explicit TLS scope), and flush a new popup into the reused `mgr`.
+            let plugin_id_b = "com.matari.test.ui_health.round3.s1_implicit_b";
+            let guard_b = SessionGuard::begin_in(
+                &dir,
+                SessionInfo {
+                    plugin_id: plugin_id_b.to_owned(),
+                    plugin_name: "ImplicitB".to_owned(),
+                    plugin_version: "0.1.0".to_owned(),
+                    git_sha: "0000000".to_owned(),
+                    format: moose_core::HostFormat::Clap,
+                    host_name: "TestHost".to_owned(),
+                },
+            );
+            let implicit_wins = crate::plugin::EditorWindows::headless(full_caps);
+            owner_ed
+                .handle_event(NativeEvent::PointerDown(
+                    NativeButton::Primary,
+                    10.0,
+                    10.0,
+                    m0,
+                ))
+                .expect("intent down 2");
+            let intent_b = owner_ed.take_user_intent().expect("intent B");
+            let open_reply = implicit_wins.queue_open_with_role(
+                req,
+                morf_os::FloatingWindowRole::Popup,
+                intent_b,
+                IdleTestView,
+            );
+            assert!(implicit_wins.flush_into(&mut mgr, &owner));
+            let new_id = open_reply
+                .take()
+                .expect("reply ready")
+                .expect("open implicit child")
+                .id;
+            // Both the pre-existing child and the newly opened child MUST have cleared explicit
+            // `ui_health_session` -> clipboard write failure emits ZERO reports to A or B!
+            assert!(
+                mgr.with_child_editor_for_test(existing_id, |ed| {
+                    ed.write_clipboard("secret_reused_existing", |_, _| false);
+                })
+                .is_some()
+            );
+            assert!(
+                mgr.with_child_editor_for_test(new_id, |ed| {
+                    ed.write_clipboard("secret_reused_new", |_, _| false);
+                })
+                .is_some()
+            );
+            mgr.close_all();
+            owner_ed.close();
+            assert!(
+                take_pending_crash_reports_in(&dir, plugin_id_a)
+                    .into_iter()
+                    .all(|r| r.report.kind != ReportKind::UiHealth),
+                "reusing explicit manager with implicit slot must clear stale explicit ownership on session A"
+            );
+            assert!(
+                take_pending_crash_reports_in(&dir, plugin_id_b)
+                    .into_iter()
+                    .all(|r| r.report.kind != ReportKind::UiHealth),
+                "reusing explicit manager with implicit slot must NOT promote implicit session B into ui_health_v1"
+            );
+            drop(guard_b);
+            drop(guard_a);
+        }
+
+        // 2. D1 + D6.1: Completely static MorfEditor schedules real wake deadlines through
+        // `autonomous_wake_delay` -> `wants_frame` -> `tick`, settles DeadClick and CancelStuck
+        // with zero unrelated user input, and returns to 0 Hz sleep (`None`) once settled.
+        struct StaticDeadAndCancelView;
+        impl View for StaticDeadAndCancelView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(120.0, 32.0)
+                    .id("static_dead_btn")
+                    .cursor(morf::prelude::Cursor::Pointer)
+                    .fill(Color::from_rgb8(110, 110, 110))
+            }
+        }
+        let sink = Rc::new(RefCell::new(Vec::new()));
+        let mut ed_static = open_ed(240, 120, 1.0, StaticDeadAndCancelView);
+        ed_static.set_ui_health_identity(UiWindowRole::Main, UiSurfaceRoute::Embedded, 0);
+        ed_static.bind_diagnostics_session(guard.handle());
+        ed_static.set_ui_health_test_sink(Rc::clone(&sink));
+        ed_static.set_ui_health_clock_ms(Some(0));
+        let _ = ed_static.tick(0.0).expect("init static");
+        assert_eq!(
+            ed_static.autonomous_wake_delay(Instant::now(), refresh),
+            None,
+            "idle static editor must sleep at 0 Hz"
+        );
+        let r_dead = ed_static
+            .driver()
+            .ui()
+            .rect("static_dead_btn")
+            .expect("dead rect");
+        let (dx, dy) = (r_dead.x + r_dead.w * 0.5, r_dead.y + r_dead.h * 0.5);
+        let mut t = 1_000u64;
+        for _ in 0..3 {
+            ed_static.set_ui_health_clock_ms(Some(t));
+            ed_static.window_mut().push_event(NativeEvent::PointerDown(
+                NativeButton::Primary,
+                dx,
+                dy,
+                m0,
+            ));
+            ed_static.window_mut().push_event(NativeEvent::PointerUp(
+                NativeButton::Primary,
+                dx,
+                dy,
+                m0,
+            ));
+            let _ = ed_static.tick(1.0 / 60.0).expect("static click build 1");
+            // Editor MUST schedule a real autonomous wake for the 550 ms settle deadline!
+            let wake = ed_static
+                .autonomous_wake_delay(Instant::now(), refresh)
+                .expect("static editor with pending DeadClick must schedule autonomous wake");
+            assert_eq!(
+                wake,
+                Duration::from_millis(crate::ui_health::DEAD_CLICK_ACK_MIN_MS)
+            );
+            // Advance clock by the scheduled wake delay with ZERO extra user input.
+            t += wake.as_millis() as u64;
+            ed_static.set_ui_health_clock_ms(Some(t));
+            assert!(
+                ed_static.wants_frame(),
+                "static editor must want a follow-up full build once wake deadline arrives"
+            );
+            let _ = ed_static
+                .tick(1.0 / 60.0)
+                .expect("autonomous follow-up full build 2");
+            assert_eq!(
+                ed_static.autonomous_wake_delay(Instant::now(), refresh),
+                None,
+                "after settling, static editor returns to 0 Hz sleep"
+            );
+            t += 700;
+        }
+        assert!(
+            sink.borrow()
+                .iter()
+                .any(|u| u.detector == UiHealthDetector::DeadClick),
+            "static editor wake path must settle and emit DeadClick without unrelated input"
+        );
+        sink.borrow_mut().clear();
+
+        // D6.1 real editor wake path: press to acquire pointer capture, then inject an
+        // authoritative PointerCancel / buttons-clear watch while pointer capture survives on a
+        // static editor -> editor schedules 250 ms autonomous wake -> follow-up full build emits!
+        t += 1_000;
+        ed_static.set_ui_health_clock_ms(Some(t));
+        ed_static.window_mut().push_event(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            dx,
+            dy,
+            m0,
+        ));
+        let _ = ed_static.tick(1.0 / 60.0).expect("acquire capture");
+        assert!(ed_static.driver().ui().has_pointer_capture());
+        // Simulate a buggy cancel path where native buttons clear & cancel watch arms while UI
+        // pointer capture remains stuck after build #1.
+        ed_static.input.buttons = Default::default();
+        ed_static.ui_health.on_cancel_or_buttons_clear(t);
+        ed_static.driver.mark_dirty();
+        let _ = ed_static.tick(1.0 / 60.0).expect("cancel build 1");
+        let cancel_wake = ed_static
+            .autonomous_wake_delay(Instant::now(), refresh)
+            .expect("static editor with surviving capture must schedule 250 ms wake");
+        assert_eq!(
+            cancel_wake,
+            Duration::from_millis(crate::ui_health::CANCEL_STUCK_MIN_MS)
+        );
+        t += cancel_wake.as_millis() as u64;
+        ed_static.set_ui_health_clock_ms(Some(t));
+        assert!(ed_static.wants_frame());
+        let _ = ed_static
+            .tick(1.0 / 60.0)
+            .expect("autonomous cancel follow-up build 2");
+        assert!(
+            sink.borrow()
+                .iter()
+                .any(|u| u.detector == UiHealthDetector::TouchOrPointerCancelStuck),
+            "static editor wake path must settle and emit TouchOrPointerCancelStuck"
+        );
+        sink.borrow_mut().clear();
+        ed_static.close();
+
+        // 3. D2: (a) Clicking Field B while Field A was focused attributes rejection to Field B
+        // (never prematurely to Field A), and (b) ignored Backspace + focused-field cosmetic
+        // repaint/geometry/IME-rect change + generic non-paste clipboard response must NOT reset
+        // the rejection loop!
+        struct TwoFieldsUnrelatedView {
+            unrelated_dirty: bool,
+            unrelated_counter: u8,
+            request_non_paste_clipboard: bool,
+            observed_non_paste_clipboard: Option<String>,
+        }
+        impl View for TwoFieldsUnrelatedView {
+            fn claims_key(&self, _key: &morf::Key, _mods: morf::Mods) -> bool {
+                true
+            }
+            fn changed(&mut self) -> bool {
+                std::mem::take(&mut self.unrelated_dirty)
+            }
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                self.unrelated_counter = self.unrelated_counter.wrapping_add(1);
+                if std::mem::take(&mut self.request_non_paste_clipboard) {
+                    ui.request_clipboard();
+                }
+                if let Some(Some(clip)) = ui.take_clipboard_response() {
+                    self.observed_non_paste_clipboard = Some(clip);
+                }
+                // Mutate Field B's OWN fill color, geometry, and IME rect on every build to prove
+                // cosmetic/layout/IME-rect changes on the focused field during an ignored Backspace
+                // never falsely count as an accepted text edit!
+                let field_b_w = 140.0 + f32::from(self.unrelated_counter % 5) * 4.0;
+                let field_b_h = 28.0 + f32::from(self.unrelated_counter % 3) * 2.0;
+                ui.set_ime_local_rect(
+                    "field_b_secret",
+                    morf::Rect::new(f32::from(self.unrelated_counter) * 2.0, 2.0, 2.0, 18.0),
+                );
+                morf::col![
+                    block(140.0, 28.0)
+                        .id("field_a_secret")
+                        .focusable()
+                        .control(morf::A11y::new("Field A", morf::A11yRole::TextBox))
+                        .fill(Color::from_rgb8(40, 40, 40)),
+                    block(field_b_w, field_b_h)
+                        .id("field_b_secret")
+                        .focusable()
+                        .control(morf::A11y::new("Field B", morf::A11yRole::TextBox))
+                        .fill(Color::from_rgb8(50 + self.unrelated_counter, 50, 50)),
+                    block(80.0, 20.0)
+                        .id("unrelated_status_pill")
+                        .fill(Color::from_rgb8(self.unrelated_counter, 80, 120)),
+                ]
+            }
+        }
+        let mut ed_f = open_ed(
+            200,
+            120,
+            1.0,
+            TwoFieldsUnrelatedView {
+                unrelated_dirty: false,
+                unrelated_counter: 0,
+                request_non_paste_clipboard: false,
+                observed_non_paste_clipboard: None,
+            },
+        );
+        ed_f.set_ui_health_identity(UiWindowRole::Main, UiSurfaceRoute::Embedded, 0);
+        ed_f.bind_diagnostics_session(guard.handle());
+        ed_f.set_ui_health_test_sink(Rc::clone(&sink));
+        ed_f.window_mut()
+            .set_headless_focus_request_result(Some(false));
+        ed_f.set_ui_health_clock_ms(Some(0));
+        let _ = ed_f.tick(0.0).expect("init two fields");
+        let ra = ed_f.driver().ui().rect("field_a_secret").expect("rect a");
+        let rb = ed_f.driver().ui().rect("field_b_secret").expect("rect b");
+        let (ax, ay) = (ra.x + ra.w * 0.5, ra.y + ra.h * 0.5);
+        let (bx, by) = (rb.x + rb.w * 0.5, rb.y + rb.h * 0.5);
+
+        // Click 1 on Field A -> rejection #1 on Field A (no emit).
+        ed_f.set_ui_health_clock_ms(Some(100));
+        ed_f.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, ax, ay, m0));
+        ed_f.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, ax, ay, m0));
+        let _ = ed_f.tick(1.0 / 60.0).expect("click field A");
+        assert_eq!(
+            ed_f.driver().ui().focused_id(),
+            Some(morf::Id::of("field_a_secret"))
+        );
+
+        // Click 1 on Field B while Field A was focused -> MUST attribute to Field B (count 1),
+        // NOT prematurely to Field A (which would have falsely emitted count 2)!
+        ed_f.set_ui_health_clock_ms(Some(400));
+        ed_f.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, bx, by, m0));
+        ed_f.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, bx, by, m0));
+        let _ = ed_f.tick(1.0 / 60.0).expect("click field B #1");
+        assert_eq!(
+            ed_f.driver().ui().focused_id(),
+            Some(morf::Id::of("field_b_secret"))
+        );
+        assert!(
+            sink.borrow().is_empty(),
+            "clicking Field B while Field A was focused must attribute to B, not emit on A"
+        );
+
+        // Send an ignored Backspace key + cosmetic repaint/geometry/IME-rect mutation on Field B
+        // itself + a generic non-paste clipboard read response -> MUST NOT reset Field B's
+        // rejection streak!
+        let (clip_tx, clip_rx) = std::sync::mpsc::channel();
+        clip_tx
+            .send(morf_os::ClipboardReadResult::Ready(Some(
+                "non_paste_clipboard_read".into(),
+            )))
+            .expect("send non-paste clip");
+        ed_f.window_mut()
+            .set_headless_pending_clipboard_result(Some(clip_rx));
+        ed_f.set_ui_health_clock_ms(Some(600));
+        ed_f.driver.view_mut().unrelated_dirty = true;
+        ed_f.driver.view_mut().request_non_paste_clipboard = true;
+        ed_f.window_mut().push_event(NativeEvent::KeyDown {
+            key: NativeKey::Backspace,
+            code: None,
+            text: String::new(),
+            mods: m0,
+            repeat: false,
+        });
+        let _ = ed_f
+            .tick(1.0 / 60.0)
+            .expect("ignored backspace + focused field repaint + non-paste clip request");
+        ed_f.set_ui_health_clock_ms(Some(650));
+        let _ = ed_f
+            .tick(1.0 / 60.0)
+            .expect("deliver non-paste clipboard response");
+        assert_eq!(
+            ed_f.driver().view().observed_non_paste_clipboard.as_deref(),
+            Some("non_paste_clipboard_read"),
+            "non-paste clipboard response should be consumed without counting as an accepted edit"
+        );
+
+        // Click 2 on Field B -> rejection #2 on Field B -> MUST emit FocusRequestRejectedLoop!
+        ed_f.set_ui_health_clock_ms(Some(900));
+        ed_f.window_mut()
+            .push_event(NativeEvent::PointerDown(NativeButton::Primary, bx, by, m0));
+        ed_f.window_mut()
+            .push_event(NativeEvent::PointerUp(NativeButton::Primary, bx, by, m0));
+        let _ = ed_f.tick(1.0 / 60.0).expect("click field B #2");
+        assert!(
+            sink.borrow()
+                .iter()
+                .any(|u| u.detector == UiHealthDetector::FocusRequestRejectedLoop),
+            "ignored key + unrelated view.changed() must NOT reset FocusRequestRejectedLoop on Field B"
+        );
+        sink.borrow_mut().clear();
+        ed_f.close();
+
+        // 4. D3: Evicting stale clipboard jobs backed by blocked worker threads returns immediately
+        // without synchronously `.join()`ing on the UI thread.
+        let mut ed_clip = open_ed(160, 80, 1.0, IdleTestView);
+        let mut unblockers = Vec::new();
+        let t_evict_start = Instant::now();
+        for _ in 0..(MAX_STALE_CLIPBOARD_JOBS + 2) {
+            let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+            let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+            let (res_tx, res_rx) = std::sync::mpsc::channel::<morf_os::ClipboardReadResult>();
+            let worker = std::thread::spawn(move || {
+                let _keep_tx = res_tx;
+                let _ = started_tx.send(());
+                let _ = unblock_rx.recv();
+            });
+            started_rx.recv().expect("clipboard worker started");
+            ed_clip.push_stale_clipboard_job(
+                morf_os::ClipboardJob::from_result_receiver_with_worker(res_rx, worker),
+            );
+            unblockers.push(unblock_tx);
+        }
+        assert!(
+            t_evict_start.elapsed() < Duration::from_millis(500),
+            "evicting stale ClipboardJobs must detach without blocking UI thread"
+        );
+        assert_eq!(ed_clip.stale_clipboard_jobs.len(), MAX_STALE_CLIPBOARD_JOBS);
+        ed_clip.close();
+        for tx in unblockers {
+            let _ = tx.send(());
+        }
+
+        // 5. D5: Production `start_file_drag` path in `sync_frame_os` enters
+        // `suspend_ui_health_modal_wait()` alongside `probe.suspend()` -> 2_500 ms frame during
+        // outbound file drag emits ZERO `MainThreadFrameStall` reports.
+        struct FileDragView {
+            start_drag: bool,
+        }
+        impl View for FileDragView {
+            fn build(&mut self, ui: &mut Ui) -> morf::El {
+                if std::mem::take(&mut self.start_drag) {
+                    ui.drag_files(vec![std::path::PathBuf::from("/tmp/sample.wav")]);
+                }
+                block(160.0, 80.0).id("drag_root")
+            }
+        }
+        let mut ed_drag = open_ed(160, 80, 1.0, FileDragView { start_drag: false });
+        ed_drag.set_ui_health_identity(UiWindowRole::Main, UiSurfaceRoute::Embedded, 0);
+        ed_drag.bind_diagnostics_session(guard.handle());
+        ed_drag.set_ui_health_test_sink(Rc::clone(&sink));
+        ed_drag.set_ui_health_clock_ms(Some(0));
+        let _ = ed_drag.tick(0.0).expect("init drag view");
+        ed_drag.set_ui_health_clock_ms(Some(1_000));
+        ed_drag.set_ui_health_frame_ms_override(Some(2_500));
+        ed_drag.driver.view_mut().start_drag = true;
+        ed_drag
+            .window_mut()
+            .push_event(NativeEvent::PointerMove(20.0, 20.0, m0));
+        let _ = ed_drag.tick(1.0 / 60.0).expect("outbound file drag tick");
+        assert!(
+            sink.borrow().is_empty(),
+            "production start_file_drag modal suspension must suppress false MainThreadFrameStall"
+        );
+        ed_drag.close();
+
+        drop(guard);
     }
 }
