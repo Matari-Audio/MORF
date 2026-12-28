@@ -107,6 +107,17 @@ pub fn read_at(samples: &[f32], places: &Places) -> Vec<f32> {
         .collect()
 }
 
+/// Reads linearly interpolated samples into reusable storage, replacing its contents.
+/// As with [`read_at`], missing neighbours contribute silence.
+pub fn read_at_into(samples: &[f32], places: &[(usize, f32)], out: &mut Vec<f32>) {
+    let get = |i: usize| samples.get(i).copied().unwrap_or(0.0);
+    out.clear();
+    out.extend(places.iter().map(|&(i, part)| {
+        let a = get(i);
+        a + part * (get(i.saturating_add(1)) - a)
+    }));
+}
+
 /// How alike two pictures are, `-1..=1`, whatever their size.
 #[must_use]
 pub fn alike(a: &[f32], b: &[f32]) -> f32 {
