@@ -8,9 +8,10 @@ use super::linux_sys::{
     x11_keysym, x11_mods,
 };
 use super::{
-    NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue,
-    NativeKey, NativeMods, RawSurfaceHandle, ResetReason, ScaleState, WindowError,
-    apply_pointer_reset, rgba_to_bgra, x11_button,
+    CpuSurfaceAlpha, NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent,
+    NativeInputQueue, NativeKey, NativeMods, RawSurfaceHandle, ResetReason, ScaleState,
+    WindowError, apply_pointer_reset, rgba8_to_bgra8_for_surface, rgba8_to_bgra8_for_surface_slice,
+    x11_button,
 };
 use std::ffi::{CStr, c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use std::os::fd::AsRawFd;
@@ -2013,6 +2014,23 @@ unsafe fn decode_xim_text(t: &XimText) -> Option<String> {
             }
         }
         Some(out)
+    }
+}
+
+/// Xlib `XShmPutImage` returns `Status` (`True` = non-zero on success, `False` = `0` on failure).
+#[inline]
+pub(super) const fn shm_put_image_succeeded(status: c_int) -> bool {
+    status != 0
+}
+
+/// Only depth-32 ARGB X11 visuals composite per-pixel alpha; depth-24 visuals ignore the alpha byte
+/// and must receive straight RGB without black-matting.
+#[inline]
+pub(super) const fn x11_cpu_surface_alpha(depth: c_uint) -> CpuSurfaceAlpha {
+    if depth == 32 {
+        CpuSurfaceAlpha::AlphaAware
+    } else {
+        CpuSurfaceAlpha::Opaque
     }
 }
 
@@ -6688,10 +6706,22 @@ impl X11Window {
         self.shm_buf.as_ref().is_some_and(|b| b.attached)
     }
 
+    #[allow(dead_code)]
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
+        self.present_rgba8_with_alpha(w, h, rgba, super::CpuAlphaMode::Straight)
+    }
+
+    pub(super) fn present_rgba8_with_alpha(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        alpha: super::CpuAlphaMode,
+    ) -> Result<(), WindowError> {
         if self.destroyed || self.disconnected {
             return Err(WindowError::PresentFailed);
         }
+        let surface_alpha = x11_cpu_surface_alpha(self.depth);
         // R2: issue any deferred child XResizeWindow right before blitting into the same X11
         // request batch so the window geometry updates atomically with the freshly rendered pixels.
         self.flush_pending_win_resize(false);
@@ -6702,25 +6732,28 @@ impl X11Window {
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(shm.info.shmaddr.cast::<u8>(), rgba.len())
             };
-            for (s, d) in rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-            {
-                d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
-            }
-            unsafe {
-                (fns.put_image)(self.dpy, self.win, self.gc, shm.image, 0, 0, 0, 0, w, h, 0);
-                if let Some(xsync) = self.fns.sync {
-                    xsync(self.dpy, 0);
-                } else {
-                    (self.fns.flush)(self.dpy);
+            rgba8_to_bgra8_for_surface_slice(rgba, alpha, surface_alpha, dst);
+            let status = unsafe {
+                (fns.put_image)(self.dpy, self.win, self.gc, shm.image, 0, 0, 0, 0, w, h, 0)
+            };
+            if shm_put_image_succeeded(status) {
+                unsafe {
+                    if let Some(xsync) = self.fns.sync {
+                        xsync(self.dpy, 0);
+                    } else {
+                        (self.fns.flush)(self.dpy);
+                    }
                 }
+                return Ok(());
             }
-            return Ok(());
+            // XShmPutImage returns Status 0 on failure: retire MIT-SHM and fall back cleanly
+            // to standard XPutImage (returning `Err(PresentFailed)` if fallback also fails).
+            self.shm_disabled = true;
+            if let Some(old) = self.shm_buf.take() {
+                old.destroy(self.dpy, self.fns.flush, self.xcb.as_ref());
+            }
         }
-        rgba_to_bgra(rgba, &mut self.bgra);
+        rgba8_to_bgra8_for_surface(rgba, alpha, surface_alpha, &mut self.bgra);
         let img = unsafe {
             (self.fns.create_image)(
                 self.dpy,
@@ -9582,5 +9615,69 @@ mod tests {
         assert!(X11ModTracker::is_modifier_keysym(0xFF7F)); // XK_Num_Lock
         assert!(!X11ModTracker::is_modifier_keysym(0x0061)); // 'a'
         assert!(!X11ModTracker::is_modifier_keysym(0xFF0D)); // Return
+    }
+
+    #[test]
+    fn x11_shm_put_image_failure_retires_shm_and_falls_back_or_errors() {
+        assert!(!shm_put_image_succeeded(0));
+        assert!(shm_put_image_succeeded(1));
+        assert_eq!(x11_cpu_surface_alpha(32), CpuSurfaceAlpha::AlphaAware);
+        assert_eq!(x11_cpu_surface_alpha(24), CpuSurfaceAlpha::Opaque);
+        assert_eq!(x11_cpu_surface_alpha(16), CpuSurfaceAlpha::Opaque);
+
+        // anti-slop:allow-silent-return requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let mut win =
+            X11Window::open_with_options(0, 32, 32, &super::super::WindowOpenOptions::default())
+                .expect("open X11 window under DISPLAY");
+        unsafe extern "C" fn failing_shm_put_image(
+            _: Ptr,
+            _: c_ulong,
+            _: Ptr,
+            _: *mut XImage,
+            _: c_int,
+            _: c_int,
+            _: c_int,
+            _: c_int,
+            _: c_uint,
+            _: c_uint,
+            _: c_int,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn failing_create_image(
+            _: Ptr,
+            _: Ptr,
+            _: c_uint,
+            _: c_int,
+            _: c_int,
+            _: *mut c_char,
+            _: c_uint,
+            _: c_uint,
+            _: c_int,
+            _: c_int,
+        ) -> *mut XImage {
+            null_mut()
+        }
+
+        let frame = vec![0xffu8; 32 * 32 * 4];
+        if let Some(fns) = win.shm_fns.as_mut() {
+            fns.put_image = failing_shm_put_image;
+            // XShmPutImage returns 0 -> must retire MIT-SHM cleanly and succeed via XPutImage fallback.
+            win.present_rgba8(32, 32, &frame)
+                .expect("failing XShmPutImage must fall back to XPutImage");
+            assert!(
+                win.shm_disabled && !win.uses_mit_shm(),
+                "failed XShmPutImage must retire MIT-SHM and drop shm buffer"
+            );
+        }
+        // When fallback image creation also fails, present_rgba8 must propagate Err(PresentFailed).
+        win.fns.create_image = failing_create_image;
+        assert!(matches!(
+            win.present_rgba8(32, 32, &frame),
+            Err(WindowError::PresentFailed)
+        ));
     }
 }

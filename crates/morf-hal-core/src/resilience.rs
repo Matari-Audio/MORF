@@ -710,12 +710,25 @@ pub const fn classify_metal_cb_error(code: isize) -> GpuErrorClass {
     }
 }
 
+/// Alpha encoding of an 8-bit sRGB CPU fallback pixel buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CpuAlphaMode {
+    /// Straight (unassociated) alpha: RGB channels are not multiplied by alpha.
+    /// Matches MORF's software `Pixmap` output (`write_srgb_rgba8` / `write_hdr_srgb_rgba8`).
+    Straight,
+    /// Premultiplied (associated) alpha: RGB channels are premultiplied by alpha (`rgb <= a`).
+    /// Required by OS compositors such as CoreGraphics (`PremultipliedLast`) and Wayland (`ARGB8888`).
+    Premultiplied,
+}
+
 /// Explicit pixel-format invariants enforced when presenting CPU fallback frames over a native surface.
 ///
-/// Matches MORF's software `Pixmap`: premultiplied-alpha sRGB `RGBA8` with `row_pitch >= width * 4`.
+/// Carries the buffer's honest [`CpuAlphaMode`] (`Straight` for MORF's software `Pixmap` or
+/// `Premultiplied` for already-premultiplied presentation buffers), sRGB color space, and
+/// `row_pitch_bytes >= width * 4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuFallbackPixelContract {
-    pub premultiplied_alpha: bool,
+    pub alpha_mode: CpuAlphaMode,
     pub srgb_color_space: bool,
     pub width: u32,
     pub height: u32,
@@ -723,10 +736,23 @@ pub struct CpuFallbackPixelContract {
 }
 
 impl CpuFallbackPixelContract {
+    /// Contract matching MORF's software `Pixmap`: straight-alpha sRGB `RGBA8` with tight pitch.
+    #[must_use]
+    pub const fn rgba8_straight_srgb(width: u32, height: u32) -> Self {
+        Self {
+            alpha_mode: CpuAlphaMode::Straight,
+            srgb_color_space: true,
+            width,
+            height,
+            row_pitch_bytes: (width as usize).saturating_mul(4),
+        }
+    }
+
+    /// Contract for an already-premultiplied sRGB `RGBA8` presentation buffer with tight pitch.
     #[must_use]
     pub const fn rgba8_premul_srgb(width: u32, height: u32) -> Self {
         Self {
-            premultiplied_alpha: true,
+            alpha_mode: CpuAlphaMode::Premultiplied,
             srgb_color_space: true,
             width,
             height,
@@ -735,9 +761,6 @@ impl CpuFallbackPixelContract {
     }
 
     pub const fn validate_buffer(&self, byte_len: usize) -> Result<(), &'static str> {
-        if !self.premultiplied_alpha {
-            return Err("CPU fallback surface requires premultiplied alpha");
-        }
         if !self.srgb_color_space {
             return Err("CPU fallback surface requires sRGB color space");
         }

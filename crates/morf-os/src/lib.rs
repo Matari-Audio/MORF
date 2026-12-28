@@ -63,12 +63,12 @@ pub use floating::{
     clamp_size_to_bounds, resolve_placement,
 };
 pub use native_window::{
-    EmbeddedWakeOutcome, MainThreadError, MainThreadPump, MainThreadStep, MainThreadWaker,
-    NamedMutexGuard, NativeButton, NativeEvent, NativeImeEvent, NativeInputEvent, NativeInputQueue,
-    NativeKey, NativeMods, NativeWindow, ParentWindow, RawSurfaceHandle, ScrollMeta, ScrollPhase,
-    TopLevelKind, WaitWake, WakeHandle, WindowError, WindowOpenOptions, WindowResizeLimits,
-    WindowVisibilitySnapshot, acquire_named_mutex, dispatch_on_main_thread, dock_outputs,
-    is_macos_main_thread, run_on_main_thread,
+    CpuAlphaMode, CpuSurfaceAlpha, EmbeddedWakeOutcome, MainThreadError, MainThreadPump,
+    MainThreadStep, MainThreadWaker, NamedMutexGuard, NativeButton, NativeEvent, NativeImeEvent,
+    NativeInputEvent, NativeInputQueue, NativeKey, NativeMods, NativeWindow, ParentWindow,
+    RawSurfaceHandle, ScrollMeta, ScrollPhase, TopLevelKind, WaitWake, WakeHandle, WindowError,
+    WindowOpenOptions, WindowResizeLimits, WindowVisibilitySnapshot, acquire_named_mutex,
+    dispatch_on_main_thread, dock_outputs, is_macos_main_thread, run_on_main_thread,
 };
 #[cfg(target_os = "linux")]
 pub use native_window::{EventFdMux, probe_linux_display_libs};

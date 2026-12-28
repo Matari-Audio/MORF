@@ -357,15 +357,22 @@ pub enum NativeButton {
 }
 
 impl NativeButton {
+    const COUNT: usize = 5;
+
+    #[must_use]
+    const fn index(self) -> usize {
+        match self {
+            Self::Primary => 0,
+            Self::Secondary => 1,
+            Self::Middle => 2,
+            Self::Back => 3,
+            Self::Forward => 4,
+        }
+    }
+
     #[must_use]
     const fn bit(self) -> u8 {
-        match self {
-            Self::Primary => 1 << 0,
-            Self::Secondary => 1 << 1,
-            Self::Middle => 1 << 2,
-            Self::Back => 1 << 3,
-            Self::Forward => 1 << 4,
-        }
+        1 << self.index()
     }
 }
 
@@ -851,6 +858,11 @@ pub type NativeInputEvent = NativeEvent;
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct NativeInputQueue {
     events: Vec<NativeEvent>,
+    /// Pointer buttons currently held across drains so multi-tick drags preserve peak excursion.
+    held_buttons: NativeButtons,
+    /// Per-button press origin `(x, y)` indexed by [`NativeButton::index`] for bounding coalesced
+    /// drag excursion envelopes relative to every currently held button.
+    drag_anchors: [Option<(f32, f32)>; NativeButton::COUNT],
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -915,7 +927,11 @@ impl NativeInputQueue {
 
     #[must_use]
     pub const fn new() -> Self {
-        Self { events: Vec::new() }
+        Self {
+            events: Vec::new(),
+            held_buttons: NativeButtons::EMPTY,
+            drag_anchors: [None; NativeButton::COUNT],
+        }
     }
 
     /// Pushes `ev` into `out`, coalescing adjacent `PointerMove` events with identical modifiers.
@@ -930,9 +946,108 @@ impl NativeInputQueue {
         out.push(ev);
     }
 
-    /// Enqueues a [`NativeEvent`] in causal order, coalescing only adjacent compatible `PointerMove`.
+    /// Pushes a held-button `PointerMove` preserving a bounded excursion envelope relative to
+    /// every active press anchor in `anchors` so fast out-and-back drags never collapse into a
+    /// click, regardless of button press order.
+    ///
+    /// For each active held button anchor, retains the farthest point from the trailing compatible
+    /// `PointerMove` run (when strictly farther than the newest position `(x, y)`), deduplicated
+    /// in chronological order before the latest `(x, y)`. Single-button drags retain at most 2
+    /// points `[peak, latest]` (1 point when monotonic); multi-button drags are bounded at
+    /// `<= active_buttons + 1 <= 6` points with zero heap allocation.
+    fn push_drag_move(
+        out: &mut Vec<NativeEvent>,
+        anchors: &[Option<(f32, f32)>; NativeButton::COUNT],
+        x: f32,
+        y: f32,
+        mods: NativeMods,
+    ) {
+        let dist_sq = |px: f32, py: f32, anchor: (f32, f32)| -> f32 {
+            let (dx, dy) = (px - anchor.0, py - anchor.1);
+            let d2 = dx * dx + dy * dy;
+            if d2.is_finite() { d2 } else { 0.0 }
+        };
+
+        let mut run_start = out.len();
+        while run_start > 0 {
+            if let NativeEvent::PointerMove(_, _, m) = out[run_start - 1]
+                && m == mods
+            {
+                run_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if run_start == out.len() {
+            out.push(NativeEvent::PointerMove(x, y, mods));
+            return;
+        }
+
+        // Collect the best existing run index (if strictly farther than `(x, y)`) for each anchor.
+        let mut keep_indices = [None::<usize>; NativeButton::COUNT];
+        let mut keep_len = 0usize;
+        for anchor in anchors.iter().flatten().copied() {
+            let mut best_d = dist_sq(x, y, anchor);
+            let mut best_idx = None;
+            for (idx, ev) in out[run_start..].iter().enumerate() {
+                if let NativeEvent::PointerMove(px, py, _) = *ev {
+                    let d = dist_sq(px, py, anchor);
+                    if d > best_d {
+                        best_d = d;
+                        best_idx = Some(run_start + idx);
+                    }
+                }
+            }
+            if let Some(bi) = best_idx
+                && !keep_indices[..keep_len].contains(&Some(bi))
+            {
+                keep_indices[keep_len] = Some(bi);
+                keep_len += 1;
+            }
+        }
+
+        // Sort kept indices chronologically (at most 5 elements) and compact in place before `(x, y)`.
+        keep_indices[..keep_len].sort_unstable();
+        let mut kept_points = [(0.0f32, 0.0f32); NativeButton::COUNT];
+        for (dst, idx) in kept_points[..keep_len]
+            .iter_mut()
+            .zip(keep_indices[..keep_len].iter().flatten().copied())
+        {
+            if let NativeEvent::PointerMove(px, py, _) = out[idx] {
+                *dst = (px, py);
+            }
+        }
+        out.truncate(run_start);
+        for &(px, py) in &kept_points[..keep_len] {
+            out.push(NativeEvent::PointerMove(px, py, mods));
+        }
+        out.push(NativeEvent::PointerMove(x, y, mods));
+    }
+
+    /// Enqueues a [`NativeEvent`] in causal order, coalescing only adjacent compatible `PointerMove`
+    /// while preserving a bounded excursion envelope relative to every currently held button origin.
     pub fn push(&mut self, ev: NativeEvent) {
-        Self::push_coalesced(&mut self.events, ev);
+        match ev {
+            NativeEvent::PointerDown(btn, x, y, _) => {
+                self.drag_anchors[btn.index()] = Some((x, y));
+                self.held_buttons.insert(btn);
+                self.events.push(ev);
+            }
+            NativeEvent::PointerUp(btn, _, _, _) => {
+                self.held_buttons.remove(btn);
+                self.drag_anchors[btn.index()] = None;
+                self.events.push(ev);
+            }
+            NativeEvent::PointerCancel => {
+                self.held_buttons.clear();
+                self.drag_anchors = [None; NativeButton::COUNT];
+                self.events.push(ev);
+            }
+            NativeEvent::PointerMove(x, y, mods) if !self.held_buttons.is_empty() => {
+                Self::push_drag_move(&mut self.events, &self.drag_anchors, x, y, mods);
+            }
+            other => Self::push_coalesced(&mut self.events, other),
+        }
     }
 
     /// Enqueues an IME event in causal arrival order.
@@ -951,11 +1066,9 @@ impl NativeInputQueue {
         }
     }
 
-    /// Drains all queued events into `out`, preserving causal order and boundary motion coalescing.
+    /// Drains all queued events into `out`, preserving causal order and drag excursion envelopes.
     pub fn drain_into(&mut self, out: &mut Vec<NativeEvent>) {
-        for ev in self.events.drain(..) {
-            Self::push_coalesced(out, ev);
-        }
+        out.append(&mut self.events);
     }
 
     #[must_use]
@@ -970,6 +1083,8 @@ impl NativeInputQueue {
 
     pub fn clear(&mut self) {
         self.events.clear();
+        self.held_buttons.clear();
+        self.drag_anchors = [None; NativeButton::COUNT];
     }
 
     pub fn last_mut(&mut self) -> Option<&mut NativeEvent> {
@@ -1671,17 +1786,147 @@ impl EventFdMux {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(super) fn rgba_to_bgra(rgba: &[u8], out: &mut Vec<u8>) {
-    out.resize(rgba.len(), 0);
+/// CoreGraphics `kCGImageAlphaPremultipliedLast` (`1`, NOT `3` which is straight `kCGImageAlphaLast`).
+#[cfg(any(target_os = "macos", test))]
+pub(super) const CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+
+/// Alpha encoding of an 8-bit sRGB CPU pixel buffer passed to [`NativeWindow::present_rgba8_with_alpha`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CpuAlphaMode {
+    /// Straight (unassociated) alpha: RGB channels are not multiplied by alpha (matches MORF `Pixmap`).
+    #[default]
+    Straight,
+    /// Premultiplied (associated) alpha: RGB channels are already multiplied by alpha.
+    Premultiplied,
+}
+
+/// Whether an OS presentation surface consumes per-pixel premultiplied alpha (`AlphaAware`, e.g.
+/// Wayland `WL_SHM_FORMAT_ARGB8888`, X11 depth-32 ARGB visual, macOS `kCGImageAlphaPremultipliedLast`)
+/// or ignores the alpha channel (`Opaque`, e.g. Win32 `StretchDIBits` `SRCCOPY`, X11 depth-24 visual).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CpuSurfaceAlpha {
+    /// Destination ignores alpha: preserve straight RGB channels without black-matting.
+    Opaque,
+    /// Destination composites premultiplied alpha: premultiply straight RGB channels once.
+    AlphaAware,
+}
+
+/// Premultiplies one straight 8-bit color channel by 8-bit alpha with exact rounding and an
+/// identity fast path for opaque (`a == 255`) and transparent (`a == 0`) pixels.
+#[inline]
+#[must_use]
+pub const fn premul_channel_u8(c: u8, a: u8) -> u8 {
+    match a {
+        255 => c,
+        0 => 0,
+        _ => ((c as u16 * a as u16 + 127) / 255) as u8,
+    }
+}
+
+/// Converts an `RGBA8` sRGB buffer with the given [`CpuAlphaMode`] into premultiplied `RGBA8`
+/// (preserving opaque `a == 255` pixels identically).
+#[must_use]
+pub fn rgba8_to_premul_rgba8(rgba: &[u8], alpha: CpuAlphaMode) -> Vec<u8> {
+    if alpha == CpuAlphaMode::Premultiplied {
+        return rgba.to_vec();
+    }
+    let mut out = vec![0u8; rgba.len()];
     for (s, d) in rgba
         .as_chunks::<4>()
         .0
         .iter()
         .zip(out.as_chunks_mut::<4>().0.iter_mut())
     {
-        d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+        let a = s[3];
+        if a == 255 {
+            d.copy_from_slice(s);
+        } else if a == 0 {
+            d.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            d.copy_from_slice(&[
+                premul_channel_u8(s[0], a),
+                premul_channel_u8(s[1], a),
+                premul_channel_u8(s[2], a),
+                a,
+            ]);
+        }
     }
+    out
+}
+
+/// Converts an `RGBA8` sRGB buffer with the given [`CpuAlphaMode`] into `BGRA8` matching the
+/// destination surface's [`CpuSurfaceAlpha`] contract inside `dst`.
+///
+/// - `CpuSurfaceAlpha::AlphaAware` + `CpuAlphaMode::Straight`: premultiplies RGB by alpha once
+///   (with an identity fast path for `a == 255`).
+/// - `CpuSurfaceAlpha::Opaque` or `CpuAlphaMode::Premultiplied`: preserves RGB channels directly
+///   without darkening straight pixels against black or double-premultiplying.
+pub fn rgba8_to_bgra8_for_surface_slice(
+    rgba: &[u8],
+    alpha: CpuAlphaMode,
+    surface: CpuSurfaceAlpha,
+    dst: &mut [u8],
+) {
+    if surface == CpuSurfaceAlpha::Opaque || alpha == CpuAlphaMode::Premultiplied {
+        for (s, d) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
+            d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+        }
+        return;
+    }
+    for (s, d) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = s[3];
+        if a == 255 {
+            d.copy_from_slice(&[s[2], s[1], s[0], 255]);
+        } else if a == 0 {
+            d.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            d.copy_from_slice(&[
+                premul_channel_u8(s[2], a),
+                premul_channel_u8(s[1], a),
+                premul_channel_u8(s[0], a),
+                a,
+            ]);
+        }
+    }
+}
+
+/// Converts an `RGBA8` sRGB buffer into `BGRA8` matching `surface`, resizing `out` to `rgba.len()`.
+pub fn rgba8_to_bgra8_for_surface(
+    rgba: &[u8],
+    alpha: CpuAlphaMode,
+    surface: CpuSurfaceAlpha,
+    out: &mut Vec<u8>,
+) {
+    out.resize(rgba.len(), 0);
+    rgba8_to_bgra8_for_surface_slice(rgba, alpha, surface, out);
+}
+
+/// Converts an `RGBA8` sRGB buffer with the given [`CpuAlphaMode`] into premultiplied `BGRA8`
+/// inside `dst` (preserving opaque `a == 255` pixels identically).
+pub fn rgba8_to_premul_bgra8_slice(rgba: &[u8], alpha: CpuAlphaMode, dst: &mut [u8]) {
+    rgba8_to_bgra8_for_surface_slice(rgba, alpha, CpuSurfaceAlpha::AlphaAware, dst);
+}
+
+/// Converts an `RGBA8` sRGB buffer with the given [`CpuAlphaMode`] into premultiplied `BGRA8`,
+/// resizing `out` to match `rgba.len()`.
+pub fn rgba8_to_premul_bgra8(rgba: &[u8], alpha: CpuAlphaMode, out: &mut Vec<u8>) {
+    rgba8_to_bgra8_for_surface(rgba, alpha, CpuSurfaceAlpha::AlphaAware, out);
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[allow(dead_code)]
+pub(super) fn rgba_to_bgra(rgba: &[u8], out: &mut Vec<u8>) {
+    rgba8_to_premul_bgra8(rgba, CpuAlphaMode::Premultiplied, out);
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1959,6 +2204,7 @@ pub(super) fn win32_apply_char(
 ) {
     let mut q = NativeInputQueue {
         events: std::mem::take(events),
+        ..NativeInputQueue::new()
     };
     win32_apply_char_queue(&mut q, last_keydown_vk, ch, mods);
     *events = q.events;
@@ -3116,6 +3362,15 @@ pub struct ClipboardJob {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl ClipboardJob {
+    /// Creates a pending clipboard job backed by a caller-supplied channel (for deterministic async tests).
+    #[must_use]
+    pub fn from_receiver(result: std::sync::mpsc::Receiver<Option<String>>) -> Self {
+        Self {
+            result,
+            worker: None,
+        }
+    }
+
     pub fn try_result(&self) -> Option<Option<String>> {
         match self.result.try_recv() {
             Ok(text) => Some(text),
@@ -4064,8 +4319,51 @@ impl NativeWindow {
         }
     }
 
+    /// Scripts a pending asynchronous clipboard response on a headless test window.
+    /// Passing `Some(rx)` appends to the FIFO queue of pending headless clipboard jobs;
+    /// passing `None` clears all scripted pending clipboard jobs.
+    pub fn set_headless_pending_clipboard(
+        &mut self,
+        rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    ) {
+        if let Backend::Headless(h) = &mut self.backend
+            && let Ok(mut guard) = h.pending_clipboard_rx.lock()
+        {
+            match rx {
+                Some(rx) => guard.push_back(rx),
+                None => guard.clear(),
+            }
+        }
+    }
+
+    /// Overrides the observed outcome of [`Self::request_focus`] on a headless test window
+    /// (`None` restores normal immediate acceptance).
+    pub fn set_headless_focus_request_result(&mut self, result: Option<bool>) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.focus_request_override = result;
+        }
+    }
+
+    /// Number of positive [`Self::request_focus`]`(true)` calls observed on a headless test window.
+    #[must_use]
+    pub fn headless_focus_request_count(&self) -> usize {
+        self.headless().map_or(0, |h| h.focus_request_count)
+    }
+
+    /// Last [`CpuAlphaMode`] passed to [`Self::present_rgba8_with_alpha`] on a headless test window.
+    #[must_use]
+    pub fn headless_last_alpha_mode(&self) -> Option<CpuAlphaMode> {
+        Some(self.headless()?.last_alpha_mode)
+    }
+
     /// Start a read without waiting for remote selection owners.
     pub fn request_clipboard(&self) -> ClipboardResponse {
+        if let Backend::Headless(h) = &self.backend
+            && let Ok(mut guard) = h.pending_clipboard_rx.lock()
+            && let Some(rx) = guard.pop_front()
+        {
+            return ClipboardResponse::Pending(ClipboardJob::from_receiver(rx));
+        }
         match self.clipboard_read() {
             ClipboardRead::Ready(text) => ClipboardResponse::Ready(text),
             #[cfg(target_os = "linux")]
@@ -4178,6 +4476,16 @@ impl NativeWindow {
     /// Request focus without treating submission as an acknowledgement.
     /// Returns the observed focus when available. Subsequent changes arrive via [`NativeEvent::FocusChanged`].
     pub fn request_focus(&mut self, focused: bool) -> Option<bool> {
+        if let Backend::Headless(h) = &mut self.backend {
+            if focused {
+                h.focus_request_count = h.focus_request_count.saturating_add(1);
+                let granted = h.focus_request_override.unwrap_or(true);
+                h.focused = granted;
+                return Some(granted);
+            }
+            h.focused = false;
+            return Some(false);
+        }
         let state = self.set_keyboard_focus(focused);
         match &self.backend {
             #[cfg(target_os = "linux")]
@@ -4308,11 +4616,24 @@ impl NativeWindow {
         }
     }
 
+    /// Presents a straight-alpha sRGB `RGBA8` pixel buffer (matching MORF's software `Pixmap`).
     pub fn present_rgba8(
         &mut self,
         width: u32,
         height: u32,
         rgba: &[u8],
+    ) -> Result<(), WindowError> {
+        self.present_rgba8_with_alpha(width, height, rgba, CpuAlphaMode::Straight)
+    }
+
+    /// Presents an sRGB `RGBA8` pixel buffer carrying an explicit [`CpuAlphaMode`], premultiplying
+    /// once at OS presentation sinks that require premultiplied alpha.
+    pub fn present_rgba8_with_alpha(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        alpha: CpuAlphaMode,
     ) -> Result<(), WindowError> {
         let exp = (width as usize)
             .checked_mul(height as usize)
@@ -4331,9 +4652,10 @@ impl NativeWindow {
                 }
                 h.pixels.clear();
                 h.pixels.extend_from_slice(rgba);
+                h.last_alpha_mode = alpha;
                 Ok(())
             },
-            w => w.present_rgba8(width, height, rgba)
+            w => w.present_rgba8_with_alpha(width, height, rgba, alpha)
         )
     }
 
@@ -6723,5 +7045,236 @@ mod tests {
 
         // Thread A must replay Thread B's wake after unlocking so neither wake is lost.
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn native_input_queue_preserves_drag_excursion_envelope_across_coalescing() {
+        let m0 = NativeMods::default();
+        let mut q = NativeInputQueue::new();
+
+        // 1. Out-and-back drag within one drain preserves peak (50, 10) + latest (10, 10).
+        q.push(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        q.push(NativeEvent::PointerMove(25.0, 10.0, m0));
+        q.push(NativeEvent::PointerMove(50.0, 10.0, m0));
+        q.push(NativeEvent::PointerMove(30.0, 10.0, m0));
+        q.push(NativeEvent::PointerMove(10.0, 10.0, m0));
+        q.push(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+
+        let mut drained = Vec::new();
+        q.drain_into(&mut drained);
+        assert_eq!(
+            drained,
+            vec![
+                NativeEvent::PointerDown(NativeButton::Primary, 10.0, 10.0, m0),
+                NativeEvent::PointerMove(50.0, 10.0, m0),
+                NativeEvent::PointerMove(10.0, 10.0, m0),
+                NativeEvent::PointerUp(NativeButton::Primary, 10.0, 10.0, m0),
+            ],
+            "out-and-back drag must retain bounded 2-point [peak, latest] excursion envelope"
+        );
+
+        // 2. Multi-tick drag: PointerDown drained in tick 1, out-and-back drag in tick 2.
+        drained.clear();
+        q.push(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        q.drain_into(&mut drained);
+        drained.clear();
+        q.push(NativeEvent::PointerMove(40.0, 10.0, m0));
+        q.push(NativeEvent::PointerMove(60.0, 10.0, m0));
+        q.push(NativeEvent::PointerMove(10.0, 10.0, m0));
+        q.push(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        q.drain_into(&mut drained);
+        assert_eq!(
+            drained,
+            vec![
+                NativeEvent::PointerMove(60.0, 10.0, m0),
+                NativeEvent::PointerMove(10.0, 10.0, m0),
+                NativeEvent::PointerUp(NativeButton::Primary, 10.0, 10.0, m0),
+            ],
+            "multi-tick held drag must still preserve peak excursion across drains"
+        );
+
+        // 3. Multi-button drag: hold Secondary at (0,10), press Primary at (100,10), coalesce
+        //    (90,10) -> (100,10) -> excursion (90,10) MUST be preserved relative to Primary's press.
+        drained.clear();
+        q.push(NativeEvent::PointerDown(
+            NativeButton::Secondary,
+            0.0,
+            10.0,
+            m0,
+        ));
+        q.push(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            100.0,
+            10.0,
+            m0,
+        ));
+        q.push(NativeEvent::PointerMove(90.0, 10.0, m0));
+        q.push(NativeEvent::PointerMove(100.0, 10.0, m0));
+        q.push(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            100.0,
+            10.0,
+            m0,
+        ));
+        q.push(NativeEvent::PointerUp(
+            NativeButton::Secondary,
+            100.0,
+            10.0,
+            m0,
+        ));
+        q.drain_into(&mut drained);
+        assert_eq!(
+            drained,
+            vec![
+                NativeEvent::PointerDown(NativeButton::Secondary, 0.0, 10.0, m0),
+                NativeEvent::PointerDown(NativeButton::Primary, 100.0, 10.0, m0),
+                NativeEvent::PointerMove(90.0, 10.0, m0),
+                NativeEvent::PointerMove(100.0, 10.0, m0),
+                NativeEvent::PointerUp(NativeButton::Primary, 100.0, 10.0, m0),
+                NativeEvent::PointerUp(NativeButton::Secondary, 100.0, 10.0, m0),
+            ],
+            "multi-button press must re-anchor excursion origin to the new button press"
+        );
+
+        // 3b. Reverse multi-button drag: hold Primary at (10,10), press Secondary at (13,10),
+        //     coalesce (15,10) -> (10,10) -> (15,10) MUST be preserved relative to Primary's
+        //     origin even though dist((15,10),(13,10))=2 < dist((10,10),(13,10))=3.
+        drained.clear();
+        q.push(NativeEvent::PointerDown(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        q.push(NativeEvent::PointerDown(
+            NativeButton::Secondary,
+            13.0,
+            10.0,
+            m0,
+        ));
+        q.push(NativeEvent::PointerMove(15.0, 10.0, m0));
+        q.push(NativeEvent::PointerMove(10.0, 10.0, m0));
+        q.push(NativeEvent::PointerUp(
+            NativeButton::Primary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        q.push(NativeEvent::PointerUp(
+            NativeButton::Secondary,
+            10.0,
+            10.0,
+            m0,
+        ));
+        q.drain_into(&mut drained);
+        assert_eq!(
+            drained,
+            vec![
+                NativeEvent::PointerDown(NativeButton::Primary, 10.0, 10.0, m0),
+                NativeEvent::PointerDown(NativeButton::Secondary, 13.0, 10.0, m0),
+                NativeEvent::PointerMove(15.0, 10.0, m0),
+                NativeEvent::PointerMove(10.0, 10.0, m0),
+                NativeEvent::PointerUp(NativeButton::Primary, 10.0, 10.0, m0),
+                NativeEvent::PointerUp(NativeButton::Secondary, 10.0, 10.0, m0),
+            ],
+            "multi-button drag must preserve excursion relative to EVERY held button origin"
+        );
+
+        // 4. Pure hover (no button held) still collapses to a single latest PointerMove.
+        drained.clear();
+        q.push(NativeEvent::PointerMove(50.0, 10.0, m0));
+        q.push(NativeEvent::PointerMove(10.0, 10.0, m0));
+        q.drain_into(&mut drained);
+        assert_eq!(drained, vec![NativeEvent::PointerMove(10.0, 10.0, m0)]);
+    }
+
+    #[test]
+    fn cpu_alpha_premultiplication_preserves_opaque_and_converts_translucent_accurately() {
+        // CoreGraphics kCGImageAlphaPremultipliedLast MUST be 1 (NOT 3 = kCGImageAlphaLast).
+        assert_eq!(CG_IMAGE_ALPHA_PREMULTIPLIED_LAST, 1);
+        assert_ne!(CG_IMAGE_ALPHA_PREMULTIPLIED_LAST, 3);
+
+        let straight = [
+            255, 0, 0, 255, // opaque red
+            255, 0, 0, 128, // half-alpha red
+            0, 0, 0, 0, // transparent black
+            255, 128, 64, 0, // transparent non-zero straight RGB
+        ];
+        let premul_rgba = rgba8_to_premul_rgba8(&straight, CpuAlphaMode::Straight);
+        assert_eq!(
+            premul_rgba,
+            vec![
+                255, 0, 0, 255, // zero drift on opaque
+                128, 0, 0, 128, // exact half-alpha red
+                0, 0, 0, 0, // transparent
+                0, 0, 0, 0, // zeroed RGB when a == 0
+            ]
+        );
+        // Already-premultiplied buffers must not be double-premultiplied.
+        assert_eq!(
+            rgba8_to_premul_rgba8(&premul_rgba, CpuAlphaMode::Premultiplied),
+            premul_rgba
+        );
+
+        // Alpha-aware BGRA surfaces (Wayland ARGB8888, X11 depth-32) premultiply translucent pixels.
+        let mut bgra_alpha = Vec::new();
+        rgba8_to_bgra8_for_surface(
+            &straight,
+            CpuAlphaMode::Straight,
+            CpuSurfaceAlpha::AlphaAware,
+            &mut bgra_alpha,
+        );
+        assert_eq!(
+            bgra_alpha,
+            vec![
+                0, 0, 255, 255, // opaque red in BGRA
+                0, 0, 128, 128, // half-alpha red premultiplied in BGRA
+                0, 0, 0, 0, // transparent
+                0, 0, 0, 0, // transparent
+            ]
+        );
+        let mut bgra_premul = Vec::new();
+        rgba8_to_premul_bgra8(&premul_rgba, CpuAlphaMode::Premultiplied, &mut bgra_premul);
+        assert_eq!(bgra_premul, bgra_alpha);
+
+        // Opaque/alpha-ignoring BGRA surfaces (Win32 StretchDIBits SRCCOPY, X11 depth-24) MUST
+        // preserve straight RGB channels without darkening translucent pixels against black.
+        let mut bgra_opaque = Vec::new();
+        rgba8_to_bgra8_for_surface(
+            &straight,
+            CpuAlphaMode::Straight,
+            CpuSurfaceAlpha::Opaque,
+            &mut bgra_opaque,
+        );
+        assert_eq!(
+            bgra_opaque,
+            vec![
+                0, 0, 255, 255, // opaque red preserved
+                0, 0, 255,
+                128, // half-alpha red preserves straight R=255 (no black darkening)
+                0, 0, 0, 0, // transparent black
+                64, 128, 255, 0, // straight RGB preserved untouched on opaque sink
+            ]
+        );
     }
 }
