@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "moose-morf"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "moose-core",
  "moose-install",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "morf"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "morf-core",
  "morf-font",
@@ -1144,11 +1144,11 @@ dependencies = [
 
 [[package]]
 name = "morf-core"
-version = "2.3.1"
+version = "2.3.2"
 
 [[package]]
 name = "morf-font"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "morf-text",
  "skrifa",
@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "morf-geometry"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "png",
  "proptest",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "morf-gpu"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "morf-core",
  "morf-geometry",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "morf-hal-core"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "morf-hal-d3d11"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "morf-hal-metal"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "morf-hal-native"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "ash",
  "morf-core",
@@ -1220,11 +1220,11 @@ dependencies = [
 
 [[package]]
 name = "morf-interact"
-version = "2.3.1"
+version = "2.3.2"
 
 [[package]]
 name = "morf-layout"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "morf-core",
  "proptest",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "morf-metaplugin"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "clap-sys",
  "moose",
@@ -1250,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "morf-native-dialog"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "async-channel",
  "futures-lite",
@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "morf-os"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -1286,22 +1286,22 @@ dependencies = [
 
 [[package]]
 name = "morf-shade-compiler"
-version = "2.3.1"
+version = "2.3.2"
 
 [[package]]
 name = "morf-text"
-version = "2.3.1"
+version = "2.3.2"
 
 [[package]]
 name = "morf-theme"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "morf-weld"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "morf-geometry",
 ]
