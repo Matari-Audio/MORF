@@ -66,6 +66,9 @@ pub type HalAsyncErrorWake = Arc<dyn Fn() + Send + Sync>;
 #[derive(Debug, Clone, Copy)]
 pub struct FrameExecDesc<'a, 'b> {
     pub stream: &'a crate::CommandStream<'b>,
+    pub glyph_bake: Option<(u32, u32, bool)>,
+    pub frame_spec: u32,
+    pub damage_tiles: &'a [[u32; 4]],
     pub ssbo: [(usize, usize); 2],
     pub record_copies: &'a [(usize, usize, usize)],
     pub atlas: &'a [AtlasUploadDesc<'a>],
@@ -75,6 +78,76 @@ pub struct FrameExecDesc<'a, 'b> {
     pub damage: Option<[u32; 4]>,
     pub shaders: &'a [GpuShader<'a>],
     pub fx: &'a GpuFrameEffects<'a>,
+}
+
+/// Retained per-device scratch for per-frame pipeline resolution. The default pipeline
+/// lives on the stack, while blend and effect lists reuse their allocations.
+#[derive(Debug)]
+pub struct FramePipelines<P> {
+    pub blends: Vec<BlendEntry<P>>,
+    pub effects: Vec<P>,
+}
+impl<P> FramePipelines<P> {
+    /// Effect indices are local to each frame, including after a failed resolution.
+    pub fn prepare_effects(
+        &mut self,
+        shaders: &[GpuShader<'_>],
+        mut resolve: impl FnMut(&GpuShader<'_>) -> Result<P, FfiError>,
+    ) -> Result<(), FfiError> {
+        self.effects.clear();
+        for shader in shaders {
+            self.effects.push(resolve(shader)?);
+        }
+        Ok(())
+    }
+}
+impl<P> Default for FramePipelines<P> {
+    fn default() -> Self {
+        Self {
+            blends: Vec::new(),
+            effects: Vec::new(),
+        }
+    }
+}
+
+/// Preserve the positional execution API for clients that do not need per-frame hints.
+#[macro_export]
+macro_rules! direct_frame_method {
+    ($method:ident) => {
+        #[allow(clippy::too_many_arguments)]
+        pub fn $method(
+            &mut self,
+            stream: &$crate::CommandStream<'_>,
+            ssbo: [(usize, usize); 2],
+            record_copies: &[(usize, usize, usize)],
+            atlas: &[$crate::atlas::AtlasUploadDesc<'_>],
+            clear_color: Option<[f32; 4]>,
+            viewport: [u32; 2],
+            hdr_peak: f32,
+            damage: Option<[u32; 4]>,
+            shaders: &[$crate::GpuShader<'_>],
+            fx: &$crate::GpuFrameEffects<'_>,
+        ) -> Result<$crate::DispatchStats, $crate::FfiError> {
+            $crate::GpuDevice::execute_frame(
+                self,
+                &$crate::FrameExecDesc {
+                    stream,
+                    ssbo,
+                    record_copies,
+                    atlas,
+                    clear_color,
+                    viewport,
+                    hdr_peak,
+                    damage,
+                    shaders,
+                    fx,
+                    glyph_bake: None,
+                    frame_spec: 6,
+                    damage_tiles: &[],
+                },
+            )
+        }
+    };
 }
 
 /// One deduplicated `(shader_slot, blend_mode)` pipeline entry prepared for a frame.
@@ -212,15 +285,6 @@ pub trait GpuDevice {
 
     /// Whether a partial-damage frame would switch between the 8-bit and HDR render targets.
     fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool;
-
-    /// Stages the per-frame glyph bake request for the next [`Self::execute_frame`].
-    fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>);
-
-    /// Stages shader specialization hints for the next [`Self::execute_frame`].
-    fn set_frame_spec(&mut self, has_clip: bool, has_stroke_grad: bool);
-
-    /// Stages dirty tile rects for the next [`Self::execute_frame`].
-    fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]);
 
     /// Whether queued compute work should force frame execution even when the command stream is empty.
     fn has_pending_compute(&self) -> bool {
@@ -440,18 +504,6 @@ macro_rules! forward_device_methods {
             Self::switches_target(self, hdr_peak, effects, damage)
         }
 
-        fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
-            Self::set_glyph_bake(self, bake);
-        }
-
-        fn set_frame_spec(&mut self, has_clip: bool, has_stroke_grad: bool) {
-            Self::set_frame_spec(self, has_clip, has_stroke_grad);
-        }
-
-        fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]) {
-            Self::set_damage_tiles(self, tiles);
-        }
-
         fn has_pending_compute(&self) -> bool {
             Self::has_pending_compute(self)
         }
@@ -529,6 +581,21 @@ macro_rules! forward_device_methods {
 mod tests {
     use super::*;
     use crate::{BlendMode, CommandEncoder, PipelineKind};
+
+    #[test]
+    fn effect_slot_zero_is_replaced_each_frame() {
+        let mut scratch = FramePipelines::default();
+        for id in [1, 2] {
+            let shader = GpuShader {
+                id,
+                spirv: &[],
+                msl: "",
+                hlsl: "",
+            };
+            scratch.prepare_effects(&[shader], |sh| Ok(sh.id)).unwrap();
+            assert_eq!(scratch.effects, [id]);
+        }
+    }
 
     #[test]
     fn prepare_blends_dedups_resolves_multiply_second_pass_and_reuses_buffer() {

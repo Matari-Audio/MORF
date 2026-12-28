@@ -354,3 +354,13 @@ pub fn f32_to_f16(v: f32) -> u16 {
     }
     sign | round(((e as u32) << 10) | (man >> 13), man & 0x1fff, 0x1000) as u16
 }
+
+/// Publish a zero-initialized texture and return the old handle for backend retirement.
+pub fn replace_slot<T>(slots: &mut Vec<T>, new: T, id: impl Fn(&T) -> AtlasTextureId) -> Option<T> {
+    let key = id(&new);
+    if let Some(slot) = slots.iter_mut().find(|s| id(s) == key) {
+        return Some(core::mem::replace(slot, new));
+    }
+    slots.push(new);
+    None
+}

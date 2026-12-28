@@ -828,7 +828,7 @@ impl MetalScene3dState {
                     ));
                 }
             }
-            if let Some((idx_id, idx_fmt)) = draw.index_buffer {
+            if let Some((idx_id, _)) = draw.index_buffer {
                 let mb = self
                     .buffers
                     .get(&idx_id)
@@ -838,21 +838,7 @@ impl MetalScene3dState {
                         "scene3d index buffer was not created with Index usage",
                     ));
                 }
-                let elem_bytes = u64::from(idx_fmt.byte_size());
-                let byte_offset = u64::from(draw.first_vertex_or_index)
-                    .checked_mul(elem_bytes)
-                    .ok_or(FfiError::Backend("scene3d index buffer offset overflow"))?;
-                let byte_size = u64::from(draw.vertex_or_index_count)
-                    .checked_mul(elem_bytes)
-                    .ok_or(FfiError::Backend("scene3d index buffer range overflow"))?;
-                if byte_offset
-                    .checked_add(byte_size)
-                    .is_none_or(|end| end > mb.byte_len)
-                {
-                    return Err(FfiError::Backend(
-                        "scene3d indexed draw range exceeds index buffer length",
-                    ));
-                }
+                draw.validate_index_range(mb.byte_len)?;
             }
             if let Some(buf_id) = draw.frame_uniform {
                 let mb = self

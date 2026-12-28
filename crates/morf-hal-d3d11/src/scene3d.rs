@@ -50,9 +50,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_DEPTH_STENCIL_VIEW_DESC_0, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK_ALL,
     D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_DSV_DIMENSION_TEXTURE2D, D3D11_DSV_DIMENSION_TEXTURE2DMS,
     D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_INPUT_ELEMENT_DESC,
-    D3D11_INPUT_PER_INSTANCE_DATA, D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
-    D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0,
+    D3D11_INPUT_PER_INSTANCE_DATA, D3D11_INPUT_PER_VERTEX_DATA, D3D11_RASTERIZER_DESC,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0,
     D3D11_RTV_DIMENSION_TEXTURE2DMS, D3D11_SAMPLER_DESC, D3D11_STENCIL_OP_KEEP, D3D11_TEX2D_DSV,
     D3D11_TEX2DMS_DSV, D3D11_TEX2DMS_RTV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_WRAP,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
@@ -517,21 +516,7 @@ fn upload_dynamic_cb(
     cb: &ID3D11Buffer,
     bytes: &[u8],
 ) -> Result<(), FfiError> {
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    // SAFETY: `dc` and `cb` are live under `SharedState` lock; `cb` is `D3D11_USAGE_DYNAMIC` sized `>= bytes.len()`.
-    unsafe {
-        dc.Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-            .map_err(|e| hr_err("ID3D11DeviceContext::Map(scene3d_cb)", e))?;
-        if mapped.pData.is_null() {
-            dc.Unmap(cb, 0);
-            return Err(FfiError::Backend(
-                "ID3D11DeviceContext::Map(scene3d_cb) returned null",
-            ));
-        }
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.pData.cast::<u8>(), bytes.len());
-        dc.Unmap(cb, 0);
-    }
-    Ok(())
+    crate::shared::write_dynamic(dc, cb, bytes)
 }
 
 fn unbind_scene3d_state(dc: &ID3D11DeviceContext) {
@@ -648,6 +633,7 @@ impl D3d11Device {
                     "scene3d buffer bound to index slot is not MeshBufferUsage::Index",
                 ));
             }
+            draw.validate_index_range(buf.logical_len)?;
         }
         for ub_id in [draw.frame_uniform, draw.material_uniform]
             .into_iter()
@@ -898,10 +884,7 @@ impl Scene3dExecutor for D3d11Device {
         }
 
         let shared = Arc::clone(&self.shared);
-        let st = shared
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let st = shared.lock_state()?;
         let dc = st.dc()?;
 
         if buf.usage == MeshBufferUsage::Uniform {
@@ -1087,10 +1070,7 @@ impl Scene3dExecutor for D3d11Device {
             MaxDepth: 1.0,
         }];
 
-        let st = shared
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let st = shared.lock_state()?;
         let dc = st.dc()?.clone();
 
         let rtvs = [Some(render_rtv.clone())];

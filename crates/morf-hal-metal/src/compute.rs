@@ -153,7 +153,7 @@ pub(crate) struct MetalComputeState {
     slots: [MetalComputeStagingSlot; FRAMES_IN_FLIGHT],
     dummy_buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     dummy_tex: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-    pending: Vec<ComputeOp>,
+    pub(crate) pending: morf_hal_core::compute::ComputeQueue,
 }
 
 impl MetalComputeState {
@@ -165,22 +165,13 @@ impl MetalComputeState {
             slots: core::array::from_fn(|_| MetalComputeStagingSlot::default()),
             dummy_buf: None,
             dummy_tex: None,
-            pending: Vec::new(),
+            pending: Default::default(),
         }
     }
 
     #[must_use]
     pub(crate) const fn capability(&self) -> ComputeCapability {
         self.cap
-    }
-
-    #[must_use]
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    pub(crate) fn clear_pending(&mut self) {
-        self.pending.clear();
     }
 
     #[must_use]
@@ -313,27 +304,6 @@ impl MetalComputeState {
 
     pub(crate) fn destroy_buffer(&mut self, id: ComputeBufferId) {
         self.buffers.remove(&id);
-    }
-
-    pub(crate) fn push_pending(&mut self, op: ComputeOp) -> Result<(), FfiError> {
-        if matches!(op, ComputeOp::Dispatch(_)) {
-            let count = self
-                .pending
-                .iter()
-                .filter(|p| matches!(p, ComputeOp::Dispatch(_)))
-                .count();
-            if count >= MAX_SLOT_DISPATCHES {
-                return Err(FfiError::Backend(
-                    "exceeded maximum compute dispatches per frame slot",
-                ));
-            }
-        }
-        self.pending.push(op);
-        Ok(())
-    }
-
-    pub(crate) fn take_pending(&mut self) -> Vec<ComputeOp> {
-        core::mem::take(&mut self.pending)
     }
 
     /// Validates, stages uploads into slot `k`, and encodes all non-management compute ops onto `cb`.

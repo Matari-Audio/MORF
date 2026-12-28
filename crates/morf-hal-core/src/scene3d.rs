@@ -731,6 +731,21 @@ pub struct Scene3dDraw<'a> {
 }
 
 impl Scene3dDraw<'_> {
+    /// Check the exclusive end against the logical length, before issuing an indexed draw.
+    pub fn validate_index_range(&self, byte_len: u64) -> Result<(), FfiError> {
+        if let Some((_, format)) = self.index_buffer {
+            let end = (u64::from(self.first_vertex_or_index)
+                + u64::from(self.vertex_or_index_count))
+            .checked_mul(u64::from(format.byte_size()));
+            if end.is_none_or(|end| end > byte_len) {
+                return Err(FfiError::Backend(
+                    "scene3d indexed draw exceeds index buffer bounds",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validates draw counts, draw-constant bounds/alignment, and unique in-range binding slots.
     pub fn validate(&self) -> Result<(), FfiError> {
         if self.vertex_or_index_count == 0 || self.instance_count == 0 {
@@ -966,6 +981,16 @@ mod tests {
             first_vertex_or_index: 0,
             vertex_offset: 0,
         }
+    }
+
+    #[test]
+    fn index_range_includes_first_index_and_does_not_wrap() {
+        let mut draw = sample_draw(&[]);
+        draw.first_vertex_or_index = 2;
+        assert!(draw.validate_index_range(152).is_ok());
+        assert!(draw.validate_index_range(151).is_err());
+        draw.first_vertex_or_index = u32::MAX;
+        assert!(draw.validate_index_range(u64::from(u32::MAX) * 4).is_err());
     }
 
     #[test]

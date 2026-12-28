@@ -301,6 +301,58 @@ pub(crate) struct TexRtvSrv {
     pub tex: ID3D11Texture2D,
 }
 
+pub(crate) struct Mapping<'a> {
+    dc: &'a ID3D11DeviceContext,
+    resource: &'a windows::Win32::Graphics::Direct3D11::ID3D11Resource,
+    pub data: windows::Win32::Graphics::Direct3D11::D3D11_MAPPED_SUBRESOURCE,
+}
+impl Drop for Mapping<'_> {
+    fn drop(&mut self) {
+        // SAFETY: only a successful Map constructs this guard, and it owns the single Unmap.
+        unsafe {
+            self.dc.Unmap(self.resource, 0);
+        }
+    }
+}
+impl<'a> Mapping<'a> {
+    pub(crate) fn new(
+        dc: &'a ID3D11DeviceContext,
+        resource: &'a windows::Win32::Graphics::Direct3D11::ID3D11Resource,
+        mode: windows::Win32::Graphics::Direct3D11::D3D11_MAP,
+    ) -> Result<Self, FfiError> {
+        let mut data = Default::default();
+        // SAFETY: both COM objects remain live through Drop. Map validates usage and access.
+        unsafe { dc.Map(resource, 0, mode, 0, Some(&mut data)) }
+            .map_err(|e| hr_err("ID3D11DeviceContext::Map", e))?;
+        let guard = Self { dc, resource, data };
+        if guard.data.pData.is_null() {
+            return Err(FfiError::Backend("D3D11 Map returned null"));
+        }
+        Ok(guard)
+    }
+}
+pub(crate) fn write_dynamic(
+    dc: &ID3D11DeviceContext,
+    buf: &ID3D11Buffer,
+    bytes: &[u8],
+) -> Result<(), FfiError> {
+    use windows::Win32::Graphics::Direct3D11::{D3D11_BUFFER_DESC, D3D11_MAP_WRITE_DISCARD};
+    let mut desc = D3D11_BUFFER_DESC::default();
+    // SAFETY: live buffer and initialized output descriptor.
+    unsafe {
+        buf.GetDesc(&mut desc);
+    }
+    if bytes.len() > desc.ByteWidth as usize {
+        return Err(FfiError::Backend("D3D11 upload exceeds buffer"));
+    }
+    let mapped = Mapping::new(dc, buf, D3D11_MAP_WRITE_DISCARD)?;
+    // SAFETY: WRITE_DISCARD returns fresh storage of ByteWidth bytes, checked above.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.data.pData.cast(), bytes.len());
+    }
+    Ok(())
+}
+
 pub(crate) fn create_tex2d(
     device: &ID3D11Device,
     w: u32,
@@ -578,13 +630,12 @@ enum BlendKey {
     StrokeCov,
 }
 
-const fn rt_blend_desc(key: BlendKey) -> D3D11_RENDER_TARGET_BLEND_DESC {
-    use BlendMode as B;
+fn rt_blend_desc(key: BlendKey) -> D3D11_RENDER_TARGET_BLEND_DESC {
     let all = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     let alpha = D3D11_COLOR_WRITE_ENABLE_ALPHA.0 as u8;
     let (en, sc, dc, oc, sa, da, oa, mask) = match key {
         BlendKey::StrokeCov => (
-            1,
+            true,
             D3D11_BLEND_ONE,
             D3D11_BLEND_ONE,
             D3D11_BLEND_OP_MAX,
@@ -593,111 +644,23 @@ const fn rt_blend_desc(key: BlendKey) -> D3D11_RENDER_TARGET_BLEND_DESC {
             D3D11_BLEND_OP_MAX,
             all,
         ),
-        BlendKey::Mode(_, true) => (
-            1,
-            D3D11_BLEND_INV_DEST_ALPHA,
-            D3D11_BLEND_ONE,
-            D3D11_BLEND_OP_ADD,
-            D3D11_BLEND_INV_DEST_ALPHA,
-            D3D11_BLEND_ONE,
-            D3D11_BLEND_OP_ADD,
-            all,
-        ),
-        BlendKey::Mode(blend, false) => match blend {
-            B::SrcOver | B::Overlay => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                all,
-            ),
-            B::Opaque => (
-                0,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_OP_ADD,
-                all,
-            ),
-            B::Add => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_ADD,
-                all,
-            ),
-            B::Sub => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_REV_SUBTRACT,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_ADD,
-                all,
-            ),
-            B::Multiply => (
-                1,
-                D3D11_BLEND_DEST_COLOR,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_ADD,
-                all,
-            ),
-            B::Screen => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_COLOR,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                all,
-            ),
-            B::MaskAdd => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                alpha,
-            ),
-            B::MaskRemove => (
-                1,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_REV_SUBTRACT,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_ONE,
-                D3D11_BLEND_OP_REV_SUBTRACT,
-                alpha,
-            ),
-            B::MaskMult => (
-                1,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_ZERO,
-                D3D11_BLEND_SRC_ALPHA,
-                D3D11_BLEND_OP_ADD,
-                all,
-            ),
-        },
+        BlendKey::Mode(blend, uncovered) => morf_hal_core::frame::BlendFactors {
+            zero: D3D11_BLEND_ZERO,
+            one: D3D11_BLEND_ONE,
+            src_alpha: D3D11_BLEND_SRC_ALPHA,
+            inv_src_alpha: D3D11_BLEND_INV_SRC_ALPHA,
+            inv_dst_alpha: D3D11_BLEND_INV_DEST_ALPHA,
+            dst_color: D3D11_BLEND_DEST_COLOR,
+            inv_src_color: D3D11_BLEND_INV_SRC_COLOR,
+            add: D3D11_BLEND_OP_ADD,
+            rev_sub: D3D11_BLEND_OP_REV_SUBTRACT,
+            rgba: all,
+            alpha,
+        }
+        .resolve(blend, uncovered),
     };
     D3D11_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: BOOL(en),
+        BlendEnable: BOOL::from(en),
         SrcBlend: sc,
         DestBlend: dc,
         BlendOp: oc,
@@ -742,8 +705,7 @@ pub(crate) struct SharedState {
     pub dummy_tex: Option<ID3D11Texture2D>,
     pub dcomp_dev: Option<IDCompositionDevice>,
     builtins: [Option<BuiltinSlot>; 10],
-    custom_fill_ps: Vec<(u64, ID3D11PixelShader)>,
-    custom_effect_ps: Vec<(u64, ID3D11PixelShader)>,
+    custom_ps: Vec<(morf_hal_core::frame::ShaderKey, ID3D11PixelShader)>,
     fallback_effect_ps: Option<ID3D11PixelShader>,
     failed_custom_shaders: FailedShaderCache,
     blend_states: Vec<(BlendKey, ID3D11BlendState)>,
@@ -978,9 +940,7 @@ impl SharedState {
     }
 
     pub(crate) fn compiled_shader_count(&self) -> usize {
-        self.builtins.iter().filter(|s| s.is_some()).count()
-            + self.custom_fill_ps.len()
-            + self.custom_effect_ps.len()
+        self.builtins.iter().filter(|s| s.is_some()).count() + self.custom_ps.len()
     }
 
     /// Flushes the immediate context and drops every COM object held by `SharedState` before
@@ -993,8 +953,7 @@ impl SharedState {
                 dc.Flush();
             }
         }
-        self.custom_fill_ps.clear();
-        self.custom_effect_ps.clear();
+        self.custom_ps.clear();
         self.fallback_effect_ps = None;
         self.failed_custom_shaders.clear();
         self.blend_states.clear();
@@ -1082,6 +1041,12 @@ enum SaveCacheMode {
 }
 
 impl SharedD3d11 {
+    pub(crate) fn lock_state(&self) -> Result<MutexGuard<'_, SharedState>, FfiError> {
+        self.state
+            .lock()
+            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))
+    }
+
     /// Returns a scope guard that flushes any newly compiled DXBC cache entries when dropped.
     #[inline]
     pub(crate) fn defer_cache_flush(&self) -> CacheFlushGuard<'_> {
@@ -1189,10 +1154,7 @@ impl SharedD3d11 {
     }
 
     pub(crate) fn load_d3dcompiler(&self) -> Result<Arc<D3dCompiler>, FfiError> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let mut st = self.lock_state()?;
         st.load_d3dcompiler()
     }
 
@@ -1205,10 +1167,7 @@ impl SharedD3d11 {
         flush: CacheFlush,
     ) -> Result<Vec<u8>, FfiError> {
         let compiler = {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+            let mut st = self.lock_state()?;
             if let Some((_, _, hit)) = st
                 .cache_entries
                 .iter()
@@ -1222,10 +1181,7 @@ impl SharedD3d11 {
         // blocked from drawing while a custom shader compiles.
         let bytes = compiler.compile_sm5(src, c"morf_d3d11.hlsl", entry, target)?;
         {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+            let mut st = self.lock_state()?;
             if let Some(e) = st
                 .cache_entries
                 .iter_mut()
@@ -1283,19 +1239,17 @@ impl SharedD3d11 {
         hlsl: &str,
         flush: CacheFlush,
     ) -> Result<ID3D11PixelShader, FfiError> {
+        use morf_hal_core::frame::{ShaderKey, lookup};
+        let shader = if is_effect {
+            ShaderKey::Effect(id)
+        } else {
+            ShaderKey::Fill(id)
+        };
         let src_hash = fnv1a_mix(0xcbf2_9ce4_8422_2325, hlsl.as_bytes());
         {
-            let st = self
-                .state
-                .lock()
-                .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
-            let list = if is_effect {
-                &st.custom_effect_ps
-            } else {
-                &st.custom_fill_ps
-            };
-            if let Some((_, ps)) = list.iter().find(|(i, _)| *i == id) {
-                return Ok(ps.clone());
+            let st = self.lock_state()?;
+            if let Some(ps) = lookup(&st.custom_ps, shader) {
+                return Ok(ps);
             }
             if st.failed_custom_shaders.contains(is_effect, id, src_hash) {
                 return Err(FfiError::Backend(
@@ -1315,7 +1269,7 @@ impl SharedD3d11 {
         let ps = match compiled {
             Ok(ps) => ps,
             Err(err) => {
-                if is_non_retiring_custom_shader_error(&err)
+                if crate::cache::shader_source_rejected(&err)
                     && !self.is_device_lost()
                     && let Ok(mut st) = self.state.lock()
                 {
@@ -1324,19 +1278,11 @@ impl SharedD3d11 {
                 return Err(err);
             }
         };
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
-        let list = if is_effect {
-            &mut st.custom_effect_ps
-        } else {
-            &mut st.custom_fill_ps
-        };
-        if let Some((_, existing)) = list.iter().find(|(i, _)| *i == id) {
-            return Ok(existing.clone());
+        let mut st = self.lock_state()?;
+        if let Some(existing) = lookup(&st.custom_ps, shader) {
+            return Ok(existing);
         }
-        list.push((id, ps.clone()));
+        st.custom_ps.push((shader, ps.clone()));
         Ok(ps)
     }
 
@@ -1353,10 +1299,7 @@ struct PostVsOut { float4 pos : SV_POSITION; };\n\
 float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(input.pos.xy), 0)); }\n";
         let ps = {
             let existing = {
-                let st = self
-                    .state
-                    .lock()
-                    .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+                let st = self.lock_state()?;
                 st.fallback_effect_ps.clone()
             };
             if let Some(ps) = existing {
@@ -1375,18 +1318,12 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
                     flush,
                 )?;
                 let created = SharedState::create_ps(self.device(), &dxbc)?;
-                let mut st = self
-                    .state
-                    .lock()
-                    .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+                let mut st = self.lock_state()?;
                 st.fallback_effect_ps.get_or_insert(created).clone()
             }
         };
         let dev = self.device();
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let mut st = self.lock_state()?;
         let vs = st.builtin_vs(dev, BuiltinShader::PostVs)?;
         let blend = st.blend_state(dev, BlendKey::Mode(BlendMode::Opaque, false))?;
         Ok(D3d11Pipe { vs, ps, blend })
@@ -1398,10 +1335,7 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
         blend: BlendMode,
         uncovered: bool,
     ) -> Result<D3d11Pipe<ID3D11DeviceContext>, FfiError> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let mut st = self.lock_state()?;
         st.quad_pipe(self.device(), has_clip, blend, uncovered)
     }
 
@@ -1415,10 +1349,7 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
     ) -> Result<D3d11Pipe<ID3D11DeviceContext>, FfiError> {
         let ps = self.custom_ps(false, id, hlsl, flush)?;
         let dev = self.device();
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let mut st = self.lock_state()?;
         let vs = st.builtin_vs(dev, BuiltinShader::QuadVs)?;
         let blend = st.blend_state(dev, BlendKey::Mode(blend, uncovered))?;
         Ok(D3d11Pipe { vs, ps, blend })
@@ -1432,10 +1363,7 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
     ) -> Result<D3d11Pipe<ID3D11DeviceContext>, FfiError> {
         let ps = self.custom_ps(true, id, hlsl, flush)?;
         let dev = self.device();
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let mut st = self.lock_state()?;
         let vs = st.builtin_vs(dev, BuiltinShader::PostVs)?;
         let blend = st.blend_state(dev, BlendKey::Mode(BlendMode::Opaque, false))?;
         Ok(D3d11Pipe { vs, ps, blend })
@@ -1981,8 +1909,7 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
             dummy_tex: Some(dummy_tex),
             dcomp_dev: None,
             builtins: [const { None }; 10],
-            custom_fill_ps: Vec::new(),
-            custom_effect_ps: Vec::new(),
+            custom_ps: Vec::new(),
             fallback_effect_ps: None,
             failed_custom_shaders: FailedShaderCache::new(),
             blend_states: Vec::new(),

@@ -14,7 +14,7 @@ pub use morf_hal_core::ffi::{
     GpuSubmitError, LayerOrigin, MAX_AGE_RECTS, NativeSurface, PassPx, PipelineId, PresentAges,
     PresentConfig, PresentDamage, RenderPassDesc, RootPx, ScissorRect, StrokeStreamSummary,
     SurfaceId, ValidatedStrokeWindow, dispatch_stream, grow_stroke_scratch_extent,
-    scan_stroke_requirements, stroke_window_for_rect, validate_stroke_window,
+    stroke_window_for_rect, validate_stroke_window,
 };
 #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
 use morf_hal_core::ffi::{
@@ -1530,15 +1530,11 @@ impl GpuPresenter {
                 && ((p.kind_flags_radius >> 8) & 1) == 0
         };
         let use_glyph_atlas = active_dev.is_some();
-        #[allow(unused_variables)]
         let mut had_curve_upload = false;
         if use_glyph_atlas {
             for u in frame.atlas_uploads {
                 if u.texture == AtlasTextureId::GLYPH_CURVES {
-                    #[allow(unused_assignments)]
-                    {
-                        had_curve_upload = true;
-                    }
+                    had_curve_upload = true;
                     self.glyph_cache.stage_curve_upload(
                         u.rect.y,
                         u.rect.height,
@@ -1551,6 +1547,7 @@ impl GpuPresenter {
         let (has_direct, has_glyphs) = (
             fx.layer_splits.is_empty() && frame.prims.iter().any(is_direct),
             use_glyph_atlas
+                && !matches!(frame.damage, FrameDamage::None)
                 && frame
                     .prims
                     .iter()
@@ -1761,7 +1758,6 @@ impl GpuPresenter {
         // live presenting frames with zero persistent GPU uploads or pending compute ops so
         // callers never drop uploads or corrupt glyph-atlas state.
         let has_persistent_uploads = !frame.atlas_uploads.is_empty()
-            || had_curve_upload
             || record_len > 0
             || !bake_prims.is_empty()
             || clear_glyph_atlas
@@ -1997,13 +1993,13 @@ impl GpuPresenter {
                 (slices[1].offset_bytes, style_len),
             ];
             let (has_clip, has_stroke_grad) = frame_spec(prims, frame.styles);
-            dev.set_glyph_bake(bake_spec);
-            dev.set_frame_spec(has_clip, has_stroke_grad);
-            dev.set_damage_tiles(match frame.damage {
-                FrameDamage::Tiles { ref rects, len } => &rects[..len],
-                _ => &[],
-            });
             let exec = FrameExecDesc {
+                glyph_bake: bake_spec,
+                frame_spec: (u32::from(has_clip) << 1) | (u32::from(has_stroke_grad) << 2),
+                damage_tiles: match frame.damage {
+                    FrameDamage::Tiles { ref rects, len } => &rects[..len],
+                    _ => &[],
+                },
                 stream: &stream,
                 ssbo,
                 record_copies: &self.record_copies,
@@ -2056,14 +2052,17 @@ impl GpuPresenter {
         let non_presenting = matches!(frame.damage, FrameDamage::None) || stream.is_empty();
         match result {
             None => {
-                self.glyph_cache.commit_staged();
                 let outcome = resolve_non_presenting_outcome(self.last_present_outcome);
                 receipt.present_outcome = outcome;
                 self.last_present_outcome = outcome;
                 (Ok(receipt), false)
             }
             Some(Ok(st)) => {
-                self.glyph_cache.commit_staged();
+                // Upload-only streams can invalidate existing tiles. Only rendered frames
+                // prepare glyph slots, so committing here also preserves a pending clear.
+                if had_curve_upload || (has_glyphs && !non_presenting) {
+                    self.glyph_cache.commit_staged();
+                }
                 let outcome = if non_presenting {
                     resolve_non_presenting_outcome(self.last_present_outcome)
                 } else {
@@ -2627,9 +2626,6 @@ mod backdrop_merge_tests {
             fn warm_shaders(&mut self, _shaders: &[GpuShader<'_>]) -> Result<(), FfiError> {
                 Ok(())
             }
-            fn set_glyph_bake(&mut self, _spec: Option<(u32, u32, bool)>) {}
-            fn set_frame_spec(&mut self, _has_clip: bool, _has_stroke_grad: bool) {}
-            fn set_damage_tiles(&mut self, _tiles: &[[u32; 4]]) {}
             fn has_pending_compute(&self) -> bool {
                 self.pending_compute
             }
@@ -2847,7 +2843,6 @@ mod backdrop_merge_tests {
         fail_ring_slot_next: Option<FfiError>,
         atlas_invalidated: bool,
         seen_bakes: Vec<Option<(u32, u32, bool)>>,
-        staged_bake: Option<(u32, u32, bool)>,
     }
 
     impl StubFailingDevice {
@@ -2858,7 +2853,6 @@ mod backdrop_merge_tests {
                 fail_ring_slot_next: None,
                 atlas_invalidated: false,
                 seen_bakes: Vec::new(),
-                staged_bake: None,
             }
         }
     }
@@ -2930,11 +2924,6 @@ mod backdrop_merge_tests {
         ) -> bool {
             false
         }
-        fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
-            self.staged_bake = bake;
-        }
-        fn set_frame_spec(&mut self, _has_clip: bool, _has_stroke_grad: bool) {}
-        fn set_damage_tiles(&mut self, _tiles: &[[u32; 4]]) {}
         fn take_glyph_atlas_invalidated(&mut self) -> bool {
             core::mem::take(&mut self.atlas_invalidated)
         }
@@ -2956,7 +2945,7 @@ mod backdrop_merge_tests {
             &mut self,
             _frame: &FrameExecDesc<'_, '_>,
         ) -> Result<DispatchStats, FfiError> {
-            self.seen_bakes.push(self.staged_bake.take());
+            self.seen_bakes.push(_frame.glyph_bake);
             if let Some(err) = self.fail_next.take() {
                 return Err(err);
             }
@@ -3058,6 +3047,59 @@ mod backdrop_merge_tests {
     }
 
     #[test]
+    fn curve_only_upload_survives_discard_and_forces_a_clean_rebake() {
+        let mut presenter = GpuPresenter::probe();
+        let mut dev = StubFailingDevice::new();
+        let (prims, styles) = sample_glyph_prim_and_style();
+        let frame = GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport: [128, 128],
+            clear_color: Some([0.0; 4]),
+            shaders: &[],
+        };
+        for (damage, bytes) in [(FrameDamage::Full, [1u8; 16]), (FrameDamage::None, [2; 16])] {
+            let uploads = [AtlasUploadDesc {
+                texture: AtlasTextureId::GLYPH_CURVES,
+                rect: morf_hal_core::AtlasUploadRect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+                format: morf_hal_core::AtlasFormat::Rgba32Float,
+                bytes_per_row: 16,
+                bytes: &bytes,
+            }];
+            let upload = GpuFrame {
+                damage,
+                atlas_uploads: &uploads,
+                ..frame
+            };
+            presenter
+                .submit_frame_with_device(
+                    Some(&mut dev),
+                    &upload,
+                    &[],
+                    &crate::GpuFrameEffects::EMPTY,
+                )
+                .0
+                .unwrap();
+        }
+        assert!(dev.seen_bakes[0].is_some());
+        assert_eq!(dev.seen_bakes[1], None);
+        // A subsequent busy-slot skip discards only the skipped frame's staging.
+        presenter.glyph_cache.discard_staged();
+        presenter
+            .submit_frame_with_device(Some(&mut dev), &frame, &[], &crate::GpuFrameEffects::EMPTY)
+            .0
+            .unwrap();
+        assert!(matches!(dev.seen_bakes[2], Some((_, 1, true))));
+    }
+
+    #[test]
     fn execute_frame_error_invalidates_glyph_cache_even_without_current_frame_bake() {
         let mut presenter = GpuPresenter::probe();
         let mut dev = StubFailingDevice::new();
@@ -3071,6 +3113,21 @@ mod backdrop_merge_tests {
             clear_color: Some([0.0, 0.0, 0.0, 1.0]),
             shaders: &[],
         };
+
+        // An idle frame cannot publish a cache entry without encoding the bake.
+        let idle = GpuFrame {
+            damage: FrameDamage::None,
+            ..frame
+        };
+        let (result, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &idle,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        assert!(result.is_ok());
+        assert!(dev.seen_bakes.iter().all(Option::is_none));
+        dev.seen_bakes.clear();
 
         // Frame 1: caches glyph into `glyph_cache` (requires bake).
         let (r1, _) = presenter.submit_frame_with_device(

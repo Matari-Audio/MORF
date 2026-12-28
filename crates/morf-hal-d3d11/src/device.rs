@@ -6,7 +6,7 @@ use core::ffi::c_void;
 use core::ptr::null_mut;
 use std::sync::Arc;
 
-use morf_hal_core::atlas::{AtlasFormat, AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc};
+use morf_hal_core::atlas::{AtlasFormat, AtlasTextureDesc, AtlasTextureId};
 use morf_hal_core::compute::{
     ComputeBufferDesc, ComputeBufferId, ComputeCapability, ComputeOp, ComputePipelineDesc,
     ComputePipelineId,
@@ -14,16 +14,16 @@ use morf_hal_core::compute::{
 use morf_hal_core::effects::GpuFrameEffects;
 use morf_hal_core::ffi::{
     DispatchStats, FfiError, GpuShader, NativeSurface, PresentAges, PresentConfig, SurfaceId,
-    dispatch_stream, f16_to_f32, grow_stroke_scratch_extent, scan_stroke_requirements,
+    dispatch_stream, f16_to_f32, grow_stroke_scratch_extent,
 };
-use morf_hal_core::{AdapterFilter, BlendMode, CommandStream, GpuCommand};
+use morf_hal_core::{AdapterFilter, BlendMode, CommandStream};
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
+    D3D11_MAP_READ, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Buffer,
+    ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -59,7 +59,6 @@ use crate::shared::{
     create_tex_rtv, create_tex_rtv_srv, create_tex_srv, create_tex_uav, create_tex2d, hr, hr_err,
 };
 
-const HDR_HOLD: u64 = 8;
 const NONE_RTV_1: [Option<ID3D11RenderTargetView>; 1] = [None];
 const NONE_SRVS_4: [Option<ID3D11ShaderResourceView>; 4] = [const { None }; 4];
 const NONE_SRVS_9: [Option<ID3D11ShaderResourceView>; 9] = [const { None }; 9];
@@ -118,6 +117,12 @@ impl core::fmt::Debug for DebugStageHook {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ReattachPending {
+    hwnd: usize,
+    transparent: bool,
+}
+
 /// Native Direct3D 11 (FL `11_0`) device instance owned by `GpuPresenter` on Windows.
 ///
 /// Multiple open editor instances of a plugin DLL share one `ID3D11Device`, serialized
@@ -140,16 +145,11 @@ pub struct D3d11Device {
     fresh_target: bool,
     blur: ([u32; 2], Option<TexRtvSrv>),
     glyph_atlas: Option<TexRtvSrv>,
-    glyph_bake: Option<(u32, u32, bool)>,
-    frame_spec: Option<u32>,
-    damage_tiles: [[u32; 4]; 16],
-    damage_tiles_len: usize,
     fx_pool: D3d11FxPool,
-    frame_pipes: Vec<D3d11Pipe<ID3D11DeviceContext>>,
-    frame_blend_pipes: Vec<morf_hal_core::BlendEntry<D3d11Pipe<ID3D11DeviceContext>>>,
-    frame_effect_pipes: Vec<D3d11Pipe<ID3D11DeviceContext>>,
+    frame_pipes: morf_hal_core::device::FramePipelines<D3d11Pipe<ID3D11DeviceContext>>,
     post: D3d11Post,
     swapchain: Option<D3d11Swapchain>,
+    reattach: Option<ReattachPending>,
     present: PresentState,
     gdi_policy: GdiFallbackPolicy,
     vsync: bool,
@@ -189,16 +189,11 @@ impl D3d11Device {
             fresh_target: true,
             blur: ([0; 2], None),
             glyph_atlas: None,
-            glyph_bake: None,
-            frame_spec: None,
-            damage_tiles: [[0; 4]; 16],
-            damage_tiles_len: 0,
             fx_pool: D3d11FxPool::default(),
-            frame_pipes: Vec::new(),
-            frame_blend_pipes: Vec::new(),
-            frame_effect_pipes: Vec::new(),
+            frame_pipes: Default::default(),
             post: D3d11Post::default(),
             swapchain: None,
+            reattach: None,
             present: PresentState::new(),
             gdi_policy: default_gdi_fallback_policy(crate::shared::env_truthy("MORF_REQUIRE_GPU")),
             vsync: true,
@@ -282,7 +277,11 @@ impl D3d11Device {
     }
     #[must_use]
     pub fn swapchain_mode_name(&self) -> &'static str {
-        self.swapchain.as_ref().map_or("None", |s| s.mode.as_str())
+        if self.reattach.is_some() {
+            "ReattachPending"
+        } else {
+            self.swapchain.as_ref().map_or("None", |s| s.mode.as_str())
+        }
     }
     #[must_use]
     pub fn is_software_rasterizer(&self) -> bool {
@@ -298,7 +297,7 @@ impl D3d11Device {
     }
     #[must_use]
     pub fn has_pending_compute(&self) -> bool {
-        self.compute.has_pending()
+        !self.compute.pending.is_empty()
     }
     #[must_use]
     pub const fn last_gpu_ns(&self) -> Option<u64> {
@@ -327,17 +326,6 @@ impl D3d11Device {
             .lock()
             .map_or(0, |s| s.compiled_shader_count())
     }
-    pub fn set_glyph_bake(&mut self, bake: Option<(u32, u32, bool)>) {
-        self.glyph_bake = bake;
-    }
-    pub fn set_frame_spec(&mut self, has_clip: bool, has_stroke_grad: bool) {
-        self.frame_spec = Some((u32::from(has_clip) << 1) | (u32::from(has_stroke_grad) << 2));
-    }
-    pub fn set_damage_tiles(&mut self, tiles: &[[u32; 4]]) {
-        let n = tiles.len().min(self.damage_tiles.len());
-        self.damage_tiles[..n].copy_from_slice(&tiles[..n]);
-        self.damage_tiles_len = n;
-    }
     pub fn set_vsync(&mut self, vsync: bool) {
         self.vsync = vsync;
     }
@@ -358,37 +346,22 @@ impl D3d11Device {
     fn is_transparent_surface(&self) -> bool {
         self.swapchain.as_ref().is_some_and(|s| s.transparent)
     }
-    fn ldr_format(&self) -> Option<DXGI_FORMAT> {
-        let cfg = self
-            .config
-            .or_else(|| self.swapchain.is_some().then(PresentConfig::default))?;
-        if !cfg.direct
-            || cfg.bloom_intensity > 0.0
-            || (cfg.exposure - 1.0).abs() > 1e-4
-            || !self.opaque
-            || self.is_transparent_surface()
-        {
-            return None;
+    fn target_state(&self) -> morf_hal_core::frame::TargetState<DXGI_FORMAT> {
+        morf_hal_core::frame::TargetState {
+            current: self.target.as_ref().map(|t| t.1),
+            direct: (!self.is_transparent_surface()).then_some(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+            hdr: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            config: self
+                .config
+                .or_else(|| self.swapchain.is_some().then(PresentConfig::default)),
+            opaque: self.opaque,
+            frames: self.frames,
+            hdr_until: self.hdr_until,
         }
-        Some(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-    }
-    fn needs_hdr(&self, hdr_peak: f32, effects: bool) -> bool {
-        effects || hdr_peak > 1.0 || self.ldr_format().is_none()
-    }
-    fn frame_format(&self, hdr: bool, changed: bool) -> DXGI_FORMAT {
-        if hdr || (changed && self.frames < self.hdr_until) {
-            return DXGI_FORMAT_R16G16B16A16_FLOAT;
-        }
-        self.ldr_format().unwrap_or(DXGI_FORMAT_R16G16B16A16_FLOAT)
     }
     #[must_use]
     pub fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
-        let changed = damage.is_none_or(|d| d[2] > 0 && d[3] > 0);
-        damage.is_some()
-            && changed
-            && self.target.as_ref().is_some_and(|(_, fmt, _)| {
-                *fmt != self.frame_format(self.needs_hdr(hdr_peak, effects), changed)
-            })
+        self.target_state().switches(hdr_peak, effects, damage)
     }
     fn check_hr(&mut self, call: &'static str, code: HRESULT) -> Result<(), FfiError> {
         if code.is_ok() {
@@ -421,11 +394,12 @@ impl D3d11Device {
         let dev = self.shared.device();
         let fmt = atlas_dxgi(desc.format);
         let want_uav = desc.storage && desc.format.supports_storage_image();
-        let bind = if want_uav {
-            bind_flags(D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS)
-        } else {
-            D3D11_BIND_SHADER_RESOURCE.0 as u32
-        };
+        let bind = windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0 as u32
+            | if want_uav {
+                bind_flags(D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS)
+            } else {
+                D3D11_BIND_SHADER_RESOURCE.0 as u32
+            };
         let tex = create_tex2d(
             dev,
             desc.width,
@@ -436,25 +410,17 @@ impl D3d11Device {
             0,
         )?;
         let srv = create_tex_srv(dev, &tex, fmt)?;
-        let uav = if want_uav {
-            let u = create_tex_uav(dev, &tex, fmt)?;
-            if let Ok(st) = self.shared.state.lock()
-                && let Ok(dc) = st.dc()
-            {
-                // SAFETY: `dc` and `u` are live; clears new storage atlas to zero.
-                unsafe { dc.ClearUnorderedAccessViewFloat(&u, &[0.0; 4]) };
-            }
-            Some(u)
-        } else {
-            None
-        };
-        if let Some(pos) = self.atlases.iter().position(|(_, _, d)| d.id == desc.id) {
-            self.atlases.swap_remove(pos);
+        let uav = want_uav
+            .then(|| create_tex_uav(dev, &tex, fmt))
+            .transpose()?;
+        let rtv = create_tex_rtv(dev, &tex, fmt)?;
+        {
+            let st = self.shared.lock_state()?;
+            // SAFETY: this new atlas has a matching view and is not yet published.
+            unsafe { st.dc()?.ClearRenderTargetView(&rtv, &[0.0; 4]) };
         }
-        if let Some(pos) = self.atlas_uavs.iter().position(|(id, _)| *id == desc.id) {
-            self.atlas_uavs.swap_remove(pos);
-        }
-        self.atlases.push((tex, srv, desc));
+        morf_hal_core::atlas::replace_slot(&mut self.atlases, (tex, srv, desc), |s| s.2.id);
+        self.atlas_uavs.retain(|s| s.0 != desc.id);
         if let Some(u) = uav {
             self.atlas_uavs.push((desc.id, u));
         }
@@ -482,24 +448,23 @@ impl D3d11Device {
     }
 
     pub fn queue_compute_op(&mut self, op: ComputeOp) -> Result<(), FfiError> {
-        let shared = Arc::clone(&self.shared);
-        self.compute.queue_op(&shared, op)
+        if let Some(batch) = self.compute.pending.enqueue(op)? {
+            self.execute_compute_ops(batch)?;
+        }
+        Ok(())
     }
-
     pub fn clear_queued_compute(&mut self) {
-        self.compute.clear_pending();
+        self.compute.pending.clear();
     }
 
     pub fn execute_compute_ops(&mut self, ops: Vec<ComputeOp>) -> Result<Option<u64>, FfiError> {
+        let ops = self.compute.pending.before_management(ops);
         if ops.is_empty() {
             return Ok(None);
         }
         let shared = Arc::clone(&self.shared);
         let mut precompiled = D3d11ComputeState::precompile_ops(&shared, &ops)?;
-        let mut st = shared
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let mut st = shared.lock_state()?;
         let res = self.compute.execute_ops_locked(
             &mut st,
             shared.device(),
@@ -530,10 +495,7 @@ impl D3d11Device {
         size: usize,
     ) -> Result<Vec<u8>, FfiError> {
         let shared = Arc::clone(&self.shared);
-        let st = shared
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let st = shared.lock_state()?;
         self.compute
             .read_buffer(st.dc()?, shared.device(), id, offset, size)
     }
@@ -633,6 +595,7 @@ impl D3d11Device {
             });
         }
         self.detach_surface();
+        self.reattach = Some(ReattachPending { hwnd, transparent });
         let is_child = Self::is_child_hwnd(hwnd);
         // Create swapchain strictly outside `SharedD3d11::state` so DXGI window/HWND calls
         // (`CreateSwapChainForHwnd` / `MakeWindowAssociation`) never deadlock sibling instances.
@@ -646,6 +609,7 @@ impl D3d11Device {
             }
         };
         let actual_transparent = effective_transparent(transparent, mode);
+        self.reattach = None;
         self.swapchain = Some(D3d11Swapchain {
             hwnd,
             is_child,
@@ -676,6 +640,10 @@ impl D3d11Device {
     }
 
     pub fn set_surface_transparent(&mut self, transparent: bool) -> Result<(), FfiError> {
+        if let Some(pending) = &mut self.reattach {
+            pending.transparent = transparent;
+            return Ok(());
+        }
         let Some(sc) = self.swapchain.as_ref() else {
             return Ok(());
         };
@@ -692,6 +660,7 @@ impl D3d11Device {
     }
 
     pub fn detach_surface(&mut self) {
+        self.reattach = None;
         let _ = self.finish();
         if let Some(sc) = self.swapchain.take() {
             let dcomp = self
@@ -763,11 +732,7 @@ impl D3d11Device {
             "DirectComposition requires IDXGIFactory2",
         ))?;
         let dcomp_dev = {
-            let mut st = self
-                .shared
-                .state
-                .lock()
-                .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+            let mut st = self.shared.lock_state()?;
             st.ensure_dcomp_device(self.shared.device())?
         };
         let alpha_mode = if transparent {
@@ -1040,23 +1005,9 @@ impl D3d11Device {
         if bytes.is_empty() {
             return Ok(());
         }
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: `dc` and `buf` are live dynamic structured buffers; `bytes.len() <= capacity`.
-        unsafe {
-            morf_hal_core::with_hal_stage(stage_hook, morf_hal_core::HalWatchdogStage::Map, || {
-                dc.Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-            })
-            .map_err(|e| hr_err("ID3D11DeviceContext::Map(dynamic_buf)", e))?;
-            if mapped.pData.is_null() {
-                dc.Unmap(buf, 0);
-                return Err(FfiError::Backend(
-                    "ID3D11DeviceContext::Map(dynamic_buf) returned null",
-                ));
-            }
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.pData.cast::<u8>(), bytes.len());
-            dc.Unmap(buf, 0);
-        }
-        Ok(())
+        morf_hal_core::with_hal_stage(stage_hook, morf_hal_core::HalWatchdogStage::Map, || {
+            crate::shared::write_dynamic(dc, buf, bytes)
+        })
     }
 
     fn ensure_records(&mut self, dc: &ID3D11DeviceContext, needed: usize) -> Result<(), FfiError> {
@@ -1282,21 +1233,20 @@ impl D3d11Device {
     }
 
     fn prepare_frame_pipes(
-        &mut self,
+        &self,
+        scratch: &mut morf_hal_core::device::FramePipelines<D3d11Pipe<ID3D11DeviceContext>>,
         stream: &CommandStream<'_>,
         shaders: &[GpuShader<'_>],
         fx: &GpuFrameEffects<'_>,
         has_clip: bool,
-    ) -> Result<(), FfiError> {
-        let shared = Arc::clone(&self.shared);
+    ) -> Result<D3d11Pipe<ID3D11DeviceContext>, FfiError> {
+        let shared = &self.shared;
         let _flush = shared.defer_cache_flush();
-        self.frame_pipes.clear();
-        self.frame_pipes
-            .push(shared.quad_pipe(has_clip, BlendMode::SrcOver, false)?);
+        let first = shared.quad_pipe(has_clip, BlendMode::SrcOver, false)?;
         morf_hal_core::prepare_blends(
             stream,
             shaders,
-            &mut self.frame_blend_pipes,
+            &mut scratch.blends,
             |shader, blend, uncovered| match shader {
                 None => shared.quad_pipe(has_clip, blend, uncovered),
                 Some(sh) if sh.hlsl.is_empty() => shared.quad_pipe(has_clip, blend, uncovered),
@@ -1314,25 +1264,23 @@ impl D3d11Device {
                 }
             },
         )?;
-        self.frame_effect_pipes.clear();
-        for sh in fx.effect_shaders {
-            let pipe = if sh.hlsl.is_empty() {
-                shared.fallback_effect_pipe(CacheFlush::Defer)?
+
+        scratch.prepare_effects(fx.effect_shaders, |sh| {
+            if sh.hlsl.is_empty() {
+                shared.fallback_effect_pipe(CacheFlush::Defer)
             } else {
                 match shared.effect_pipe(sh.id, sh.hlsl, CacheFlush::Defer) {
-                    Ok(pipe) => pipe,
                     Err(err)
                         if is_non_retiring_custom_shader_error(&err)
                             && !shared.is_device_lost() =>
                     {
-                        shared.fallback_effect_pipe(CacheFlush::Defer)?
+                        shared.fallback_effect_pipe(CacheFlush::Defer)
                     }
-                    Err(err) => return Err(err),
+                    result => result,
                 }
-            };
-            self.frame_effect_pipes.push(pipe);
-        }
-        Ok(())
+            }
+        })?;
+        Ok(first)
     }
 
     /// Safely resizes an attached swapchain outside `SharedD3d11::state` (never retains null
@@ -1354,15 +1302,15 @@ impl D3d11Device {
         FfiError,
     > {
         if let Some(mut sc) = self.swapchain.take() {
+            self.reattach = Some(ReattachPending {
+                hwnd: sc.hwnd,
+                transparent: sc.requested_transparent,
+            });
             if sc.extent != viewport {
                 // Acquire `SharedState` only long enough to unbind RTVs, drop backbuffer/RTV refs,
                 // and flush deferred destruction before releasing the lock for `ResizeBuffers`.
                 let dcomp = {
-                    let st = self
-                        .shared
-                        .state
-                        .lock()
-                        .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+                    let st = self.shared.lock_state()?;
                     let dc = st.dc()?;
                     // SAFETY: unbind all RTVs, drop backbuffer/RTV refs, then flush before `ResizeBuffers`.
                     unsafe { dc.OMSetRenderTargets(None, None) };
@@ -1384,8 +1332,7 @@ impl D3d11Device {
                 };
                 if let Err(err) = resize_res {
                     let code = err.code();
-                    let (hwnd, is_child, requested_transparent) =
-                        (sc.hwnd, sc.is_child, sc.requested_transparent);
+                    let (hwnd, transparent) = (sc.hwnd, sc.requested_transparent);
                     Self::drop_swapchain(dcomp.as_ref(), sc);
                     self.present.on_surface_changed();
                     if morf_hal_core::resilience::classify_d3d11_hresult(code.0)
@@ -1393,63 +1340,14 @@ impl D3d11Device {
                     {
                         self.check_hr("IDXGISwapChain::ResizeBuffers", code)?;
                     }
-                    // Non-device-lost resize failure: flush released swapchain briefly under lock,
-                    // then recreate on the same HWND strictly outside `SharedState`.
-                    {
-                        let st = self
-                            .shared
-                            .state
-                            .lock()
-                            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
-                        // SAFETY: `dc` is live under `SharedState` lock.
-                        unsafe { st.dc()?.Flush() };
-                    }
-                    let (created, new_dcomp) = self.create_swapchain(
-                        hwnd,
-                        is_child,
+                    // Reuse the normal attach path, including cleanup and first-present state.
+                    self.attach_surface_with_alpha(
+                        NativeSurface::Win32 { hwnd, hinstance: 0 },
                         viewport[0],
                         viewport[1],
-                        requested_transparent,
+                        transparent,
                     )?;
-                    let (mode, swapchain, swapchain1, buffer_count, dcomp_target, dcomp_visual) =
-                        created;
-                    let (backbuf, rtv) = match self.acquire_swapchain_rtv(&swapchain) {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            Self::release_dcomp_objects(
-                                new_dcomp.as_ref().or(dcomp.as_ref()),
-                                dcomp_target,
-                                dcomp_visual,
-                            );
-                            return Err(e);
-                        }
-                    };
-                    sc = D3d11Swapchain {
-                        hwnd,
-                        is_child,
-                        requested_transparent,
-                        transparent: effective_transparent(requested_transparent, mode),
-                        mode,
-                        buffer_count,
-                        rtv: Some(rtv),
-                        backbuf: Some(backbuf),
-                        dcomp_visual,
-                        dcomp_target,
-                        swapchain1,
-                        swapchain,
-                        extent: viewport,
-                        first_present: true,
-                        present_idx: 0,
-                    };
-                    self.present.on_surface_changed();
-                    self.ages.reset(
-                        if mode.supports_partial_present() {
-                            buffer_count as usize
-                        } else {
-                            1
-                        },
-                        viewport,
-                    );
+                    return self.prepare_present_target(viewport, bloom);
                 } else {
                     match self.acquire_swapchain_rtv(&sc.swapchain) {
                         Ok((bb, rtv)) => {
@@ -1499,6 +1397,7 @@ impl D3d11Device {
                 sc.present_idx % (sc.buffer_count as usize),
             );
             self.swapchain = Some(sc);
+            self.reattach = None;
             if bloom {
                 self.ensure_post(viewport, true)?;
             }
@@ -1613,20 +1512,35 @@ impl D3d11Device {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn execute(
+    morf_hal_core::direct_frame_method!(execute);
+    fn execute_inner(
         &mut self,
-        stream: &CommandStream<'_>,
-        ssbo: [(usize, usize); 2],
-        record_copies: &[(usize, usize, usize)],
-        atlas: &[AtlasUploadDesc<'_>],
-        clear_color: Option<[f32; 4]>,
-        viewport: [u32; 2],
-        hdr_peak: f32,
-        damage: Option<[u32; 4]>,
-        shaders: &[GpuShader<'_>],
-        fx: &GpuFrameEffects<'_>,
+        frame: &morf_hal_core::FrameExecDesc<'_, '_>,
+        scratch: &mut morf_hal_core::device::FramePipelines<D3d11Pipe<ID3D11DeviceContext>>,
     ) -> Result<DispatchStats, FfiError> {
+        let morf_hal_core::FrameExecDesc {
+            stream,
+            ssbo,
+            record_copies,
+            atlas,
+            clear_color,
+            viewport,
+            damage,
+            shaders,
+            fx,
+            glyph_bake,
+            frame_spec,
+            ..
+        } = *frame;
+
+        if let Some(ReattachPending { hwnd, transparent }) = self.reattach {
+            self.attach_surface_with_alpha(
+                NativeSurface::Win32 { hwnd, hinstance: 0 },
+                viewport[0],
+                viewport[1],
+                transparent,
+            )?;
+        }
         // Decide up front whether to skip swapchain target/present while still executing compute,
         // atlas/record uploads, glyph bakes, and offscreen target draws so persistent GPU state
         // stays consistent with `GpuPresenter` / `MorfEditor` across minimize/occlusion restore.
@@ -1651,21 +1565,8 @@ impl D3d11Device {
                 }
             }
         }
-        let config = self
-            .config
-            .or_else(|| self.swapchain.is_some().then(PresentConfig::default));
-        let changed = damage.is_none_or(|d| d[2] > 0 && d[3] > 0);
-        let has_fx = !fx.is_empty()
-            || stream
-                .commands()
-                .iter()
-                .any(|c| matches!(c, GpuCommand::BackdropBlur(_) | GpuCommand::PushLayer(_)));
-        let effects = !shaders.is_empty()
-            || has_fx
-            || stream
-                .commands()
-                .iter()
-                .any(|c| matches!(c, GpuCommand::BindShader(_, _)));
+        let config = self.target_state().config;
+        let changed = morf_hal_core::frame::changed(damage);
         if let Some(c) = clear_color {
             let changed_clear = self.last_clear_color != Some(c);
             self.last_clear_color = Some(c);
@@ -1677,30 +1578,22 @@ impl D3d11Device {
                 Self::apply_flip_background_color(sc1, c);
             }
         }
-        if damage.is_none() {
-            self.opaque = clear_color.is_some_and(|c| c[3] >= 1.0);
-        }
-        let hdr = self.needs_hdr(hdr_peak, effects);
-        if hdr && changed {
-            self.hdr_until = self.frames + HDR_HOLD;
-        }
-        let format = self.frame_format(hdr, changed);
-        let bloom = config.is_some_and(|c| c.bloom_intensity > 0.0 && hdr_peak > c.bloom_threshold);
-        if self.switches_target(hdr_peak, effects, damage) {
-            return Err(FfiError::NeedsFullFrame);
-        }
+        let plan = self.target_state().plan(frame)?;
+        self.opaque = plan.opaque;
+        self.hdr_until = plan.hdr_until;
+        let (has_fx, bloom, format) = (plan.has_fx, plan.bloom, plan.format);
         self.ensure_target(viewport, format, bloom)?;
         let ldr = format != DXGI_FORMAT_R16G16B16A16_FLOAT;
         if has_fx || !self.fx_pool.targets.is_empty() {
             self.fx_pool.reset_frame();
         }
 
-        let stroke_req = scan_stroke_requirements(stream);
+        let stroke_req = plan.strokes;
         let (has_stroke, scratch_need) = (stroke_req.has_stroke, stroke_req.union_scratch_extent);
         if let Some(need) = scratch_need {
             self.ensure_blur(need)?;
         }
-        let glyph_bake = self.glyph_bake.take();
+
         if glyph_bake.is_some() && self.glyph_atlas.is_none() {
             let side = morf_gpu::glyph::GLYPH_ATLAS_SIDE;
             self.glyph_atlas = Some(create_tex_rtv_srv(
@@ -1710,7 +1603,7 @@ impl D3d11Device {
                 DXGI_FORMAT_R16_FLOAT,
             )?);
         }
-        let (has_clip, has_stroke_grad) = resolve_frame_spec(self.frame_spec.take());
+        let (has_clip, has_stroke_grad) = resolve_frame_spec(Some(frame_spec));
         Self::ensure_dynamic_buf(self.shared.device(), &mut self.prims_buf, ssbo[0].1, 32)?;
         Self::ensure_dynamic_buf(self.shared.device(), &mut self.styles_buf, ssbo[1].1, 16)?;
         let max_records = record_copies
@@ -1721,7 +1614,7 @@ impl D3d11Device {
 
         // Compile custom shaders and resize/recreate swapchains BEFORE acquiring the draw-recording
         // `SharedState` lock so `cb_ring` and immediate-context draw state remain 100% atomic.
-        self.prepare_frame_pipes(stream, shaders, fx, has_clip)?;
+        let pipes = [self.prepare_frame_pipes(scratch, stream, shaders, fx, has_clip)?];
         let will_present = config.is_some() && changed && !skip_swapchain_present;
         let present_target = if will_present {
             Some(self.prepare_present_target(viewport, bloom)?)
@@ -1731,10 +1624,7 @@ impl D3d11Device {
 
         let shared = Arc::clone(&self.shared);
         let dev = shared.device();
-        let mut st = shared
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let mut st = shared.lock_state()?;
         let dc = st.dc()?.clone();
         self.compute
             .flush_pending(&mut st, dev, &self.atlases, &self.atlas_uavs)?;
@@ -1783,12 +1673,30 @@ impl D3d11Device {
                     };
                     dc.CopySubresourceRegion(&tgt.tex, 0, 0, 0, 0, &old_t.tex, 0, Some(&bx));
                 }
-            } else if damage.is_some() || clear_color.is_none() {
+            } else if !plan.pass_clears_target {
                 // SAFETY: `tgt.rtv` is live.
                 unsafe { dc.ClearRenderTargetView(&tgt.rtv, &[0.0; 4]) };
             }
         }
 
+        if !plan.clear_tiles.is_empty() {
+            // D3D11.0 has no ClearView. A bounded zero source also works on the FL11_0 fallback.
+            static ZERO: [u8; 256 * 256 * 8] = [0; 256 * 256 * 8];
+            for [x, y, w, h] in morf_hal_core::frame::clear_blocks(plan.clear_tiles, viewport) {
+                let bx = D3D11_BOX {
+                    left: x,
+                    top: y,
+                    front: 0,
+                    right: x + w,
+                    bottom: y + h,
+                    back: 1,
+                };
+                // SAFETY: transparent targets are RGBA16F and each clipped block fits ZERO.
+                unsafe {
+                    dc.UpdateSubresource(&tgt.tex, 0, Some(&bx), ZERO.as_ptr().cast(), 256 * 8, 0);
+                }
+            }
+        }
         let dummy = st.dummy_srv()?.clone();
         let rasterizer = st.rasterizer()?.clone();
         let sampler = st.sampler()?.clone();
@@ -1859,12 +1767,6 @@ impl D3d11Device {
             Some(sd),
         ];
 
-        let (pipes, blend_pipes, eff_pipes, mut fx_pool) = (
-            core::mem::take(&mut self.frame_pipes),
-            core::mem::take(&mut self.frame_blend_pipes),
-            core::mem::take(&mut self.frame_effect_pipes),
-            core::mem::take(&mut self.fx_pool),
-        );
         let mut dfx_opt = if has_fx {
             let pp = post_pipes
                 .as_ref()
@@ -1872,11 +1774,11 @@ impl D3d11Device {
             Some(D3d11Fx {
                 device: dev,
                 dc: &dc,
-                pool: &mut fx_pool,
+                pool: &mut self.fx_pool,
                 rasterizer: &rasterizer,
                 sampler: &sampler,
                 post_pipes: pp,
-                effect_pipes: &eff_pipes,
+                effect_pipes: &scratch.effects,
                 styles_srv: &styles_srv,
                 ramp_srv: &cr,
                 dummy_srv: &dummy,
@@ -1906,7 +1808,7 @@ impl D3d11Device {
             stroke_cov,
             ldr,
         });
-        exec.set_blend_pipes(&blend_pipes);
+        exec.set_blend_pipes(&scratch.blends);
         if let (Some((first, count, clear)), Some(bake_pipe), Some(ga_target)) =
             (glyph_bake, glyph_bake_pipe, self.glyph_atlas.as_ref())
         {
@@ -1931,13 +1833,6 @@ impl D3d11Device {
             SurfaceId(0),
         );
         drop(exec);
-        (
-            self.frame_pipes,
-            self.frame_blend_pipes,
-            self.frame_effect_pipes,
-            self.fx_pool,
-        ) = (pipes, blend_pipes, eff_pipes, fx_pool);
-        let damage_tiles_len = core::mem::take(&mut self.damage_tiles_len);
         let mut stats = stats_res.inspect_err(|_| self.ages.invalidate())?;
 
         let (mut dirty_rects_buf, mut dirty_rects_len) = ([D3d11Rect::default(); 16], 0usize);
@@ -1956,45 +1851,13 @@ impl D3d11Device {
             let sync = resolve_present_sync(self.vsync, swap_mode, swap_is_child);
             let full_present =
                 self.swapchain.is_some() && (!swap_mode.supports_partial_present() || sync == 0);
-            if bloom || full_present {
-                self.ages.invalidate();
-            }
-            let frame_rects: Option<&[[u32; 4]]> = if full_present {
-                None
-            } else if damage.is_some() && damage_tiles_len > 0 {
-                Some(&self.damage_tiles[..damage_tiles_len])
-            } else {
-                damage.as_ref().map(core::slice::from_ref)
-            };
-            let present_dmg = self.ages.present_rects(
-                if self.swapchain.is_some() {
-                    swap_present_idx
-                } else {
-                    0
-                },
-                frame_rects,
+            let region = plan.present(
+                &mut self.ages,
+                swap_present_idx,
+                viewport,
+                full_present || (self.swapchain.is_none() && !self.post.presented),
             );
-            let area = present_dmg.bbox(viewport);
-            let mut copy_tiles_buf = [[0u32; 4]; 16];
-            let copy_tiles_n =
-                if !bloom && !full_present && (self.swapchain.is_some() || self.post.presented) {
-                    let rects = present_dmg.rects();
-                    let count = rects.len().min(copy_tiles_buf.len());
-                    copy_tiles_buf[..count].copy_from_slice(&rects[..count]);
-                    count
-                } else {
-                    0
-                };
-            let fallback = [if area[2] > 0 && area[3] > 0 {
-                area
-            } else {
-                [0, 0, viewport[0], viewport[1]]
-            }];
-            let rects: &[[u32; 4]] = if copy_tiles_n > 0 {
-                &copy_tiles_buf[..copy_tiles_n]
-            } else {
-                &fallback
-            };
+            let rects = region.rects();
             if self.swapchain.is_some() && sync != 0 {
                 dirty_rects_len = build_present_dirty_rects(
                     swap_mode,
@@ -2072,7 +1935,7 @@ impl D3d11Device {
         (self.frames, self.fresh_target, self.direct) = (self.frames + 1, false, ldr);
         present_res?;
         self.shared.drain_debug_messages()?;
-        stats.present_outcome = self.present.last_outcome();
+        stats.present_outcome = self.ages.commit_outcome(self.present.last_outcome());
         Ok(stats)
     }
 
@@ -2094,89 +1957,37 @@ impl D3d11Device {
         let dummy = st.dummy_srv()?.clone();
         let mut bloom_srv = dummy.clone();
         if bloom {
-            let (mut dims, mut w, mut h) = ([[0u32; 2]; 3], ext[0], ext[1]);
-            for d in &mut dims {
-                w = (w / 2).max(1);
-                h = (h / 2).max(1);
-                *d = [w, h];
-            }
-            let mut src_srv = tgt_srv.clone();
-            for (i, &d) in dims.iter().enumerate() {
-                let dst = self.post.bloom[i]
+            let mut src = tgt_srv;
+            for (level, size, load, push) in
+                morf_hal_core::frame::bloom_passes(ext, cfg.bloom_threshold)
+            {
+                let dst = self.post.bloom[level]
                     .as_ref()
                     .ok_or(FfiError::Backend("missing D3D11 bloom target"))?;
                 self.post_draw_rects(
                     st,
                     &dst.rtv,
-                    d,
-                    &[[0, 0, d[0], d[1]]],
-                    &post_pipes[0],
+                    size,
+                    &[[0, 0, size[0], size[1]]],
+                    &post_pipes[usize::from(load)],
                     [
-                        Some(src_srv),
+                        Some(src.clone()),
                         Some(dummy.clone()),
                         Some(styles_srv.clone()),
                         Some(ramp_srv.clone()),
                     ],
-                    [
-                        1.0 / d[0] as f32,
-                        1.0 / d[1] as f32,
-                        if i == 0 { 0.0 } else { 1.0 },
-                        cfg.bloom_threshold,
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                    ],
+                    push,
                 )?;
-                src_srv = dst.srv.clone();
+                src = &dst.srv;
             }
-            for i in (0..2).rev() {
-                let d = dims[i];
-                let dst = self.post.bloom[i]
-                    .as_ref()
-                    .ok_or(FfiError::Backend("missing D3D11 bloom target"))?;
-                let prev = self.post.bloom[i + 1]
-                    .as_ref()
-                    .ok_or(FfiError::Backend("missing D3D11 bloom mip"))?;
-                self.post_draw_rects(
-                    st,
-                    &dst.rtv,
-                    d,
-                    &[[0, 0, d[0], d[1]]],
-                    &post_pipes[1],
-                    [
-                        Some(prev.srv.clone()),
-                        Some(dummy.clone()),
-                        Some(styles_srv.clone()),
-                        Some(ramp_srv.clone()),
-                    ],
-                    [
-                        1.0 / d[0] as f32,
-                        1.0 / d[1] as f32,
-                        2.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                    ],
-                )?;
-            }
-            if let Some(b0) = self.post.bloom[0].as_ref() {
-                bloom_srv = b0.srv.clone();
-            }
+            bloom_srv = src.clone();
         }
-        let uv = present_uv_scale(ext, self.target_cap, ext);
-        let push = [
-            uv[0],
-            uv[1],
-            3.0,
-            if transparent { 1.0 } else { 0.0 },
-            if bloom { cfg.bloom_intensity } else { 0.0 },
-            cfg.exposure,
-            if cfg.dither { 1.0 / 255.0 } else { 0.0 },
-            0.0,
-        ];
+        let push = cfg.present_push(
+            present_uv_scale(ext, self.target_cap, ext),
+            bloom,
+            transparent,
+            true,
+        );
         self.post_draw_rects(
             st,
             out_rtv,
@@ -2256,14 +2067,60 @@ impl D3d11Device {
     }
 
     pub fn finish(&mut self) -> Result<(), FfiError> {
-        if let Ok(st) = self.shared.state.lock()
-            && let Ok(dc) = st.dc()
-        {
-            // SAFETY: `dc` is live under lock.
-            unsafe { dc.Flush() };
-        }
         if self.is_device_lost() {
             return Err(FfiError::Backend("D3D11 device removed"));
+        }
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+        };
+        let mut event = None;
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        // SAFETY: live device, valid event descriptor and owning output slot.
+        unsafe { self.shared.device().CreateQuery(&desc, Some(&mut event)) }
+            .map_err(|e| hr_err("CreateQuery(EVENT)", e))?;
+        let event = event.ok_or(FfiError::Backend("null D3D11 event query"))?;
+        {
+            let st = self.shared.lock_state()?;
+            let dc = st.dc()?;
+            // SAFETY: event queries require End only. Flush submits the marker.
+            unsafe {
+                dc.End(&event);
+                dc.Flush();
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut spins = 8;
+        loop {
+            // The windows binding maps both S_FALSE and S_OK to Ok. Read the event BOOL.
+            let mut done = BOOL(0);
+            {
+                let st = self.shared.lock_state()?;
+                // SAFETY: event returns a BOOL. The context is serialized only during GetData.
+                unsafe {
+                    st.dc()?.GetData(
+                        &event,
+                        Some(core::ptr::from_mut(&mut done).cast()),
+                        size_of::<BOOL>() as u32,
+                        D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                    )
+                }
+                .map_err(|e| hr_err("GetData(EVENT)", e))?;
+            }
+            if done.as_bool() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(FfiError::Backend("D3D11 event wait timed out"));
+            }
+            if spins > 0 {
+                spins -= 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
         }
         self.shared.drain_debug_messages()
     }
@@ -2284,11 +2141,7 @@ impl D3d11Device {
             0,
             D3D11_CPU_ACCESS_READ.0 as u32,
         )?;
-        let st = self
-            .shared
-            .state
-            .lock()
-            .map_err(|_| FfiError::Backend("D3D11 shared state poisoned"))?;
+        let st = self.shared.lock_state()?;
         let dc = st.dc()?;
         let bx = D3D11_BOX {
             left: 0,
@@ -2298,20 +2151,13 @@ impl D3d11Device {
             bottom: h,
             back: 1,
         };
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+
         // SAFETY: `staging` is CPU-readable texture matching `src_tex`; copies `[0..w, 0..h]`.
         unsafe {
             dc.CopySubresourceRegion(&staging, 0, 0, 0, 0, src_tex, 0, Some(&bx));
-            dc.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| hr_err("ID3D11DeviceContext::Map(staging)", e))?;
         }
-        if mapped.pData.is_null() {
-            // SAFETY: `Map` succeeded; unmap before returning error.
-            unsafe { dc.Unmap(&staging, 0) };
-            return Err(FfiError::Backend(
-                "ID3D11DeviceContext::Map(staging) returned null",
-            ));
-        }
+        let guard = crate::shared::Mapping::new(dc, &staging, D3D11_MAP_READ)?;
+        let mapped = &guard.data;
         let (row, pitch) = ((w as usize) * bpp, mapped.RowPitch as usize);
         let mut out = Vec::with_capacity(row * (h as usize));
         for y in 0..(h as usize) {
@@ -2320,8 +2166,7 @@ impl D3d11Device {
                 core::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * pitch), row)
             });
         }
-        // SAFETY: unmaps `staging` before RAII drops it.
-        unsafe { dc.Unmap(&staging, 0) };
+
         Ok(out)
     }
 
@@ -2394,19 +2239,13 @@ impl morf_hal_core::GpuDevice for D3d11Device {
         &mut self,
         frame: &morf_hal_core::FrameExecDesc<'_, '_>,
     ) -> Result<DispatchStats, FfiError> {
-        Self::execute(
-            self,
-            frame.stream,
-            frame.ssbo,
-            frame.record_copies,
-            frame.atlas,
-            frame.clear_color,
-            frame.viewport,
-            frame.hdr_peak,
-            frame.damage,
-            frame.shaders,
-            frame.fx,
-        )
+        let mut scratch = core::mem::take(&mut self.frame_pipes);
+        let result = self.execute_inner(frame, &mut scratch);
+        self.frame_pipes = scratch;
+        if result.is_err() {
+            self.ages.invalidate();
+        }
+        result
     }
 
     fn read_target_linear(&mut self, viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
@@ -2444,9 +2283,8 @@ impl Drop for D3d11Device {
         self.prims_buf = None;
         self.styles_buf = None;
         self.records_buf = None;
-        self.frame_pipes.clear();
-        self.frame_blend_pipes.clear();
-        self.frame_effect_pipes.clear();
+        self.frame_pipes = Default::default();
+
         if let Ok(st) = self.shared.state.lock()
             && let Ok(dc) = st.dc()
         {

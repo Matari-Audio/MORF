@@ -197,11 +197,18 @@ impl D3d11CmdSink for MockContext {
         self.push(format!("draw {vertex_count}x{instance_count}"));
     }
 
-    fn update_texture_subresource(&self, dst: &usize, bx: D3d11Box, _bytes: &[u8], row_pitch: u32) {
+    fn update_texture_subresource(
+        &self,
+        dst: &usize,
+        bx: D3d11Box,
+        _bytes: &[u8],
+        row_pitch: u32,
+    ) -> Result<(), FfiError> {
         self.push(format!(
             "update({dst:#x}) {},{}..{},{} pitch={row_pitch}",
             bx.left, bx.top, bx.right, bx.bottom
         ));
+        Ok(())
     }
 }
 
