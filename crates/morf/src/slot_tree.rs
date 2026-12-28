@@ -7,10 +7,14 @@ use std::ops::Range;
 
 use morf_core::{Rect, Size};
 use morf_interact::Vec2;
+#[cfg(feature = "surface-tree")]
+use morf_theme::Plane;
 use morf_theme::{PlaneContext, Theme};
 
 use crate::draw_hash::mix_key;
 
+#[cfg(feature = "surface-tree")]
+use crate::dsl::TextStr;
 use crate::dsl::{
     A11y, BorderRamp, CanvasContent, CanvasKey, El, ElKind, ElRare, FastMap, Fill, Font, Id,
     Outline, Radius, Style, StyleExtra, f32_bits,
@@ -86,22 +90,84 @@ impl SlotKey {
     }
 }
 
+pub(crate) const TAG_COL: u8 = 1;
+pub(crate) const TAG_ROW: u8 = 2;
+pub(crate) const TAG_STACK: u8 = 3;
+pub(crate) const TAG_GRID: u8 = 4;
+pub(crate) const TAG_FITS: u8 = 5;
+pub(crate) const TAG_BLOCK: u8 = 6;
+pub(crate) const TAG_SPACER: u8 = 7;
+pub(crate) const TAG_TEXT: u8 = 8;
+pub(crate) const TAG_ICON: u8 = 9;
+pub(crate) const TAG_IMAGE: u8 = 10;
+pub(crate) const TAG_CANVAS: u8 = 11;
+pub(crate) const TAG_MEMO: u8 = 12;
+pub(crate) const TAG_GEOMETRY_LANE: u8 = 13;
+
 #[inline]
-fn el_kind_tag(kind: &ElKind) -> u8 {
+pub(crate) fn el_kind_tag(kind: &ElKind) -> u8 {
     match kind {
-        ElKind::Col => 1,
-        ElKind::Row => 2,
-        ElKind::Stack => 3,
-        ElKind::Grid(_) => 4,
-        ElKind::Fits => 5,
-        ElKind::Block => 6,
-        ElKind::Spacer => 7,
-        ElKind::Text(_) => 8,
-        ElKind::Icon(_) => 9,
-        ElKind::Image(_) => 10,
-        ElKind::Canvas(_) => 11,
-        ElKind::Memo(_, _) => 12,
-        ElKind::GeometryLane(_) => 13,
+        ElKind::Col => TAG_COL,
+        ElKind::Row => TAG_ROW,
+        ElKind::Stack => TAG_STACK,
+        ElKind::Grid(_) => TAG_GRID,
+        ElKind::Fits => TAG_FITS,
+        ElKind::Block => TAG_BLOCK,
+        ElKind::Spacer => TAG_SPACER,
+        ElKind::Text(_) => TAG_TEXT,
+        ElKind::Icon(_) => TAG_ICON,
+        ElKind::Image(_) => TAG_IMAGE,
+        ElKind::Canvas(_) => TAG_CANVAS,
+        ElKind::Memo(_, _) => TAG_MEMO,
+        ElKind::GeometryLane(_) => TAG_GEOMETRY_LANE,
+    }
+}
+
+#[cfg(feature = "surface-tree")]
+pub(crate) const SF_CLIP: u8 = 1 << 0;
+#[cfg(feature = "surface-tree")]
+pub(crate) const SF_OVERLAY_ROOT: u8 = 1 << 1;
+#[cfg(feature = "surface-tree")]
+pub(crate) const SF_FOCUSABLE: u8 = 1 << 2;
+#[cfg(feature = "surface-tree")]
+pub(crate) const SF_DISABLED: u8 = 1 << 3;
+#[cfg(feature = "surface-tree")]
+pub(crate) const SF_SURFACE: u8 = 1 << 4;
+#[cfg(feature = "surface-tree")]
+pub(crate) const SF_IN_OVERLAY: u8 = 1 << 5;
+
+/// Compact retained surface metadata updated only when a slot is actually emitted.
+#[cfg(feature = "surface-tree")]
+#[derive(Debug, Clone)]
+pub(crate) struct SlotSurface {
+    pub kind_tag: u8,
+    pub flags: u8,
+    pub plane: Plane,
+    pub radii: [f32; 4],
+    pub fill: Option<[f32; 4]>,
+    pub stroke: Option<[f32; 4]>,
+    pub stroke_width: f32,
+    pub opacity: f32,
+    pub text: Option<TextStr>,
+    pub a11y: Option<Box<A11y>>,
+}
+
+#[cfg(feature = "surface-tree")]
+impl Default for SlotSurface {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            kind_tag: 0,
+            flags: 0,
+            plane: Plane::Page,
+            radii: [0.0; 4],
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            opacity: 1.0,
+            text: None,
+            a11y: None,
+        }
     }
 }
 
@@ -526,6 +592,8 @@ pub(crate) struct Slot {
     pub floor_cache: Option<Size>,
     pub measure_cache: [Option<([u32; 4], Size)>; 2],
     pub emit: SlotEmitSpan,
+    #[cfg(feature = "surface-tree")]
+    pub surface: SlotSurface,
     pub child_shift: EmitShift,
     pub propagated_frame: Option<u64>,
 }
@@ -565,6 +633,8 @@ impl Slot {
             floor_cache: None,
             measure_cache: [None; 2],
             emit: SlotEmitSpan::default(),
+            #[cfg(feature = "surface-tree")]
+            surface: SlotSurface::default(),
             child_shift: EmitShift::default(),
             propagated_frame: None,
         }
@@ -663,6 +733,12 @@ pub(crate) struct SlotTree {
 }
 
 impl SlotTree {
+    #[cfg(feature = "surface-tree")]
+    #[inline]
+    pub(crate) fn root(&self) -> Option<SlotId> {
+        self.root
+    }
+
     #[inline]
     pub(crate) fn stats(&self) -> SlotStats {
         SlotStats {

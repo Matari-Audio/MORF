@@ -1521,6 +1521,14 @@ impl Ui {
         }
         nodes
     }
+
+    /// The solved nested surface hierarchy of the last frame in preorder, constructed on demand
+    /// from the live retained slots. Disable the feature to omit metadata storage.
+    #[cfg(feature = "surface-tree")]
+    #[must_use]
+    pub fn surface_tree(&self) -> Vec<crate::SurfaceNode> {
+        crate::surface::collect_surface_tree(&self.slots)
+    }
     #[inline]
     #[must_use]
     pub const fn accessibility(&self) -> bool {
@@ -4192,6 +4200,9 @@ impl Ui {
             }
         }
 
+        #[cfg(feature = "surface-tree")]
+        let mut surface_cap = crate::surface::SurfaceCapture::new(el);
+
         if !clipped_out
             && let Some(k) = el.rare.as_ref().and_then(|r| r.weld_k)
             && !el.children.is_empty()
@@ -4223,6 +4234,11 @@ impl Ui {
                 .reduce(|a, b| a.union(&b))
                 .unwrap_or(rect);
             let stroke = self.resolve_border(&el.style, bounds);
+            #[cfg(feature = "surface-tree")]
+            {
+                surface_cap.record_color(fill, true);
+                surface_cap.record_border(stroke.as_ref(), bounds);
+            }
             outer_ink.add(grow_core_rect(
                 bounds,
                 stroke.as_ref().map_or(0.0, |b| b.width.max(0.0)) + 1.0,
@@ -4246,6 +4262,11 @@ impl Ui {
             let stroke = self
                 .resolve_border(&el.style, rect)
                 .or_else(|| self.high_contrast_edge(el));
+            #[cfg(feature = "surface-tree")]
+            {
+                surface_cap.record_fill(fill.as_ref(), rect);
+                surface_cap.record_border(stroke.as_ref(), rect);
+            }
             if let Some(b) = direct_blend {
                 ctx.cmds(is_overlay).push(PaintCmd::SetBlend(b));
             }
@@ -4424,6 +4445,8 @@ impl Ui {
         } else {
             None
         };
+        #[cfg(feature = "surface-tree")]
+        surface_cap.record_border(late_union_stroke.as_ref(), rect);
         if !clipped_out && let Some(shadows) = ex_opt.and_then(|e| e.shadows.as_ref()) {
             let has_inset = shadows.iter().any(|s| s.inset);
             if has_inset
@@ -4507,6 +4530,8 @@ impl Ui {
                         .fill
                         .as_ref()
                         .map_or_else(|| self.ink_color(), |f| self.resolve_color(f));
+                    #[cfg(feature = "surface-tree")]
+                    surface_cap.record_text(&text, color);
                     let (font, weight) = match if owned {
                         el.rare.as_mut().and_then(|r| r.font.take())
                     } else {
@@ -5006,6 +5031,9 @@ impl Ui {
             }
         }
 
+        #[cfg(feature = "surface-tree")]
+        let surface_plane = self.plane_ctx.plane;
+
         self.plane_ctx = outer_plane_ctx;
         let ranges = ctx.curr.finish_ranges(starts);
         let node_count = (self.last_scene.node_count - nc0) as u32;
@@ -5025,6 +5053,8 @@ impl Ui {
             s.emit.has_overlay = has_overlay;
             s.emit.has_live_shader = has_live_shader;
             s.emit.inside_memo = inside_memo;
+            #[cfg(feature = "surface-tree")]
+            surface_cap.write_to_slot(s, el, owned, is_disabled, is_overlay, surface_plane, rads);
             s.child_shift = EmitShift::default();
             s.propagated_frame = None;
             s.dirty = DirtyFlags::NONE;

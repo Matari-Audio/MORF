@@ -26,6 +26,8 @@ pub mod renderer;
 pub mod runtime;
 pub mod shader;
 pub mod slot_tree;
+#[cfg(feature = "surface-tree")]
+pub(crate) mod surface;
 pub mod symbols;
 pub mod ux;
 pub mod viewport;
@@ -60,6 +62,8 @@ pub use shader::{
     ShaderResources, shader_params_match,
 };
 pub use slot_tree::{DirtyFlags, SlotId, SlotKey, SlotStats};
+#[cfg(feature = "surface-tree")]
+pub use surface::SurfaceNode;
 pub use viewport::{HostBounds, ResolvedViewport, ViewportState};
 
 /// What a view needs to compose an interface (`use morf::prelude::*;`).
