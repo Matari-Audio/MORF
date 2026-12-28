@@ -548,3 +548,109 @@ fn popup_window_host_live_resizes_when_spec_changes_without_overriding_manual_re
         "syncing an unchanged PopupWindowSpec must not override manual user resize"
     );
 }
+
+#[test]
+fn popup_window_host_propagates_and_rebinds_diag_session() {
+    use moose_core::diagnostics::{
+        SessionGuard, SessionInfo, current_session, with_active_session,
+    };
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "moose-morf-popup-host-diag-{}-{}",
+        std::process::id(),
+        NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp diag dir");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let sample_info = |id: &str| SessionInfo {
+        plugin_id: id.to_owned(),
+        plugin_name: id.to_owned(),
+        plugin_version: "1.0.0".to_owned(),
+        git_sha: "0000000".to_owned(),
+        format: moose_core::HostFormat::Standalone,
+        host_name: "TestHost".to_owned(),
+    };
+
+    let id_a = "com.matari.test.popup_host_diag.a";
+    let id_b = "com.matari.test.popup_host_diag.b";
+    let id_c = "com.matari.test.popup_host_diag.c";
+
+    let guard_a = SessionGuard::begin_in(&dir, sample_info(id_a));
+    let session_a = guard_a.handle();
+    let guard_c = SessionGuard::begin_in(&dir, sample_info(id_c));
+    let session_c = guard_c.handle();
+    let guard_b = SessionGuard::begin_in(&dir, sample_info(id_b));
+    let session_b = guard_b.handle();
+
+    let (owner, mut mgr, wins) = headless_owner(full_caps());
+    wins.bind_diagnostics_session(session_a);
+    let mut host: PopupWindowHost<DialogKey> = PopupWindowHost::new(true);
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let dirty = Rc::new(Cell::new(true));
+
+    struct DiagPopupView {
+        observed: Rc<RefCell<Vec<Option<String>>>>,
+        dirty: Rc<Cell<bool>>,
+    }
+    impl View for DiagPopupView {
+        fn changed(&mut self) -> bool {
+            self.dirty.replace(false)
+        }
+        fn build(&mut self, _ui: &mut Ui) -> El {
+            self.observed
+                .borrow_mut()
+                .push(current_session().map(|s| s.plugin_identity().0));
+            row([text("Diag")]).pad(8.0)
+        }
+    }
+
+    let spec = PopupWindowSpec::new("Diagnostics", (400, 260));
+    assert!(host.sync(&wins, &[(DialogKey::Diagnostics, spec)], |_| {
+        Box::new(DiagPopupView {
+            observed: Rc::clone(&observed),
+            dirty: Rc::clone(&dirty),
+        })
+    }));
+    assert!(wins.flush_into(&mut mgr, &owner));
+
+    // Tick child popup directly while outer TLS holds session B.
+    with_active_session(&session_b, || {
+        assert!(mgr.tick_all(1.0 / 60.0));
+        assert_eq!(
+            current_session().map(|s| s.plugin_identity().0),
+            Some(id_b.to_owned())
+        );
+    });
+    assert_eq!(
+        observed.borrow().last().and_then(Option::as_deref),
+        Some(id_a),
+        "popup opened via EditorWindows must observe session A"
+    );
+
+    // Rebind EditorWindows AFTER the popup is already open and tick mgr directly (no re-flush).
+    wins.bind_diagnostics_session(session_c);
+    dirty.set(true);
+    with_active_session(&session_b, || {
+        assert!(mgr.tick_all(1.0 / 60.0));
+        assert_eq!(
+            current_session().map(|s| s.plugin_identity().0),
+            Some(id_b.to_owned())
+        );
+    });
+    assert_eq!(
+        observed.borrow().last().and_then(Option::as_deref),
+        Some(id_c),
+        "rebound EditorWindows session must update already-open popups immediately"
+    );
+}

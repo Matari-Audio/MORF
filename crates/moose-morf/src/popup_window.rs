@@ -18,6 +18,7 @@ use morf_os::{
     WindowRequest, clamp_size_to_bounds,
 };
 
+use crate::editor::{DiagSessionSlot, with_diag_session_slot};
 use crate::plugin::EditorWindows;
 
 type OpenReply = Rc<RefCell<Option<Result<OpenedWindow, WindowRefused>>>>;
@@ -510,13 +511,16 @@ impl<K: Copy + Eq + Debug + 'static> PopupWindowHost<K> {
             let opened_min_size = req.min_size;
             let closed_by_host = Rc::new(Cell::new(false));
             let dropped_unexpectedly = Rc::new(Cell::new(false));
+            let diag_session = wins.diag_session_slot();
+            let inner = wins.with_diag_session(|| build_view(*key));
             let wrapped = PopupChildView {
-                inner: build_view(*key),
+                inner,
                 revision: Rc::clone(&self.revision),
                 seen_revision: 0,
                 warmup_frames: 2,
                 closed_by_host: Rc::clone(&closed_by_host),
                 dropped_unexpectedly: Rc::clone(&dropped_unexpectedly),
+                diag_session,
             };
             let reply = wins.queue_open(req, next_intent(), wrapped);
             self.entries.push(Entry {
@@ -611,6 +615,7 @@ struct PopupChildView {
     warmup_frames: u8,
     closed_by_host: Rc<Cell<bool>>,
     dropped_unexpectedly: Rc<Cell<bool>>,
+    diag_session: Rc<RefCell<DiagSessionSlot>>,
 }
 
 impl Drop for PopupChildView {
@@ -625,62 +630,69 @@ impl View for PopupChildView {
     fn build(&mut self, ui: &mut Ui) -> El {
         self.warmup_frames = self.warmup_frames.saturating_sub(1);
         self.seen_revision = self.revision.get();
-        self.inner.build(ui)
+        with_diag_session_slot(&self.diag_session, || self.inner.build(ui))
     }
 
     fn changed(&mut self) -> bool {
-        self.warmup_frames > 0 || self.revision.get() != self.seen_revision || self.inner.changed()
+        self.warmup_frames > 0
+            || self.revision.get() != self.seen_revision
+            || with_diag_session_slot(&self.diag_session, || self.inner.changed())
     }
 
     fn wants_frame(&self) -> bool {
-        self.warmup_frames > 0 || self.inner.wants_frame()
+        self.warmup_frames > 0
+            || with_diag_session_slot(&self.diag_session, || self.inner.wants_frame())
     }
 
     fn after_frame(&mut self, ui: &mut Ui) {
-        self.inner.after_frame(ui);
+        with_diag_session_slot(&self.diag_session, || self.inner.after_frame(ui));
     }
 
     fn cancel(&mut self, ui: &mut Ui) {
-        self.inner.cancel(ui);
+        with_diag_session_slot(&self.diag_session, || self.inner.cancel(ui));
     }
 
     fn on_close_requested(&mut self) -> bool {
-        self.inner.on_close_requested()
+        with_diag_session_slot(&self.diag_session, || self.inner.on_close_requested())
     }
 
     fn host_bounds(&self) -> Option<HostBounds> {
-        self.inner.host_bounds()
+        with_diag_session_slot(&self.diag_session, || self.inner.host_bounds())
     }
 
     fn user_scale_override(&self) -> Option<f32> {
-        self.inner.user_scale_override()
+        with_diag_session_slot(&self.diag_session, || self.inner.user_scale_override())
     }
 
     fn request_resize(&mut self, width: u32, height: u32) -> bool {
-        self.inner.request_resize(width, height)
+        with_diag_session_slot(&self.diag_session, || {
+            self.inner.request_resize(width, height)
+        })
     }
 
     fn rescaled(&mut self, scale: f64, logical: (u32, u32)) {
-        self.inner.rescaled(scale, logical);
+        with_diag_session_slot(&self.diag_session, || self.inner.rescaled(scale, logical));
     }
 
     fn viewport_changed(&mut self, viewport: &ViewportState) {
-        self.inner.viewport_changed(viewport);
+        with_diag_session_slot(&self.diag_session, || self.inner.viewport_changed(viewport));
     }
 
     fn claims_key(&self, key: &Key, mods: Mods) -> bool {
-        self.inner.claims_key(key, mods)
+        with_diag_session_slot(&self.diag_session, || self.inner.claims_key(key, mods))
     }
 
     fn still(&self, ui: &Ui) -> bool {
-        self.inner.still(ui)
+        with_diag_session_slot(&self.diag_session, || self.inner.still(ui))
     }
 
     fn hover_only_on_target_change(&self, ui: &Ui) -> bool {
-        self.inner.hover_only_on_target_change(ui)
+        with_diag_session_slot(&self.diag_session, || {
+            self.inner.hover_only_on_target_change(ui)
+        })
     }
 
     fn min_size(&self) -> Size {
-        self.inner.min_size()
+        with_diag_session_slot(&self.diag_session, || self.inner.min_size())
     }
 }

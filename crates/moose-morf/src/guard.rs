@@ -56,6 +56,9 @@ mod tests {
 
     #[test]
     fn callback_guard_caught_panic_records_to_diagnostics_session() {
+        let _diag_lock = crate::editor::DIAG_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use moose_core::diagnostics::{
             ReportKind, SessionGuard, SessionInfo, take_pending_crash_reports_in,
             with_active_session,

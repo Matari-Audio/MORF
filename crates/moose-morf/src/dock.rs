@@ -1712,37 +1712,39 @@ fn reconcile_macos_main(shared: &Arc<DockShared>) {
             } else {
                 shared_init.display_scale()
             };
-            let win_res = NativeWindow::open_with_options(
-                ParentWindow::AppKit(0),
-                open_w,
-                open_h,
-                &title,
-                WindowOpenOptions {
-                    dock: dock_opts,
-                    backdrop: spec.backdrop,
-                    ..WindowOpenOptions::default()
-                },
-            );
-            let built = win_res.and_then(|mut win| {
-                win.set_main_thread_waker(Some(waker.clone()));
-                let reserved = target.is_docked() && win.is_dock_reserved();
-                shared_init.reserved.store(reserved, Ordering::Release);
-                let dock_ctrl = EditorDock {
-                    shared: Arc::clone(&shared_init),
-                };
-                let cfg = crate::plugin::EditorOpenConfig {
-                    size: init_sz,
-                    min: init_min,
-                    max: (!target.is_docked()).then_some(spec.max).flatten(),
-                    scale: open_scale,
-                    host_scale_override: None,
-                    host_bounds: (!target.is_docked()).then_some(spec.host_bounds).flatten(),
-                    bounds_handle: spec.bounds_handle.clone(),
-                    dock: Some(dock_ctrl),
-                    is_top_level: true,
-                    embedded_dock_stub: false,
-                };
-                crate::plugin::build_editor_state(win, &cfg, ctx, &*spec.build)
+            let built = crate::editor::with_opt_diag_session(spec.diag_session.as_ref(), || {
+                let win_res = NativeWindow::open_with_options(
+                    ParentWindow::AppKit(0),
+                    open_w,
+                    open_h,
+                    &title,
+                    WindowOpenOptions {
+                        dock: dock_opts,
+                        backdrop: spec.backdrop,
+                        ..WindowOpenOptions::default()
+                    },
+                );
+                win_res.and_then(|mut win| {
+                    win.set_main_thread_waker(Some(waker.clone()));
+                    let reserved = target.is_docked() && win.is_dock_reserved();
+                    shared_init.reserved.store(reserved, Ordering::Release);
+                    let dock_ctrl = EditorDock {
+                        shared: Arc::clone(&shared_init),
+                    };
+                    let cfg = crate::plugin::EditorOpenConfig {
+                        size: init_sz,
+                        min: init_min,
+                        max: (!target.is_docked()).then_some(spec.max).flatten(),
+                        scale: open_scale,
+                        host_scale_override: None,
+                        host_bounds: (!target.is_docked()).then_some(spec.host_bounds).flatten(),
+                        bounds_handle: spec.bounds_handle.clone(),
+                        dock: Some(dock_ctrl),
+                        is_top_level: true,
+                        embedded_dock_stub: false,
+                    };
+                    crate::plugin::build_editor_state(win, &cfg, ctx, &*spec.build)
+                })
             });
             match built {
                 Ok((ed, mgr, win_handle, actual_sz)) => {
