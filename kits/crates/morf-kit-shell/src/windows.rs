@@ -13,10 +13,13 @@ use crate::shell::{Shell, ShellHost, ShellPage};
 use crate::shell_overlay::ShellModal;
 
 impl ShellHost {
-    /// The host of a plugin: links open in the browser, and every plugin shares the choice about
-    /// diagnostics.
+    /// The host of a plugin: links open in the browser, log folders open in the OS file manager,
+    /// and every plugin shares the choice about diagnostics.
     pub const PLUGIN: Self = Self {
         open_url: moose_morf::kit::open_url,
+        open_folder: |path| {
+            let _ = moose_morf::kit::open_folder(path);
+        },
         diagnostics: moose_morf::kit::sync_diagnostics_setting,
     };
 }
