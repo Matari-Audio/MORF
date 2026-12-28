@@ -1,53 +1,8 @@
 //! HLSL Shader Model 5.1 / 6.0 back end: emits fill (`hlsl`, `PSMain`) and effect (`hlsl_effect`, `EffectPS`)
 //! pixel shaders from the same [`Module`] IR as [`crate::spirv`]. Validated on Linux with DXC (`-T ps_6_0`).
 
-use std::fmt::Write;
-
-use crate::ir::{BinOp, Builtin, Func, In, Module, Op, Stmt, Ty, live};
-
-fn ty(t: Ty) -> &'static str {
-    match t {
-        Ty::Bool => "bool",
-        Ty::F32 => "float",
-        Ty::V2 => "float2",
-        Ty::V3 => "float3",
-        Ty::V4 => "float4",
-    }
-}
-
-fn num(v: f32) -> String {
-    if v.is_finite() {
-        format!("{v:?}f")
-    } else {
-        "0.0f".into()
-    }
-}
-
-fn swizzle(idx: &[u8]) -> String {
-    idx.iter()
-        .map(|&i| match i {
-            0 => 'x',
-            1 => 'y',
-            2 => 'z',
-            _ => 'w',
-        })
-        .collect()
-}
-
-fn param_swizzle(lane: u32, n: usize) -> &'static str {
-    match (lane, n) {
-        (0, 1) => ".x",
-        (1, 1) => ".y",
-        (2, 1) => ".z",
-        (3, 1) => ".w",
-        (0, 2) => ".xy",
-        (1, 2) => ".yz",
-        (2, 2) => ".zw",
-        (0, 3) => ".xyz",
-        (1, 3) => ".yzw",
-        _ => "",
-    }
-}
+use crate::cfam::{Dialect, SignReturn, VarInit, emit_funcs};
+use crate::ir::{Func, Module, Op, Stmt, live};
 
 const COMMON_PRELUDE: &str = "\
 struct _MorfIn { float2 local; float2 size; float2 uv; float sdf; float coverage; float time; float scale; float2 pointer; float hovered; float4 radii; };\n\
@@ -67,7 +22,7 @@ float _morf_sample_data(uint hdr_base, float2 uv) {\n\
     if (r.z <= 0.0f || r.w <= 0.0f) return 0.0f;\n\
     float2 p = saturate(uv) * r.zw - 0.5f;\n\
     float2 fl = floor(p), fr = p - fl;\n\
-    int2 hi = (int2)r.zw - int2(1, 1), c0 = clamp((int2)fl, int2(0, 0), hi), c1 = clamp(c0 + int2(1, 1), int2(0, 0), hi), o = (int2)r.xy;\n\
+    int2 hi = (int2)r.zw - int2(1, 1), fli = (int2)fl, c0 = clamp(fli, int2(0, 0), hi), c1 = clamp(fli + int2(1, 1), int2(0, 0), hi), o = (int2)r.xy;\n\
     float d00 = data_atlas.Load(int3(o.x + c0.x, o.y + c0.y, 0)).x;\n\
     float d10 = data_atlas.Load(int3(o.x + c1.x, o.y + c0.y, 0)).x;\n\
     float d01 = data_atlas.Load(int3(o.x + c0.x, o.y + c1.y, 0)).x;\n\
@@ -79,7 +34,7 @@ float4 _morf_sample_image(uint hdr_base, float2 uv) {\n\
     if (r.z <= 0.0f || r.w <= 0.0f) return (float4)0.0f;\n\
     float2 p = saturate(uv) * r.zw - 0.5f;\n\
     float2 fl = floor(p), fr = p - fl;\n\
-    int2 hi = (int2)r.zw - int2(1, 1), c0 = clamp((int2)fl, int2(0, 0), hi), c1 = clamp(c0 + int2(1, 1), int2(0, 0), hi), o = (int2)r.xy;\n\
+    int2 hi = (int2)r.zw - int2(1, 1), fli = (int2)fl, c0 = clamp(fli, int2(0, 0), hi), c1 = clamp(fli + int2(1, 1), int2(0, 0), hi), o = (int2)r.xy;\n\
     float4 t00 = images.Load(int3(o.x + c0.x, o.y + c0.y, 0)), t10 = images.Load(int3(o.x + c1.x, o.y + c0.y, 0));\n\
     float4 t01 = images.Load(int3(o.x + c0.x, o.y + c1.y, 0)), t11 = images.Load(int3(o.x + c1.x, o.y + c1.y, 0));\n\
     float4 l00 = float4(_morf_srgb_lin(t00.rgb), t00.a), l10 = float4(_morf_srgb_lin(t10.rgb), t10.a);\n\
@@ -90,7 +45,7 @@ float4 _morf_sample_ramp(uint hdr_base, float t) {\n\
     float4 info = styles[hdr_base + 4u];\n\
     if (info.y < 0.5f) return (float4)0.0f;\n\
     float fx = saturate(t) * 255.0f, fl = floor(fx), fr = fx - fl;\n\
-    int x0 = clamp((int)fl, 0, 255), x1 = clamp(x0 + 1, 0, 255), row = clamp((int)info.x, 0, 255);\n\
+    int fli = (int)fl, x0 = clamp(fli, 0, 255), x1 = clamp(fli + 1, 0, 255), row = clamp((int)info.x, 0, 255);\n\
     float4 a = color_ramp.Load(int3(x0, row, 0)), b = color_ramp.Load(int3(x1, row, 0));\n\
     return lerp(a, b, fr);\n\
 }\n";
@@ -118,6 +73,66 @@ float4 _morf_sample_effect(float2 uv) {\n\
     return lerp(lerp(c00, c10, fr.x), lerp(c01, c11, fr.x), fr.y);\n\
 }\n";
 
+/// Maximum constant loop trip count allowed to unroll without `[loop]`.
+/// Loops above this trip count, or containing nested loops, calls, or heavy bodies,
+/// emit `[loop]` so FXC SM 5.0/5.1 does not blow instruction or temp-register limits.
+const HLSL_UNROLL_MAX_TRIPS: f32 = 4.0;
+const HLSL_UNROLL_MAX_STMTS: usize = 16;
+
+fn loop_attr(f: &Func, from: f32, to: f32, body: &[Stmt]) -> &'static str {
+    if !from.is_finite() || !to.is_finite() || (to - from) > HLSL_UNROLL_MAX_TRIPS {
+        return "[loop] ";
+    }
+    let mut stmts = 0usize;
+    fn scan(f: &Func, b: &[Stmt], stmts: &mut usize) -> bool {
+        for st in live(b) {
+            *stmts += 1;
+            if *stmts > HLSL_UNROLL_MAX_STMTS {
+                return true;
+            }
+            match st {
+                Stmt::Loop { .. } | Stmt::Break => return true,
+                Stmt::Def(v) if matches!(f.vals[*v as usize].op, Op::Call(_, _)) => return true,
+                Stmt::If(_, t, e) => {
+                    if scan(f, t, stmts) || scan(f, e, stmts) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    if scan(f, body, &mut stmts) {
+        "[loop] "
+    } else {
+        ""
+    }
+}
+
+fn dialect(use_res: bool) -> Dialect {
+    let (ctx_param, ctx_arg) = if use_res {
+        (", uint _hdr", ", _hdr")
+    } else {
+        ("", "")
+    };
+    Dialect {
+        fn_prefix: "",
+        shade_params: "_MorfIn _in, uint _base",
+        ctx_param,
+        ctx_arg,
+        styles_var: "styles",
+        var_init: VarInit::Cast,
+        sign_return: SignReturn::IntCast,
+        fract_fn: "frac",
+        round_fn: "round",
+        mix_fn: "lerp",
+        effect_sample_prefix: "",
+        res_sample_prefix: "_hdr, ",
+        loop_attr,
+    }
+}
+
 /// Fill module as self-contained HLSL SM 5.1/6.0 pixel shader source (`PSMain`).
 #[must_use]
 pub fn hlsl(m: &Module) -> String {
@@ -132,7 +147,7 @@ pub fn hlsl(m: &Module) -> String {
     if use_res {
         s.push_str(FILL_RES_DECLS);
     }
-    emit_funcs(&mut s, m, use_res);
+    emit_funcs(&mut s, m, &dialect(use_res));
     s.push_str(
         "float4 PSMain(VsOut input) : SV_TARGET {\n\
             Prim pr = prims[input.inst];\n\
@@ -194,7 +209,7 @@ pub fn hlsl(m: &Module) -> String {
 pub fn hlsl_effect(m: &Module) -> String {
     let mut s = String::from(COMMON_PRELUDE);
     s.push_str(EFFECT_DECLS);
-    emit_funcs(&mut s, m, false);
+    emit_funcs(&mut s, m, &dialect(false));
     s.push_str(
         "float4 EffectPS(PostVsOut input) : SV_TARGET {\n\
             float2 size = a.xy;\n\
@@ -206,265 +221,6 @@ pub fn hlsl_effect(m: &Module) -> String {
         }\n",
     );
     s
-}
-
-fn emit_funcs(s: &mut String, m: &Module, use_res: bool) {
-    let hdr_param = if use_res { ", uint _hdr" } else { "" };
-    let hdr_arg = if use_res { ", _hdr" } else { "" };
-    for (k, f) in m.funcs.iter().enumerate() {
-        let entry = k as u32 == m.entry();
-        if entry {
-            let _ = writeln!(s, "float4 _shade(_MorfIn _in, uint _base{hdr_param}) {{");
-        } else {
-            let args: Vec<String> = f
-                .args
-                .iter()
-                .enumerate()
-                .map(|(a, t)| format!("{} a{a}", ty(*t)))
-                .collect();
-            let tail = if !use_res {
-                ""
-            } else if args.is_empty() {
-                "uint _hdr"
-            } else {
-                hdr_param
-            };
-            let _ = writeln!(s, "{} _f{k}({}{tail}) {{", ty(f.ret), args.join(", "));
-        }
-        for (x, t) in f.vars.iter().enumerate() {
-            let zero = match t {
-                Ty::Bool => "false",
-                _ => "0.0f",
-            };
-            let _ = writeln!(s, "{} x{x} = ({}){zero};", ty(*t), ty(*t));
-        }
-        for (v, val) in f.vals.iter().enumerate() {
-            if let Op::Arg(a) = val.op {
-                let _ = writeln!(s, "const {} v{v} = a{a};", ty(val.ty));
-            }
-        }
-        block(s, f, &f.body, hdr_arg);
-        s.push_str("}\n");
-    }
-}
-
-/// Maximum constant loop trip count allowed to unroll without `[loop]`.
-/// Loops above this trip count, or containing nested loops, calls, or heavy bodies,
-/// emit `[loop]` so FXC SM 5.0/5.1 does not blow instruction or temp-register limits.
-const HLSL_UNROLL_MAX_TRIPS: f32 = 4.0;
-const HLSL_UNROLL_MAX_STMTS: usize = 16;
-
-fn loop_needs_attr(f: &Func, from: f32, to: f32, body: &[Stmt]) -> bool {
-    if !from.is_finite() || !to.is_finite() || (to - from) > HLSL_UNROLL_MAX_TRIPS {
-        return true;
-    }
-    let mut stmts = 0usize;
-    fn scan(f: &Func, b: &[Stmt], stmts: &mut usize) -> bool {
-        for st in live(b) {
-            *stmts += 1;
-            if *stmts > HLSL_UNROLL_MAX_STMTS {
-                return true;
-            }
-            match st {
-                Stmt::Loop { .. } | Stmt::Break => return true,
-                Stmt::Def(v) if matches!(f.vals[*v as usize].op, Op::Call(_, _)) => return true,
-                Stmt::If(_, t, e) => {
-                    if scan(f, t, stmts) || scan(f, e, stmts) {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-    scan(f, body, &mut stmts)
-}
-
-fn block(s: &mut String, f: &Func, b: &[Stmt], hdr_arg: &str) {
-    for st in live(b) {
-        match st {
-            Stmt::Def(v) => {
-                let val = &f.vals[*v as usize];
-                if !matches!(val.op, Op::Arg(_)) {
-                    let _ = writeln!(s, "const {} v{v} = {};", ty(val.ty), expr(f, *v, hdr_arg));
-                }
-            }
-            Stmt::Store(x, v) => {
-                let _ = writeln!(s, "x{x} = v{v};");
-            }
-            Stmt::If(c, t, e) => {
-                let _ = writeln!(s, "if (v{c}) {{");
-                block(s, f, t, hdr_arg);
-                if !e.is_empty() {
-                    s.push_str("} else {\n");
-                    block(s, f, e, hdr_arg);
-                }
-                s.push_str("}\n");
-            }
-            Stmt::Loop {
-                var,
-                from,
-                to,
-                body,
-            } => {
-                let attr = if loop_needs_attr(f, *from, *to, body) {
-                    "[loop] "
-                } else {
-                    ""
-                };
-                let _ = writeln!(
-                    s,
-                    "{attr}for (x{var} = {}; x{var} < {}; x{var} += 1.0f) {{",
-                    num(*from),
-                    num(*to)
-                );
-                block(s, f, body, hdr_arg);
-                s.push_str("}\n");
-            }
-            Stmt::Break => s.push_str("break;\n"),
-            Stmt::Return(v) => {
-                let _ = writeln!(s, "return v{v};");
-            }
-        }
-    }
-}
-
-fn expr(f: &Func, v: u32, hdr_arg: &str) -> String {
-    let val = &f.vals[v as usize];
-    let (t, n) = (val.ty, val.ty.n());
-    let ty_of = |x: u32| f.vals[x as usize].ty;
-    match &val.op {
-        Op::Const(c) => num(*c),
-        Op::Bool(b) => b.to_string(),
-        Op::Arg(a) => format!("a{a}"),
-        Op::Load(x) => format!("x{x}"),
-        Op::Input(i) => match i {
-            In::Local => "_in.local",
-            In::Size => "_in.size",
-            In::Uv => "_in.uv",
-            In::Sdf => "_in.sdf",
-            In::Coverage => "_in.coverage",
-            In::Time => "_in.time",
-            In::Scale => "_in.scale",
-            In::Pointer => "_in.pointer",
-            In::Hovered => "_in.hovered",
-            In::Radii => "_in.radii",
-        }
-        .into(),
-        Op::Param(o) => format!("styles[_base + {}u]{}", o / 4, param_swizzle(o % 4, n)),
-        Op::Construct(parts) => {
-            if n == 1 {
-                format!("v{}", parts[0])
-            } else {
-                let p: Vec<String> = parts.iter().map(|&x| format!("v{x}")).collect();
-                format!("{}({})", ty(t), p.join(", "))
-            }
-        }
-        Op::Swizzle(x, idx) => format!("v{x}.{}", swizzle(idx)),
-        Op::Neg(x) => format!("(-v{x})"),
-        Op::Not(x) => format!("(!v{x})"),
-        Op::Bin(BinOp::Rem, a, b) => format!("fmod(v{a}, v{b})"),
-        Op::Bin(op, a, b) => {
-            let sym = match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Div => "/",
-                BinOp::Rem => unreachable!(),
-                BinOp::Lt => "<",
-                BinOp::Le => "<=",
-                BinOp::Gt => ">",
-                BinOp::Ge => ">=",
-                BinOp::Eq => "==",
-                BinOp::Ne => "!=",
-                BinOp::And => "&&",
-                BinOp::Or => "||",
-            };
-            format!("(v{a} {sym} v{b})")
-        }
-        Op::Select { cond, t: a, f: b } => format!("(v{cond} ? v{a} : v{b})"),
-        Op::Builtin(b, args) => {
-            let a: Vec<String> = args.iter().map(|&x| format!("v{x}")).collect();
-            let an = ty_of(args[0]).n();
-            match b {
-                Builtin::Abs => format!("abs({})", a[0]),
-                Builtin::Floor => format!("floor({})", a[0]),
-                Builtin::Ceil => format!("ceil({})", a[0]),
-                Builtin::Fract => format!("frac({})", a[0]),
-                Builtin::Sqrt => format!("sqrt({})", a[0]),
-                Builtin::InverseSqrt => format!("rsqrt({})", a[0]),
-                Builtin::Exp => format!("exp({})", a[0]),
-                Builtin::Exp2 => format!("exp2({})", a[0]),
-                Builtin::Log => format!("log({})", a[0]),
-                Builtin::Log2 => format!("log2({})", a[0]),
-                Builtin::Sin => format!("sin({})", a[0]),
-                Builtin::Cos => format!("cos({})", a[0]),
-                Builtin::Tan => format!("tan({})", a[0]),
-                Builtin::Asin => format!("asin({})", a[0]),
-                Builtin::Acos => format!("acos({})", a[0]),
-                Builtin::Atan => format!("atan({})", a[0]),
-                Builtin::Sign => format!("({})sign({})", ty(t), a[0]),
-                Builtin::Trunc => format!("trunc({})", a[0]),
-                Builtin::Round => format!("round({})", a[0]),
-                Builtin::Saturate => format!("saturate({})", a[0]),
-                Builtin::Min => format!("min({}, {})", a[0], a[1]),
-                Builtin::Max => format!("max({}, {})", a[0], a[1]),
-                Builtin::Pow => format!("pow({}, {})", a[0], a[1]),
-                Builtin::Step => format!("step({}, {})", a[0], a[1]),
-                Builtin::Atan2 => format!("atan2({}, {})", a[0], a[1]),
-                Builtin::Clamp => format!("clamp({}, {}, {})", a[0], a[1], a[2]),
-                Builtin::Mix => format!("lerp({}, {}, {})", a[0], a[1], a[2]),
-                Builtin::Smoothstep => format!("_morf_smoothstep({}, {}, {})", a[0], a[1], a[2]),
-                Builtin::Length => {
-                    if an == 1 {
-                        format!("abs({})", a[0])
-                    } else {
-                        format!("length({})", a[0])
-                    }
-                }
-                Builtin::Distance => {
-                    if an == 1 {
-                        format!("abs({} - {})", a[0], a[1])
-                    } else {
-                        format!("distance({}, {})", a[0], a[1])
-                    }
-                }
-                Builtin::Dot => {
-                    if an == 1 {
-                        format!("({} * {})", a[0], a[1])
-                    } else {
-                        format!("dot({}, {})", a[0], a[1])
-                    }
-                }
-                Builtin::Normalize => {
-                    if an == 1 {
-                        format!("(float)sign({})", a[0])
-                    } else {
-                        format!("normalize({})", a[0])
-                    }
-                }
-                Builtin::Cross => format!("cross({}, {})", a[0], a[1]),
-                Builtin::Reflect => format!("reflect({}, {})", a[0], a[1]),
-                Builtin::Refract => format!("refract({}, {}, {})", a[0], a[1], a[2]),
-            }
-        }
-        Op::Call(k, args) => {
-            let a: Vec<String> = args.iter().map(|&x| format!("v{x}")).collect();
-            let tail = if hdr_arg.is_empty() {
-                ""
-            } else if a.is_empty() {
-                &hdr_arg[2..]
-            } else {
-                hdr_arg
-            };
-            format!("_f{k}({}{})", a.join(", "), tail)
-        }
-        Op::Sample(uv) => format!("_morf_sample_effect(v{uv})"),
-        Op::SampleData(uv) => format!("_morf_sample_data(_hdr, v{uv})"),
-        Op::SampleImage(uv) => format!("_morf_sample_image(_hdr, v{uv})"),
-        Op::SampleRamp(tv) => format!("_morf_sample_ramp(_hdr, v{tv})"),
-    }
 }
 
 #[cfg(test)]
@@ -553,6 +309,34 @@ fn shade(in: Input, p: Params) -> vec4<f32> {
             eff_out.matches("[loop] for (").count(),
             1,
             "heavy effect loop must emit [loop]:\n{eff_out}"
+        );
+    }
+
+    #[test]
+    fn sample_helpers_clamp_unclamped_floor_taps_independently() {
+        let src = r#"
+struct Params { gain: f32 }
+fn shade(in: Input, p: Params) -> vec4<f32> {
+    let d = sample_data(in.uv);
+    let img = sample_image(in.uv);
+    let r = sample_ramp(saturate(d * p.gain));
+    return mix(img, r, 0.5);
+}
+"#;
+        let out = hlsl(&compile(src).expect("compile sampling shader"));
+        assert_eq!(
+            out.matches("fli = (int2)fl, c0 = clamp(fli, int2(0, 0), hi), c1 = clamp(fli + int2(1, 1), int2(0, 0), hi)")
+                .count(),
+            2,
+            "both _morf_sample_data and _morf_sample_image must clamp fl and fl + 1 independently:\n{out}"
+        );
+        assert!(
+            out.contains("int fli = (int)fl, x0 = clamp(fli, 0, 255), x1 = clamp(fli + 1, 0, 255)"),
+            "_morf_sample_ramp must clamp fl and fl + 1 independently:\n{out}"
+        );
+        assert!(
+            !out.contains("c0 + int2(1, 1)") && !out.contains("x0 + 1"),
+            "HLSL sample helpers must not derive second tap from clamped c0/x0:\n{out}"
         );
     }
 }

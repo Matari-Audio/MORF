@@ -3,51 +3,8 @@
 
 use std::fmt::Write;
 
-use crate::ir::{BinOp, Builtin, Func, In, Module, Op, Stmt, Ty, live};
-
-fn ty(t: Ty) -> &'static str {
-    match t {
-        Ty::Bool => "bool",
-        Ty::F32 => "float",
-        Ty::V2 => "float2",
-        Ty::V3 => "float3",
-        Ty::V4 => "float4",
-    }
-}
-
-fn num(v: f32) -> String {
-    if v.is_finite() {
-        format!("{v:?}f")
-    } else {
-        "0.0f".into()
-    }
-}
-
-fn swizzle(idx: &[u8]) -> String {
-    idx.iter()
-        .map(|&i| match i {
-            0 => 'x',
-            1 => 'y',
-            2 => 'z',
-            _ => 'w',
-        })
-        .collect()
-}
-
-fn param_swizzle(lane: u32, n: usize) -> &'static str {
-    match (lane, n) {
-        (0, 1) => ".x",
-        (1, 1) => ".y",
-        (2, 1) => ".z",
-        (3, 1) => ".w",
-        (0, 2) => ".xy",
-        (1, 2) => ".yz",
-        (2, 2) => ".zw",
-        (0, 3) => ".xyz",
-        (1, 3) => ".yzw",
-        _ => "",
-    }
-}
+use crate::cfam::{Dialect, SignReturn, VarInit, emit_funcs, no_loop_attr};
+use crate::ir::Module;
 
 const COMMON_PRELUDE: &str = "\
 #include <metal_stdlib>\nusing namespace metal;\n\
@@ -67,7 +24,7 @@ inline float _morf_sample_data(thread const _MorfRes& res, float2 uv) {\n\
     if (r.z <= 0.0f || r.w <= 0.0f) return 0.0f;\n\
     float2 p = clamp(uv, float2(0.0f), float2(1.0f)) * r.zw - 0.5f;\n\
     float2 fl = floor(p), fr = p - fl;\n\
-    int2 hi = int2(r.zw) - int2(1), c0 = clamp(int2(fl), int2(0), hi), c1 = clamp(c0 + int2(1), int2(0), hi), o = int2(r.xy);\n\
+    int2 hi = int2(r.zw) - int2(1), fli = int2(fl), c0 = clamp(fli, int2(0), hi), c1 = clamp(fli + int2(1), int2(0), hi), o = int2(r.xy);\n\
     float d00 = res.data_atlas.read(uint2(uint(o.x + c0.x), uint(o.y + c0.y)), 0).x;\n\
     float d10 = res.data_atlas.read(uint2(uint(o.x + c1.x), uint(o.y + c0.y)), 0).x;\n\
     float d01 = res.data_atlas.read(uint2(uint(o.x + c0.x), uint(o.y + c1.y)), 0).x;\n\
@@ -79,7 +36,7 @@ inline float4 _morf_sample_image(thread const _MorfRes& res, float2 uv) {\n\
     if (r.z <= 0.0f || r.w <= 0.0f) return float4(0.0f);\n\
     float2 p = clamp(uv, float2(0.0f), float2(1.0f)) * r.zw - 0.5f;\n\
     float2 fl = floor(p), fr = p - fl;\n\
-    int2 hi = int2(r.zw) - int2(1), c0 = clamp(int2(fl), int2(0), hi), c1 = clamp(c0 + int2(1), int2(0), hi), o = int2(r.xy);\n\
+    int2 hi = int2(r.zw) - int2(1), fli = int2(fl), c0 = clamp(fli, int2(0), hi), c1 = clamp(fli + int2(1), int2(0), hi), o = int2(r.xy);\n\
     float4 t00 = res.images.read(uint2(uint(o.x + c0.x), uint(o.y + c0.y)), 0);\n\
     float4 t10 = res.images.read(uint2(uint(o.x + c1.x), uint(o.y + c0.y)), 0);\n\
     float4 t01 = res.images.read(uint2(uint(o.x + c0.x), uint(o.y + c1.y)), 0);\n\
@@ -92,7 +49,7 @@ inline float4 _morf_sample_ramp(thread const _MorfRes& res, float t) {\n\
     float4 info = res.styles[res.hdr_base + 4u];\n\
     if (info.y < 0.5f) return float4(0.0f);\n\
     float fx = clamp(t, 0.0f, 1.0f) * 255.0f, fl = floor(fx), fr = fx - fl;\n\
-    int x0 = clamp(int(fl), 0, 255), x1 = clamp(x0 + 1, 0, 255), row = clamp(int(info.x), 0, 255);\n\
+    int fli = int(fl), x0 = clamp(fli, 0, 255), x1 = clamp(fli + 1, 0, 255), row = clamp(int(info.x), 0, 255);\n\
     float4 a = res.color_ramp.read(uint2(uint(x0), uint(row)), 0);\n\
     float4 b = res.color_ramp.read(uint2(uint(x1), uint(row)), 0);\n\
     return mix(a, b, float4(fr));\n\
@@ -118,6 +75,31 @@ inline float4 _morf_sample_effect(thread const _MorfEffectSrc& es, float2 uv) {\
     return mix(mix(c00, c10, float4(fr.x)), mix(c01, c11, float4(fr.x)), float4(fr.y));\n\
 }\n";
 
+fn dialect(is_effect: bool, use_res: bool) -> Dialect {
+    let (ctx_param, ctx_arg) = if is_effect {
+        (", thread const _MorfEffectSrc& _es", ", _es")
+    } else if use_res {
+        (", thread const _MorfRes& _res", ", _res")
+    } else {
+        ("", "")
+    };
+    Dialect {
+        fn_prefix: "static ",
+        shade_params: "thread const _MorfIn& _in, const device float4* _styles, uint _base",
+        ctx_param,
+        ctx_arg,
+        styles_var: "_styles",
+        var_init: VarInit::Construct,
+        sign_return: SignReturn::Float,
+        fract_fn: "_morf_fract",
+        round_fn: "rint",
+        mix_fn: "mix",
+        effect_sample_prefix: "_es, ",
+        res_sample_prefix: "_res, ",
+        loop_attr: no_loop_attr,
+    }
+}
+
 /// Fill module as self-contained MSL 2.1+ fragment source (`fs_main`).
 #[must_use]
 pub fn msl(m: &Module) -> String {
@@ -127,7 +109,7 @@ pub fn msl(m: &Module) -> String {
     if use_res {
         s.push_str(FILL_RES_HELPERS);
     }
-    emit_funcs(&mut s, m, false, use_res);
+    emit_funcs(&mut s, m, &dialect(false, use_res));
     let extra_tex = if use_res {
         ", texture2d<float> color_ramp [[texture(1)]], texture2d<float> images [[texture(3)]], texture2d<float> data_atlas [[texture(4)]]"
     } else {
@@ -197,7 +179,7 @@ pub fn msl_effect(m: &Module) -> String {
     let mut s = String::from(COMMON_PRELUDE);
     s.push_str("struct PostVsOut { float4 pos [[position]]; };\nstruct EffectPush { float4 a; uint4 b; };\n");
     s.push_str(EFFECT_HELPERS);
-    emit_funcs(&mut s, m, true, false);
+    emit_funcs(&mut s, m, &dialect(true, false));
     s.push_str(
         "fragment float4 effect_fs(PostVsOut in [[stage_in]], constant EffectPush& pc [[buffer(0)]], const device float4* styles [[buffer(1)]], texture2d<float> src [[texture(0)]]) {\n\
             float2 size = pc.a.xy;\n\
@@ -211,244 +193,36 @@ pub fn msl_effect(m: &Module) -> String {
     s
 }
 
-fn emit_funcs(s: &mut String, m: &Module, is_effect: bool, use_res: bool) {
-    let ctx_param = if is_effect {
-        ", thread const _MorfEffectSrc& _es"
-    } else if use_res {
-        ", thread const _MorfRes& _res"
-    } else {
-        ""
-    };
-    let ctx_arg = if is_effect {
-        ", _es"
-    } else if use_res {
-        ", _res"
-    } else {
-        ""
-    };
-    for (k, f) in m.funcs.iter().enumerate() {
-        let entry = k as u32 == m.entry();
-        if entry {
-            let _ = writeln!(
-                s,
-                "static float4 _shade(thread const _MorfIn& _in, const device float4* _styles, uint _base{ctx_param}) {{"
-            );
-        } else {
-            let args: Vec<String> = f
-                .args
-                .iter()
-                .enumerate()
-                .map(|(a, t)| format!("{} a{a}", ty(*t)))
-                .collect();
-            let sep = if args.is_empty() { "" } else { ", " };
-            let tail = if ctx_param.is_empty() {
-                ""
-            } else {
-                &ctx_param[2..]
-            };
-            let _ = writeln!(
-                s,
-                "static {} _f{k}({}{}{}) {{",
-                ty(f.ret),
-                args.join(", "),
-                if tail.is_empty() { "" } else { sep },
-                tail
-            );
-        }
-        for (x, t) in f.vars.iter().enumerate() {
-            let zero = match t {
-                Ty::Bool => "false",
-                _ => "0.0f",
-            };
-            let _ = writeln!(s, "{} x{x} = {}({zero});", ty(*t), ty(*t));
-        }
-        for (v, val) in f.vals.iter().enumerate() {
-            if let Op::Arg(a) = val.op {
-                let _ = writeln!(s, "const {} v{v} = a{a};", ty(val.ty));
-            }
-        }
-        block(s, f, &f.body, ctx_arg);
-        s.push_str("}\n");
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile;
 
-fn block(s: &mut String, f: &Func, b: &[Stmt], ctx_arg: &str) {
-    for st in live(b) {
-        match st {
-            Stmt::Def(v) => {
-                let val = &f.vals[*v as usize];
-                if !matches!(val.op, Op::Arg(_)) {
-                    let _ = writeln!(s, "const {} v{v} = {};", ty(val.ty), expr(f, *v, ctx_arg));
-                }
-            }
-            Stmt::Store(x, v) => {
-                let _ = writeln!(s, "x{x} = v{v};");
-            }
-            Stmt::If(c, t, e) => {
-                let _ = writeln!(s, "if (v{c}) {{");
-                block(s, f, t, ctx_arg);
-                if !e.is_empty() {
-                    s.push_str("} else {\n");
-                    block(s, f, e, ctx_arg);
-                }
-                s.push_str("}\n");
-            }
-            Stmt::Loop {
-                var,
-                from,
-                to,
-                body,
-            } => {
-                let _ = writeln!(
-                    s,
-                    "for (x{var} = {}; x{var} < {}; x{var} += 1.0f) {{",
-                    num(*from),
-                    num(*to)
-                );
-                block(s, f, body, ctx_arg);
-                s.push_str("}\n");
-            }
-            Stmt::Break => s.push_str("break;\n"),
-            Stmt::Return(v) => {
-                let _ = writeln!(s, "return v{v};");
-            }
-        }
-    }
+    #[test]
+    fn sample_helpers_clamp_unclamped_floor_taps_independently() {
+        let src = r#"
+struct Params { gain: f32 }
+fn shade(in: Input, p: Params) -> vec4<f32> {
+    let d = sample_data(in.uv);
+    let img = sample_image(in.uv);
+    let r = sample_ramp(saturate(d * p.gain));
+    return mix(img, r, 0.5);
 }
-
-fn expr(f: &Func, v: u32, ctx_arg: &str) -> String {
-    let val = &f.vals[v as usize];
-    let (t, n) = (val.ty, val.ty.n());
-    let ty_of = |x: u32| f.vals[x as usize].ty;
-    match &val.op {
-        Op::Const(c) => num(*c),
-        Op::Bool(b) => b.to_string(),
-        Op::Arg(a) => format!("a{a}"),
-        Op::Load(x) => format!("x{x}"),
-        Op::Input(i) => match i {
-            In::Local => "_in.local",
-            In::Size => "_in.size",
-            In::Uv => "_in.uv",
-            In::Sdf => "_in.sdf",
-            In::Coverage => "_in.coverage",
-            In::Time => "_in.time",
-            In::Scale => "_in.scale",
-            In::Pointer => "_in.pointer",
-            In::Hovered => "_in.hovered",
-            In::Radii => "_in.radii",
-        }
-        .into(),
-        Op::Param(o) => format!("_styles[_base + {}u]{}", o / 4, param_swizzle(o % 4, n)),
-        Op::Construct(parts) => {
-            if n == 1 {
-                format!("v{}", parts[0])
-            } else {
-                let p: Vec<String> = parts.iter().map(|&x| format!("v{x}")).collect();
-                format!("{}({})", ty(t), p.join(", "))
-            }
-        }
-        Op::Swizzle(x, idx) => format!("v{x}.{}", swizzle(idx)),
-        Op::Neg(x) => format!("(-v{x})"),
-        Op::Not(x) => format!("(!v{x})"),
-        Op::Bin(BinOp::Rem, a, b) => format!("fmod(v{a}, v{b})"),
-        Op::Bin(op, a, b) => {
-            let sym = match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Div => "/",
-                BinOp::Rem => unreachable!(),
-                BinOp::Lt => "<",
-                BinOp::Le => "<=",
-                BinOp::Gt => ">",
-                BinOp::Ge => ">=",
-                BinOp::Eq => "==",
-                BinOp::Ne => "!=",
-                BinOp::And => "&&",
-                BinOp::Or => "||",
-            };
-            format!("(v{a} {sym} v{b})")
-        }
-        Op::Select { cond, t: a, f: b } => format!("(v{cond} ? v{a} : v{b})"),
-        Op::Builtin(b, args) => {
-            let a: Vec<String> = args.iter().map(|&x| format!("v{x}")).collect();
-            let an = ty_of(args[0]).n();
-            match b {
-                Builtin::Abs => format!("abs({})", a[0]),
-                Builtin::Floor => format!("floor({})", a[0]),
-                Builtin::Ceil => format!("ceil({})", a[0]),
-                Builtin::Fract => format!("_morf_fract({})", a[0]),
-                Builtin::Sqrt => format!("sqrt({})", a[0]),
-                Builtin::InverseSqrt => format!("rsqrt({})", a[0]),
-                Builtin::Exp => format!("exp({})", a[0]),
-                Builtin::Exp2 => format!("exp2({})", a[0]),
-                Builtin::Log => format!("log({})", a[0]),
-                Builtin::Log2 => format!("log2({})", a[0]),
-                Builtin::Sin => format!("sin({})", a[0]),
-                Builtin::Cos => format!("cos({})", a[0]),
-                Builtin::Tan => format!("tan({})", a[0]),
-                Builtin::Asin => format!("asin({})", a[0]),
-                Builtin::Acos => format!("acos({})", a[0]),
-                Builtin::Atan => format!("atan({})", a[0]),
-                Builtin::Sign => format!("sign({})", a[0]),
-                Builtin::Trunc => format!("trunc({})", a[0]),
-                Builtin::Round => format!("rint({})", a[0]),
-                Builtin::Saturate => format!("saturate({})", a[0]),
-                Builtin::Min => format!("min({}, {})", a[0], a[1]),
-                Builtin::Max => format!("max({}, {})", a[0], a[1]),
-                Builtin::Pow => format!("pow({}, {})", a[0], a[1]),
-                Builtin::Step => format!("step({}, {})", a[0], a[1]),
-                Builtin::Atan2 => format!("atan2({}, {})", a[0], a[1]),
-                Builtin::Clamp => format!("clamp({}, {}, {})", a[0], a[1], a[2]),
-                Builtin::Mix => format!("mix({}, {}, {})", a[0], a[1], a[2]),
-                Builtin::Smoothstep => format!("_morf_smoothstep({}, {}, {})", a[0], a[1], a[2]),
-                Builtin::Length => {
-                    if an == 1 {
-                        format!("abs({})", a[0])
-                    } else {
-                        format!("length({})", a[0])
-                    }
-                }
-                Builtin::Distance => {
-                    if an == 1 {
-                        format!("abs({} - {})", a[0], a[1])
-                    } else {
-                        format!("distance({}, {})", a[0], a[1])
-                    }
-                }
-                Builtin::Dot => {
-                    if an == 1 {
-                        format!("({} * {})", a[0], a[1])
-                    } else {
-                        format!("dot({}, {})", a[0], a[1])
-                    }
-                }
-                Builtin::Normalize => {
-                    if an == 1 {
-                        format!("sign({})", a[0])
-                    } else {
-                        format!("normalize({})", a[0])
-                    }
-                }
-                Builtin::Cross => format!("cross({}, {})", a[0], a[1]),
-                Builtin::Reflect => format!("reflect({}, {})", a[0], a[1]),
-                Builtin::Refract => format!("refract({}, {}, {})", a[0], a[1], a[2]),
-            }
-        }
-        Op::Call(k, args) => {
-            let a: Vec<String> = args.iter().map(|&x| format!("v{x}")).collect();
-            let tail = if ctx_arg.is_empty() {
-                ""
-            } else if a.is_empty() {
-                &ctx_arg[2..]
-            } else {
-                ctx_arg
-            };
-            format!("_f{k}({}{})", a.join(", "), tail)
-        }
-        Op::Sample(uv) => format!("_morf_sample_effect(_es, v{uv})"),
-        Op::SampleData(uv) => format!("_morf_sample_data(_res, v{uv})"),
-        Op::SampleImage(uv) => format!("_morf_sample_image(_res, v{uv})"),
-        Op::SampleRamp(tv) => format!("_morf_sample_ramp(_res, v{tv})"),
+"#;
+        let out = msl(&compile(src).expect("compile sampling shader"));
+        assert_eq!(
+            out.matches("fli = int2(fl), c0 = clamp(fli, int2(0), hi), c1 = clamp(fli + int2(1), int2(0), hi)")
+                .count(),
+            2,
+            "both _morf_sample_data and _morf_sample_image must clamp fl and fl + 1 independently:\n{out}"
+        );
+        assert!(
+            out.contains("int fli = int(fl), x0 = clamp(fli, 0, 255), x1 = clamp(fli + 1, 0, 255)"),
+            "_morf_sample_ramp must clamp fl and fl + 1 independently:\n{out}"
+        );
+        assert!(
+            !out.contains("c0 + int2(1)") && !out.contains("x0 + 1"),
+            "MSL sample helpers must not derive second tap from clamped c0/x0:\n{out}"
+        );
     }
 }

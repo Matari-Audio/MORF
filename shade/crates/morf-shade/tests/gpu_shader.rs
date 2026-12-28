@@ -4,7 +4,10 @@
 #![cfg(any(
     all(target_os = "linux", feature = "vulkan-ffi"),
     all(target_os = "macos", feature = "metal-ffi"),
-    all(target_os = "windows", feature = "d3d11-ffi")
+    all(
+        target_os = "windows",
+        any(feature = "d3d11-ffi", feature = "vulkan-ffi")
+    )
 ))]
 
 use moose_morf::GpuSceneEncoder;
@@ -41,6 +44,10 @@ struct Waveform {
     thickness: f32,
     image_mix: f32,
 }
+#[derive(Clone, Copy, morf_shade::Params)]
+struct EdgeClamp {
+    mode: f32,
+}
 
 static GLOW: ShaderFill<Glow> = morf_shade::shader! { name: "glow", params: Glow, reads: [Time], file: "tests/shaders/glow.wgsl" };
 static SPHERE: ShaderFill<Sphere> =
@@ -48,6 +55,30 @@ static SPHERE: ShaderFill<Sphere> =
 static POINTER_RADII: ShaderFill<PointerRadii> = morf_shade::shader! { name: "pointer_radii", params: PointerRadii, reads: [Pointer], file: "tests/shaders/pointer_radii.wgsl" };
 static WAVEFORM: ShaderFill<Waveform> =
     morf_shade::shader! { name: "waveform", params: Waveform, file: "tests/shaders/waveform.wgsl" };
+static EDGE_CLAMP: ShaderFill<EdgeClamp> = morf_shade::shader! {
+    name: "edge_clamp",
+    params: EdgeClamp,
+    source: r#"
+        struct Params { mode: f32 }
+        fn shade(in: Input, p: Params) -> vec4<f32> {
+            var u = 1.0;
+            if (in.uv.x < 0.2) {
+                u = 0.0;
+            } else if (in.uv.x < 0.4) {
+                u = 0.25;
+            } else if (in.uv.x < 0.6) {
+                u = 0.5;
+            } else if (in.uv.x < 0.8) {
+                u = 0.75;
+            }
+            if (p.mode < 0.5) {
+                let d = sample_data(vec2<f32>(u, 0.5));
+                return vec4<f32>(d, d, d, 1.0);
+            }
+            return sample_image(vec2<f32>(u, 0.5));
+        }
+    "#,
+};
 
 fn packed<P: ShaderParams>(p: &P) -> Vec<f32> {
     let mut v = Vec::new();
@@ -55,18 +86,46 @@ fn packed<P: ShaderParams>(p: &P) -> Vec<f32> {
     v
 }
 
-#[test]
-fn vulkan_shader_fills_match_the_cpu_route() {
-    let mut p = GpuPresenter::probe();
-    if p.capabilities().backend == GpuActiveBackend::ParallelCpu {
+fn expected_native_backends() -> &'static [GpuActiveBackend] {
+    #[cfg(target_os = "linux")]
+    {
+        &[GpuActiveBackend::Vulkan]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[GpuActiveBackend::Metal]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &[GpuActiveBackend::D3d11, GpuActiveBackend::Vulkan]
+    }
+}
+
+fn probe_hardware_gpu(test_name: &str) -> Option<(GpuPresenter, GpuActiveBackend)> {
+    let p = GpuPresenter::probe();
+    let backend = p.capabilities().backend;
+    let expected = expected_native_backends();
+    if backend == GpuActiveBackend::ParallelCpu {
         assert!(
             std::env::var_os("MORF_REQUIRE_GPU").is_none(),
-            "MORF_REQUIRE_GPU set but no hardware GPU adapter"
+            "MORF_REQUIRE_GPU set but no hardware GPU adapter for {test_name} (expected {expected:?})"
         );
         // silent-skip-ok: no hardware GPU adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
-        eprintln!("no hardware GPU adapter: shader fill check skipped");
-        return;
+        eprintln!("no hardware GPU adapter: {test_name} skipped");
+        return None;
     }
+    assert!(
+        expected.contains(&backend),
+        "{test_name}: active backend {backend:?} does not match expected native backend(s) {expected:?}"
+    );
+    Some((p, backend))
+}
+
+#[test]
+fn vulkan_shader_fills_match_the_cpu_route() {
+    let Some((mut p, backend)) = probe_hardware_gpu("shader fill check") else {
+        return;
+    };
     let glow = packed(&Glow {
         color: Color::oklch(0.8, 0.18, 150.0).to_linear_rgba().to_array(),
         level: 0.9,
@@ -242,7 +301,10 @@ fn vulkan_shader_fills_match_the_cpu_route() {
             shaders: enc.shaders(),
         };
         let receipt = p.submit_frame(&frame).expect("frame");
-        assert!(receipt.hardware_dispatched, "{name}: dispatched");
+        assert!(
+            receipt.hardware_dispatched && receipt.backend == backend,
+            "{name}: dispatched on {backend:?} (got {receipt:?})"
+        );
         let got: Vec<[f32; 4]> = p.read_target_linear([w, h]).expect("readback");
 
         // The CPU route, command by command as `SoftwareRenderer` replays them.
@@ -323,16 +385,9 @@ fn vulkan_shader_fills_match_the_cpu_route() {
 /// after a direct one must be drawn in full (the targets share no pixel).
 #[test]
 fn shader_frames_take_the_hdr_target() {
-    let mut p = GpuPresenter::probe();
-    if p.capabilities().backend == GpuActiveBackend::ParallelCpu {
-        assert!(
-            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
-            "MORF_REQUIRE_GPU set but no hardware GPU adapter"
-        );
-        // silent-skip-ok: no hardware GPU adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
-        eprintln!("no hardware GPU adapter: shader HDR check skipped");
+    let Some((mut p, backend)) = probe_hardware_gpu("shader HDR check") else {
         return;
-    }
+    };
     p.set_present_config(Some(PresentConfig::default()));
     let (w, h) = (120u32, 80u32);
     let back = PaintCmd::Quad {
@@ -414,7 +469,9 @@ fn shader_frames_take_the_hdr_target() {
         }
         let receipt = p.submit_frame(&frame).expect("frame");
         assert!(
-            receipt.hardware_dispatched && receipt.direct == want_direct,
+            receipt.hardware_dispatched
+                && receipt.backend == backend
+                && receipt.direct == want_direct,
             "{name}: {receipt:?}"
         );
     }
@@ -479,16 +536,9 @@ fn vulkan_blend_modes_match_cpu_oracle() {
         assert_eq!(enc.fallback(), Some(moose_morf::Fallback::BlendMode));
     }
 
-    let mut p = GpuPresenter::probe();
-    if p.capabilities().backend != GpuActiveBackend::Vulkan {
-        assert!(
-            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
-            "MORF_REQUIRE_GPU set but no Vulkan 1.3 hardware adapter"
-        );
-        // silent-skip-ok: no Vulkan 1.3 adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
-        eprintln!("no Vulkan 1.3 hardware adapter: blend mode oracle skipped");
+    let Some((mut p, backend)) = probe_hardware_gpu("blend mode oracle") else {
         return;
-    }
+    };
 
     let (w, h) = (160u32, 100u32);
     let glow = packed(&Glow {
@@ -594,12 +644,11 @@ fn vulkan_blend_modes_match_cpu_oracle() {
             shaders: enc.shaders(),
         };
         let receipt = p.submit_frame(&frame).expect("frame");
-        assert!(receipt.hardware_dispatched, "{mode:?}: dispatched");
-        let got: Vec<[f32; 4]> = p
-            .vulkan_device_mut()
-            .expect("vk")
-            .read_target_linear()
-            .expect("readback");
+        assert!(
+            receipt.hardware_dispatched && receipt.backend == backend,
+            "{mode:?}: dispatched on {backend:?} (got {receipt:?})"
+        );
+        let got: Vec<[f32; 4]> = p.read_target_linear([w, h]).expect("readback");
 
         let mut fb = LinearFramebuffer::new(w, h);
         for c in &cmds {
@@ -772,17 +821,10 @@ fn vulkan_pointer_radii_size_match_cpu_oracle() {
         })
     ));
 
-    // 2. Real Vulkan vs CPU oracle at 1x and 2x scale, hovered and unhovered.
-    let mut p = GpuPresenter::probe();
-    if p.capabilities().backend != GpuActiveBackend::Vulkan {
-        assert!(
-            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
-            "MORF_REQUIRE_GPU set but no Vulkan 1.3 hardware adapter"
-        );
-        // silent-skip-ok: no Vulkan 1.3 adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
-        eprintln!("no Vulkan 1.3 hardware adapter: pointer/radii oracle skipped");
+    // 2. Real hardware GPU vs CPU oracle at 1x and 2x scale, hovered and unhovered.
+    let Some((mut p, backend)) = probe_hardware_gpu("pointer/radii oracle") else {
         return;
-    }
+    };
 
     let mut hovered_center = [0.0f32; 4];
     let mut unhovered_center = [0.0f32; 4];
@@ -809,12 +851,11 @@ fn vulkan_pointer_radii_size_match_cpu_oracle() {
             shaders: enc.shaders(),
         };
         let receipt = p.submit_frame(&frame).expect("frame");
-        assert!(receipt.hardware_dispatched, "{name}: dispatched");
-        let got: Vec<[f32; 4]> = p
-            .vulkan_device_mut()
-            .expect("vk")
-            .read_target_linear()
-            .expect("readback");
+        assert!(
+            receipt.hardware_dispatched && receipt.backend == backend,
+            "{name}: dispatched on {backend:?} (got {receipt:?})"
+        );
+        let got: Vec<[f32; 4]> = p.read_target_linear([w, h]).expect("readback");
 
         let mut fb = LinearFramebuffer::new(w, h);
         for c in &scene.commands {
@@ -885,16 +926,9 @@ fn vulkan_pointer_radii_size_match_cpu_oracle() {
 #[test]
 fn vulkan_waveform_sampling_matches_cpu_oracle() {
     assert!(WAVEFORM.desc.extended);
-    let mut p = GpuPresenter::probe();
-    if p.capabilities().backend != GpuActiveBackend::Vulkan {
-        assert!(
-            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
-            "MORF_REQUIRE_GPU set but no Vulkan 1.3 hardware adapter"
-        );
-        // silent-skip-ok: no Vulkan 1.3 adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
-        eprintln!("no Vulkan 1.3 hardware adapter: waveform sampling oracle skipped");
+    let Some((mut p, backend)) = probe_hardware_gpu("waveform sampling oracle") else {
         return;
-    }
+    };
     p.register_atlas(AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP))
         .expect("ramp atlas");
     p.register_atlas(AtlasTextureDesc::images(AtlasTextureId::IMAGES, 2048))
@@ -991,15 +1025,14 @@ fn vulkan_waveform_sampling_matches_cpu_oracle() {
             shaders: enc.shaders(),
         };
         let receipt = p.submit_frame(&frame).expect("frame");
-        assert!(receipt.hardware_dispatched, "frame {frame_idx}: dispatched");
+        assert!(
+            receipt.hardware_dispatched && receipt.backend == backend,
+            "frame {frame_idx}: dispatched on {backend:?} (got {receipt:?})"
+        );
         drop(uploads);
         enc.images_mut().sent();
         enc.data_mut().sent();
-        let got: Vec<[f32; 4]> = p
-            .vulkan_device_mut()
-            .expect("vk")
-            .read_target_linear()
-            .expect("readback");
+        let got: Vec<[f32; 4]> = p.read_target_linear([w, h]).expect("readback");
 
         // CPU oracle via LinearFramebuffer::composite_shader with exact same ShaderResources.
         let mut fb = LinearFramebuffer::new(w, h);
@@ -1085,5 +1118,145 @@ fn vulkan_waveform_sampling_matches_cpu_oracle() {
             );
         }
         prev_gpu = got;
+    }
+}
+
+/// Verifies bilinear clamp-to-edge parity on a 2-texel `[0.0, 1.0]` data texture and 2x1 RGBA8 image
+/// at `u = 0.0`, `0.25`, `0.5`, `0.75`, and `1.0` across hardware GPU (Vulkan/Metal/D3D11) and CPU `rt.rs`.
+#[test]
+fn bilinear_edge_clamping_matches_cpu_oracle_on_two_texel_texture() {
+    assert!(EDGE_CLAMP.desc.extended);
+    let Some((mut p, backend)) = probe_hardware_gpu("bilinear edge-clamping oracle") else {
+        return;
+    };
+    p.register_atlas(AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP))
+        .expect("ramp atlas");
+    p.register_atlas(AtlasTextureDesc::images(AtlasTextureId::IMAGES, 2048))
+        .expect("image atlas");
+    p.register_atlas(AtlasTextureDesc::shader_data(
+        AtlasTextureId::SHADER_DATA,
+        1024,
+    ))
+    .expect("data atlas");
+
+    let data = morf::ShaderData::with_id(0xE06E, &[0.0f32, 1.0f32], [2, 1]);
+    let img = morf::Image::from_rgba(2, 1, vec![0, 0, 0, 255, 255, 255, 255, 255]).expect("rgba8");
+    let (w, h) = (100u32, 8u32);
+    let vp = morf::Size::new(w as f32, h as f32);
+    let mut ui = morf::Ui::new(morf::Look::default());
+    let mut enc = GpuSceneEncoder::new();
+
+    for (label, mode) in [("sample_data", 0.0f32), ("sample_image", 1.0f32)] {
+        let root = morf::prelude::block(
+            morf::prelude::Len::Px(w as f32),
+            morf::prelude::Len::Px(h as f32),
+        )
+        .shader(&EDGE_CLAMP, EdgeClamp { mode })
+        .shader_data(data.clone())
+        .shader_image(img.clone());
+        let scene = ui
+            .frame(root, Some(vp), morf::Input::default(), 0.0)
+            .unwrap()
+            .scene
+            .clone();
+        enc.encode(&scene, 1.0, [w, h], Some([0.0; 4]));
+        assert!(
+            enc.is_complete(),
+            "{label}: encoder fallback {:?}",
+            enc.fallback()
+        );
+        let mut uploads: Vec<_> = enc.images().uploads(AtlasTextureId::IMAGES).collect();
+        uploads.extend(enc.data().uploads(AtlasTextureId::SHADER_DATA));
+        let frame = GpuFrame {
+            damage: FrameDamage::Full,
+            prims: enc.prims(),
+            styles: enc.styles(),
+            atlas_uploads: &uploads,
+            viewport: [w, h],
+            clear_color: Some([0.0; 4]),
+            shaders: enc.shaders(),
+        };
+        let receipt = p.submit_frame(&frame).expect("frame");
+        assert!(
+            receipt.hardware_dispatched && receipt.backend == backend,
+            "{label}: dispatched on {backend:?} (got {receipt:?})"
+        );
+        drop(uploads);
+        enc.images_mut().sent();
+        enc.data_mut().sent();
+        let got: Vec<[f32; 4]> = p.read_target_linear([w, h]).expect("readback");
+
+        let mut fb = LinearFramebuffer::new(w, h);
+        for c in &scene.commands {
+            if let PaintCmd::Shader {
+                rect: r,
+                radii,
+                shader,
+                params,
+                time,
+                pointer,
+                hovered,
+                data,
+                image,
+                ..
+            } = c
+            {
+                let (d_slice, d_sz) = data
+                    .as_ref()
+                    .map_or((&[][..], [0, 0]), |d| (d.values(), d.size()));
+                let im_guard = image.as_ref().map(|im| im.texels());
+                let (im_slice, im_sz) = im_guard
+                    .as_ref()
+                    .map_or((&[][..], [0, 0]), |t| (t.data(), t.size()));
+                let res = morf::ShaderResources {
+                    data: d_slice,
+                    data_size: d_sz,
+                    image: im_slice,
+                    image_size: im_sz,
+                    ramp: &[],
+                };
+                fb.composite_shader(
+                    [r.x, r.y, r.w, r.h],
+                    *radii,
+                    shader.extended,
+                    shader.cpu,
+                    params,
+                    *time,
+                    1.0,
+                    *pointer,
+                    f32::from(u8::from(*hovered)),
+                    res,
+                );
+            }
+        }
+
+        // Check interior pixels of each of the 5 bands (u = 0.0, 0.25, 0.5, 0.75, 1.0).
+        let row = (h / 2) as usize;
+        for (band, (x, want)) in [
+            (10usize, 0.0f32),
+            (30, 0.0),
+            (50, 0.5),
+            (70, 1.0),
+            (90, 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let idx = row * w as usize + x;
+            let gpu_px = got[idx];
+            let cpu_px = fb.pixels[idx];
+            assert!(
+                (cpu_px[0] - want).abs() <= 1e-4,
+                "{label} band {band}: CPU expected {want}, got {cpu_px:?}"
+            );
+            assert!(
+                (gpu_px[0] - want).abs() <= 4.0 / 1024.0,
+                "{label} band {band}: GPU ({backend:?}) expected {want}, got {gpu_px:?} (cpu={cpu_px:?})"
+            );
+            assert!(
+                (gpu_px[0] - cpu_px[0]).abs() <= 4.0 / 1024.0,
+                "{label} band {band}: GPU ({gpu_px:?}) diverged from CPU ({cpu_px:?})"
+            );
+        }
     }
 }

@@ -10,6 +10,7 @@
 //! no textures, pointers, arrays or unbounded loops. [`compile`] checks the source and lowers it to the [`ir`];
 //! [`spirv`], [`rust`] and [`interpret`] are the three back ends.
 
+mod cfam;
 mod hlsl;
 mod interp;
 pub mod ir;
