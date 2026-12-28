@@ -1,13 +1,8 @@
-//! Unified Studio Typography (SIL OFL 1.1):
-//!
-//! - **Google Sans Flex** (`assets/LICENSE-GoogleSansFlex.txt`) for body text, headings, and brand
-//!   marks (sentence case across UI chrome).
-//! - **Geist Mono** (`assets/LICENSE-Geist.txt`) for tabular numeric readouts, timestamps, meters,
-//!   and technical labels.
-//! - **Geist Pixel Square** (`assets/LICENSE-Geist.txt`) for compact retro/pixel badges and brand
-//!   accents where crisp bitmap geometry is intended.
-//!
-//! Bundled alongside the legacy Barlow assets in `assets/` so existing callers remain unaffected.
+//! Studio faces for labels, headings and brand marks. An optional build-time
+//! `MORF_STUDIO_FONT_DIR` supplies Body.ttf, Head.ttf and Brand.ttf. The bundled
+//! Google Sans Flex faces remain available for missing glyphs and standalone
+//! builds. Geist Mono and Pixel keep their dedicated technical roles.
+//! See the individual licenses in `assets/` for the bundled open fonts.
 
 use std::sync::LazyLock;
 
@@ -15,12 +10,39 @@ use morf::prelude::Color;
 use morf::{Font, Ui};
 use morf_kit::{Faces, Radii, Style, ThemeSpec, Tokens, tokens_from_style};
 
-/// Google Sans Flex body face bytes (SIL OFL 1.1).
-pub const SANS_BODY: &[u8] = include_bytes!("../assets/GoogleSansFlex-Body.ttf");
-/// Google Sans Flex heading face bytes (SIL OFL 1.1).
-pub const SANS_HEAD: &[u8] = include_bytes!("../assets/GoogleSansFlex-Head.ttf");
-/// Google Sans Flex brand face bytes (SIL OFL 1.1).
-pub const SANS_BRAND: &[u8] = include_bytes!("../assets/GoogleSansFlex-Brand.ttf");
+const BODY_FALLBACK: &[u8] = include_bytes!("../assets/GoogleSansFlex-Body.ttf");
+const HEAD_FALLBACK: &[u8] = include_bytes!("../assets/GoogleSansFlex-Head.ttf");
+const BRAND_FALLBACK: &[u8] = include_bytes!("../assets/GoogleSansFlex-Brand.ttf");
+
+#[cfg(studio_font_override)]
+mod primary {
+    pub const SANS_BODY: &[u8] = include_bytes!(concat!(env!("MORF_STUDIO_FONT_DIR"), "/Body.ttf"));
+    pub const SANS_HEAD: &[u8] = include_bytes!(concat!(env!("MORF_STUDIO_FONT_DIR"), "/Head.ttf"));
+    pub const SANS_BRAND: &[u8] =
+        include_bytes!(concat!(env!("MORF_STUDIO_FONT_DIR"), "/Brand.ttf"));
+}
+
+#[cfg(not(studio_font_override))]
+mod primary {
+    pub const SANS_BODY: &[u8] = super::BODY_FALLBACK;
+    pub const SANS_HEAD: &[u8] = super::HEAD_FALLBACK;
+    pub const SANS_BRAND: &[u8] = super::BRAND_FALLBACK;
+}
+
+pub use primary::{SANS_BODY, SANS_BRAND, SANS_HEAD};
+
+fn studio_face(role: &str, bytes: &[u8], fallback: &[u8]) -> Font {
+    let base = Font::from_bytes(format!("Google Sans Flex {role}"), fallback)
+        .expect("bundled fallback face parses");
+    if cfg!(studio_font_override) {
+        Font::from_bytes(format!("Studio {role}"), bytes)
+            .expect("configured studio face parses")
+            .with_fallback(&base)
+    } else {
+        base
+    }
+}
+
 /// Geist Mono Regular face bytes (SIL OFL 1.1).
 pub const MONO_REGULAR: &[u8] = include_bytes!("../assets/GeistMono-Regular.ttf");
 /// Geist Mono SemiBold face bytes (SIL OFL 1.1).
@@ -28,33 +50,25 @@ pub const MONO_SEMIBOLD: &[u8] = include_bytes!("../assets/GeistMono-SemiBold.tt
 /// Geist Pixel Square face bytes (SIL OFL 1.1).
 pub const PIXEL_SQUARE: &[u8] = include_bytes!("../assets/GeistPixel-Square.ttf");
 
-/// Returns the bundled Google Sans Flex body face (parsed once and cached).
+/// Returns the cached studio body face.
 #[must_use]
 pub fn sans_body() -> Font {
-    static FONT: LazyLock<Font> = LazyLock::new(|| {
-        Font::from_bytes("Google Sans Flex Body", SANS_BODY)
-            .expect("bundled Google Sans Flex Body face parses")
-    });
+    static FONT: LazyLock<Font> = LazyLock::new(|| studio_face("Body", SANS_BODY, BODY_FALLBACK));
     FONT.clone()
 }
 
-/// Returns the bundled Google Sans Flex heading face (parsed once and cached).
+/// Returns the cached studio head face.
 #[must_use]
 pub fn sans_head() -> Font {
-    static FONT: LazyLock<Font> = LazyLock::new(|| {
-        Font::from_bytes("Google Sans Flex Head", SANS_HEAD)
-            .expect("bundled Google Sans Flex Head face parses")
-    });
+    static FONT: LazyLock<Font> = LazyLock::new(|| studio_face("Head", SANS_HEAD, HEAD_FALLBACK));
     FONT.clone()
 }
 
-/// Returns the bundled Google Sans Flex brand face (parsed once and cached).
+/// Returns the cached studio brand face.
 #[must_use]
 pub fn sans_brand() -> Font {
-    static FONT: LazyLock<Font> = LazyLock::new(|| {
-        Font::from_bytes("Google Sans Flex Brand", SANS_BRAND)
-            .expect("bundled Google Sans Flex Brand face parses")
-    });
+    static FONT: LazyLock<Font> =
+        LazyLock::new(|| studio_face("Brand", SANS_BRAND, BRAND_FALLBACK));
     FONT.clone()
 }
 
@@ -102,7 +116,7 @@ pub fn studio_faces() -> Faces {
     }
 }
 
-/// Sets the bundled Google Sans Flex body face as `ui`'s default font when none is already set.
+/// Sets the studio body face as `ui`'s default font when none is already set.
 pub fn use_studio_fonts(ui: &mut Ui) {
     if ui.default_font().is_none() {
         ui.set_default_font(sans_body());
@@ -265,13 +279,32 @@ mod tests {
         assert_eq!(ui.default_font(), Some(&other));
     }
 
+    #[cfg(studio_font_override)]
+    #[test]
+    fn studio_faces_set_labels_directly_and_keep_fallback_coverage() {
+        for font in [sans_body(), sans_head(), sans_brand()] {
+            let face = font.face.as_ref().unwrap();
+            assert!(
+                "Stereo 128 Hz −6.0 dB"
+                    .chars()
+                    .all(|ch| face.glyph_index(ch).is_some())
+            );
+            assert!(
+                face.fallbacks()
+                    .iter()
+                    .any(|f| f.glyph_index('Ø').is_some())
+            );
+        }
+    }
+
     #[test]
     fn bundled_studio_fonts_cover_required_symbols() {
         fn has_all_glyphs(font: &Font, symbols: &[char], label: &str) {
             let face = font.face.as_ref().expect("font face parsed");
             for &ch in symbols {
                 assert!(
-                    face.glyph_index(ch).is_some(),
+                    face.faces()
+                        .any(|candidate| candidate.glyph_index(ch).is_some()),
                     "{label} is missing required glyph '{ch}' (U+{:04X})",
                     u32::from(ch)
                 );
@@ -283,9 +316,9 @@ mod tests {
         let sans_required = [
             'µ', '•', '±', '°', '×', '—', '–', 'Ø', '−', '≈', '≠', '≤', '≥', '÷', '√', '…', '·',
         ];
-        has_all_glyphs(&sans_body(), &sans_required, "GoogleSansFlex-Body");
-        has_all_glyphs(&sans_head(), &sans_required, "GoogleSansFlex-Head");
-        has_all_glyphs(&sans_brand(), &sans_required, "GoogleSansFlex-Brand");
+        has_all_glyphs(&sans_body(), &sans_required, "Studio Body");
+        has_all_glyphs(&sans_head(), &sans_required, "Studio Head");
+        has_all_glyphs(&sans_brand(), &sans_required, "Studio Brand");
 
         // Studio symbols present in upstream Geist Mono source.
         // (`Δ` U+0394 is absent in upstream Geist Mono.)
