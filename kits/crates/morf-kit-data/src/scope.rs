@@ -107,6 +107,17 @@ pub fn read_at(samples: &[f32], places: &Places) -> Vec<f32> {
         .collect()
 }
 
+/// Reads linearly interpolated samples into reusable storage, replacing its contents.
+/// As with [`read_at`], missing neighbours contribute silence.
+pub fn read_at_into(samples: &[f32], places: &[(usize, f32)], out: &mut Vec<f32>) {
+    let get = |i: usize| samples.get(i).copied().unwrap_or(0.0);
+    out.clear();
+    out.extend(places.iter().map(|&(i, part)| {
+        let a = get(i);
+        a + part * (get(i.saturating_add(1)) - a)
+    }));
+}
+
 /// How alike two pictures are, `-1..=1`, whatever their size.
 #[must_use]
 pub fn alike(a: &[f32], b: &[f32]) -> f32 {
@@ -214,4 +225,26 @@ fn look(samples: &[f32], last: f64, width: f64, shown: &[f32]) -> Option<f64> {
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, start)| start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_at_into_matches_read_at_and_reuses_capacity() {
+        let samples = [0.0_f32, 2.0, -4.0, 6.0];
+        let places = vec![(0, 0.25), (1, 0.5), (2, 0.75), (3, 0.5)];
+        let expected = read_at(&samples, &places);
+
+        let mut out = Vec::with_capacity(16);
+        out.extend([9.0, 9.0]);
+        let ptr = out.as_ptr();
+        let cap = out.capacity();
+        read_at_into(&samples, &places, &mut out);
+
+        assert_eq!(out, expected);
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(out.capacity(), cap);
+    }
 }
