@@ -3828,6 +3828,7 @@ pub(crate) mod device {
         cur_pipe: Option<MtlPso>,
         multiply_pass2: Option<MtlPso>,
         active_target: Option<MtlTex>,
+        image_atlas_override: Option<&'a ProtocolObject<dyn MTLTexture>>,
         mfx: Option<effects::MetalFx<'a>>,
         layers: Vec<(usize, GpuLayer, effects::MetalSavedTarget)>,
         chunk_buffers: Vec<MtlBuf>,
@@ -3867,6 +3868,7 @@ pub(crate) mod device {
                 cur_pipe: None,
                 multiply_pass2: None,
                 active_target: None,
+                image_atlas_override: None,
                 mfx: None,
                 layers: Vec::new(),
                 chunk_buffers: Vec::new(),
@@ -4042,6 +4044,8 @@ pub(crate) mod device {
             for &i in profile.fragment_texture_slots() {
                 let slot_tex = if i == 2 {
                     backdrop_override.unwrap_or(self.ctx.tex_slots[i])
+                } else if i == 3 {
+                    self.image_atlas_override.unwrap_or(self.ctx.tex_slots[i])
                 } else {
                     self.ctx.tex_slots[i]
                 };
@@ -4188,6 +4192,7 @@ pub(crate) mod device {
             self.state.enter_pass_unchecked(desc);
             self.cur_pipe = None;
             self.multiply_pass2 = None;
+            self.image_atlas_override = None;
             self.origin = LayerOrigin::ZERO;
             Ok(())
         }
@@ -4485,6 +4490,23 @@ pub(crate) mod device {
                 .ok_or(FfiError::Backend("PopLayer without MetalFx"))?;
             mfx.pop_layer(pool_idx, layer, &parent)?;
             self.reopen_parent_pass(parent)
+        }
+
+        fn bind_image_atlas(&mut self, atlas: AtlasTextureId) -> Result<(), FfiError> {
+            self.state.require_in_pass("BindImageAtlas")?;
+            if atlas == AtlasTextureId::IMAGES {
+                self.image_atlas_override = None;
+            } else {
+                let tex = self
+                    .atlases
+                    .iter()
+                    .find(|(_, d)| d.id == atlas)
+                    .map(|(t, _)| &**t)
+                    .ok_or(FfiError::UnknownAtlas(atlas))?;
+                self.image_atlas_override = Some(tex);
+            }
+            self.cur_pipe = None;
+            Ok(())
         }
 
         fn bind_shader(&mut self, slot: Option<u32>, blend: BlendMode) -> Result<(), FfiError> {
@@ -5639,6 +5661,25 @@ pub(crate) mod device {
             self.ages.invalidate();
         }
 
+        /// Immediately drops all idle cached FX targets across every frame slot without waiting
+        /// for the frame-based idle timeout.
+        pub fn trim_fx_pools(&mut self) {
+            if self.fx_pools.iter().all(|p| p.targets.is_empty()) {
+                return;
+            }
+            for pool in &mut self.fx_pools {
+                pool.trim_idle();
+            }
+        }
+
+        /// Resident RGBA16F bytes currently held across all per-slot FX target pools.
+        #[must_use]
+        pub fn fx_pool_resident_bytes(&self) -> u64 {
+            self.fx_pools.iter().fold(0u64, |acc, p| {
+                acc.saturating_add(p.targets.resident_bytes())
+            })
+        }
+
         /// Marks swapchain drawable tracking stale so the next frame redraws fully.
         pub fn invalidate_swapchain(&mut self) {
             if let Some(surface) = self.surface.as_mut() {
@@ -6218,8 +6259,17 @@ pub(crate) mod device {
 
         pub fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
             validate_texture_extent_2d(desc.width, desc.height, self.shared.max_texture_dim_2d)?;
+            #[cfg(feature = "scene3d")]
+            if self.scene3d.owns_atlas_id(desc.id) {
+                return Err(FfiError::Backend(
+                    "atlas id is owned by a live scene3d target",
+                ));
+            }
+            if desc.storage && !desc.format.supports_storage_image() {
+                return Err(FfiError::AtlasFormatMismatch(desc.id));
+            }
             autoreleasepool(|_| {
-                let usage = if desc.storage && desc.format.supports_storage_image() {
+                let usage = if desc.storage {
                     MTLTextureUsage::ShaderRead
                         | MTLTextureUsage::ShaderWrite
                         | MTLTextureUsage::RenderTarget
@@ -6412,10 +6462,43 @@ pub(crate) mod device {
                 .find(|(_, d)| d.id == id)
                 .map(|(t, d)| (t.clone(), *d))
                 .ok_or(FfiError::UnknownAtlas(id))?;
-            if desc.format != AtlasFormat::Rgba8Unorm || !desc.storage {
+            if desc.format != AtlasFormat::Rgba8Unorm
+                || (!desc.storage && !desc.id.is_valid_scene3d_target())
+            {
                 return Err(FfiError::AtlasFormatMismatch(id));
             }
             self.readback_tex(&tex, [desc.width, desc.height], 4)
+        }
+
+        pub fn read_atlas_rgba16f(
+            &mut self,
+            id: AtlasTextureId,
+        ) -> Result<Vec<[f32; 4]>, FfiError> {
+            let (tex, desc) = self
+                .atlases
+                .iter()
+                .find(|(_, d)| d.id == id)
+                .map(|(t, d)| (t.clone(), *d))
+                .ok_or(FfiError::UnknownAtlas(id))?;
+            if desc.format != AtlasFormat::Rgba16Float
+                || (!desc.storage && !desc.id.is_valid_scene3d_target())
+            {
+                return Err(FfiError::AtlasFormatMismatch(id));
+            }
+            let raw = self.readback_tex(&tex, [desc.width, desc.height], 8)?;
+            Ok(raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| {
+                    [
+                        morf_hal_core::ffi::f16_to_f32(u16::from_le_bytes([c[0], c[1]])),
+                        morf_hal_core::ffi::f16_to_f32(u16::from_le_bytes([c[2], c[3]])),
+                        morf_hal_core::ffi::f16_to_f32(u16::from_le_bytes([c[4], c[5]])),
+                        morf_hal_core::ffi::f16_to_f32(u16::from_le_bytes([c[6], c[7]])),
+                    ]
+                })
+                .collect())
         }
 
         pub fn attach_surface(
@@ -7879,6 +7962,18 @@ pub(crate) mod device {
             desc: Scene3dTargetDesc,
         ) -> Result<AtlasTextureId, FfiError> {
             autoreleasepool(|_| {
+                let own_existing_ptr = self
+                    .scene3d
+                    .target(desc.id)
+                    .filter(|t| t.desc.color_atlas_id == desc.color_atlas_id)
+                    .map(|t| Retained::as_ptr(&t.resolved_color));
+                if self.atlases.iter().any(|(tex, d)| {
+                    d.id == desc.color_atlas_id && own_existing_ptr != Some(Retained::as_ptr(tex))
+                }) {
+                    return Err(FfiError::Backend(
+                        "scene3d color_atlas_id is already occupied by an existing atlas",
+                    ));
+                }
                 let target = self.scene3d.allocate_target(&self.shared.device, desc)?;
                 let clear_failed = AsyncClearFlag::new();
                 self.clear_tex_async_checked(&target.resolved_color, &clear_failed.clone_arc())?;
@@ -7901,14 +7996,6 @@ pub(crate) mod device {
                     if let Some(depth) = old.depth {
                         self.retire(depth);
                     }
-                }
-                if let Some(pos) = self
-                    .atlases
-                    .iter()
-                    .position(|(_, d)| d.id == desc.color_atlas_id)
-                {
-                    let (old, _) = self.atlases.swap_remove(pos);
-                    self.retire(old);
                 }
                 self.atlases.push((
                     atlas_tex,

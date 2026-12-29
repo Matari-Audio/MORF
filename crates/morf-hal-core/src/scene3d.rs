@@ -307,7 +307,10 @@ pub struct Scene3dTargetDesc {
 }
 
 impl Scene3dTargetDesc {
-    /// Validates non-zero dimensions within [`MAX_SCENE3D_TARGET_DIM`].
+    /// Validates non-zero dimensions within [`MAX_SCENE3D_TARGET_DIM`] and ensures
+    /// `color_atlas_id` lies in the external `scene3d` range (`>= AtlasTextureId::SCENE3D_BASE`)
+    /// so it cannot collide with core 2D UI atlases (`GLYPH_CURVES`, `COLOR_RAMP`, `IMAGES`,
+    /// `SHADER_DATA`).
     pub fn validate(&self) -> Result<(), FfiError> {
         if self.width == 0
             || self.height == 0
@@ -318,6 +321,11 @@ impl Scene3dTargetDesc {
                 width: self.width,
                 height: self.height,
             });
+        }
+        if !self.color_atlas_id.is_valid_scene3d_target() {
+            return Err(FfiError::Backend(
+                "scene3d color_atlas_id must be in external range (>= 0x0500) and cannot collide with core UI atlases",
+            ));
         }
         Ok(())
     }
@@ -1039,6 +1047,31 @@ mod tests {
         // Zero width or height rejected.
         assert!(Scene3dTargetDesc { width: 0, ..base }.validate().is_err());
         assert!(Scene3dTargetDesc { height: 0, ..base }.validate().is_err());
+        for reserved in [
+            AtlasTextureId::GLYPH_CURVES,
+            AtlasTextureId::COLOR_RAMP,
+            AtlasTextureId::IMAGES,
+            AtlasTextureId::SHADER_DATA,
+            AtlasTextureId::COMPUTE_TARGET,
+        ] {
+            assert!(
+                Scene3dTargetDesc {
+                    color_atlas_id: reserved,
+                    ..base
+                }
+                .validate()
+                .is_err(),
+                "reserved atlas id {reserved:?} must be rejected for scene3d target"
+            );
+        }
+        assert!(
+            Scene3dTargetDesc {
+                color_atlas_id: AtlasTextureId::SCENE3D_BASE,
+                ..base
+            }
+            .validate()
+            .is_ok()
+        );
 
         // Dimensions > MAX_SCENE3D_TARGET_DIM rejected.
         assert!(

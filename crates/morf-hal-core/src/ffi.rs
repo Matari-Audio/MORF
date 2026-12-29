@@ -224,6 +224,16 @@ pub trait FfiExecutor {
             "custom shaders and blend modes need the Vulkan executor",
         ))
     }
+    /// Binds `atlas` into the 2D image-sampling slot (default: [`AtlasTextureId::IMAGES`]).
+    fn bind_image_atlas(&mut self, atlas: AtlasTextureId) -> Result<(), FfiError> {
+        if atlas == AtlasTextureId::IMAGES {
+            Ok(())
+        } else {
+            Err(FfiError::Backend(
+                "external image atlas binding is unsupported by this executor",
+            ))
+        }
+    }
     fn push_layer(&mut self, layer: u32) -> Result<(), FfiError> {
         let _ = layer;
         Err(FfiError::Backend("layers need the Vulkan executor"))
@@ -388,6 +398,7 @@ pub fn dispatch_stream<E: FfiExecutor + ?Sized>(
                 st.draw_calls += 1 + usize::from(s.union);
             }
             C::BindShader(slot, blend) => exec.bind_shader(slot, blend)?,
+            C::BindImageAtlas(atlas) => exec.bind_image_atlas(atlas)?,
             C::PushLayer(layer) => exec.push_layer(layer)?,
             C::PopLayer(layer) => {
                 exec.pop_layer(layer)?;

@@ -94,12 +94,21 @@ impl GpuPresenter {
             .read_compute_buffer(id, offset, size)
     }
 
-    /// Reads back a registered `AtlasFormat::Rgba8Unorm` storage atlas texture (test & diagnostic use only).
+    /// Reads back a registered `AtlasFormat::Rgba8Unorm` storage or `scene3d` atlas texture (test & diagnostic use only).
     pub fn read_atlas_rgba8(&mut self, id: AtlasTextureId) -> Result<Vec<u8>, FfiError> {
         self.gpu_device_mut()
             .ok_or(FfiError::Backend(
                 "atlas readback requires a compute-capable native GPU backend",
             ))?
             .read_atlas_rgba8(id)
+    }
+
+    /// Reads back a registered `AtlasFormat::Rgba16Float` storage or `scene3d` atlas texture decoded to linear `f32` RGBA (test & diagnostic use only).
+    pub fn read_atlas_rgba16f(&mut self, id: AtlasTextureId) -> Result<Vec<[f32; 4]>, FfiError> {
+        self.gpu_device_mut()
+            .ok_or(FfiError::Backend(
+                "atlas readback requires a compute-capable native GPU backend",
+            ))?
+            .read_atlas_rgba16f(id)
     }
 }

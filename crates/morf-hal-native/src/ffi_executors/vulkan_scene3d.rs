@@ -368,6 +368,10 @@ pub(super) struct VulkanScene3d {
 }
 
 impl VulkanScene3d {
+    pub(super) fn owns_atlas_id(&self, id: AtlasTextureId) -> bool {
+        self.targets.values().any(|t| t.color_atlas_id == id)
+    }
+
     fn create(dev: &VulkanDevice, d: &ash::Device, min_ubo_align: u64) -> Result<Self, FfiError> {
         let align = usize::try_from(min_ubo_align.max(16)).unwrap_or(256);
         let ubo_stride = MAX_SCENE3D_DRAW_CONSTANTS.next_multiple_of(align);
@@ -1049,6 +1053,30 @@ impl Scene3dExecutor for VulkanDevice {
         desc: Scene3dTargetDesc,
     ) -> Result<AtlasTextureId, FfiError> {
         desc.validate_against(&self.scene3d_cap)?;
+        if self.scene3d.as_ref().is_some_and(|s3d| {
+            s3d.targets
+                .iter()
+                .any(|(&tid, t)| tid != desc.id && t.color_atlas_id == desc.color_atlas_id)
+        }) {
+            return Err(FfiError::Backend(
+                "scene3d color_atlas_id is already owned by another live target",
+            ));
+        }
+        let own_existing_view = self
+            .scene3d
+            .as_ref()
+            .and_then(|s3d| s3d.targets.get(&desc.id))
+            .filter(|t| t.color_atlas_id == desc.color_atlas_id)
+            .map(|t| t.resolved_view);
+        if self
+            .atlases
+            .iter()
+            .any(|(a, img)| a.id == desc.color_atlas_id && own_existing_view != Some(img.view))
+        {
+            return Err(FfiError::Backend(
+                "scene3d color_atlas_id is already occupied by an existing atlas",
+            ));
+        }
         self.ensure_scene3d()?;
         self.finish()?;
 
@@ -1193,7 +1221,7 @@ impl Scene3dExecutor for VulkanDevice {
             guard.rollback = None;
         }
 
-        // Replace any previous target with the same ID cleanly.
+        // Replace any previous target with the same ID cleanly (non-owned atlases were already rejected).
         let old_target = self
             .scene3d
             .as_mut()
@@ -1208,15 +1236,6 @@ impl Scene3dExecutor for VulkanDevice {
                 let (_, old_atlas_img) = self.atlases.swap_remove(pos);
                 self.destroy_image(&d, old_atlas_img);
             }
-        }
-        // Replace any existing atlas occupying `desc.color_atlas_id`.
-        if let Some(pos) = self
-            .atlases
-            .iter()
-            .position(|(a, _)| a.id == desc.color_atlas_id)
-        {
-            let (_, old_img) = self.atlases.swap_remove(pos);
-            self.destroy_image(&d, old_img);
         }
 
         let atlas_desc = AtlasTextureDesc {

@@ -5,19 +5,29 @@
 //! - Fixed cross-API binding contract (`@group(0) @binding(0)` frame UBO, `@group(2) @binding(0)`
 //!   draw constants UBO, vertex stream slot 0).
 //! - Vulkan 1.1 negative-height viewport Y-up NDC parity.
-//! - Zero-copy 3D-in-2D compositing: resolved 1× target registered directly as `AtlasTextureId::IMAGES`
-//!   and sampled by `PrimitiveKind::Image` in `GpuPresenter::submit_frame` with zero CPU readback
-//!   between the 3D and 2D passes.
+//! - External `scene3d` atlas ID isolation: resolved 1× targets live in the external atlas ID range
+//!   (`>= AtlasTextureId::SCENE3D_BASE`) and attempting to bind reserved core UI slots (`IMAGES`,
+//!   `GLYPH_CURVES`, `COLOR_RAMP`, `SHADER_DATA`) returns an honest `FfiError` without clobbering
+//!   live UI textures.
 //! - Target lifecycle (`target_color_atlas_id` returns `Some(id)` while alive and `None` after destroy).
 
-use morf_gpu::PrimitiveKind;
 use morf_hal_native::{
-    AtlasTextureId, CompareOp, CullMode, FrameDamage, FrontFace, GpuActiveBackend, GpuFrame,
-    GpuPresenter, GpuPrimitive, GpuStyle, IndexFormat, MeshBufferDesc, MeshBufferId,
-    MeshBufferUsage, MsaaSamples, Scene3dBufferUpload, Scene3dColorFormat, Scene3dDraw,
-    Scene3dPass, Scene3dPipelineDesc, Scene3dPipelineId, Scene3dTargetDesc, Scene3dTargetId,
+    AtlasFormat, AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc, AtlasUploadRect, CompareOp,
+    CullMode, FrameDamage, FrontFace, GpuActiveBackend, GpuFrame, GpuFrameEffects, GpuPresenter,
+    GpuPrimitive, GpuStyle, IndexFormat, MeshBufferDesc, MeshBufferId, MeshBufferUsage,
+    MsaaSamples, PrimitiveKind, Scene3dBufferUpload, Scene3dColorFormat, Scene3dDraw, Scene3dPass,
+    Scene3dPipelineDesc, Scene3dPipelineId, Scene3dTargetDesc, Scene3dTargetId, Split,
     VertexAttribute, VertexBufferLayout, VertexFormat, assemble_spirv,
 };
+
+fn srgb_to_linear_u8(v: f32) -> f32 {
+    let s = (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
 
 /// Pre-baked SPIR-V 1.3 shader module (`vs_main` + `fs_main`) for Scene3D smoke tests.
 const UNLIT_TRIANGLE_SPV: &[u8] = include_bytes!("unlit_triangle.spv");
@@ -104,15 +114,6 @@ OpReturn
 OpFunctionEnd
 "#;
 
-fn srgb_to_linear_u8(v: f32) -> f32 {
-    let q = (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
-    if q <= 0.04045 {
-        q / 12.92
-    } else {
-        ((q + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 fn floats_to_le_bytes(floats: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(floats.len() * 4);
     for &f in floats {
@@ -148,7 +149,7 @@ fn scene3d_vulkan_msaa4_reverse_z_zero_copy_2d_composite() {
 
     let (w, h) = (64u32, 64u32);
     let target_id = Scene3dTargetId(1);
-    let atlas_id = AtlasTextureId::IMAGES;
+    let atlas_id = AtlasTextureId::SCENE3D_BASE;
     let resolved_id = presenter
         .create_scene3d_target(Scene3dTargetDesc {
             id: target_id,
@@ -296,7 +297,8 @@ fn scene3d_vulkan_msaa4_reverse_z_zero_copy_2d_composite() {
     assert_eq!(receipt3d.triangles_submitted, 2);
     assert_eq!(receipt3d.resolved_atlas_id, atlas_id);
 
-    // Zero-copy 3D-in-2D composite: sample `AtlasTextureId::IMAGES` directly in the 2D pass with NO CPU readback.
+    // Zero-copy 3D-in-2D composite: sample the isolated external `scene3d` atlas directly in the
+    // 2D pass via `Split::ImageAtlas` with NO CPU readback and NO collision with `IMAGES`.
     let styles = [GpuStyle {
         fill_linear: [1.0, 1.0, 1.0, 1.0],
         border_linear: [0.0, 0.0, w as f32, h as f32],
@@ -318,9 +320,17 @@ fn scene3d_vulkan_msaa4_reverse_z_zero_copy_2d_composite() {
         clear_color: Some([0.0, 0.0, 0.0, 1.0]),
         shaders: &[],
     };
+    let splits = [Split::ImageAtlas {
+        prim: 0,
+        atlas: atlas_id,
+    }];
+    let fx = GpuFrameEffects {
+        layer_splits: &splits,
+        ..GpuFrameEffects::EMPTY
+    };
     let receipt2d = presenter
-        .submit_frame(&frame)
-        .expect("submit 2D composite frame");
+        .submit_frame_full(&frame, &[], &fx)
+        .expect("submit 2D composite frame sampling external scene3d atlas");
     assert!(receipt2d.hardware_dispatched);
 
     // Read back the 2D RGBA16F linear target and verify interior triangle + background pixels.
@@ -384,7 +394,7 @@ fn vulkan_scene3d_runs_naga_baked_unlit_triangle_spirv() {
 
     let (w, h) = (64u32, 64u32);
     let target_id = Scene3dTargetId(10);
-    let atlas_id = AtlasTextureId::IMAGES;
+    let atlas_id = AtlasTextureId(AtlasTextureId::SCENE3D_BASE.0 + 1);
     let resolved_id = presenter
         .create_scene3d_target(Scene3dTargetDesc {
             id: target_id,
@@ -534,7 +544,7 @@ fn vulkan_scene3d_runs_naga_baked_unlit_triangle_spirv() {
     assert_eq!(receipt3d.triangles_submitted, 1);
     assert_eq!(receipt3d.resolved_atlas_id, atlas_id);
 
-    // Zero-copy 3D-in-2D composite: sample `AtlasTextureId::IMAGES` directly in 2D.
+    // Zero-copy 3D-in-2D composite: sample the isolated external `scene3d` atlas directly in 2D.
     let styles = [GpuStyle {
         fill_linear: [1.0, 1.0, 1.0, 1.0],
         border_linear: [0.0, 0.0, w as f32, h as f32],
@@ -547,17 +557,29 @@ fn vulkan_scene3d_runs_naga_baked_unlit_triangle_spirv() {
         clip_id: 0,
         payload: 0.0,
     }];
+    let splits = [Split::ImageAtlas {
+        prim: 0,
+        atlas: atlas_id,
+    }];
+    let fx = GpuFrameEffects {
+        layer_splits: &splits,
+        ..GpuFrameEffects::EMPTY
+    };
     let receipt2d = presenter
-        .submit_frame(&GpuFrame {
-            damage: FrameDamage::Full,
-            prims: &prims,
-            styles: &styles,
-            atlas_uploads: &[],
-            viewport: [w, h],
-            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
-            shaders: &[],
-        })
-        .expect("submit 2D composite frame");
+        .submit_frame_full(
+            &GpuFrame {
+                damage: FrameDamage::Full,
+                prims: &prims,
+                styles: &styles,
+                atlas_uploads: &[],
+                viewport: [w, h],
+                clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+                shaders: &[],
+            },
+            &[],
+            &fx,
+        )
+        .expect("submit 2D composite frame sampling external scene3d atlas");
     assert!(receipt2d.hardware_dispatched);
 
     let pixels = presenter
@@ -622,7 +644,7 @@ fn vulkan_scene3d_rejects_missing_clears_and_mismatched_buffer_usage() {
             color_format: Scene3dColorFormat::Rgba8Unorm,
             samples: MsaaSamples::X4,
             depth: true,
-            color_atlas_id: AtlasTextureId::IMAGES,
+            color_atlas_id: AtlasTextureId(AtlasTextureId::SCENE3D_BASE.0 + 2),
         })
         .expect("create_scene3d_target");
 
@@ -817,4 +839,472 @@ fn vulkan_scene3d_rejects_missing_clears_and_mismatched_buffer_usage() {
     for id in [vb_id, ib_id, ubo_id, ssbo_id] {
         presenter.destroy_mesh_buffer(id);
     }
+}
+
+#[test]
+fn vulkan_scene3d_rejects_reserved_core_atlas_ids_without_destroying_images() {
+    let mut presenter = GpuPresenter::probe();
+    if presenter.capabilities().backend != GpuActiveBackend::Vulkan {
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set but no Vulkan hardware adapter"
+        );
+        return;
+    }
+
+    // Register a live `AtlasTextureId::IMAGES` shelf texture and seed known pixels into it.
+    let (iw, ih) = (8u32, 8u32);
+    presenter
+        .register_atlas(morf_hal_native::AtlasTextureDesc::storage_rgba8(
+            AtlasTextureId::IMAGES,
+            iw,
+            ih,
+        ))
+        .expect("register IMAGES");
+    let seed_px: Vec<u8> = (0..(iw * ih) as usize)
+        .flat_map(|_| [17u8, 42, 99, 255])
+        .collect();
+    let uploads = [morf_hal_native::AtlasUploadDesc {
+        texture: AtlasTextureId::IMAGES,
+        format: morf_hal_native::AtlasFormat::Rgba8Unorm,
+        rect: morf_hal_native::AtlasUploadRect {
+            x: 0,
+            y: 0,
+            width: iw,
+            height: ih,
+        },
+        bytes_per_row: iw * 4,
+        bytes: &seed_px,
+    }];
+    presenter
+        .submit_frame(&GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &[],
+            styles: &[],
+            atlas_uploads: &uploads,
+            viewport: [16, 16],
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            shaders: &[],
+        })
+        .expect("seed IMAGES upload");
+
+    // Attempting to bind any reserved core atlas slot as a scene3d target must fail cleanly.
+    for reserved in [
+        AtlasTextureId::GLYPH_CURVES,
+        AtlasTextureId::COLOR_RAMP,
+        AtlasTextureId::IMAGES,
+        AtlasTextureId::SHADER_DATA,
+        AtlasTextureId::COMPUTE_TARGET,
+    ] {
+        let res = presenter.create_scene3d_target(Scene3dTargetDesc {
+            id: Scene3dTargetId(40),
+            width: 32,
+            height: 32,
+            color_format: Scene3dColorFormat::Rgba8Unorm,
+            samples: MsaaSamples::X1,
+            depth: false,
+            color_atlas_id: reserved,
+        });
+        assert!(
+            res.is_err(),
+            "create_scene3d_target must reject reserved atlas slot {reserved:?}"
+        );
+    }
+
+    // Live `AtlasTextureId::IMAGES` contents must remain completely intact!
+    let after_reject = presenter
+        .read_atlas_rgba8(AtlasTextureId::IMAGES)
+        .expect("IMAGES must still be alive after rejected scene3d target");
+    assert_eq!(after_reject, seed_px);
+
+    // Valid external scene3d atlas ID succeeds without disturbing `IMAGES`.
+    let ext_id = AtlasTextureId::SCENE3D_BASE;
+    let resolved = presenter
+        .create_scene3d_target(Scene3dTargetDesc {
+            id: Scene3dTargetId(41),
+            width: 32,
+            height: 32,
+            color_format: Scene3dColorFormat::Rgba8Unorm,
+            samples: MsaaSamples::X1,
+            depth: false,
+            color_atlas_id: ext_id,
+        })
+        .expect("valid external scene3d atlas id must succeed");
+    assert_eq!(resolved, ext_id);
+
+    // A second live target cannot steal an atlas ID already owned by target 41.
+    assert!(
+        presenter
+            .create_scene3d_target(Scene3dTargetDesc {
+                id: Scene3dTargetId(42),
+                width: 32,
+                height: 32,
+                color_format: Scene3dColorFormat::Rgba8Unorm,
+                samples: MsaaSamples::X1,
+                depth: false,
+                color_atlas_id: ext_id,
+            })
+            .is_err(),
+        "second live scene3d target must not collide on color_atlas_id"
+    );
+
+    // Bidirectional ownership protection 1: registering a non-scene3d atlas (ordinary or compute)
+    // onto an atlas ID owned by a live scene3d target must fail cleanly without clobbering it.
+    assert!(
+        presenter
+            .register_atlas(AtlasTextureDesc {
+                id: ext_id,
+                format: AtlasFormat::Rgba8Unorm,
+                width: 16,
+                height: 16,
+                storage: false,
+            })
+            .is_err(),
+        "register_atlas must reject an atlas ID owned by a live scene3d target"
+    );
+    assert!(
+        presenter
+            .register_atlas(AtlasTextureDesc {
+                id: ext_id,
+                format: AtlasFormat::Rgba8Unorm,
+                width: 16,
+                height: 16,
+                storage: true,
+            })
+            .is_err(),
+        "compute storage register_atlas must reject an atlas ID owned by a live scene3d target"
+    );
+
+    // Bidirectional ownership protection 2: creating a scene3d target onto an atlas ID already
+    // occupied by an ordinary/compute atlas in the 0x0500+ range must fail without clobbering it!
+    let dynamic_id = AtlasTextureId(AtlasTextureId::SCENE3D_BASE.0 + 10);
+    presenter
+        .register_atlas(AtlasTextureDesc {
+            id: dynamic_id,
+            format: AtlasFormat::Rgba8Unorm,
+            width: 8,
+            height: 8,
+            storage: true,
+        })
+        .expect("register dynamic compute atlas at SCENE3D_BASE + 10");
+    let dyn_seed: Vec<u8> = [20u8, 220, 40, 255].repeat(8 * 8);
+    presenter
+        .submit_frame(&GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &[],
+            styles: &[],
+            atlas_uploads: &[AtlasUploadDesc {
+                texture: dynamic_id,
+                format: AtlasFormat::Rgba8Unorm,
+                rect: AtlasUploadRect {
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 8,
+                },
+                bytes: &dyn_seed,
+                bytes_per_row: 8 * 4,
+            }],
+            viewport: [32, 32],
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            shaders: &[],
+        })
+        .expect("seed dynamic compute atlas");
+    assert!(
+        presenter
+            .create_scene3d_target(Scene3dTargetDesc {
+                id: Scene3dTargetId(43),
+                width: 32,
+                height: 32,
+                color_format: Scene3dColorFormat::Rgba8Unorm,
+                samples: MsaaSamples::X1,
+                depth: false,
+                color_atlas_id: dynamic_id,
+            })
+            .is_err(),
+        "create_scene3d_target must reject an atlas ID already occupied by a dynamic/compute atlas"
+    );
+    assert_eq!(
+        presenter
+            .read_atlas_rgba8(dynamic_id)
+            .expect("dynamic atlas must remain intact after rejected scene3d collision"),
+        dyn_seed
+    );
+
+    // Same-frame 2D composite sampling BOTH `ext_id` (scene3d) AND `AtlasTextureId::IMAGES`:
+    // clear `ext_id` to cyan `[0.0, 1.0, 1.0, 1.0]` via an empty 3D pass, then draw left half
+    // from `ext_id` and right half from `AtlasTextureId::IMAGES` (`[250, 10, 180, 255]`).
+    presenter
+        .execute_scene3d_pass(&Scene3dPass {
+            target: Scene3dTargetId(41),
+            clear_color: Some([0.0, 1.0, 1.0, 1.0]),
+            clear_depth: None,
+            viewport: None,
+            draws: &[],
+        })
+        .expect("clear scene3d target");
+    let styles = [
+        GpuStyle {
+            fill_linear: [1.0, 1.0, 1.0, 1.0],
+            border_linear: [0.0, 0.0, 32.0, 32.0],
+            specular_linear: [0.0; 4],
+        },
+        GpuStyle {
+            fill_linear: [1.0, 1.0, 1.0, 1.0],
+            border_linear: [0.0, 0.0, 8.0, 8.0],
+            specular_linear: [0.0; 4],
+        },
+    ];
+    let prims = [
+        GpuPrimitive {
+            rect_px: [0.0, 0.0, 16.0, 32.0],
+            kind_flags_radius: PrimitiveKind::Image as u32,
+            style_id: 0,
+            clip_id: 0,
+            payload: 0.0,
+        },
+        GpuPrimitive {
+            rect_px: [16.0, 0.0, 16.0, 32.0],
+            kind_flags_radius: PrimitiveKind::Image as u32,
+            style_id: 1,
+            clip_id: 0,
+            payload: 0.0,
+        },
+    ];
+    let splits = [
+        Split::ImageAtlas {
+            prim: 0,
+            atlas: ext_id,
+        },
+        Split::ImageAtlas {
+            prim: 1,
+            atlas: AtlasTextureId::IMAGES,
+        },
+    ];
+    let mixed_fx = GpuFrameEffects {
+        layer_splits: &splits,
+        ..GpuFrameEffects::EMPTY
+    };
+    let mixed = presenter
+        .submit_frame_full(
+            &GpuFrame {
+                damage: FrameDamage::Full,
+                prims: &prims,
+                styles: &styles,
+                atlas_uploads: &[],
+                viewport: [32, 32],
+                clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+                shaders: &[],
+            },
+            &[],
+            &mixed_fx,
+        )
+        .expect("mixed scene3d + IMAGES 2D composite");
+    assert!(mixed.hardware_dispatched);
+    let fb = presenter
+        .read_target_linear([32, 32])
+        .expect("read mixed 2D composite");
+    let left_px = fb[(16 * 32 + 8) as usize];
+    assert!(
+        left_px[0] < 0.02 && left_px[1] > 0.95 && left_px[2] > 0.95,
+        "left half must sample cyan scene3d atlas, got {left_px:?}"
+    );
+    let right_px = fb[(16 * 32 + 24) as usize];
+    let want_right = [
+        srgb_to_linear_u8(17.0 / 255.0),
+        srgb_to_linear_u8(42.0 / 255.0),
+        srgb_to_linear_u8(99.0 / 255.0),
+        1.0,
+    ];
+    for c in 0..4 {
+        assert!(
+            (right_px[c] - want_right[c]).abs() < 0.02,
+            "right half channel {c} must sample seeded IMAGES atlas: got {right_px:?}, want {want_right:?}"
+        );
+    }
+
+    let after_valid = presenter
+        .read_atlas_rgba8(AtlasTextureId::IMAGES)
+        .expect("IMAGES must remain intact alongside external scene3d target");
+    assert_eq!(after_valid, seed_px);
+
+    // Destroying target 41 releases ownership so `register_atlas` can reuse `ext_id`.
+    presenter.destroy_scene3d_target(Scene3dTargetId(41));
+    presenter
+        .register_atlas(AtlasTextureDesc {
+            id: ext_id,
+            format: AtlasFormat::Rgba8Unorm,
+            width: 8,
+            height: 8,
+            storage: false,
+        })
+        .expect("atlas ID must be reusable after destroy_scene3d_target");
+}
+
+#[test]
+fn vulkan_scene3d_second_top_level_pass_resets_external_image_atlas() {
+    let mut presenter = GpuPresenter::probe();
+    if presenter.capabilities().backend != GpuActiveBackend::Vulkan {
+        // silent-skip-ok: no Vulkan adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set but no Vulkan hardware adapter"
+        );
+        return;
+    }
+
+    // Seed `AtlasTextureId::IMAGES` with a distinct non-cyan color and initialize the 32x32 target.
+    presenter
+        .register_atlas(AtlasTextureDesc {
+            id: AtlasTextureId::IMAGES,
+            format: AtlasFormat::Rgba8Unorm,
+            width: 8,
+            height: 8,
+            storage: false,
+        })
+        .expect("register IMAGES atlas");
+    let seed_px = [17u8, 42, 99, 255].repeat(8 * 8);
+    let upload = [AtlasUploadDesc {
+        texture: AtlasTextureId::IMAGES,
+        format: AtlasFormat::Rgba8Unorm,
+        rect: AtlasUploadRect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        },
+        bytes_per_row: 8 * 4,
+        bytes: &seed_px,
+    }];
+    presenter
+        .submit_frame(&GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &[],
+            styles: &[],
+            atlas_uploads: &upload,
+            viewport: [32, 32],
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            shaders: &[],
+        })
+        .expect("seed IMAGES atlas and clear target");
+
+    // Create an external scene3d target cleared to solid cyan (distinct from seeded IMAGES).
+    let ext_id = AtlasTextureId(AtlasTextureId::SCENE3D_BASE.0 + 7);
+    let target_id = Scene3dTargetId(47);
+    presenter
+        .create_scene3d_target(Scene3dTargetDesc {
+            id: target_id,
+            width: 32,
+            height: 32,
+            color_format: Scene3dColorFormat::Rgba8Unorm,
+            samples: MsaaSamples::X1,
+            depth: false,
+            color_atlas_id: ext_id,
+        })
+        .expect("create external scene3d target");
+    presenter
+        .execute_scene3d_pass(&Scene3dPass {
+            target: target_id,
+            clear_color: Some([0.0, 1.0, 1.0, 1.0]),
+            clear_depth: None,
+            viewport: None,
+            draws: &[],
+        })
+        .expect("clear scene3d target to cyan");
+
+    // Build a single command stream with TWO explicit top-level render passes:
+    // - Pass 1 binds `ext_id` and draws the left half (`prim 0`).
+    // - Pass 2 opens a new top-level render pass WITHOUT `bind_image_atlas` and draws the right
+    //   half (`prim 1`), which must sample `AtlasTextureId::IMAGES` rather than stale `ext_id`.
+    let styles = [
+        GpuStyle {
+            fill_linear: [1.0, 1.0, 1.0, 1.0],
+            border_linear: [0.0, 0.0, 32.0, 32.0],
+            specular_linear: [0.0; 4],
+        },
+        GpuStyle {
+            fill_linear: [1.0, 1.0, 1.0, 1.0],
+            border_linear: [0.0, 0.0, 8.0, 8.0],
+            specular_linear: [0.0; 4],
+        },
+    ];
+    let prims = [
+        GpuPrimitive {
+            rect_px: [0.0, 0.0, 16.0, 32.0],
+            kind_flags_radius: PrimitiveKind::Image as u32,
+            style_id: 0,
+            clip_id: 0,
+            payload: 0.0,
+        },
+        GpuPrimitive {
+            rect_px: [16.0, 0.0, 16.0, 32.0],
+            kind_flags_radius: PrimitiveKind::Image as u32,
+            style_id: 1,
+            clip_id: 0,
+            payload: 0.0,
+        },
+    ];
+
+    let mut enc = morf_hal_native::CommandEncoder::with_capacity(16);
+    {
+        let mut pass1 = enc.begin_render_pass(1, [32, 32]).expect("begin pass 1");
+        pass1.bind_pipeline(morf_hal_native::PipelineKind::Quad);
+        pass1.set_scissor([0, 0, 32, 32]).expect("scissor 1");
+        pass1.bind_image_atlas(ext_id);
+        pass1.draw_instanced(6, 1, 0).expect("draw pass 1");
+    }
+    {
+        let mut pass2 = enc.begin_render_pass(1, [32, 32]).expect("begin pass 2");
+        pass2.bind_pipeline(morf_hal_native::PipelineKind::Quad);
+        pass2.set_scissor([0, 0, 32, 32]).expect("scissor 2");
+        pass2.draw_instanced(6, 1, 1).expect("draw pass 2");
+    }
+    let stream = enc.finish().expect("finish two-pass stream");
+
+    let prim_len = prims.len() * 32;
+    let style_off = prim_len.next_multiple_of(morf_hal_native::COMPUTE_SSBO_OFFSET_ALIGN);
+    let style_len = styles.len() * 48;
+    let total = style_off + style_len;
+
+    let dev = presenter.vulkan_device_mut().expect("active Vulkan device");
+    let slot = dev
+        .ring_slot_mut_with_atlas(total, 0, 0)
+        .expect("map staging ring");
+    morf_gpu::glyph::write_prims(&prims, 0, &mut slot[..prim_len]);
+    morf_gpu::glyph::write_styles(&styles, &mut slot[style_off..style_off + style_len]);
+
+    dev.execute(
+        &stream,
+        [(0, prim_len), (style_off, style_len)],
+        &[],
+        &[],
+        None,
+        [32, 32],
+        1.0,
+        None,
+        &[],
+    )
+    .expect("execute two-pass command stream");
+
+    let fb = dev.read_target_linear().expect("read two-pass framebuffer");
+    let left_px = fb[(16 * 32 + 8) as usize];
+    assert!(
+        left_px[0] < 0.02 && left_px[1] > 0.95 && left_px[2] > 0.95,
+        "Pass 1 left half must sample bound cyan scene3d atlas, got {left_px:?}"
+    );
+    let right_px = fb[(16 * 32 + 24) as usize];
+    let want_right = [
+        srgb_to_linear_u8(17.0 / 255.0),
+        srgb_to_linear_u8(42.0 / 255.0),
+        srgb_to_linear_u8(99.0 / 255.0),
+        1.0,
+    ];
+    for c in 0..4 {
+        assert!(
+            (right_px[c] - want_right[c]).abs() < 0.02,
+            "Pass 2 right half channel {c} must reset to IMAGES (not stale scene3d atlas): got {right_px:?}, want {want_right:?}"
+        );
+    }
+
+    presenter.destroy_scene3d_target(target_id);
 }

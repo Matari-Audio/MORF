@@ -3,7 +3,7 @@
 
 use core::fmt::Debug;
 
-use morf_hal_core::atlas::{AtlasTextureDesc, AtlasUploadDesc};
+use morf_hal_core::atlas::{AtlasTextureDesc, AtlasTextureId, AtlasUploadDesc};
 use morf_hal_core::effects::GpuLayer;
 use morf_hal_core::ffi::{
     DrawCall, FfiError, FfiExecutor, LayerOrigin, PipelineId, RenderPassDesc, ScissorRect,
@@ -383,6 +383,7 @@ pub struct D3d11FfiExecutor<'a, S: D3d11CmdSink> {
     atlases: &'a [(S::Texture, S::Srv, AtlasTextureDesc)],
     cb_ring: &'a mut D3d11CbRing<S::Buffer>,
     ctx: Option<D3d11Context<S>>,
+    default_image_srv: Option<S::Srv>,
     glyph_bake: Option<D3d11GlyphBake<S>>,
     pass_extent: [u32; 2],
     origin: LayerOrigin,
@@ -426,6 +427,7 @@ impl<'a, S: D3d11CmdSink> D3d11FfiExecutor<'a, S> {
             atlases,
             cb_ring,
             ctx: None,
+            default_image_srv: None,
             glyph_bake: None,
             pass_extent: [0; 2],
             origin: LayerOrigin::ZERO,
@@ -453,6 +455,7 @@ impl<'a, S: D3d11CmdSink> D3d11FfiExecutor<'a, S> {
     }
 
     pub fn set_context(&mut self, ctx: D3d11Context<S>) {
+        self.default_image_srv = ctx.quad_srvs[5].clone();
         self.ctx = Some(ctx);
     }
 
@@ -587,6 +590,9 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
             right: desc.width as i32,
             bottom: desc.height as i32,
         };
+        if let Some(ctx) = self.ctx.as_mut() {
+            ctx.quad_srvs[5] = self.default_image_srv.clone();
+        }
         if let Some(ctx) = self.ctx.as_ref() {
             self.bind_rtv(
                 &ctx.target_rtv,
@@ -899,6 +905,33 @@ impl<S: D3d11CmdSink> FfiExecutor for D3d11FfiExecutor<'_, S> {
             .ok_or(FfiError::Backend("PopLayer without D3d11Fx"))?;
         dfx.pop_layer(pool_idx, layer, &parent, self.cb_ring)?;
         self.reopen_parent_pass(parent)
+    }
+
+    fn bind_image_atlas(&mut self, atlas: AtlasTextureId) -> Result<(), FfiError> {
+        if !self.in_pass {
+            return Err(FfiError::CommandOutsideRenderPass("BindImageAtlas"));
+        }
+        let Some(ctx) = self.ctx.as_mut() else {
+            if atlas != AtlasTextureId::IMAGES
+                && !self.atlases.iter().any(|(_, _, desc)| desc.id == atlas)
+            {
+                return Err(FfiError::UnknownAtlas(atlas));
+            }
+            return Ok(());
+        };
+        if atlas == AtlasTextureId::IMAGES {
+            ctx.quad_srvs[5] = self.default_image_srv.clone();
+        } else {
+            let srv = self
+                .atlases
+                .iter()
+                .find(|(_, _, desc)| desc.id == atlas)
+                .map(|(_, srv, _)| srv.clone())
+                .ok_or(FfiError::UnknownAtlas(atlas))?;
+            ctx.quad_srvs[5] = Some(srv);
+        }
+        self.cur_pipe = None;
+        Ok(())
     }
 
     fn bind_shader(&mut self, slot: Option<u32>, blend: BlendMode) -> Result<(), FfiError> {

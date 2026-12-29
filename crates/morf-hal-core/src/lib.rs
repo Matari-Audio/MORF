@@ -595,6 +595,8 @@ pub enum GpuCommand {
     DrawStroke(StrokeDraw),
     /// Binds the frame's custom fill shader `slot` (`None` = built-in quad shader) with `blend`.
     BindShader(Option<u32>, BlendMode),
+    /// Binds `atlas` into the 2D image-sampling texture slot (default: [`AtlasTextureId::IMAGES`]).
+    BindImageAtlas(AtlasTextureId),
     /// Pushes pooled RGBA16F layer `layer` (indexed in `GpuFrameEffects::layers`).
     PushLayer(u32),
     /// Pops layer `layer`, runs its effect chain, and composites it back onto the parent target.
@@ -626,6 +628,12 @@ pub enum Split {
         shader: Option<u32>,
         blend: BlendMode,
     },
+    /// Switches the 2D image-sampling slot to `atlas` starting at primitive `prim` (use
+    /// [`AtlasTextureId::IMAGES`] to restore the default UI image shelf atlas).
+    ImageAtlas {
+        prim: u32,
+        atlas: AtlasTextureId,
+    },
     PushLayer {
         prim: u32,
         layer: u32,
@@ -643,6 +651,7 @@ impl Split {
             Self::Backdrop(b) => b.prim,
             Self::Stroke(s) => s.prim,
             Self::Pipeline { prim, .. }
+            | Self::ImageAtlas { prim, .. }
             | Self::PushLayer { prim, .. }
             | Self::PopLayer { prim, .. } => *prim,
         }
@@ -821,6 +830,7 @@ impl CommandEncoder {
                 tiles = &merged;
             }
             let mut shader_bound = false;
+            let mut image_atlas = AtlasTextureId::IMAGES;
             for &[x, y, w, h] in tiles {
                 let (x0, y0) = (x.min(viewport[0]), y.min(viewport[1]));
                 let (x1, y1) = (
@@ -834,6 +844,10 @@ impl CommandEncoder {
                 if shader_bound {
                     pass.bind_pipeline(PipelineKind::Quad);
                     shader_bound = false;
+                }
+                if image_atlas != AtlasTextureId::IMAGES {
+                    pass.bind_image_atlas(AtlasTextureId::IMAGES);
+                    image_atlas = AtlasTextureId::IMAGES;
                 }
                 let mut first = 0;
                 for s in splits.iter().filter(|s| s.prim() <= instances) {
@@ -867,6 +881,14 @@ impl CommandEncoder {
                             first = prim;
                         }
                         Split::Pipeline { .. } => {}
+                        Split::ImageAtlas { prim, atlas } if prim < instances => {
+                            if atlas != image_atlas {
+                                pass.bind_image_atlas(atlas);
+                                image_atlas = atlas;
+                            }
+                            first = prim;
+                        }
+                        Split::ImageAtlas { .. } => {}
                         Split::PushLayer { layer, .. } => {
                             pass.push_layer(layer);
                             shader_bound = false;
@@ -914,6 +936,9 @@ impl RenderPassGuard<'_> {
     pub fn bind_shader(&mut self, slot: Option<u32>, blend: BlendMode) {
         self.enc.bound_pipeline = Some(PipelineKind::Quad);
         self.enc.commands.push(GpuCommand::BindShader(slot, blend));
+    }
+    pub fn bind_image_atlas(&mut self, atlas: AtlasTextureId) {
+        self.enc.commands.push(GpuCommand::BindImageAtlas(atlas));
     }
     pub fn push_layer(&mut self, layer: u32) {
         self.enc.commands.push(GpuCommand::PushLayer(layer));

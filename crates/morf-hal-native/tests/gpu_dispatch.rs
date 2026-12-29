@@ -2094,3 +2094,249 @@ fn metal_abi_sizes() {
         (4 * size_of::<usize>(), 6 * size_of::<usize>())
     );
 }
+
+#[cfg(feature = "vulkan-ffi")]
+#[test]
+fn vulkan_compute_rgba16f_storage_write_and_read_preserves_hdr_and_fractional_values() {
+    use morf_hal_native::ffi_executors::assemble_spirv;
+    use morf_hal_native::{
+        AtlasFormat, AtlasTextureDesc, AtlasTextureId, ComputeAccess, ComputeBinding,
+        ComputeBindingDesc, ComputeBindingKind, ComputeBufferDesc, ComputeBufferId,
+        ComputeDispatch, ComputeOp, ComputePipelineDesc, ComputePipelineId, FfiError,
+        GpuActiveBackend, GpuPresenter,
+    };
+
+    let mut p = GpuPresenter::probe();
+    if p.capabilities().backend != GpuActiveBackend::Vulkan || !p.supports_compute() {
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set but Vulkan compute adapter is unavailable"
+        );
+        // silent-skip-ok: no Vulkan compute adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+        return;
+    }
+
+    // Unsupported storage format (`R8Unorm`) must fail honestly at register_atlas.
+    let bad_storage = p.register_atlas(AtlasTextureDesc {
+        id: AtlasTextureId(0x401),
+        format: AtlasFormat::R8Unorm,
+        width: 8,
+        height: 8,
+        storage: true,
+    });
+    assert!(
+        matches!(bad_storage, Err(FfiError::AtlasFormatMismatch(_))),
+        "R8Unorm storage atlas must be rejected, got {bad_storage:?}"
+    );
+
+    let (w, h) = (8u32, 8u32);
+    let atlas_id = AtlasTextureId::COMPUTE_TARGET;
+    p.register_atlas(AtlasTextureDesc::storage_rgba16f(atlas_id, w, h))
+        .expect("register Rgba16Float storage atlas");
+
+    // Compute shader 1: write HDR + sub-8bit-quantization values `(1.5, 0.002, 4.25, 1.0)`
+    // into every texel of the `Rgba16Float` storage image at binding 0.
+    let write_spv = assemble_spirv(
+        r#"
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %gid
+OpExecutionMode %main LocalSize 8 8 1
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %img DescriptorSet 0
+OpDecorate %img Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u32 = OpTypeInt 32 0
+%i32 = OpTypeInt 32 1
+%f32 = OpTypeFloat 32
+%v3u = OpTypeVector %u32 3
+%v2u = OpTypeVector %u32 2
+%v2i = OpTypeVector %i32 2
+%v4f = OpTypeVector %f32 4
+%ptr_in_v3u = OpTypePointer Input %v3u
+%gid = OpVariable %ptr_in_v3u Input
+%img_t = OpTypeImage %f32 2D 0 0 0 2 Rgba16f
+%ptr_img = OpTypePointer UniformConstant %img_t
+%img = OpVariable %ptr_img UniformConstant
+%c_r = OpConstant %f32 1.5
+%c_g = OpConstant %f32 0.002
+%c_b = OpConstant %f32 4.25
+%c_a = OpConstant %f32 1.0
+%val = OpConstantComposite %v4f %c_r %c_g %c_b %c_a
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id = OpLoad %v3u %gid
+%xy_u = OpVectorShuffle %v2u %id %id 0 1
+%xy = OpBitcast %v2i %xy_u
+%tex = OpLoad %img_t %img
+OpImageWrite %tex %xy %val
+OpReturn
+OpFunctionEnd
+"#,
+    )
+    .expect("assemble Rgba16f write compute shader");
+
+    // Compute shader 2: read texel `(3, 2)` from the `Rgba16Float` storage image at binding 0
+    // via `OpImageRead` and store the 4 f32 lanes into SSBO binding 1.
+    let read_spv = assemble_spirv(
+        r#"
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %arr ArrayStride 4
+OpDecorate %ssbo Block
+OpMemberDecorate %ssbo 0 Offset 0
+OpDecorate %img DescriptorSet 0
+OpDecorate %img Binding 0
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%i32 = OpTypeInt 32 1
+%f32 = OpTypeFloat 32
+%v2i = OpTypeVector %i32 2
+%v4f = OpTypeVector %f32 4
+%img_t = OpTypeImage %f32 2D 0 0 0 2 Rgba16f
+%ptr_img = OpTypePointer UniformConstant %img_t
+%img = OpVariable %ptr_img UniformConstant
+%arr = OpTypeRuntimeArray %f32
+%ssbo = OpTypeStruct %arr
+%ptr_ssbo = OpTypePointer StorageBuffer %ssbo
+%ptr_f32 = OpTypePointer StorageBuffer %f32
+%buf = OpVariable %ptr_ssbo StorageBuffer
+%i0 = OpConstant %i32 0
+%i1 = OpConstant %i32 1
+%i2 = OpConstant %i32 2
+%i3 = OpConstant %i32 3
+%coord = OpConstantComposite %v2i %i3 %i2
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%tex = OpLoad %img_t %img
+%px = OpImageRead %v4f %tex %coord
+%r = OpCompositeExtract %f32 %px 0
+%g = OpCompositeExtract %f32 %px 1
+%b = OpCompositeExtract %f32 %px 2
+%a = OpCompositeExtract %f32 %px 3
+%p0 = OpAccessChain %ptr_f32 %buf %i0 %i0
+OpStore %p0 %r
+%p1 = OpAccessChain %ptr_f32 %buf %i0 %i1
+OpStore %p1 %g
+%p2 = OpAccessChain %ptr_f32 %buf %i0 %i2
+OpStore %p2 %b
+%p3 = OpAccessChain %ptr_f32 %buf %i0 %i3
+OpStore %p3 %a
+OpReturn
+OpFunctionEnd
+"#,
+    )
+    .expect("assemble Rgba16f read compute shader");
+
+    let write_pipe = ComputePipelineId(710);
+    let read_pipe = ComputePipelineId(711);
+    let out_buf = ComputeBufferId(712);
+
+    p.register_compute_pipeline(ComputePipelineDesc::from_spirv_words(
+        write_pipe,
+        &write_spv,
+        "main",
+        0,
+        vec![ComputeBindingDesc {
+            binding: 0,
+            kind: ComputeBindingKind::StorageImage,
+        }],
+    ))
+    .expect("register write pipeline");
+    p.register_compute_pipeline(ComputePipelineDesc::from_spirv_words(
+        read_pipe,
+        &read_spv,
+        "main",
+        0,
+        vec![
+            ComputeBindingDesc {
+                binding: 0,
+                kind: ComputeBindingKind::StorageImage,
+            },
+            ComputeBindingDesc {
+                binding: 1,
+                kind: ComputeBindingKind::StorageBuffer,
+            },
+        ],
+    ))
+    .expect("register read pipeline");
+    p.create_compute_buffer(ComputeBufferDesc {
+        id: out_buf,
+        size: 16,
+    })
+    .expect("create readback ssbo");
+
+    p.execute_compute_ops(vec![
+        ComputeOp::Dispatch(ComputeDispatch {
+            pipeline: write_pipe,
+            workgroups: [1, 1, 1],
+            push_constants: Vec::new(),
+            bindings: vec![ComputeBinding::StorageImage {
+                binding: 0,
+                atlas: atlas_id,
+            }],
+        }),
+        ComputeOp::Dispatch(ComputeDispatch {
+            pipeline: read_pipe,
+            workgroups: [1, 1, 1],
+            push_constants: Vec::new(),
+            bindings: vec![
+                ComputeBinding::StorageImage {
+                    binding: 0,
+                    atlas: atlas_id,
+                },
+                ComputeBinding::StorageBuffer {
+                    binding: 1,
+                    buffer: out_buf,
+                    offset: 0,
+                    size: 16,
+                    access: ComputeAccess::Write,
+                },
+            ],
+        }),
+    ])
+    .expect("execute Rgba16Float write + read compute batch");
+
+    let want = [1.5f32, 0.002, 4.25, 1.0];
+
+    // 1. Verify GPU-side compute `OpImageRead` saw exact HDR + fractional values across barrier.
+    let ssbo_bytes = p
+        .read_compute_buffer(out_buf, 0, 16)
+        .expect("read_compute_buffer");
+    let gpu_read: Vec<f32> = ssbo_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+    assert_eq!(gpu_read.len(), 4);
+    for (c, (&got, &exp)) in gpu_read.iter().zip(&want).enumerate() {
+        assert!(
+            (got - exp).abs() < 1e-3,
+            "GPU-side Rgba16Float read channel {c} mismatch: got {got}, want {exp}"
+        );
+    }
+
+    // 2. Verify host readback of the Rgba16Float storage atlas preserves every pixel's HDR & tiny values.
+    let pixels = p.read_atlas_rgba16f(atlas_id).expect("read_atlas_rgba16f");
+    assert_eq!(pixels.len(), (w * h) as usize);
+    for (idx, px) in pixels.iter().enumerate() {
+        for c in 0..4 {
+            assert!(
+                (px[c] - want[c]).abs() < 1e-3,
+                "pixel {idx} channel {c} mismatch: got {}, want {}",
+                px[c],
+                want[c]
+            );
+        }
+    }
+
+    let _ = p.destroy_compute_buffer(out_buf);
+    let _ = p.destroy_compute_pipeline(write_pipe);
+    let _ = p.destroy_compute_pipeline(read_pipe);
+}

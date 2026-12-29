@@ -24,9 +24,12 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_MAP_READ, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Buffer,
-    ID3D11Device, ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11RenderTargetView,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
+    D3D11_FEATURE_DATA_FORMAT_SUPPORT2, D3D11_FEATURE_FORMAT_SUPPORT2,
+    D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW,
+    D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD, D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE, D3D11_MAP_READ,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -348,6 +351,27 @@ impl D3d11Device {
         }
     }
 
+    /// Immediately drops all idle cached FX render targets and flushes deferred COM destruction
+    /// when any targets were reclaimed.
+    pub fn trim_fx_pools(&mut self) {
+        if self.fx_pool.targets.is_empty() {
+            return;
+        }
+        if self.fx_pool.trim_idle() > 0
+            && let Ok(st) = self.shared.state.lock()
+            && let Ok(dc) = st.dc()
+        {
+            // SAFETY: `dc` is a live `ID3D11DeviceContext` protected by `SharedState`.
+            unsafe { dc.Flush() };
+        }
+    }
+
+    /// Resident RGBA16F bytes currently held in the FX target pool.
+    #[must_use]
+    pub fn fx_pool_resident_bytes(&self) -> u64 {
+        self.fx_pool.targets.resident_bytes()
+    }
+
     /// Forces full swapchain redraw on the next present.
     pub fn invalidate_swapchain(&mut self) {
         self.ages.invalidate();
@@ -484,9 +508,49 @@ impl D3d11Device {
             desc.height,
             D3D11_MAX_TEXTURE_DIM_2D,
         )?;
+        #[cfg(feature = "scene3d")]
+        if self.scene3d.owns_atlas_id(desc.id) {
+            return Err(FfiError::Backend(
+                "atlas id is owned by a live scene3d target",
+            ));
+        }
         let dev = self.shared.device();
         let fmt = atlas_dxgi(desc.format);
-        let want_uav = desc.storage && desc.format.supports_storage_image();
+        let want_uav = if desc.storage {
+            if !desc.format.supports_storage_image() {
+                return Err(FfiError::AtlasFormatMismatch(desc.id));
+            }
+            // SAFETY: `dev` is a live `ID3D11Device`.
+            let support = unsafe { dev.CheckFormatSupport(fmt) }
+                .map_err(|_| FfiError::AtlasFormatMismatch(desc.id))?;
+            let required = (D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0
+                | D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW.0)
+                as u32;
+            if (support & required) != required {
+                return Err(FfiError::AtlasFormatMismatch(desc.id));
+            }
+            let mut support2 = D3D11_FEATURE_DATA_FORMAT_SUPPORT2 {
+                InFormat: fmt,
+                OutFormatSupport2: 0,
+            };
+            // SAFETY: `dev` is a live `ID3D11Device` and `support2` matches `D3D11_FEATURE_FORMAT_SUPPORT2`.
+            unsafe {
+                dev.CheckFeatureSupport(
+                    D3D11_FEATURE_FORMAT_SUPPORT2,
+                    core::ptr::from_mut(&mut support2).cast::<c_void>(),
+                    core::mem::size_of::<D3D11_FEATURE_DATA_FORMAT_SUPPORT2>() as u32,
+                )
+            }
+            .map_err(|_| FfiError::AtlasFormatMismatch(desc.id))?;
+            let required2 = (D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0
+                | D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE.0) as u32;
+            if (support2.OutFormatSupport2 & required2) != required2 {
+                return Err(FfiError::AtlasFormatMismatch(desc.id));
+            }
+            true
+        } else {
+            false
+        };
         let bind = windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0 as u32
             | if want_uav {
                 bind_flags(D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS)
@@ -602,7 +666,9 @@ impl D3d11Device {
             .find(|(_, _, d)| d.id == id)
             .map(|(t, _, d)| (t.clone(), *d))
             .ok_or(FfiError::UnknownAtlas(id))?;
-        if desc.format != AtlasFormat::Rgba8Unorm || !desc.storage {
+        if desc.format != AtlasFormat::Rgba8Unorm
+            || (!desc.storage && !desc.id.is_valid_scene3d_target())
+        {
             return Err(FfiError::AtlasFormatMismatch(id));
         }
         self.read_tex(
@@ -611,6 +677,39 @@ impl D3d11Device {
             DXGI_FORMAT_R8G8B8A8_UNORM,
             4,
         )
+    }
+
+    pub fn read_atlas_rgba16f(&mut self, id: AtlasTextureId) -> Result<Vec<[f32; 4]>, FfiError> {
+        let (tex, desc) = self
+            .atlases
+            .iter()
+            .find(|(_, _, d)| d.id == id)
+            .map(|(t, _, d)| (t.clone(), *d))
+            .ok_or(FfiError::UnknownAtlas(id))?;
+        if desc.format != AtlasFormat::Rgba16Float
+            || (!desc.storage && !desc.id.is_valid_scene3d_target())
+        {
+            return Err(FfiError::AtlasFormatMismatch(id));
+        }
+        let raw = self.read_tex(
+            &tex,
+            [desc.width, desc.height],
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            8,
+        )?;
+        Ok(raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                [
+                    f16_to_f32(u16::from_le_bytes([c[0], c[1]])),
+                    f16_to_f32(u16::from_le_bytes([c[2], c[3]])),
+                    f16_to_f32(u16::from_le_bytes([c[4], c[5]])),
+                    f16_to_f32(u16::from_le_bytes([c[6], c[7]])),
+                ]
+            })
+            .collect())
     }
 
     pub fn warm_shaders(&mut self, shaders: &[(u64, &str)]) -> Result<(), FfiError> {

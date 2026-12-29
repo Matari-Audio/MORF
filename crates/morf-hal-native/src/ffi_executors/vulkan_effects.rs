@@ -4,17 +4,30 @@
 
 use super::*;
 use crate::effects::{GpuBackdrop, GpuFrameEffects, GpuLayer};
-use morf_hal_core::effects::{EffectOps, ParentPass, TargetPool};
+use morf_hal_core::effects::{DEFAULT_FX_POOL_BUDGET_BYTES, EffectOps, ParentPass, TargetPool};
 
 const FX_DESC_CAP: u32 = 512;
 pub(super) const FX_TARGET_IDLE_FRAMES: u64 = 120;
+const PER_SLOT_FX_BUDGET_BYTES: u64 = DEFAULT_FX_POOL_BUDGET_BYTES / FRAMES_IN_FLIGHT as u64;
 
 /// Per-frame-slot pool of RGBA16F render targets plus a transient post-effect descriptor pool.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct FxPool {
     pub targets: TargetPool<VulkanImage>,
     pub desc_pool: vk::DescriptorPool,
     pub sets: Vec<((vk::ImageView, vk::ImageView), vk::DescriptorSet)>,
+    pub retired: Vec<VulkanImage>,
+}
+
+impl Default for FxPool {
+    fn default() -> Self {
+        Self {
+            targets: TargetPool::with_budget(PER_SLOT_FX_BUDGET_BYTES),
+            desc_pool: vk::DescriptorPool::null(),
+            sets: Vec::new(),
+            retired: Vec::new(),
+        }
+    }
 }
 
 impl FxPool {
@@ -22,12 +35,11 @@ impl FxPool {
         &mut self,
         device: &ash::Device,
         reset_descs: bool,
-    ) -> Result<Vec<VulkanImage>, FfiError> {
-        self.targets.reset_frame();
-        let mut stale = Vec::new();
+    ) -> (Vec<VulkanImage>, Result<(), FfiError>) {
+        let mut stale = core::mem::take(&mut self.retired);
         self.targets
-            .evict_idle(FX_TARGET_IDLE_FRAMES, |img| stale.push(img));
-        if reset_descs || !stale.is_empty() {
+            .reset_frame_and_evict(FX_TARGET_IDLE_FRAMES, |img| stale.push(img));
+        let reset_res = if reset_descs || !stale.is_empty() {
             self.sets.clear();
             if !self.desc_pool.is_null() {
                 vk_res(
@@ -39,10 +51,42 @@ impl FxPool {
                             vk::DescriptorPoolResetFlags::empty(),
                         )
                     },
-                )?;
+                )
+            } else {
+                Ok(())
             }
-        }
-        Ok(stale)
+        } else {
+            Ok(())
+        };
+        (stale, reset_res)
+    }
+
+    pub(super) fn trim_idle(
+        &mut self,
+        device: &ash::Device,
+    ) -> (Vec<VulkanImage>, Result<(), FfiError>) {
+        let mut stale = core::mem::take(&mut self.retired);
+        self.targets.trim_idle(|img| stale.push(img));
+        let reset_res = if !stale.is_empty() {
+            self.sets.clear();
+            if !self.desc_pool.is_null() {
+                vk_res(
+                    "vkResetDescriptorPool(trim_idle)",
+                    // SAFETY: caller waited for device idle (`finish()`) before trimming slots.
+                    unsafe {
+                        device.reset_descriptor_pool(
+                            self.desc_pool,
+                            vk::DescriptorPoolResetFlags::empty(),
+                        )
+                    },
+                )
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        (stale, reset_res)
     }
 
     fn ensure_desc_pool(&mut self, device: &ash::Device) -> Result<(), FfiError> {
@@ -134,7 +178,10 @@ impl FxPool {
         Ok(set)
     }
 
-    pub(super) fn destroy(&mut self, device: &ash::Device, free_img: impl FnMut(VulkanImage)) {
+    pub(super) fn destroy(&mut self, device: &ash::Device, mut free_img: impl FnMut(VulkanImage)) {
+        for img in self.retired.drain(..) {
+            free_img(img);
+        }
         self.targets.drain_with(free_img);
         if !self.desc_pool.is_null() {
             // SAFETY: device is idle during Drop.
@@ -194,9 +241,20 @@ impl VulkanFx<'_> {
     fn alloc_target(&mut self, w: u32, h: u32) -> Result<usize, FfiError> {
         let (device, mem_props, max_dim) =
             (self.device, self.mem_props, self.max_image_dimension2_d);
-        self.pool.targets.acquire(w, h, None, "", |bw, bh, _| {
-            create_pooled_rgba16f(device, mem_props, max_dim, bw, bh)
-        })
+        let pool = &mut *self.pool;
+        let sets = &mut pool.sets;
+        let retired = &mut pool.retired;
+        pool.targets.acquire(
+            w,
+            h,
+            None,
+            "",
+            |bw, bh, _| create_pooled_rgba16f(device, mem_props, max_dim, bw, bh),
+            |old| {
+                sets.retain(|((s, a), _)| *s != old.view && *a != old.view);
+                retired.push(old);
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -486,7 +544,13 @@ impl EffectOps for VkOps<'_, '_> {
         self.fx.alloc_target(w, h)
     }
     fn release(&mut self, idx: usize) {
-        self.fx.pool.targets.release(idx);
+        let pool = &mut *self.fx.pool;
+        let sets = &mut pool.sets;
+        let retired = &mut pool.retired;
+        pool.targets.release_with(idx, |old| {
+            sets.retain(|&((s, a), _)| s != old.view && a != old.view);
+            retired.push(old);
+        });
     }
     fn pass_into(
         &mut self,
