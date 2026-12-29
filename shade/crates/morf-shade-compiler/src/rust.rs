@@ -161,17 +161,16 @@ fn block(s: &mut String, f: &Func, b: &[Stmt], is_effect: bool, uses_res: bool) 
             Stmt::Loop {
                 var,
                 from,
-                to,
+                trips,
                 body,
             } => {
                 let _ = writeln!(
                     s,
-                    "x{var} = {};\nwhile x{var} < {} {{",
+                    "for __iter_{var} in 0u32..{trips}u32 {{\nx{var} = {} + (__iter_{var} as f32);",
                     num(*from),
-                    num(*to)
                 );
                 block(s, f, body, is_effect, uses_res);
-                let _ = writeln!(s, "x{var} += 1.0;\n}}");
+                s.push_str("}\n");
             }
             Stmt::Break => s.push_str("break;\n"),
             Stmt::Return(v) => {
@@ -314,6 +313,9 @@ fn expr(f: &Func, v: u32, is_effect: bool, uses_res: bool) -> String {
         }
         Op::SampleImage(uv) => format!(
             "__rt::sample_image(i.image, i.image_size[0], i.image_size[1], v{uv}[0], v{uv}[1])"
+        ),
+        Op::SampleImageLinear(uv) => format!(
+            "__rt::sample_image_linear(i.image, i.image_size[0], i.image_size[1], v{uv}[0], v{uv}[1])"
         ),
         Op::SampleRamp(t) => format!("__rt::sample_ramp(i.ramp, v{t})"),
     }

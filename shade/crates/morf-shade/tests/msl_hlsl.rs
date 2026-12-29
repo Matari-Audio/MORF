@@ -15,8 +15,9 @@ struct Params { gain: f32 }
 fn blend_tex(uv: vec2<f32>, g: f32) -> vec4<f32> {
     let d = sample_data(uv);
     let img = sample_image(uv);
+    let lin = sample_image_linear(uv);
     let r = sample_ramp(saturate(d * g));
-    return mix(img, r, 0.5);
+    return mix(mix(img, lin, 0.25), r, 0.5);
 }
 fn shade(in: Input, p: Params) -> vec4<f32> {
     let c = blend_tex(in.uv, p.gain);

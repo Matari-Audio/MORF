@@ -202,17 +202,16 @@ impl Frame<'_> {
                 Stmt::Loop {
                     var,
                     from,
-                    to,
+                    trips,
                     body,
                 } => {
-                    self.vars[*var as usize][0] = *from;
-                    while self.vars[*var as usize][0] < *to {
+                    for iter in 0..*trips {
+                        self.vars[*var as usize][0] = *from + iter as f32;
                         match self.block(body) {
                             Flow::Next => {}
                             Flow::Break => break,
                             r @ Flow::Ret(_) => return r,
                         }
-                        self.vars[*var as usize][0] += 1.0;
                     }
                 }
                 Stmt::Break => return Flow::Break,
@@ -345,6 +344,16 @@ impl Frame<'_> {
             Op::SampleImage(uv) => {
                 let u = get(*uv);
                 rt::sample_image(
+                    self.res.image,
+                    self.res.image_size[0],
+                    self.res.image_size[1],
+                    u[0],
+                    u[1],
+                )
+            }
+            Op::SampleImageLinear(uv) => {
+                let u = get(*uv);
+                rt::sample_image_linear(
                     self.res.image,
                     self.res.image_size[0],
                     self.res.image_size[1],

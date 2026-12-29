@@ -20,7 +20,7 @@ fn shade(in: Input, p: Params) -> vec4<f32> {
     // Seamless wrapped UV inside the 256x256 atlas slot (inset by 0.5 texel to prevent border bleed)
     let tile_uv = fract(in.local * p.light_xy.w);
     let safe_uv = tile_uv * (255.0 / 256.0) + vec2<f32>(0.5 / 256.0);
-    let mat = sample_image(safe_uv); // r: height/AO, gb: packed normal xy, a: roughness delta
+    let mat = sample_image_linear(safe_uv); // r: height/AO, gb: packed normal xy, a: roughness delta
 
     let n_xy = (mat.gb * 2.0 - vec2<f32>(1.0)) * p.light_xy.z;
     let n = normalize(vec3<f32>(n_xy.x, n_xy.y, 1.0));

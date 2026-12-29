@@ -31,6 +31,27 @@ fn fill_compiler_still_rejects_sample() {
 }
 
 #[test]
+fn effect_compiler_rejects_fill_only_samplers() {
+    for builtin in [
+        "sample_data(in.uv)",
+        "sample_image(in.uv)",
+        "sample_image_linear(in.uv)",
+        "sample_ramp(in.uv.x)",
+    ] {
+        let src = format!(
+            "struct Params {{ k: f32 }}\nfn shade(in: Input, p: Params) -> vec4<f32> {{\n    let x = {builtin};\n    return vec4<f32>(x);\n}}"
+        );
+        let err = compile_effect(&src).expect_err(builtin);
+        assert!(
+            err.msg.contains("fill shaders") || err.msg.contains("not effects"),
+            "{builtin}: unexpected error `{}`",
+            err.msg
+        );
+        assert_eq!(err.line, 3, "{builtin}: error line");
+    }
+}
+
+#[test]
 fn effect_compiler_emits_valid_ir_rust_and_spirv() {
     let m = compile_effect(CHROMATIC_WGSL).expect("compile_effect");
     assert!(m.is_effect);

@@ -69,6 +69,7 @@ const SELECT: u32 = 169;
 const IEQ: u32 = 170;
 const INE: u32 = 171;
 const S_GE: u32 = 175;
+const U_LT: u32 = 176;
 const F_EQ: u32 = 180;
 const F_NE: u32 = 183;
 const F_LT: u32 = 184;
@@ -259,6 +260,7 @@ struct Io {
     sample_fn: u32,
     sample_data_fn: u32,
     sample_image_fn: u32,
+    sample_image_linear_fn: u32,
     sample_ramp_fn: u32,
 }
 
@@ -333,11 +335,30 @@ pub fn spirv(m: &Module) -> Vec<u32> {
     } else {
         0
     };
-    let sample_image_fn = if m.uses_image {
+    let has_img_srgb = m
+        .funcs
+        .iter()
+        .any(|func| func.vals.iter().any(|v| matches!(v.op, Op::SampleImage(_))));
+    let has_img_linear = m.funcs.iter().any(|func| {
+        func.vals
+            .iter()
+            .any(|v| matches!(v.op, Op::SampleImageLinear(_)))
+    });
+    let (sample_image_fn, sample_image_linear_fn) = if has_img_srgb || has_img_linear {
         let tex = bind_tex(&mut b, 5);
-        emit_sample_image_fn(&mut b, glsl, styles, hdr_base, tex, img_ty, simp_ty)
+        let srgb_fn = if has_img_srgb {
+            emit_sample_image_fn(&mut b, glsl, styles, hdr_base, tex, img_ty, simp_ty, true)
+        } else {
+            0
+        };
+        let linear_fn = if has_img_linear {
+            emit_sample_image_fn(&mut b, glsl, styles, hdr_base, tex, img_ty, simp_ty, false)
+        } else {
+            0
+        };
+        (srgb_fn, linear_fn)
     } else {
-        0
+        (0, 0)
     };
     let sample_data_fn = if m.uses_data {
         let tex = bind_tex(&mut b, 8);
@@ -354,6 +375,7 @@ pub fn spirv(m: &Module) -> Vec<u32> {
         sample_fn: 0,
         sample_data_fn,
         sample_image_fn,
+        sample_image_linear_fn,
         sample_ramp_fn,
     };
 
@@ -542,13 +564,30 @@ fn emit_main(
     main
 }
 
-/// Per-function emission state: value ids, slot variables, and the innermost loop's merge block.
+/// Per-function emission state: value ids, slot variables, loop counter slots, and the innermost loop's merge block.
 struct Fe<'a> {
     f: &'a Func,
     ids: Vec<u32>,
     vars: Vec<u32>,
+    loop_iters: HashMap<u32, u32>,
     fids: &'a [u32],
     breaks: Vec<u32>,
+}
+
+fn collect_loop_vars(stmts: &[Stmt], out: &mut Vec<u32>) {
+    for s in live(stmts) {
+        match s {
+            Stmt::Loop { var, body, .. } => {
+                out.push(*var);
+                collect_loop_vars(body, out);
+            }
+            Stmt::If(_, t, e) => {
+                collect_loop_vars(t, out);
+                collect_loop_vars(e, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn emit_func(b: &mut B, io: &mut Io, func: &Func, id: u32, fids: &[u32]) {
@@ -572,6 +611,7 @@ fn emit_func(b: &mut B, io: &mut Io, func: &Func, id: u32, fids: &[u32]) {
         f: func,
         ids: vec![0; func.vals.len()],
         vars: Vec::new(),
+        loop_iters: HashMap::new(),
         fids,
         breaks: Vec::new(),
     };
@@ -579,6 +619,15 @@ fn emit_func(b: &mut B, io: &mut Io, func: &Func, id: u32, fids: &[u32]) {
         let ty = b.ir_ty(t);
         let p = b.ptr(FUNC, ty);
         fe.vars.push(b.emit(VAR, p, &[FUNC]));
+    }
+    let mut loop_vars = Vec::new();
+    collect_loop_vars(&func.body, &mut loop_vars);
+    let u = b.u32t();
+    let p_u = b.ptr(FUNC, u);
+    for var in loop_vars {
+        fe.loop_iters
+            .entry(var)
+            .or_insert_with(|| b.emit(VAR, p_u, &[FUNC]));
     }
     for (v, val) in func.vals.iter().enumerate() {
         if let Op::Arg(a) = val.op {
@@ -628,30 +677,39 @@ fn block(b: &mut B, io: &mut Io, fe: &mut Fe<'_>, stmts: &[Stmt]) -> bool {
             Stmt::Loop {
                 var,
                 from,
-                to,
+                trips,
                 body,
             } => {
-                let (f, bl) = (b.f32(), b.ty(Key::Bool));
+                let (f, u, bl) = (b.f32(), b.u32t(), b.ty(Key::Bool));
                 let (header, body_l, cont, merge) = (b.id(), b.id(), b.id(), b.id());
-                let (slot, from, to, one) =
-                    (fe.vars[*var as usize], b.cf(*from), b.cf(*to), b.cf(1.0));
-                op(&mut b.code, STORE, &[slot, from]);
+                let (slot, iter_slot, from_c, trips_c, u0, u1) = (
+                    fe.vars[*var as usize],
+                    fe.loop_iters[var],
+                    b.cf(*from),
+                    b.cu(*trips),
+                    b.cu(0),
+                    b.cu(1),
+                );
+                op(&mut b.code, STORE, &[iter_slot, u0]);
                 op(&mut b.code, BRANCH, &[header]);
                 b.label(header);
-                let i = b.emit(LOAD, f, &[slot]);
-                let c = b.emit(F_LT, bl, &[i, to]);
+                let iter = b.emit(LOAD, u, &[iter_slot]);
+                let c = b.emit(U_LT, bl, &[iter, trips_c]);
                 op(&mut b.code, LOOP_MERGE, &[merge, cont, 0]);
                 op(&mut b.code, BRANCH_COND, &[c, body_l, merge]);
                 b.label(body_l);
+                let iter_f = b.emit(U2F, f, &[iter]);
+                let val_f = b.emit(FADD, f, &[from_c, iter_f]);
+                op(&mut b.code, STORE, &[slot, val_f]);
                 fe.breaks.push(merge);
                 if block(b, io, fe, body) {
                     op(&mut b.code, BRANCH, &[cont]);
                 }
                 fe.breaks.pop();
                 b.label(cont);
-                let i = b.emit(LOAD, f, &[slot]);
-                let n = b.emit(FADD, f, &[i, one]);
-                op(&mut b.code, STORE, &[slot, n]);
+                let iter_cur = b.emit(LOAD, u, &[iter_slot]);
+                let iter_next = b.emit(IADD, u, &[iter_cur, u1]);
+                op(&mut b.code, STORE, &[iter_slot, iter_next]);
                 op(&mut b.code, BRANCH, &[header]);
                 b.label(merge);
             }
@@ -840,6 +898,7 @@ fn value(b: &mut B, io: &mut Io, fe: &Fe<'_>, v: u32) -> u32 {
         Op::Sample(uv) => b.emit(CALL, t, &[io.sample_fn, id(*uv)]),
         Op::SampleData(uv) => b.emit(CALL, t, &[io.sample_data_fn, id(*uv)]),
         Op::SampleImage(uv) => b.emit(CALL, t, &[io.sample_image_fn, id(*uv)]),
+        Op::SampleImageLinear(uv) => b.emit(CALL, t, &[io.sample_image_linear_fn, id(*uv)]),
         Op::SampleRamp(tv) => b.emit(CALL, t, &[io.sample_ramp_fn, id(*tv)]),
     }
 }
@@ -951,8 +1010,10 @@ fn emit_sample_data_fn(
     id
 }
 
-/// Emits `__sample_image(uv: vec2<f32>) -> vec4<f32>` reading `styles[hdr_base + 3]` from `images` (binding 5),
-/// decoding sRGB RGB to linear per texel before bilinear interpolation (matching `rt::sample_image`).
+/// Emits `__sample_image[_linear](uv: vec2<f32>) -> vec4<f32>` reading `styles[hdr_base + 3]` from `images`
+/// (binding 5). When `decode_srgb` is true, decodes sRGB RGB to linear per texel before bilinear interpolation
+/// (matching `rt::sample_image`); when false, interpolates raw linear `[0, 1]` RGBA8 texels (`rt::sample_image_linear`).
+#[allow(clippy::too_many_arguments)]
 fn emit_sample_image_fn(
     b: &mut B,
     glsl: u32,
@@ -961,8 +1022,9 @@ fn emit_sample_image_fn(
     tex: u32,
     img_ty: u32,
     simp_ty: u32,
+    decode_srgb: bool,
 ) -> u32 {
-    let (f, u, v2, v3, v4, iv2) = (b.f32(), b.u32t(), b.vty(2), b.vty(3), b.vty(4), b.ivty(2));
+    let (f, u, v2, v4, iv2) = (b.f32(), b.u32t(), b.vty(2), b.vty(4), b.ivty(2));
     let fn_t = b.ty(Key::Fn(vec![v4, v2]));
     let id = b.id();
     op(&mut b.code, FUNCTION, &[v4, id, 0, fn_t]);
@@ -979,35 +1041,49 @@ fn emit_sample_image_fn(
     let (valid, ix0, ix1, iy0, iy1, fx, fy) = emit_atlas_bilerp(b, glsl, rect, uv);
     let simp = b.emit(LOAD, simp_ty, &[tex]);
     let img = b.emit(OP_IMAGE, img_ty, &[simp]);
-    let inv1292 = b.cf(1.0 / 12.92);
-    let off055 = b.cf(0.055);
-    let inv1055 = b.cf(1.0 / 1.055);
-    let exp24 = b.cf(2.4);
-    let thresh = b.cf(0.04045 + 1e-7);
-    let v3_off = b.emit(CONSTRUCT, v3, &[off055, off055, off055]);
-    let v3_exp = b.emit(CONSTRUCT, v3, &[exp24, exp24, exp24]);
-    let v3_thr = b.emit(CONSTRUCT, v3, &[thresh, thresh, thresh]);
-    let v3_z = b.emit(CONSTRUCT, v3, &[zero, zero, zero]);
-    let mut fetch_lin = |ix: u32, iy: u32| -> u32 {
-        let coord = b.emit(CONSTRUCT, iv2, &[ix, iy]);
-        let t = b.emit(IMG_FETCH, v4, &[img, coord, 0x2, i0]);
-        let rgb = b.emit(SHUFFLE, v3, &[t, t, 0, 1, 2]);
-        let a = b.emit(EXTRACT, f, &[t, 3]);
-        let lo = b.emit(VXS, v3, &[rgb, inv1292]);
-        let sum = b.emit(FADD, v3, &[rgb, v3_off]);
-        let base = b.emit(VXS, v3, &[sum, inv1055]);
-        let base = b.emit(EXT, v3, &[glsl, 40, base, v3_z]);
-        let hi = b.emit(EXT, v3, &[glsl, 26, base, v3_exp]);
-        let st = b.emit(EXT, v3, &[glsl, 48, v3_thr, rgb]);
-        let lin = b.emit(EXT, v3, &[glsl, 46, lo, hi, st]);
-        b.emit(CONSTRUCT, v4, &[lin, a])
+    let (c00, c10, c01, c11) = if decode_srgb {
+        let v3 = b.vty(3);
+        let inv1292 = b.cf(1.0 / 12.92);
+        let off055 = b.cf(0.055);
+        let inv1055 = b.cf(1.0 / 1.055);
+        let exp24 = b.cf(2.4);
+        let thresh = b.cf(0.04045 + 1e-7);
+        let v3_off = b.emit(CONSTRUCT, v3, &[off055, off055, off055]);
+        let v3_exp = b.emit(CONSTRUCT, v3, &[exp24, exp24, exp24]);
+        let v3_thr = b.emit(CONSTRUCT, v3, &[thresh, thresh, thresh]);
+        let v3_z = b.emit(CONSTRUCT, v3, &[zero, zero, zero]);
+        let mut fetch_lin = |ix: u32, iy: u32| -> u32 {
+            let coord = b.emit(CONSTRUCT, iv2, &[ix, iy]);
+            let t = b.emit(IMG_FETCH, v4, &[img, coord, 0x2, i0]);
+            let rgb = b.emit(SHUFFLE, v3, &[t, t, 0, 1, 2]);
+            let a = b.emit(EXTRACT, f, &[t, 3]);
+            let lo = b.emit(VXS, v3, &[rgb, inv1292]);
+            let sum = b.emit(FADD, v3, &[rgb, v3_off]);
+            let base = b.emit(VXS, v3, &[sum, inv1055]);
+            let base = b.emit(EXT, v3, &[glsl, 40, base, v3_z]);
+            let hi = b.emit(EXT, v3, &[glsl, 26, base, v3_exp]);
+            let st = b.emit(EXT, v3, &[glsl, 48, v3_thr, rgb]);
+            let lin = b.emit(EXT, v3, &[glsl, 46, lo, hi, st]);
+            b.emit(CONSTRUCT, v4, &[lin, a])
+        };
+        (
+            fetch_lin(ix0, iy0),
+            fetch_lin(ix1, iy0),
+            fetch_lin(ix0, iy1),
+            fetch_lin(ix1, iy1),
+        )
+    } else {
+        let mut fetch_raw = |ix: u32, iy: u32| -> u32 {
+            let coord = b.emit(CONSTRUCT, iv2, &[ix, iy]);
+            b.emit(IMG_FETCH, v4, &[img, coord, 0x2, i0])
+        };
+        (
+            fetch_raw(ix0, iy0),
+            fetch_raw(ix1, iy0),
+            fetch_raw(ix0, iy1),
+            fetch_raw(ix1, iy1),
+        )
     };
-    let (c00, c10, c01, c11) = (
-        fetch_lin(ix0, iy0),
-        fetch_lin(ix1, iy0),
-        fetch_lin(ix0, iy1),
-        fetch_lin(ix1, iy1),
-    );
     let fx4 = b.emit(CONSTRUCT, v4, &[fx, fx, fx, fx]);
     let fy4 = b.emit(CONSTRUCT, v4, &[fy, fy, fy, fy]);
     let top = b.emit(EXT, v4, &[glsl, 46, c00, c10, fx4]);
@@ -1140,6 +1216,10 @@ pub fn spirv_effect(m: &Module) -> Vec<u32> {
         b.global(PRIVATE, u),
     );
     let sample_fn = emit_sample_fn(&mut b, glsl, src, img_ty, simp_ty, layer_size, mirror_flag);
+    debug_assert!(
+        !m.uses_resources(),
+        "effect shaders cannot use fill resource samplers"
+    );
     let mut io = Io {
         glsl,
         styles,
@@ -1149,6 +1229,7 @@ pub fn spirv_effect(m: &Module) -> Vec<u32> {
         sample_fn,
         sample_data_fn: 0,
         sample_image_fn: 0,
+        sample_image_linear_fn: 0,
         sample_ramp_fn: 0,
     };
 
