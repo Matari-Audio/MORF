@@ -6,111 +6,18 @@
 
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
 
-use morf_hal_core::BlendMode;
+use morf_hal_core::{BlendMode, SharedDeviceRegistry};
 
 /// Process-local (per-DLL) reference-counted registry keyed by `MTLDevice::registryID()`.
 ///
 /// Keying by physical device registry ID guarantees that multi-GPU macOS systems (integrated,
 /// discrete, or eGPU) never mix `MTLDevice`-bound libraries, pipelines, samplers, or queues,
-/// while weak references ensure closing the last editor for a given GPU cleanly releases all
-/// retained Metal objects.
-#[derive(Debug)]
-pub struct SharedMetalRegistry<T> {
-    slots: Mutex<HashMap<u64, Weak<T>>>,
-    epoch: AtomicU64,
-}
-
-impl<T> Default for SharedMetalRegistry<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T> SharedMetalRegistry<T> {
-    /// Creates an empty per-device registry with `epoch() == 0`.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            slots: Mutex::new(HashMap::new()),
-            epoch: AtomicU64::new(0),
-        }
-    }
-
-    /// Acquires the live shared context for `registry_id` or initializes a new one under the lock.
-    pub fn acquire<E>(
-        &self,
-        registry_id: u64,
-        init: impl FnOnce() -> Result<T, E>,
-    ) -> Result<Arc<T>, E> {
-        self.acquire_if(registry_id, |_| true, init)
-    }
-
-    /// Acquires the live shared context for `registry_id` if `reuse(&existing)` returns `true`,
-    /// otherwise runs `init`, replaces the slot's weak reference, and increments [`Self::epoch`].
-    pub fn acquire_if<E>(
-        &self,
-        registry_id: u64,
-        reuse: impl FnOnce(&T) -> bool,
-        init: impl FnOnce() -> Result<T, E>,
-    ) -> Result<Arc<T>, E> {
-        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(existing) = map.get(&registry_id).and_then(Weak::upgrade)
-            && reuse(&existing)
-        {
-            return Ok(existing);
-        }
-        let created = Arc::new(init()?);
-        map.insert(registry_id, Arc::downgrade(&created));
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        Ok(created)
-    }
-
-    /// Evicts `handle` from `registry_id` (e.g. after device loss) without affecting other devices
-    /// or newer epochs for the same `registry_id`.
-    pub fn invalidate(&self, registry_id: u64, handle: &Arc<T>) {
-        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let target = Arc::downgrade(handle);
-        if map
-            .get(&registry_id)
-            .is_some_and(|weak| weak.ptr_eq(&target))
-        {
-            map.remove(&registry_id);
-        }
-        map.retain(|_, weak| weak.strong_count() > 0);
-    }
-
-    /// Strong reference count of the live shared context for `registry_id` (`0` if none).
-    #[must_use]
-    pub fn live_count(&self, registry_id: u64) -> usize {
-        let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&registry_id).map_or(0, Weak::strong_count)
-    }
-
-    /// Number of distinct `registry_id` entries currently backed by at least one live `Arc<T>`.
-    #[must_use]
-    pub fn live_device_count(&self) -> usize {
-        let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        map.values().filter(|w| w.strong_count() > 0).count()
-    }
-
-    /// Total number of weak slot entries currently stored in the map (including expired entries
-    /// not yet pruned by a subsequent `acquire` or `invalidate`).
-    #[must_use]
-    pub fn tracked_slot_count(&self) -> usize {
-        self.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
-    /// Monotonically increasing count of shared contexts created across all devices.
-    #[must_use]
-    pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
-    }
-}
+/// while [`SharedDeviceRegistry`] drops every rejected or invalidated `Arc<T>` strictly outside
+/// internal locks (preventing stalls or deadlocks when `SharedMetal::drop` persists binary
+/// pipeline archives to disk).
+pub type SharedMetalRegistry<T> = SharedDeviceRegistry<T, u64>;
 
 /// 128-bit content hash (+ byte length) for custom shader sources.
 ///
@@ -400,7 +307,8 @@ impl<Lib, Fn, RenderPso, ComputePso> SharedPipelineStore<Lib, Fn, RenderPso, Com
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::AtomicUsize;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, Weak};
 
     #[derive(Clone, Debug)]
     struct MockResource {
@@ -476,9 +384,8 @@ mod tests {
             integrated_sessions.push(ctx);
         }
         assert_eq!(dev_inits.load(Ordering::SeqCst), 1);
-        assert_eq!(reg.live_count(INTEGRATED_ID), 16);
-        assert_eq!(reg.live_device_count(), 1);
-        assert_eq!(reg.epoch(), 1);
+        assert_eq!(reg.live_count(&INTEGRATED_ID), 16);
+        assert_eq!(reg.live_entry_count(), 1);
         for s in &integrated_sessions[1..] {
             assert!(Arc::ptr_eq(&integrated_sessions[0], s));
         }
@@ -588,7 +495,7 @@ mod tests {
         assert_eq!(dev_inits.load(Ordering::SeqCst), 2);
         assert_eq!(egpu.registry_id, EGPU_ID);
         assert!(!Arc::ptr_eq(&integrated_sessions[0], &egpu));
-        assert_eq!(reg.live_device_count(), 2);
+        assert_eq!(reg.live_entry_count(), 2);
         assert_eq!(
             egpu.pipelines
                 .lock()
@@ -599,9 +506,9 @@ mod tests {
         );
 
         // Invalidating the integrated device does NOT evict the eGPU device.
-        reg.invalidate(INTEGRATED_ID, &integrated_sessions[0]);
-        assert_eq!(reg.live_count(INTEGRATED_ID), 0);
-        assert_eq!(reg.live_count(EGPU_ID), 1);
+        reg.invalidate(&INTEGRATED_ID, &integrated_sessions[0]);
+        assert_eq!(reg.live_count(&INTEGRATED_ID), 0);
+        assert_eq!(reg.live_count(&EGPU_ID), 1);
         assert_eq!(dev_drops.load(Ordering::SeqCst), 0);
 
         // Dropping all 16 integrated sessions releases the device AND every cached pipeline/library.
@@ -612,8 +519,8 @@ mod tests {
         // Dropping the last eGPU session releases it and empties the live weak count cleanly.
         drop(egpu);
         assert_eq!(dev_drops.load(Ordering::SeqCst), 2);
-        assert_eq!(reg.live_count(EGPU_ID), 0);
-        assert_eq!(reg.live_device_count(), 0);
+        assert_eq!(reg.live_count(&EGPU_ID), 0);
+        assert_eq!(reg.live_entry_count(), 0);
     }
 
     #[test]
@@ -622,30 +529,30 @@ mod tests {
         let a = reg.acquire::<()>(0xA, || Ok(0xA)).expect("a");
         let b = reg.acquire::<()>(0xB, || Ok(0xB)).expect("b");
         let c = reg.acquire::<()>(0xC, || Ok(0xC)).expect("c");
-        assert_eq!(reg.tracked_slot_count(), 3);
-        assert_eq!(reg.live_device_count(), 3);
+        assert_eq!(reg.tracked_entry_count(), 3);
+        assert_eq!(reg.live_entry_count(), 3);
 
         // Drop `a` and `b`: strong counts hit 0, leaving 2 dead weak entries until next acquire.
         drop(a);
         drop(b);
-        assert_eq!(reg.live_device_count(), 1);
-        assert_eq!(reg.tracked_slot_count(), 3);
+        assert_eq!(reg.live_entry_count(), 1);
+        assert_eq!(reg.tracked_entry_count(), 3);
 
         // Acquiring a new device `0xD` prunes dead weak entries `0xA` and `0xB` from the map.
         let d = reg.acquire::<()>(0xD, || Ok(0xD)).expect("d");
-        assert_eq!(reg.live_device_count(), 2);
+        assert_eq!(reg.live_entry_count(), 2);
         assert_eq!(
-            reg.tracked_slot_count(),
+            reg.tracked_entry_count(),
             2,
             "dead weak entries must be pruned on acquire"
         );
 
         // Drop `c` and invalidate `d`: both `d` and dead weak entry `c` are evicted completely.
         drop(c);
-        reg.invalidate(0xD, &d);
-        assert_eq!(reg.live_device_count(), 0);
+        reg.invalidate(&0xD, &d);
+        assert_eq!(reg.live_entry_count(), 0);
         assert_eq!(
-            reg.tracked_slot_count(),
+            reg.tracked_entry_count(),
             0,
             "dead weak entries must also be pruned on invalidate"
         );
@@ -743,5 +650,71 @@ mod tests {
             .expect("add");
         assert_ne!(pb1, pb2);
         assert_ne!(pb1, pb3);
+    }
+
+    #[test]
+    fn shared_metal_registry_acquire_if_drops_rejected_context_outside_lock() {
+        struct ArchiveFlushingMetal {
+            id: usize,
+            reg: Weak<SharedMetalRegistry<Self>>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for ArchiveFlushingMetal {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                // Re-entering `SharedMetalRegistry` during Drop simulates disk/archive teardown
+                // and proves the registry lock is NOT held while dropping a rejected context.
+                if let Some(reg) = self.reg.upgrade() {
+                    assert_eq!(reg.live_count(&0x1000), 0);
+                    let side = reg
+                        .acquire::<()>(0x2000, || {
+                            Ok(ArchiveFlushingMetal {
+                                id: 999,
+                                reg: Weak::new(),
+                                drops: Arc::clone(&self.drops),
+                            })
+                        })
+                        .expect("re-entrant acquire on sibling GPU must not deadlock");
+                    assert_eq!(side.id, 999);
+                }
+            }
+        }
+
+        let reg = Arc::new(SharedMetalRegistry::<ArchiveFlushingMetal>::new());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let old = reg
+            .acquire::<()>(0x1000, || {
+                Ok(ArchiveFlushingMetal {
+                    id: 1,
+                    reg: Arc::downgrade(&reg),
+                    drops: Arc::clone(&drops),
+                })
+            })
+            .expect("old");
+
+        let external = Mutex::new(Some(old));
+        let fresh = reg
+            .acquire_if::<()>(
+                0x1000,
+                |_| {
+                    // Drop the last external handle so `acquire_if` owns the final strong ref.
+                    drop(external.lock().expect("external").take());
+                    false
+                },
+                || {
+                    Ok(ArchiveFlushingMetal {
+                        id: 2,
+                        reg: Weak::new(),
+                        drops: Arc::clone(&drops),
+                    })
+                },
+            )
+            .expect("fresh");
+
+        assert_eq!(fresh.id, 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 2); // id 1 + temporary id 999
+        drop(fresh);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
     }
 }

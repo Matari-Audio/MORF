@@ -842,14 +842,14 @@ fn darwin_hardening_invariants_rtld_present_mode_tmp_paths_and_shared_registry()
     assert_eq!(t1.parent(), p.parent());
 
     let reg: SharedDeviceRegistry<u64> = SharedDeviceRegistry::new();
-    let d1 = reg.acquire::<()>(|| Ok(42)).expect("d1");
-    let d2 = reg.acquire::<()>(|| Ok(99)).expect("d2");
+    let d1 = reg.acquire::<()>((), || Ok(42)).expect("d1");
+    let d2 = reg.acquire::<()>((), || Ok(99)).expect("d2");
     assert_eq!(*d1, 42);
     assert_eq!(*d2, 42);
-    assert_eq!(reg.live_count(), 2);
+    assert_eq!(reg.live_count(&()), 2);
     drop(d1);
     drop(d2);
-    assert_eq!(reg.live_count(), 0);
+    assert_eq!(reg.live_count(&()), 0);
 }
 
 #[test]

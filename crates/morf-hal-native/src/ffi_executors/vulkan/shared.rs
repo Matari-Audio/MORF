@@ -10,10 +10,11 @@
 use core::ffi::{CStr, c_char};
 use core::ptr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ash::vk;
 use ash::vk::Handle;
+use morf_hal_core::SharedDeviceRegistry;
 
 use crate::atlas::AtlasFormat;
 use crate::ffi_executors::{FfiError, GpuShader, NativeSurface};
@@ -131,107 +132,6 @@ impl SwapchainMaintenance1 {
     }
 }
 
-/// Process-wide `Weak`-cached singleton slot (matches `morf-hal-d3d11`'s `SharedSingletonSlot`).
-///
-/// Any retired/lost `Arc<T>` is dropped strictly *after* releasing the slot mutex so `T::drop`
-/// can never deadlock on re-entry.
-pub(super) struct SharedSingletonSlot<T, K> {
-    inner: Mutex<Vec<(K, Weak<T>)>>,
-}
-
-impl<T, K: PartialEq> SharedSingletonSlot<T, K> {
-    pub(super) const fn new() -> Self {
-        Self {
-            inner: Mutex::new(Vec::new()),
-        }
-    }
-
-    pub(super) fn get_if_usable(&self, key: &K, is_usable: impl Fn(&T) -> bool) -> Option<Arc<T>> {
-        let mut retired: Option<Arc<T>> = None;
-        let found = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|(_, weak)| weak.strong_count() > 0);
-            if let Some(pos) = guard.iter().position(|(slot_key, _)| slot_key == key)
-                && let Some(arc) = guard[pos].1.upgrade()
-            {
-                if is_usable(&arc) {
-                    Some(arc)
-                } else {
-                    retired = Some(arc);
-                    guard.swap_remove(pos);
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        drop(retired);
-        found
-    }
-
-    pub(super) fn acquire_or_create<E>(
-        &self,
-        key: K,
-        is_usable: impl Fn(&T) -> bool,
-        create: impl FnOnce() -> Result<T, E>,
-    ) -> Result<(Arc<T>, bool), E> {
-        let mut retired: Option<Arc<T>> = None;
-        let result = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|(_, weak)| weak.strong_count() > 0);
-            if let Some(pos) = guard.iter().position(|(slot_key, _)| *slot_key == key)
-                && let Some(arc) = guard[pos].1.upgrade()
-            {
-                if is_usable(&arc) {
-                    return Ok((arc, false));
-                }
-                retired = Some(arc);
-                guard.swap_remove(pos);
-            }
-            match create() {
-                Ok(value) => {
-                    let created = Arc::new(value);
-                    guard.push((key, Arc::downgrade(&created)));
-                    Ok((created, true))
-                }
-                Err(err) => Err(err),
-            }
-        };
-        drop(retired);
-        result
-    }
-
-    pub(super) fn invalidate_if(&self, target: &Arc<T>) {
-        let mut retired: Vec<Arc<T>> = Vec::new();
-        {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut idx = 0;
-            while idx < guard.len() {
-                if let Some(arc) = guard[idx].1.upgrade() {
-                    if Arc::ptr_eq(&arc, target) {
-                        retired.push(arc);
-                        guard.swap_remove(idx);
-                        continue;
-                    }
-                    idx += 1;
-                } else {
-                    guard.swap_remove(idx);
-                }
-            }
-        }
-        drop(retired);
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_live_matching(&self, predicate: impl Fn(&K) -> bool) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|(_, weak)| weak.strong_count() > 0);
-        guard
-            .iter()
-            .any(|(k, weak)| predicate(k) && weak.upgrade().is_some())
-    }
-}
-
 #[cfg(test)]
 static NEXT_TEST_SINGLETON_TAG: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(1);
@@ -283,8 +183,8 @@ struct SharedVulkanKey {
     test_tag: u64,
 }
 
-static SHARED_VULKAN: SharedSingletonSlot<SharedVulkan, SharedVulkanKey> =
-    SharedSingletonSlot::new();
+static SHARED_VULKAN: SharedDeviceRegistry<SharedVulkan, SharedVulkanKey> =
+    SharedDeviceRegistry::new();
 
 /// Kind of custom SPIR-V shader cached in [`SharedPipelines`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,7 +554,7 @@ impl SharedVulkan {
     /// rebuilt sessions construct a fresh `VkInstance`/`VkDevice`.
     pub(super) fn invalidate_on_device_loss(self: &Arc<Self>) {
         self.device_loss.mark_lost();
-        SHARED_VULKAN.invalidate_if(self);
+        SHARED_VULKAN.invalidate_handle(self);
     }
 
     /// Centralized Vulkan error hook: invalidates the shared singleton immediately whenever any
@@ -672,7 +572,7 @@ impl SharedVulkan {
     pub(super) fn mark_timed_out_teardown(self: &Arc<Self>) {
         self.timed_out_leak
             .store(true, core::sync::atomic::Ordering::Release);
-        SHARED_VULKAN.invalidate_if(self);
+        SHARED_VULKAN.invalidate_handle(self);
     }
 
     /// Checks whether this shared adapter satisfies `filter`'s VRAM floor and optional native
@@ -712,7 +612,7 @@ impl SharedVulkan {
         };
 
         // Fast path: reuse cached singleton if healthy, VRAM-compatible, and surface-compatible.
-        if let Some(existing) = SHARED_VULKAN.get_if_usable(&key, |arc| !arc.is_lost()) {
+        if let Some(existing) = SHARED_VULKAN.get_if(&key, |arc| !arc.is_lost()) {
             if existing.is_compatible_with(filter) {
                 return Ok(existing);
             }
@@ -720,7 +620,7 @@ impl SharedVulkan {
             return Self::create(filter, allow_sw).map(Arc::new);
         }
 
-        let (arc, freshly_created) = SHARED_VULKAN.acquire_or_create(
+        let (arc, freshly_created) = SHARED_VULKAN.acquire_or_init(
             key,
             |arc| !arc.is_lost(),
             || Self::create(filter, allow_sw),

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use morf_hal_core::atlas::AtlasFormat;
 use morf_hal_core::compute::ComputePipelineDesc;
 use morf_hal_core::ffi::FfiError;
-use morf_hal_core::{AdapterFilter, BlendMode, DeviceType, FallbackReason};
+use morf_hal_core::{AdapterFilter, BlendMode, DeviceType, FallbackReason, SharedDeviceRegistry};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D::Fxc::{
     D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL1,
@@ -1014,14 +1014,14 @@ pub(crate) struct SharedD3d11 {
     _dll_d3d11: OwnedHModule,
 }
 
-static SHARED_SINGLETON: SharedSingletonSlot<SharedD3d11, (bool, bool, Option<PathBuf>)> =
-    SharedSingletonSlot::new();
+static SHARED_SINGLETON: SharedDeviceRegistry<SharedD3d11, (bool, bool, Option<PathBuf>)> =
+    SharedDeviceRegistry::new();
 /// Serializes process-wide DXGI/D3D11 device creation, DXGI adapter probing, and debug-layer
 /// teardown (`ReportLiveDeviceObjects` + `dxgidebug.dll::ReportLiveObjects` + `FreeLibrary`).
 ///
 /// Lock order: `SHARED_SINGLETON` -> `DXGI_LIFECYCLE_LOCK`. `SharedD3d11::drop` acquires ONLY
-/// `DXGI_LIFECYCLE_LOCK` (never `SHARED_SINGLETON`), and `SharedSingletonSlot` defers dropping
-/// retired device-lost `Arc`s until after releasing `SHARED_SINGLETON`.
+/// `DXGI_LIFECYCLE_LOCK` (never `SHARED_SINGLETON`), and [`SharedDeviceRegistry`] defers dropping
+/// retired device-lost `Arc`s until after releasing its internal locks.
 static DXGI_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 
 /// RAII guard that flushes newly compiled DXBC cache entries on scope exit (including early `?`
@@ -1383,7 +1383,7 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
         let force_warp = env_truthy("MORF_FORCE_WARP");
         let allow_warp = env_truthy("MORF_ALLOW_WARP") || env_truthy("MORF_ALLOW_SOFTWARE_GPU");
         let cache_probe = pipeline_cache_path();
-        SHARED_SINGLETON.acquire_or_create(
+        SHARED_SINGLETON.acquire_if(
             (force_warp, allow_warp, cache_probe),
             |arc| !arc.is_device_lost(),
             || {
