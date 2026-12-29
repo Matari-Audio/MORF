@@ -295,6 +295,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
           $shaderRoot = "crates/morf-hal-d3d11/shaders"
+          $mathPath = "crates/morf-hal-core/shaders/morf_math.h"
+          if (-not (Test-Path -LiteralPath $mathPath)) {
+            throw "Expected shared shader math header missing: $mathPath"
+          }
+          $prefixBytes = [System.Text.Encoding]::UTF8.GetBytes("#define MORF_SHADER_HLSL 1`n")
+          $mathBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $mathPath).Path)
+          $nlBytes = [byte[]]@(10)
           $fxcFlags = @("/nologo", "/Ges", "/O3", "/Qstrip_debug", "/Qstrip_reflect")
 
           $permutations = @(
@@ -312,20 +319,36 @@ jobs:
 
           foreach ($p in $permutations) {
             $src = Join-Path $shaderRoot $p.File
-            if (-not (Test-Path $src)) {
+            if (-not (Test-Path -LiteralPath $src)) {
               throw "Expected built-in HLSL shader missing: $src"
             }
+            $srcBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $src).Path)
+            $stitched = New-Object byte[] ($prefixBytes.Length + $mathBytes.Length + $nlBytes.Length + $srcBytes.Length)
+            $offset = 0
+            [System.Buffer]::BlockCopy($prefixBytes, 0, $stitched, $offset, $prefixBytes.Length); $offset += $prefixBytes.Length
+            [System.Buffer]::BlockCopy($mathBytes, 0, $stitched, $offset, $mathBytes.Length); $offset += $mathBytes.Length
+            [System.Buffer]::BlockCopy($nlBytes, 0, $stitched, $offset, $nlBytes.Length); $offset += $nlBytes.Length
+            [System.Buffer]::BlockCopy($srcBytes, 0, $stitched, $offset, $srcBytes.Length)
+
+            $tmpHlsl = Join-Path $outDir "$($p.Out).stitched.hlsl"
             $dxbc = Join-Path $outDir $p.Out
             $args = @() + $fxcFlags + @("/T", $p.Profile, "/E", $p.Entry)
             foreach ($d in $p.Defines) {
               $args += @("/D", $d)
             }
-            $args += @("/Fo", $dxbc, $src)
+            $args += @("/Fo", $dxbc, $tmpHlsl)
             $defLabel = if ($p.Defines.Count -gt 0) { " [" + ($p.Defines -join ", ") + "]" } else { "" }
-            Write-Host "FXC compiling $src ($($p.Entry) @ $($p.Profile)$defLabel) -> $($p.Out)..."
-            & $fxc @args
-            if ($LASTEXITCODE -ne 0) {
-              throw "FXC compilation failed for $src ($($p.Entry) @ $($p.Profile)$defLabel)"
+            Write-Host "FXC compiling $src + $mathPath ($($p.Entry) @ $($p.Profile)$defLabel) -> $($p.Out)..."
+            try {
+              [System.IO.File]::WriteAllBytes($tmpHlsl, $stitched)
+              & $fxc @args
+              if ($LASTEXITCODE -ne 0) {
+                throw "FXC compilation failed for $src ($($p.Entry) @ $($p.Profile)$defLabel)"
+              }
+            } finally {
+              if (Test-Path -LiteralPath $tmpHlsl) {
+                Remove-Item -LiteralPath $tmpHlsl -Force -ErrorAction SilentlyContinue
+              }
             }
             $bytes = [System.IO.File]::ReadAllBytes($dxbc)
             if ($bytes.Length -lt 32 -or [System.Text.Encoding]::ASCII.GetString($bytes, 0, 4) -ne "DXBC") {

@@ -1,7 +1,5 @@
-#include <metal_stdlib>
-using namespace metal;
-
 // Post chain, layer effects, and backdrop effects over premultiplied linear RGBA16F targets (Metal 2.1+, parity with post.frag).
+// Prefixed with <metal_stdlib>, MORF_SHADER_MSL, and morf-hal-core/shaders/morf_math.h by src/lib.rs.
 // Modes 0..3: frame-wide Dual-Kawase bloom + HDR present.
 // Modes 4..13: unified layer/backdrop effect chain (copy, 2x2 downsample, separable Gaussian / Visage 5-tap,
 //   exact bilinear upsample/blend, Visage bloom threshold, bloom add, glow/shadow under-composite,
@@ -9,7 +7,6 @@ using namespace metal;
 struct PostPush { float4 a; float4 b; };
 struct PostVsOut { float4 pos [[position]]; };
 
-constant float TAU = 6.28318530718f;
 constant float VISAGE_BLUR_WEIGHTS[5] = { 2.0f / 17.0f, 4.0f / 17.0f, 5.0f / 17.0f, 4.0f / 17.0f, 2.0f / 17.0f };
 
 vertex PostVsOut post_vs(uint v [[vertex_id]]) {
@@ -19,16 +16,7 @@ vertex PostVsOut post_vs(uint v [[vertex_id]]) {
     return o;
 }
 
-inline float gl_mod(float a, float b) { return a - b * floor(a / b); }
 inline float3 tap(texture2d<float> src, sampler samp, float2 uv) { return src.sample(samp, uv, level(0.0f)).rgb; }
-
-inline int wrap_idx(int i, int n, bool mirror) {
-    if (n <= 1) return 0;
-    if (!mirror) return clamp(i, 0, n - 1);
-    int p = 2 * n;
-    int m = ((i % p) + p) % p;
-    return m >= n ? (p - 1 - m) : m;
-}
 
 inline float4 sample_bilerp(texture2d<float> tex, int2 sz, float2 uv, bool mirror) {
     float2 p = uv * float2(float(sz.x), float(sz.y)) - float2(0.5f);
@@ -80,32 +68,6 @@ inline float mask_alpha(const device float4* styles, texture2d<float> color_ramp
     else { float2 d = p - g.xy; t = gl_mod(atan2(d.y, d.x) - g.z, TAU) / TAU; }
     return clamp(color_ramp.sample(samp, float2((t * 255.0f + 0.5f) / 256.0f, (auxv.y + 0.5f) / 256.0f), level(0.0f)).a, 0.0f, 1.0f);
 }
-
-inline float4 blend_premul(float4 s, float4 d, int mode) {
-    if (mode == 1) return s;
-    if (mode == 2) return s + d;
-    if (mode == 3) return float4(d.rgb - s.rgb, d.a);
-    if (mode == 4) return float4(s.rgb * d.rgb + d.rgb * (1.0f - s.a) + s.rgb * (1.0f - d.a), s.a * (1.0f - d.a) + d.a);
-    if (mode == 5) return float4(s.rgb + d.rgb * (1.0f - s.rgb), s.a + d.a * (1.0f - s.a));
-    if (mode == 6) return float4(d.rgb, s.a + d.a * (1.0f - s.a));
-    if (mode == 7) return float4(d.rgb, d.a - s.a);
-    if (mode == 8) return d * s.a;
-    // mode == 9: Overlay (separable)
-    float sa = clamp(s.a, 0.0f, 1.0f), da = clamp(d.a, 0.0f, 1.0f);
-    float inv_sa = 1.0f - sa, inv_da = 1.0f - da;
-    float3 cs = sa > 1e-6f ? clamp(s.rgb / sa, float3(0.0f), float3(1.0f)) : float3(0.0f);
-    float3 cd = da > 1e-6f ? clamp(d.rgb / da, float3(0.0f), float3(1.0f)) : float3(0.0f);
-    float3 bl = select(float3(1.0f) - 2.0f * (float3(1.0f) - cd) * (float3(1.0f) - cs), 2.0f * cd * cs, cd <= float3(0.5f));
-    return float4(inv_da * s.rgb + inv_sa * d.rgb + sa * da * bl, sa + d.a * inv_sa);
-}
-
-inline float sd_box_ex(float2 p, float2 h, float4 radii) {
-    float r = p.x >= 0.0f ? (p.y >= 0.0f ? radii.z : radii.y) : (p.y >= 0.0f ? radii.w : radii.x);
-    float2 q = abs(p) - (h - float2(r));
-    return length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - r;
-}
-
-inline float aa(float sd) { float t = clamp(0.5f - sd, 0.0f, 1.0f); return t * t * (3.0f - 2.0f * t); }
 
 fragment float4 post_fs(PostVsOut in [[stage_in]],
     constant PostPush& pc [[buffer(0)]], const device float4* styles [[buffer(1)]],
@@ -216,7 +178,7 @@ fragment float4 post_fs(PostVsOut in [[stage_in]],
         float4 radii = styles[base + 1u];
         float4 sh = styles[base + 2u];
         float4 tinted = tint + blurred * (1.0f - tint.a);
-        float cov = aa(sd_box_ex((in.pos.xy - pc.a.xy) - sh.xy, sh.zw, radii));
+        float cov = aa(sd_box_r4((in.pos.xy - pc.a.xy) - sh.xy, sh.zw, radii));
         return mix(orig, tinted, cov);
     }
 }

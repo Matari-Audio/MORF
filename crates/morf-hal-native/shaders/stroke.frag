@@ -1,4 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#define MORF_SHADER_GLSL 1
+#include "morf_math.h"
 // Analytic per-pixel AA fragment shader for vertex-extruded oriented stroke quads.
 // Inspired by zgui `marks_polyline.wgsl` and `marks_composite.wgsl` (Apache-2.0, commits b1da38a and 4809ebd).
 layout(location = 0) flat in vec4 v_ab;      // (a.xy, b.xy)
@@ -22,32 +25,6 @@ layout(push_constant) uniform Push { vec2 vp; uint prim_idx; uint mode; uvec2 or
 layout(constant_id = 0) const bool LDR = false;
 layout(constant_id = 1) const bool CLIP = false;
 layout(constant_id = 2) const bool GRAD = false;
-
-const float TAU = 6.28318530717959;
-
-vec4 premul(vec4 c) { float a = clamp(c.a, 0.0, 1.0); return vec4(c.rgb * a, a); }
-
-float aa(float x) { float t = clamp(0.5 - x, 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
-
-float sd_box_ex(vec2 p, vec2 h, vec4 radii, float n) {
-    float r = p.x >= 0.0 ? (p.y >= 0.0 ? radii.z : radii.y) : (p.y >= 0.0 ? radii.w : radii.x);
-    vec2 q = abs(p) - (h - vec2(r)), o = max(q, vec2(0.0));
-    float inner = min(max(q.x, q.y), 0.0);
-    if (abs(n - 2.0) <= 1e-4) return length(o) + inner - r;
-    float lp = pow(pow(o.x, n) + pow(o.y, n), 1.0 / n);
-    if (lp <= 1e-6) return inner - r;
-    return (lp - r) / max(length(vec2(pow(o.x / lp, n - 1.0), pow(o.y / lp, n - 1.0))), 1e-4);
-}
-
-float edge_area(vec4 e, vec2 lo) {
-    float y0 = clamp(e.y, lo.y, lo.y + 1.0), y1 = clamp(e.w, lo.y, lo.y + 1.0), dy = y1 - y0;
-    if (dy == 0.0) return 0.0;
-    float k = (e.z - e.x) / (e.w - e.y);
-    float u0 = lo.x + 1.0 - (e.x + (y0 - e.y) * k), u1 = lo.x + 1.0 - (e.x + (y1 - e.y) * k);
-    vec2 u = vec2(u0, u1), g = mix(mix(vec2(0.0), 0.5 * u * u, step(0.0, u)), u - 0.5, step(1.0, u));
-    float f = abs(u1 - u0) < 1e-5 ? clamp(0.5 * (u0 + u1), 0.0, 1.0) : (g.y - g.x) / (u1 - u0);
-    return dy * f;
-}
 
 float clip_coverage(uint raw_id, vec2 p) {
     uint cid = raw_id & 0x0fffffffu;
@@ -83,44 +60,6 @@ float clip_coverage(uint raw_id, vec2 p) {
     return cov;
 }
 
-float sd_capsule(vec2 p, vec2 a, vec2 b, float ra, float rb) {
-    p -= a; b -= a;
-    float h = dot(b, b), d = ra - rb;
-    if (h <= d * d + 1e-9) return min(length(p) - ra, length(p - b) - rb);
-    vec2 q = vec2(abs(p.x * b.y - p.y * b.x), dot(p, b)) / h, c = vec2(sqrt(h - d * d), d);
-    float k = c.x * q.y - c.y * q.x;
-    if (k < 0.0) return sqrt(h * dot(q, q)) - ra;
-    if (k > c.x) return sqrt(h * (dot(q, q) + 1.0 - 2.0 * q.y)) - rb;
-    return dot(c, q) - ra;
-}
-
-float sd_quad(vec2 p, vec4 v01, vec4 v23) {
-    vec2 v[4] = vec2[4](v01.xy, v01.zw, v23.xy, v23.zw);
-    float d = 1e30, s = 1.0;
-    for (int i = 0; i < 4; i++) {
-        vec2 vi = v[i], vj = v[(i + 3) % 4], e = vj - vi, w = p - vi;
-        vec2 b = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
-        d = min(d, dot(b, b));
-        bvec3 c = bvec3(p.y >= vi.y, p.y < vj.y, e.x * w.y > e.y * w.x);
-        if (all(c) || !any(c)) s = -s;
-    }
-    return s * sqrt(d);
-}
-
-vec2 encode_cut(vec2 n, float offset, float r) {
-    return n * max(offset + max(r, 0.5) + 1.0, 1e-3);
-}
-
-float cut_capsule_sd(vec2 p, vec2 a, vec2 b, float ra_in, float rb_in, vec2 cut_a, vec2 cut_b) {
-    float ra = max(ra_in, 0.5), rb = max(rb_in, 0.5);
-    float sd = sd_capsule(p, a, b, ra, rb);
-    float l0 = length(cut_a);
-    if (l0 > 0.0) sd = max(sd, dot(p - a, cut_a / l0) - (l0 - ra - 1.0));
-    float l1 = length(cut_b);
-    if (l1 > 0.0) sd = max(sd, dot(p - b, cut_b / l1) - (l1 - rb - 1.0));
-    return sd;
-}
-
 vec4 rec_load(bool persist, uint idx) {
     return persist ? records[idx] : styles[idx];
 }
@@ -133,37 +72,6 @@ vec3 load_pt(bool persist, vec2 shift, uint base, float width, uint k) {
     }
     vec4 v = rec_load(persist, base + 1u + k);
     return vec3(v.xy + shift, v.z);
-}
-
-vec2 safe_norm(vec2 v) {
-    float l = length(v);
-    return l > 1e-6 ? v / l : vec2(0.0);
-}
-
-void eval_join(vec2 p_prev, vec2 p_cur, vec2 p_next, float h, uint join, float miter_limit,
-               out bool has_miter, out vec2 qa, out vec2 qt, out vec2 qb, out vec2 cut) {
-    has_miter = false;
-    qa = vec2(0.0); qt = vec2(0.0); qb = vec2(0.0); cut = vec2(0.0);
-    if (join == 1u) return;
-    vec2 t0 = safe_norm(p_cur - p_prev);
-    vec2 t1 = safe_norm(p_next - p_cur);
-    vec2 n0 = vec2(-t0.y, t0.x);
-    vec2 n1 = vec2(-t1.y, t1.x);
-    float d = dot(n0, t1);
-    vec2 m0, m1;
-    if (d < -1e-6) { m0 = n0; m1 = n1; }
-    else if (d > 1e-6) { m0 = -n0; m1 = -n1; }
-    else return;
-    float denom = 1.0 + dot(m0, m1);
-    if (join == 0u && denom > 1e-6 && sqrt(2.0 / denom) <= miter_limit) {
-        has_miter = true;
-        qa = p_cur + m0 * h;
-        qb = p_cur + m1 * h;
-        qt = p_cur + (m0 + m1) * (h / denom);
-    } else {
-        vec2 bis = m0 + m1;
-        cut = dot(bis, bis) > 1e-12 ? normalize(bis) : t0;
-    }
 }
 
 // Evaluates segment k's (coverage, signed_distance) at device pixel centre p.
@@ -251,19 +159,6 @@ vec2 eval_seg(vec2 p, uint base, uint flags, vec2 shift, uint k) {
     float sd = cut_capsule_sd(p, a, b, ra, rb, cut_a, cut_b);
     if (has_miter_a) sd = min(sd, sd_quad(p, vec4(p0r.xy, qa), vec4(qt, qb)));
     return vec2(clamp(0.5 - sd, 0.0, 1.0) * weight, sd);
-}
-
-// Strict total order: returns true if `other` strictly beats `own`.
-bool other_beats(vec2 own, uint own_idx, vec2 other, uint other_idx) {
-    if (other.x != own.x) return other.x > own.x;
-    if (other.y != own.y) return other.y < own.y;
-    return other_idx < own_idx;
-}
-
-float apply_spread(float t, uint spread) {
-    if (spread == 1u) return fract(t);
-    if (spread == 2u) { float m = mod(t, 2.0); return m > 1.0 ? 2.0 - m : m; }
-    return clamp(t, 0.0, 1.0);
 }
 
 vec4 shade_paint(vec2 p, float cov) {

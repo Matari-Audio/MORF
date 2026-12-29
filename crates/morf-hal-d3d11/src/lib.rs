@@ -6,12 +6,27 @@
 #![cfg_attr(feature = "d3d11-ffi", allow(unsafe_code))]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
-/// Built-in SM 5.0 HLSL uber quad shader (`VSMain` / `PSMain`).
-pub const QUAD_HLSL_SRC: &str = include_str!("../shaders/quad.hlsl");
-/// Built-in SM 5.0 HLSL post/bloom/effect shader (`PostVS` / `PostPS`).
-pub const POST_HLSL_SRC: &str = include_str!("../shaders/post.hlsl");
-/// Built-in SM 5.0 HLSL oriented stroke shader (`StrokeVS` / `StrokePS`).
-pub const STROKE_HLSL_SRC: &str = include_str!("../shaders/stroke.hlsl");
+/// Built-in SM 5.0 HLSL uber quad shader (`VSMain` / `PSMain`), prefixed with shared pure math.
+pub const QUAD_HLSL_SRC: &str = concat!(
+    "#define MORF_SHADER_HLSL 1\n",
+    include_str!("../../morf-hal-core/shaders/morf_math.h"),
+    "\n",
+    include_str!("../shaders/quad.hlsl"),
+);
+/// Built-in SM 5.0 HLSL post/bloom/effect shader (`PostVS` / `PostPS`), prefixed with shared pure math.
+pub const POST_HLSL_SRC: &str = concat!(
+    "#define MORF_SHADER_HLSL 1\n",
+    include_str!("../../morf-hal-core/shaders/morf_math.h"),
+    "\n",
+    include_str!("../shaders/post.hlsl"),
+);
+/// Built-in SM 5.0 HLSL oriented stroke shader (`StrokeVS` / `StrokePS`), prefixed with shared pure math.
+pub const STROKE_HLSL_SRC: &str = concat!(
+    "#define MORF_SHADER_HLSL 1\n",
+    include_str!("../../morf-hal-core/shaders/morf_math.h"),
+    "\n",
+    include_str!("../shaders/stroke.hlsl"),
+);
 
 /// One built-in shader permutation. See [`builtin_dxbc`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

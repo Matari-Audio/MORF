@@ -1,4 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#define MORF_SHADER_GLSL 1
+#include "morf_math.h"
 // MORF uber fragment shader: premultiplied linear light, `src_over` blended by the pipeline.
 // kind 0 Quad (rounded box, Q4.4 border, OKLab COLOR_RAMP gradients, top specular rim),
 // kind 1 SDF Arc (HDR emissive rings), kind 2 Glyph outline (morf-gpu `glyph`), kind 3 Backdrop blur (drawn alone, twice:
@@ -29,60 +32,8 @@ layout(constant_id = 0) const bool LDR = false;
 // Set only on frames that actually carry a clip_id != 0; unclipped frames eliminate the clip loop and `discard`.
 layout(constant_id = 1) const bool CLIP = false;
 bool gradient = false;
-const float PI = 3.14159265358979;
-const float TAU = 6.28318530717959;
 const uint GLYPH_CURVE_WIDTH = 1024u;   // morf-gpu `glyph::GLYPH_CURVE_WIDTH`
 const int GLYPH_ATLAS_SIDE = 1024;      // morf-gpu `glyph::GLYPH_ATLAS_SIDE`
-
-vec4 premul(vec4 c) { float a = clamp(c.a, 0.0, 1.0); return vec4(c.rgb * a, a); }
-// t * t * (3 - 2 t), t = clamp(0.5 - x, 0, 1): the CPU `aa_coverage` ramp.
-float aa(float x) { float t = clamp(0.5 - x, 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
-float sd_box(vec2 p, vec2 hs, float r) { vec2 q = abs(p) - (hs - vec2(r)); return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r; }
-
-// Analytic SDF of a circular arc rotated so its mid angle lies on +y.
-float sd_arc(vec2 p, float start, float sweep, float ra, float rb, bool caps) {
-    float mid = start + sweep * 0.5, c = cos(mid), s = sin(mid);
-    vec2 pr = vec2(p.x * s - p.y * c, p.x * c + p.y * s);
-    float ap = clamp(abs(sweep) * 0.5, 1e-4, PI);
-    vec2 sc = vec2(sin(ap), cos(ap));
-    vec2 q = vec2(abs(pr.x), pr.y);
-    if (sc.y * q.x > sc.x * q.y) {
-        if (caps) return length(q - sc * ra) - rb;
-        vec2 d = q - sc * ra;
-        return length(vec2(max(abs(dot(d, sc)) - rb, 0.0), max(dot(d, vec2(sc.y, -sc.x)), 0.0)));
-    }
-    return abs(length(q) - ra) - rb;
-}
-
-// Analytic SDF of a filled circular pie wedge (exact for all apertures 0 < |sweep| <= TAU).
-float sd_wedge(vec2 p, float start, float sweep, float r) {
-    float ap = clamp(abs(sweep) * 0.5, 1e-4, PI);
-    if (ap >= PI - 1e-4) return length(p) - r;
-    float mid = start + sweep * 0.5, c = cos(mid), s = sin(mid);
-    vec2 pr = vec2(p.x * s - p.y * c, p.x * c + p.y * s);
-    vec2 sc = vec2(sin(ap), cos(ap));
-    vec2 q = vec2(abs(pr.x), pr.y);
-    float l = length(q) - r;
-    float m = length(q - sc * clamp(dot(q, sc), 0.0, r));
-    return max(l, m * sign(sc.y * q.x - sc.x * q.y));
-}
-
-float erf_approx(float x) {
-    float a = abs(x), t = 1.0 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a, t2 = t * t;
-    return sign(x) - sign(x) / (t2 * t2);
-}
-
-// Signed area of the pixel square at `lo` right of edge e = (a, b), weighted by its direction in y.
-float edge_area(vec4 e, vec2 lo) {
-    float y0 = clamp(e.y, lo.y, lo.y + 1.0), y1 = clamp(e.w, lo.y, lo.y + 1.0), dy = y1 - y0;
-    if (dy == 0.0) return 0.0;
-    float k = (e.z - e.x) / (e.w - e.y);
-    float u0 = lo.x + 1.0 - (e.x + (y0 - e.y) * k), u1 = lo.x + 1.0 - (e.x + (y1 - e.y) * k);
-    // Mean over the edge of clamp(u, 0, 1): the antiderivative G(u) = 0 | u^2 / 2 | u - 1/2.
-    vec2 u = vec2(u0, u1), g = mix(mix(vec2(0.0), 0.5 * u * u, step(0.0, u)), u - 0.5, step(1.0, u));
-    float f = abs(u1 - u0) < 1e-5 ? clamp(0.5 * (u0 + u1), 0.0, 1.0) : (g.y - g.x) / (u1 - u0);
-    return dy * f;
-}
 
 // Texel i of the glyph curve texture.
 vec4 gc(uint i) { return texelFetch(glyph_curves, ivec2(int(i % GLYPH_CURVE_WIDTH), int(i / GLYPH_CURVE_WIDTH)), 0); }
@@ -122,38 +73,6 @@ float glyph_coverage(uint g, vec2 o, float sc, vec2 lo) {
         a += edge_area(vec4(o.x + prev.x, o.y - prev.y, d2), lo);
     }
     return min(abs(a), 1.0);
-}
-
-// morf-gpu `sd_capsule`: exact distance to a capsule whose radius goes from ra at a to rb at b.
-float sd_capsule(vec2 p, vec2 a, vec2 b, float ra, float rb) {
-    p -= a; b -= a;
-    float h = dot(b, b), d = ra - rb;
-    if (h <= d * d + 1e-9) return min(length(p) - ra, length(p - b) - rb);
-    vec2 q = vec2(abs(p.x * b.y - p.y * b.x), dot(p, b)) / h, c = vec2(sqrt(h - d * d), d);
-    float k = c.x * q.y - c.y * q.x;
-    if (k < 0.0) return sqrt(h * dot(q, q)) - ra;
-    if (k > c.x) return sqrt(h * (dot(q, q) + 1.0 - 2.0 * q.y)) - rb;
-    return dot(c, q) - ra;
-}
-
-// morf-gpu `sd_quad`: exact distance to a convex (or degenerate) quad.
-float sd_quad(vec2 p, vec4 v01, vec4 v23) {
-    vec2 v[4] = vec2[4](v01.xy, v01.zw, v23.xy, v23.zw);
-    float d = 1e30, s = 1.0;
-    for (int i = 0; i < 4; i++) {
-        vec2 vi = v[i], vj = v[(i + 3) % 4], e = vj - vi, w = p - vi;
-        vec2 b = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
-        d = min(d, dot(b, b));
-        bvec3 c = bvec3(p.y >= vi.y, p.y < vj.y, e.x * w.y > e.y * w.x);
-        if (all(c) || !any(c)) s = -s;
-    }
-    return s * sqrt(d);
-}
-
-float apply_spread(float t, uint spread) {
-    if (spread == 1u) return fract(t);
-    if (spread == 2u) { float m = mod(t, 2.0); return m > 1.0 ? 2.0 - m : m; }
-    return clamp(t, 0.0, 1.0);
 }
 
 // A path's paint at device px p: solid (aux.x = 0) or a linear / radial / conic / focal-radial gradient
@@ -202,82 +121,11 @@ vec4 path_paint(uint s3, vec2 p) {
     return textureLod(color_ramp, vec2((t * 255.0 + 0.5) / 256.0, (aux.y + 0.5) / 256.0), 0.0);
 }
 
-// compositor `sd_rounded_box_ex`: per-corner radii (tl, tr, br, bl) and a superellipse exponent n >= 2.
-float sd_box_ex(vec2 p, vec2 h, vec4 radii, float n) {
-    float r = p.x >= 0.0 ? (p.y >= 0.0 ? radii.z : radii.y) : (p.y >= 0.0 ? radii.w : radii.x);
-    vec2 q = abs(p) - (h - vec2(r)), o = max(q, vec2(0.0));
-    float inner = min(max(q.x, q.y), 0.0);
-    if (abs(n - 2.0) <= 1e-4) return length(o) + inner - r;
-    float lp = pow(pow(o.x, n) + pow(o.y, n), 1.0 / n);
-    if (lp <= 1e-6) return inner - r;
-    return (lp - r) / max(length(vec2(pow(o.x / lp, n - 1.0), pow(o.y / lp, n - 1.0))), 1e-4);
-}
-
-// Per-corner circular rounded box SDF (n == 2.0; avoids dragging pow() into crisp/inset shadow paths).
-float sd_box_r4(vec2 p, vec2 h, vec4 radii) {
-    float r = p.x >= 0.0 ? (p.y >= 0.0 ? radii.z : radii.y) : (p.y >= 0.0 ? radii.w : radii.x);
-    return sd_box(p, h, r);
-}
-
-// 2D Gaussian-convolved rounded box with per-corner radii (tl, tr, br, bl): exact erf along x,
-// 4-node Gauss-Legendre along y, matching CPU `compositor::shadow_erf_box`.
-float shadow_erf_box(vec2 p, vec2 hs, vec4 radii, float sigma) {
-    if (hs.x <= 0.0 || hs.y <= 0.0) return 0.0;
-    if (sigma <= 1e-4) return aa(sd_box_r4(p, hs, radii));
-    float lo = max(-hs.y, p.y - 3.0 * sigma), hi = min(hs.y, p.y + 3.0 * sigma);
-    if (hi <= lo) return 0.0;
-    float inv_sigma = 1.0 / sigma, inv_s = 0.70710678 * inv_sigma;
-    // Exact separable 2D Gaussian when the +/-3*sigma y-window never enters any corner arc.
-    if (lo >= -(hs.y - max(radii.x, radii.y)) && hi <= hs.y - max(radii.w, radii.z)) {
-        float ex = 0.5 * (erf_approx((p.x + hs.x) * inv_s) - erf_approx((p.x - hs.x) * inv_s));
-        float ey = 0.5 * (erf_approx((p.y + hs.y) * inv_s) - erf_approx((p.y - hs.y) * inv_s));
-        return clamp(ex * ey, 0.0, 1.0);
-    }
-    const float nodes[4] = float[4](-0.86113631, -0.33998104, 0.33998104, 0.86113631);
-    const float weights[4] = float[4](0.34785485, 0.65214515, 0.65214515, 0.34785485);
-    float mid = 0.5 * (lo + hi), span = 0.5 * (hi - lo), acc = 0.0;
-    bool sym = radii.x == radii.y && radii.w == radii.z;
-    for (int i = 0; i < 4; i++) {
-        float y = mid + span * nodes[i], ay = abs(y);
-        float rl = y < 0.0 ? radii.x : radii.w;
-        float dyl = ay - (hs.y - rl);
-        float hxl = max(hs.x - (dyl > 0.0 ? rl - sqrt(max(rl * rl - dyl * dyl, 0.0)) : 0.0), 0.0);
-        float hxr = hxl;
-        if (!sym) {
-            float rr = y < 0.0 ? radii.y : radii.z;
-            float dyr = ay - (hs.y - rr);
-            hxr = max(hs.x - (dyr > 0.0 ? rr - sqrt(max(rr * rr - dyr * dyr, 0.0)) : 0.0), 0.0);
-        }
-        float ex = erf_approx((p.x + hxl) * inv_s) - erf_approx((p.x - hxr) * inv_s);
-        float u = (y - p.y) * inv_sigma;
-        acc += weights[i] * ex * exp(-0.5 * u * u);
-    }
-    return clamp(acc * (0.19947114 * inv_sigma * span), 0.0, 1.0);
-}
-
-// Exact analytical pixel-area coverage below linear segment (y0, y1) across unit pixel [py - 0.5, py + 0.5].
-float trapezoid_cov(float py, float y0, float y1) {
-    float top = py - 0.5, bot = py + 0.5, lo = min(y0, y1), hi = max(y0, y1);
-    if (hi <= top) return 1.0;
-    if (lo >= bot) return 0.0;
-    float dy = hi - lo;
-    if (dy < 1e-4) return clamp(bot - 0.5 * (y0 + y1), 0.0, 1.0);
-    float t0 = clamp((top - lo) / dy, 0.0, 1.0), t1 = clamp((bot - lo) / dy, 0.0, 1.0);
-    return clamp(t0 + (t1 - t0) * clamp(bot - (lo + 0.5 * dy * (t0 + t1)), 0.0, 1.0), 0.0, 1.0);
-}
-
 float sample_graph_y(uint first_v, uint n, float x, float rx, float rw) {
     if (n <= 1u) return styles[first_v].x;
     float f = clamp((x - rx) / max(rw, 1e-4), 0.0, 1.0) * float(n - 1u);
     uint i0 = min(uint(floor(f)), n - 1u), i1 = min(i0 + 1u, n - 1u);
     return mix(styles[first_v + (i0 >> 2u)][i0 & 3u], styles[first_v + (i1 >> 2u)][i1 & 3u], f - float(i0));
-}
-
-// compositor `smin_poly`: polynomial smooth minimum (the weld).
-float smin_poly(float a, float b, float k) {
-    if (k <= 1e-4) return min(a, b);
-    float h = max(k - abs(a - b), 0.0) / k;
-    return min(a, b) - h * h * k * 0.25;
 }
 
 vec4 img_texel(vec4 tx, vec4 io, vec2 ij, bool has_tm, vec4 tm) {
@@ -292,13 +140,6 @@ vec4 img_texel(vec4 tx, vec4 io, vec2 ij, bool has_tm, vec4 tm) {
         v = (v < tm.x || u <= 0.0) ? 0.0 : pow(u, tm.w);
     }
     return textureLod(color_ramp, vec2((v * 255.0 + 0.5) / 256.0, (io.w + 0.5) / 256.0), 0.0);
-}
-
-float slice_axis(float x, float dst_len, float src_len, float a, float b, float da, float db) {
-    if (x < da) return da > 0.0 ? x * (a / da) : 0.0;
-    float mid_end = dst_len - db;
-    if (x > mid_end) return db > 0.0 ? (src_len - b) + (x - mid_end) * (b / db) : src_len;
-    return a + (x - da) * ((src_len - a - b) / max(mid_end - da, 1e-6));
 }
 
 float clip_coverage(uint raw_id, vec2 p) {

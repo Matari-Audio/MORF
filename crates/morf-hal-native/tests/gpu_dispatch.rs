@@ -690,9 +690,12 @@ fn checked_in_spirv_assembly_is_fresh() {
     for (entry, _) in SPIRV_SHADERS {
         std::fs::copy(shaders.join(entry), dir.join(entry)).expect("copy glsl");
     }
+    let core_shaders =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../morf-hal-core/shaders");
     std::fs::copy(shaders.join("build.sh"), dir.join("build.sh")).expect("copy build.sh");
     let out = std::process::Command::new("sh")
         .arg(dir.join("build.sh"))
+        .env("MORF_SHADER_INCLUDE_DIR", &core_shaders)
         .output()
         .expect("sh");
     assert!(
