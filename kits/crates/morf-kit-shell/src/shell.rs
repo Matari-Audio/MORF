@@ -295,7 +295,7 @@ impl Parts<'_> {
                 self.share(out.diagnostics_toggled);
                 match out.action {
                     Some(DiagnosticsAction::OpenIssue { url, body }) => {
-                        ui.set_clipboard(body);
+                        self.diagnostics.write_clipboard(ui, body);
                         (self.host.open_url)(&url);
                     }
                     Some(DiagnosticsAction::OpenLogs(path)) => {

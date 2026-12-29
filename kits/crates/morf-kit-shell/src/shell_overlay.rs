@@ -3,7 +3,7 @@
 //! non-cascading Escape/backdrop dismissal, focus restoration, and hoisted floating popup rendering.
 
 use morf::dsl::Elevation;
-use morf::prelude::{A11y, Align, El, Len, block, col, row, spacer, stack};
+use morf::prelude::{A11y, Align, El, Len, block, col, row, stack};
 use morf::{Edit, Ui};
 use morf_kit::{Face, Tokens, Tone, Type, ink_text, rule};
 
@@ -131,12 +131,15 @@ pub(crate) fn headed_card(
     max_w: f32,
     max_h: f32,
 ) -> El {
-    let mut header_items = vec![heading, spacer()];
+    let mut header_items = vec![heading.min_w(0.0).grow(1.0)];
     if let Some(btn) = close_btn {
-        header_items.push(btn);
+        header_items.push(btn.fixed());
     }
-    let header = row(header_items).gap(t.space.s).align(Align::Center);
-    let mut card = col([header, rule(t), body])
+    let header = row(header_items)
+        .gap(t.space.s)
+        .align(Align::Center)
+        .shrink(0.0);
+    let mut card = col([header, rule(t).shrink(0.0), body])
         .gap(t.space.s)
         .pad(t.space.m)
         .align(Align::Stretch)

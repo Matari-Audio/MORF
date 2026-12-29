@@ -72,7 +72,9 @@ pub use shell_overlay::{
 pub use shortcuts::{Chord, Shortcuts};
 pub use tour::{TourConfig, TourOutput, TourPoint, TourState, TourStep, tour_overlay};
 #[cfg(feature = "moose")]
-pub use windows::{Pages, ShellWindows};
+pub use windows::{
+    Pages, PopupFallbackReason, PopupRefusalRecord, ShellWindows, modal_window_role,
+};
 
 /// Concise plugin-facing prelude re-exporting the shell facade and sibling kits.
 pub mod prelude {
@@ -108,7 +110,7 @@ pub mod prelude {
         modal_card, shell_overlay_frame,
     };
     pub use crate::tour::{TourConfig, TourOutput, TourPoint, TourState, TourStep, tour_overlay};
-    pub use crate::{CopyFlash, DockPanel, controls, entry, kit, overlay};
+    pub use crate::{CopyFeedback, CopyFlash, DockPanel, controls, entry, kit, overlay};
 }
 
 use std::time::{Duration, Instant};
@@ -117,56 +119,144 @@ use morf::Ui;
 use morf::prelude::{Align, El, Key, col, row};
 use morf_kit::{Face, Tokens, Tone, Type, container, ink_text};
 
-/// Shared 1.5-second clipboard confirmation latch stored directly on surface state.
+/// Visual feedback state of a [`CopyFlash`] clipboard write latch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CopyFeedback {
+    /// Resting state (no active confirmation or failure banner).
+    #[default]
+    Idle,
+    /// Native clipboard write was acknowledged as successful (active for [`CopyFlash::LATCH`]).
+    Copied,
+    /// Native clipboard write failed (active for [`CopyFlash::LATCH`]).
+    Failed,
+}
+
+/// Shared 1.5-second clipboard confirmation/failure latch stored directly on surface state.
 ///
-/// Requests frames only while active (so `"Copied"` cleanly reverts after 1.5s and then settles
-/// immediately to 0 Hz idle). Hosts using external timer schedulers can read [`Self::expires_at`].
+/// Defers `"Copied"` confirmation until the host acknowledges the native clipboard write via
+/// `Ui::take_clipboard_write_result`, surfacing honest failure feedback when the write fails.
+/// Requests frames only while a latch is active (so feedback cleanly reverts after 1.5s and then
+/// settles immediately to 0 Hz idle). Hosts using external timer schedulers can read
+/// [`Self::expires_at`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CopyFlash {
     copied_until: Option<Instant>,
+    failed_until: Option<Instant>,
+    pending_token: Option<morf_kit::ClipboardWriteToken>,
 }
 
 impl CopyFlash {
-    /// Duration a `"Copied"` confirmation stays active.
+    /// Duration a `"Copied"` or failure confirmation stays active.
     pub const LATCH: Duration = Duration::from_millis(1500);
 
-    /// Polls whether the latch is still active, clearing it once expired and requesting a frame
-    /// only while the 1.5s latch is running so the label reverts cleanly and then idles at 0 Hz.
-    pub fn poll_active(&mut self, ui: &mut Ui) -> bool {
-        let now = Instant::now();
-        match self.copied_until {
-            Some(until) if now < until => {
-                ui.request_frame();
-                true
-            }
-            Some(_) => {
-                self.copied_until = None;
-                false
-            }
-            None => false,
-        }
+    /// Queues `text` to the OS clipboard on `ui` and tracks its exclusive write token so later
+    /// writes from other widgets cannot cause false confirmations or steal acknowledgements.
+    pub fn write(&mut self, ui: &mut Ui, text: impl Into<String>) {
+        let token = morf_kit::write_clipboard(ui, text);
+        self.begin_write(token);
     }
 
-    /// Expiry instant if the latch is still active.
+    /// Records that a clipboard write with `token` was just queued and awaits native write
+    /// acknowledgement on the next frame.
+    pub fn begin_write(&mut self, token: morf_kit::ClipboardWriteToken) {
+        self.pending_token = Some(token);
+        self.copied_until = None;
+        self.failed_until = None;
+    }
+
+    /// Returns `true` while a queued clipboard write is still awaiting native acknowledgement.
+    #[must_use]
+    pub const fn is_pending(&self) -> bool {
+        self.pending_token.is_some()
+    }
+
+    /// Polls any pending clipboard write result and active confirmation/failure latch, requesting
+    /// frames only while the 1.5s feedback latch is running so the label reverts cleanly and then
+    /// idles at 0 Hz.
+    pub fn poll_feedback(&mut self, ui: &mut Ui) -> CopyFeedback {
+        if let Some(token) = self.pending_token {
+            match morf_kit::take_clipboard_write_result_for(ui, token) {
+                morf_kit::ClipboardWriteStatus::Pending => {}
+                morf_kit::ClipboardWriteStatus::Superseded => {
+                    self.pending_token = None;
+                }
+                morf_kit::ClipboardWriteStatus::Completed(succeeded) => {
+                    self.pending_token = None;
+                    if succeeded {
+                        self.mark();
+                    } else {
+                        self.mark_failed();
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        if let Some(until) = self.copied_until {
+            if now < until {
+                ui.request_frame();
+                return CopyFeedback::Copied;
+            }
+            self.copied_until = None;
+        }
+        if let Some(until) = self.failed_until {
+            if now < until {
+                ui.request_frame();
+                return CopyFeedback::Failed;
+            }
+            self.failed_until = None;
+        }
+        CopyFeedback::Idle
+    }
+
+    /// Polls whether the `"Copied"` latch is still active, clearing it once expired and requesting
+    /// a frame only while the 1.5s latch is running so the label reverts cleanly and then idles at
+    /// 0 Hz.
+    pub fn poll_active(&mut self, ui: &mut Ui) -> bool {
+        self.poll_feedback(ui) == CopyFeedback::Copied
+    }
+
+    /// Expiry instant if either confirmation or failure latch is still active.
     #[must_use]
     pub fn expires_at(&self) -> Option<Instant> {
-        self.copied_until.filter(|&until| Instant::now() < until)
+        let now = Instant::now();
+        self.copied_until
+            .filter(|&until| now < until)
+            .or_else(|| self.failed_until.filter(|&until| now < until))
     }
 
-    /// Returns `true` while this latch has not expired.
+    /// Returns `true` while the `"Copied"` latch has not expired.
     #[must_use]
     pub fn active(&self) -> bool {
-        self.expires_at().is_some()
+        self.copied_until
+            .is_some_and(|until| Instant::now() < until)
     }
 
-    /// Marks this latch active for [`Self::LATCH`].
+    /// Returns `true` while the copy-failure latch has not expired.
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.failed_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Marks the `"Copied"` latch active for [`Self::LATCH`].
     pub fn mark(&mut self) {
+        self.pending_token = None;
+        self.failed_until = None;
         self.copied_until = Some(Instant::now() + Self::LATCH);
     }
 
-    /// Clears this latch.
-    pub fn clear(&mut self) {
+    /// Marks the failure latch active for [`Self::LATCH`].
+    pub fn mark_failed(&mut self) {
+        self.pending_token = None;
         self.copied_until = None;
+        self.failed_until = Some(Instant::now() + Self::LATCH);
+    }
+
+    /// Clears all pending and active copy state.
+    pub fn clear(&mut self) {
+        self.pending_token = None;
+        self.copied_until = None;
+        self.failed_until = None;
     }
 }
 

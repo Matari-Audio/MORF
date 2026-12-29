@@ -75,6 +75,45 @@ pub struct Response {
     pub el: El,
 }
 
+/// Opaque token claiming exclusive ownership of a single OS clipboard write queued on a [`morf::Ui`].
+///
+/// Backed directly by `Ui::set_clipboard_tracked`, `Ui::clipboard_write_seq`, and
+/// `Ui::take_clipboard_write_result_for`, so even a direct `ui.set_clipboard(...)` call from a
+/// plugin view supersedes any earlier pending cut or copy confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardWriteToken(u64);
+
+/// Outcome of polling an owned clipboard write via [`take_clipboard_write_result_for`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardWriteStatus {
+    /// This token is still the active writer and the host has not acknowledged it yet.
+    Pending,
+    /// A newer clipboard write superseded this token before its acknowledgement arrived.
+    Superseded,
+    /// The host acknowledged this exact write (`true` = succeeded, `false` = failed).
+    Completed(bool),
+}
+
+/// Queues `text` for the OS clipboard on `ui` and returns a unique [`ClipboardWriteToken`]
+/// claiming exclusive ownership of the resulting write acknowledgement.
+pub fn write_clipboard(ui: &mut morf::Ui, text: impl Into<String>) -> ClipboardWriteToken {
+    ClipboardWriteToken(ui.set_clipboard_tracked(text))
+}
+
+/// Polls the write acknowledgement for `token` on `ui` without stealing another writer's result.
+pub fn take_clipboard_write_result_for(
+    ui: &mut morf::Ui,
+    token: ClipboardWriteToken,
+) -> ClipboardWriteStatus {
+    if token.0 == 0 || ui.clipboard_write_seq() != token.0 {
+        return ClipboardWriteStatus::Superseded;
+    }
+    match ui.take_clipboard_write_result_for(token.0) {
+        Some(succeeded) => ClipboardWriteStatus::Completed(succeeded),
+        None => ClipboardWriteStatus::Pending,
+    }
+}
+
 impl IntoEl for Response {
     fn into_el(self) -> El {
         self.el

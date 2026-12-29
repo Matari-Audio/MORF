@@ -13,7 +13,7 @@ use morf_kit_controls::{Variant, button, close_btn};
 
 use morf_kit::behavior::escape_consumed;
 
-use crate::{CopyFlash, escape_pressed};
+use crate::{CopyFeedback, CopyFlash, escape_pressed};
 
 /// Build metadata displayed in the About modal and formatted for clipboard copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -473,10 +473,32 @@ impl AboutState {
         self.flash.active()
     }
 
-    /// Expiry instant if the 1.5s `"Copied"` latch is currently active.
+    /// Returns `true` while the 1.5s clipboard write failure latch is active.
+    #[must_use]
+    pub fn is_copy_failed(&self) -> bool {
+        self.flash.failed()
+    }
+
+    /// Returns `true` while a queued clipboard write is awaiting host acknowledgement.
+    #[must_use]
+    pub const fn is_copy_pending(&self) -> bool {
+        self.flash.is_pending()
+    }
+
+    /// Expiry instant if the 1.5s copy feedback latch is currently active.
     #[must_use]
     pub fn expires_at(&self) -> Option<Instant> {
         self.flash.expires_at()
+    }
+
+    /// Queues `text` to the OS clipboard on `ui` and tracks its exclusive write acknowledgement.
+    pub fn write_clipboard(&mut self, ui: &mut Ui, text: impl Into<String>) {
+        self.flash.write(ui, text);
+    }
+
+    /// Marks a clipboard write with `token` as queued and awaiting native write confirmation.
+    pub fn begin_copy(&mut self, token: morf_kit::ClipboardWriteToken) {
+        self.flash.begin_write(token);
     }
 
     /// Activates the 1.5s `"Copied"` confirmation latch.
@@ -855,18 +877,22 @@ fn render_about(
     }
 
     let mut copy_text: Option<String> = None;
+    let mut feedback = state.flash.poll_feedback(ui);
     if activated(ui, &copy_id) {
         let formatted = spec.build.format_version_info();
-        ui.set_clipboard(formatted.clone());
-        state.mark_copied();
+        state.write_clipboard(ui, formatted.clone());
+        feedback = CopyFeedback::Idle;
         copy_text = Some(formatted);
     }
-    let copied = state.flash.poll_active(ui);
-    let copy_label = if copied { "Copied" } else { "Copy info" };
+    let (copy_label, copy_tone) = match feedback {
+        CopyFeedback::Copied => ("Copied", Tone::Success),
+        CopyFeedback::Failed => ("Copy failed", Tone::Danger),
+        CopyFeedback::Idle => ("Copy info", Tone::Ink),
+    };
     let copy_b = button(ui, t, &copy_id, copy_label)
         .label(copy_label)
         .variant(Variant::Soft)
-        .tone(if copied { Tone::Success } else { Tone::Ink });
+        .tone(copy_tone);
 
     let mut links: Vec<El> = Vec::new();
     for (idx, link) in spec.links.iter().enumerate() {
@@ -1186,9 +1212,29 @@ Preamble text
         bench.click(copy_pos, &mut |ui| {
             step(ui, &mut state, &mut copied, &mut still_open)
         });
-        assert!(state.is_copied());
+        assert!(!state.is_copied(), "must not claim Copied before write ack");
+        assert!(state.is_copy_pending());
         assert_eq!(copied.as_deref(), Some("WaveLab 2.0.0 (f8e7ce3)"));
         assert_eq!(bench.clipboard.as_deref(), Some("WaveLab 2.0.0 (f8e7ce3)"));
+
+        // Failed clipboard write must surface failure instead of false "Copied".
+        bench.ui.acknowledge_clipboard_write(false);
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut state, &mut copied, &mut still_open)
+        });
+        assert!(!state.is_copied());
+        assert!(state.is_copy_failed());
+
+        // Successful clipboard write activates the "Copied" confirmation latch.
+        bench.click(copy_pos, &mut |ui| {
+            step(ui, &mut state, &mut copied, &mut still_open)
+        });
+        bench.ui.acknowledge_clipboard_write(true);
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut state, &mut copied, &mut still_open)
+        });
+        assert!(state.is_copied());
+        assert!(!state.is_copy_failed());
 
         bench.key(Key::Escape, &mut |ui| {
             step(ui, &mut state, &mut copied, &mut still_open)

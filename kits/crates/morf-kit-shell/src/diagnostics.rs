@@ -18,7 +18,7 @@ use morf_kit_controls::{Variant, button, close_btn};
 
 use morf_kit::behavior::escape_consumed;
 
-use crate::{CopyFlash, diagnostics_opt_out_row, escape_pressed, modal_card, part};
+use crate::{CopyFeedback, CopyFlash, diagnostics_opt_out_row, escape_pressed, modal_card, part};
 
 /// Destination for submitting a diagnostics report or bug issue.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -334,10 +334,32 @@ impl DiagnosticsState {
         self.flash.active()
     }
 
-    /// Expiry instant if the 1.5s `"Copied"` latch is currently active.
+    /// Returns `true` while the 1.5s clipboard write failure latch is active.
+    #[must_use]
+    pub fn is_copy_failed(&self) -> bool {
+        self.flash.failed()
+    }
+
+    /// Returns `true` while a queued clipboard write is awaiting host acknowledgement.
+    #[must_use]
+    pub const fn is_copy_pending(&self) -> bool {
+        self.flash.is_pending()
+    }
+
+    /// Expiry instant if the 1.5s copy feedback latch is currently active.
     #[must_use]
     pub fn expires_at(&self) -> Option<Instant> {
         self.flash.expires_at()
+    }
+
+    /// Queues `text` to the OS clipboard on `ui` and tracks its exclusive write acknowledgement.
+    pub fn write_clipboard(&mut self, ui: &mut Ui, text: impl Into<String>) {
+        self.flash.write(ui, text);
+    }
+
+    /// Marks a clipboard write with `token` as queued and awaiting native write confirmation.
+    pub fn begin_copy(&mut self, token: morf_kit::ClipboardWriteToken) {
+        self.flash.begin_write(token);
     }
 
     /// Activates the 1.5s `"Copied"` confirmation latch.
@@ -946,18 +968,22 @@ fn render_diagnostics_panel(
 
     let mut action: Option<DiagnosticsAction> = None;
     let copy_id = format!("{}.copy_sysinfo", spec.id);
+    let mut feedback = state.flash.poll_feedback(ui);
     if activated(ui, &copy_id) {
         let report = format_diagnostics_report_with_live(spec, live);
-        ui.set_clipboard(report.clone());
-        state.mark_copied();
+        state.write_clipboard(ui, report.clone());
+        feedback = CopyFeedback::Idle;
         action = Some(DiagnosticsAction::CopySysInfo(report));
     }
-    let copied = state.flash.poll_active(ui);
-    let copy_label = if copied { "Copied" } else { "Copy Diagnostics" };
+    let (copy_label, copy_tone) = match feedback {
+        CopyFeedback::Copied => ("Copied", Tone::Success),
+        CopyFeedback::Failed => ("Copy Failed", Tone::Danger),
+        CopyFeedback::Idle => ("Copy Diagnostics", Tone::Accent),
+    };
     let copy_b = button(ui, t, &copy_id, copy_label)
         .label(copy_label)
         .variant(Variant::Soft)
-        .tone(if copied { Tone::Success } else { Tone::Accent });
+        .tone(copy_tone);
 
     let mut actions_row = vec![copy_b.el()];
     if let Some(log_dir) = live
@@ -1096,7 +1122,30 @@ mod tests {
             last_action,
             Some(DiagnosticsAction::CopySysInfo(_))
         ));
+        // Confirmation must wait for native clipboard write acknowledgement.
+        assert!(!state.is_copied());
+        assert!(state.is_copy_pending());
+
+        // Failed clipboard write must never show "Copied" and must surface honest failure feedback.
+        bench.ui.acknowledge_clipboard_write(false);
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut state, &mut last_action)
+        });
+        assert!(!state.is_copied());
+        assert!(state.is_copy_failed());
+        assert!(!state.is_copy_pending());
+
+        // Retry copy and acknowledge success -> "Copied" latch activates cleanly.
+        bench.click(copy_pos, &mut |ui| step(ui, &mut state, &mut last_action));
+        assert!(!state.is_copied());
+        assert!(!state.is_copy_failed());
+        assert!(state.is_copy_pending());
+        bench.ui.acknowledge_clipboard_write(true);
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut state, &mut last_action)
+        });
         assert!(state.is_copied());
+        assert!(!state.is_copy_failed());
 
         let report_pos = centre(bench.rect("diag.report"));
         bench.click(report_pos, &mut |ui| step(ui, &mut state, &mut last_action));
@@ -1105,6 +1154,87 @@ mod tests {
             Some(DiagnosticsAction::OpenIssue { ref url, .. })
                 if url == "https://github.com/example/plugin/issues/new"
         ));
+    }
+
+    #[test]
+    fn copy_diagnostics_supersedes_pending_entry_cut_without_deleting_entry_text() {
+        use morf::prelude::{Key, KeyPress, Mods};
+        use morf_kit_entry::{EntryOpts, entry};
+
+        let tokens = Tokens::default();
+        let metrics = DiagnosticsMetrics::default();
+        let spec = DiagnosticsSpec {
+            id: "diag",
+            sys_info: "Plugin 2.0",
+            metrics: &metrics,
+            activity: &[],
+            report_target: &ReportTarget::None,
+        };
+        let mut diag_state = DiagnosticsState::default();
+        let mut entry_val = "keep this text".to_owned();
+        let mut bench = Bench::new((640.0, 440.0));
+        let cmd = Mods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+
+        let step = |ui: &mut Ui, entry_val: &mut String, diag_state: &mut DiagnosticsState| {
+            // Entry renders BEFORE diagnostics_panel in tree order, testing the worst-case steal
+            // order when `ack(true)` arrives on the next frame.
+            let e = entry(ui, &tokens, "note", entry_val, &EntryOpts::default()).el;
+            let d = diagnostics_panel(ui, &tokens, diag_state, &spec).el;
+            col([e, d]).align(Align::Stretch).full()
+        };
+
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut entry_val, &mut diag_state)
+        });
+        // Focus entry, select all, and start Cut (no ack yet).
+        bench.ui.focus("note");
+        bench.frame(
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('a'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut |ui| step(ui, &mut entry_val, &mut diag_state),
+        );
+        bench.frame(
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('x'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut |ui| step(ui, &mut entry_val, &mut diag_state),
+        );
+        assert_eq!(entry_val, "keep this text");
+
+        // Before Entry's cut ack arrives, user clicks "Copy Diagnostics" (superseding Entry).
+        let copy_pos = centre(bench.rect("diag.copy_sysinfo"));
+        bench.click(copy_pos, &mut |ui| {
+            step(ui, &mut entry_val, &mut diag_state)
+        });
+        assert!(diag_state.is_copy_pending());
+
+        // Host acknowledges Diagnostics' clipboard write -> Entry must NOT steal the ack or delete
+        // its text, while Diagnostics confirms `"Copied"`.
+        bench.ui.acknowledge_clipboard_write(true);
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut entry_val, &mut diag_state)
+        });
+        assert_eq!(
+            entry_val, "keep this text",
+            "superseded Entry cut must not delete text when Copy Diagnostics write succeeds"
+        );
+        assert!(
+            diag_state.is_copied(),
+            "Copy Diagnostics must receive its own write ack"
+        );
     }
 
     #[test]

@@ -310,10 +310,15 @@ fn status_line(t: &Tokens, status: &LicenseStatusKind, busy: bool) -> El {
         items.push(
             ink_text(t, "Working…", Type::Micro, Face::Mono, t.tone(Tone::Dim))
                 .lines(1)
-                .fixed(),
+                .min_w(0.0),
         );
     }
-    row(items).gap(t.space.xs).align(Align::Center).min_w(0.0)
+    row(items)
+        .gap(t.space.xs)
+        .wrap()
+        .line_gap(t.space.xxs)
+        .align(Align::Center)
+        .min_w(0.0)
 }
 
 /// What the user can do about a license that is locked.
@@ -526,11 +531,13 @@ fn panel(
             t,
             "License Key",
             row([
-                key_resp.el.min_w(0.0).grow(1.0),
+                key_resp.el.min_w(t.text.body * 9.0).grow(1.0),
                 apply_busy(paste_btn.el(), vm.busy),
                 apply_busy(activate_btn.el(), vm.busy),
             ])
             .gap(t.space.s)
+            .wrap()
+            .line_gap(t.space.xs)
             .align(Align::Center),
         ));
     } else {
@@ -595,7 +602,13 @@ fn panel(
         secondary.push(apply_busy(retry_btn.el(), vm.busy));
     }
     if !secondary.is_empty() {
-        sections.push(row(secondary).gap(t.space.s).align(Align::Center));
+        sections.push(
+            row(secondary)
+                .gap(t.space.s)
+                .wrap()
+                .line_gap(t.space.xs)
+                .align(Align::Center),
+        );
     }
 
     // Build inline Devices refresh icon button before resolving confirmations so clicking it
@@ -871,17 +884,30 @@ pub fn license_card(
         heading.push(modal_title(t, "License").fixed().id("license.title"));
     }
     heading.push(status_line(t, &vm.status, vm.busy));
+    let vp = ui.viewport().layout_size();
+    let pad_both = 2.0 * t.space.l;
+    let max_w = if vp.w.is_finite() && vp.w > 0.0 {
+        (t.text.body * 40.0).min((vp.w - pad_both).max(0.0))
+    } else {
+        t.text.body * 40.0
+    };
+    let max_h = if vp.h.is_finite() && vp.h > 0.0 {
+        (t.text.body * 38.0).min((vp.h - pad_both).max(0.0))
+    } else {
+        t.text.body * 38.0
+    };
     let card = headed_card(
         t,
         "license.modal",
         "License",
-        container::strip_nowrap(t, heading).min_w(0.0),
+        container::strip(t, heading).min_w(0.0).line_gap(t.space.xs),
         close_btn,
         scroll_body,
-        t.text.body * 40.0,
-        t.text.body * 38.0,
+        max_w,
+        max_h,
     )
-    // As high as what is in it.
+    // Stay compact when content fits, while `max_h` clamps to available viewport room so
+    // `scroll_body` scrolls cleanly at constrained/small viewport heights.
     .h(Len::Fit);
     LicenseModalOutput {
         el: card,
@@ -948,6 +974,290 @@ mod tests {
                 banner_fill(&tokens, Tone::Accent),
                 raised,
                 "Tone::Accent banner must remain untinted Tone::Raised"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_license_card_clamps_and_scrolls_at_constrained_viewports() {
+        use crate::{ShellModal, shell_overlay_frame};
+        use morf::prelude::{Input, PointerInput, Vec2};
+        use morf_kit::testing::{Bench, centre};
+
+        let tokens = Tokens::studio();
+        let vm = LicenseViewModel {
+            status: LicenseStatusKind::Locked {
+                headline: "Activation required".into(),
+                detail: "Enter your license key to unlock this plugin on this computer.".into(),
+            },
+            error_banner: Some(
+                "Network verification timed out. Paste your license key and retry.".into(),
+            ),
+            capabilities: LicenseCapabilities {
+                online_key: true,
+                trial: true,
+                offline_file: true,
+                storefront_refresh: true,
+                manage_devices: false,
+            },
+            primary_cta: Some(LicenseLinkCta {
+                label: "Buy License".into(),
+                url: "https://example.org/buy".into(),
+            }),
+            secondary_cta: Some(LicenseLinkCta {
+                label: "Manage Account".into(),
+                url: "https://example.org/account".into(),
+            }),
+            ..LicenseViewModel::default()
+        };
+
+        // 1. At a tall normal viewport (920x480), the card stays compact (shorter than full
+        //    available overlay height) and keeps key input, Paste, and Activate directly visible.
+        {
+            let mut state = LicenseState::new();
+            state.key_buffer = "KEY-1234-5678".into();
+            let mut bench = Bench::new((920.0, 480.0));
+            bench.ui.set_color_tokens(&tokens.color_tokens());
+            bench.frame(Input::default(), &mut |ui| {
+                let out = license_card(ui, &tokens, &mut state, &vm, true, None);
+                let (overlay, _) =
+                    shell_overlay_frame(ui, &tokens, ShellModal::License, true, out.el, None);
+                overlay.expect("overlay rendered")
+            });
+            let card = bench.rect("license.modal");
+            let body = bench.rect("license.modal.body");
+            assert!(
+                card.x >= 0.0
+                    && card.y >= 0.0
+                    && card.x + card.w <= 920.5
+                    && card.y + card.h <= 480.5,
+                "card must fit inside 920x480: {card:?}"
+            );
+            assert!(
+                card.h < 480.0 - 2.0 * tokens.space.l - 10.0,
+                "card should stay compact at 920x480 instead of stretching to full height: {card:?}"
+            );
+            for id in [
+                "license.title",
+                KEY_ENTRY_ID,
+                "license.paste",
+                "license.activate",
+            ] {
+                let r = bench.rect(id);
+                assert!(
+                    r.w > 0.0
+                        && r.h > 0.0
+                        && r.x >= card.x - 0.5
+                        && r.x + r.w <= card.x + card.w + 0.5
+                        && r.y >= card.y - 0.5
+                        && r.y + r.h <= card.y + card.h + 0.5,
+                    "{id} must fit cleanly inside 920x480 card: rect={r:?} card={card:?} body={body:?}"
+                );
+            }
+        }
+
+        // 2. At constrained viewports (744x360, 420x240, 240x200), the card clamps strictly inside
+        //    viewport bounds (zero negative/overflow rect), keeps header visible, scrolls
+        //    `license.modal.body` when content exceeds available height, and keeps key input,
+        //    Paste, and Activate reachable (visible or scrollable into view).
+        for (vw, vh) in [(744.0_f32, 360.0_f32), (420.0, 240.0), (240.0, 200.0)] {
+            let mut state = LicenseState::new();
+            state.key_buffer = "KEY-1234-5678".into();
+            let mut last_action: Option<LicenseAction> = None;
+            let mut bench = Bench::new((vw, vh));
+            bench.ui.set_color_tokens(&tokens.color_tokens());
+
+            let step =
+                |ui: &mut Ui, state: &mut LicenseState, last_action: &mut Option<LicenseAction>| {
+                    let out = license_card(ui, &tokens, state, &vm, true, None);
+                    *last_action = out.action;
+                    let (overlay, _) =
+                        shell_overlay_frame(ui, &tokens, ShellModal::License, true, out.el, None);
+                    overlay.expect("overlay rendered")
+                };
+
+            bench.frame(Input::default(), &mut |ui| {
+                step(ui, &mut state, &mut last_action)
+            });
+
+            let card = bench.rect("license.modal");
+            let title = bench.rect("license.title");
+            let body = bench.rect("license.modal.body");
+            assert!(
+                card.x >= -0.5
+                    && card.y >= -0.5
+                    && card.x + card.w <= vw + 0.5
+                    && card.y + card.h <= vh + 0.5,
+                "card overflowed {vw}x{vh}: {card:?}"
+            );
+            assert!(
+                title.y >= card.y - 0.5 && title.y + title.h <= body.y + 0.5,
+                "header must remain above scroll body at {vw}x{vh}: title={title:?} body={body:?}"
+            );
+            assert!(
+                body.h > 20.0 && body.y + body.h <= card.y + card.h + 0.5,
+                "scroll body must stay inside card at {vw}x{vh}: body={body:?} card={card:?}"
+            );
+
+            // Scroll `license.modal.body` until the key row controls are inside `body`'s visible
+            // vertical bounds (or confirm they are already visible).
+            let mut scrolled = false;
+            for _ in 0..8 {
+                let act_r = bench.rect("license.activate");
+                let key_r = bench.rect(KEY_ENTRY_ID);
+                let paste_r = bench.rect("license.paste");
+                if key_r.y >= body.y - 0.5
+                    && act_r.y + act_r.h <= body.y + body.h + 0.5
+                    && paste_r.y + paste_r.h <= body.y + body.h + 0.5
+                {
+                    break;
+                }
+                bench.frame(
+                    Input {
+                        pointer: PointerInput {
+                            pos: Some(centre(body)),
+                            ..PointerInput::default()
+                        },
+                        wheel: Vec2::new(0.0, 48.0),
+                        ..Input::default()
+                    },
+                    &mut |ui| step(ui, &mut state, &mut last_action),
+                );
+                if bench.ui.scroll_y("license.modal.body") > 0.0 {
+                    scrolled = true;
+                }
+            }
+
+            if vh <= 240.0 {
+                // Verify `scroll_body` actually accepts vertical scrolling at constrained heights.
+                if !scrolled {
+                    bench.frame(
+                        Input {
+                            pointer: PointerInput {
+                                pos: Some(centre(body)),
+                                ..PointerInput::default()
+                            },
+                            wheel: Vec2::new(0.0, 60.0),
+                            ..Input::default()
+                        },
+                        &mut |ui| step(ui, &mut state, &mut last_action),
+                    );
+                    assert!(
+                        bench.ui.scroll_y("license.modal.body") > 0.0,
+                        "scroll body must scroll at constrained height {vw}x{vh}"
+                    );
+                    // Scroll back up to top so key/paste/activate are in view for click check.
+                    bench.frame(
+                        Input {
+                            pointer: PointerInput {
+                                pos: Some(centre(body)),
+                                ..PointerInput::default()
+                            },
+                            wheel: Vec2::new(0.0, -60.0),
+                            ..Input::default()
+                        },
+                        &mut |ui| step(ui, &mut state, &mut last_action),
+                    );
+                }
+            }
+
+            for id in [KEY_ENTRY_ID, "license.paste", "license.activate"] {
+                let r = bench.rect(id);
+                assert!(
+                    r.w > 0.0
+                        && r.h > 0.0
+                        && r.x >= body.x - 0.5
+                        && r.x + r.w <= body.x + body.w + 0.5
+                        && r.y >= body.y - 0.5
+                        && r.y + r.h <= body.y + body.h + 0.5,
+                    "{id} must be reachable within scroll body at {vw}x{vh}: rect={r:?} body={body:?}"
+                );
+            }
+
+            // Prove Activate button is genuinely clickable inside the constrained viewport.
+            let act_pos = centre(bench.rect("license.activate"));
+            bench.click(act_pos, &mut |ui| step(ui, &mut state, &mut last_action));
+            assert_eq!(
+                last_action,
+                Some(LicenseAction::ActivateKey("KEY-1234-5678".into())),
+                "Activate must trigger cleanly at {vw}x{vh}"
+            );
+        }
+    }
+
+    #[test]
+    fn branded_busy_inline_license_card_stays_within_bounds_at_narrow_viewports() {
+        use crate::{ShellModal, matari, shell_overlay_frame};
+        use morf::prelude::Input;
+        use morf_kit::testing::Bench;
+
+        let tokens = Tokens::studio();
+        let vm = LicenseViewModel {
+            status: LicenseStatusKind::Locked {
+                headline: "Activation required".into(),
+                detail: "Verifying license key…".into(),
+            },
+            busy: true,
+            capabilities: LicenseCapabilities {
+                online_key: true,
+                trial: true,
+                ..LicenseCapabilities::default()
+            },
+            ..LicenseViewModel::default()
+        };
+
+        for (vw, vh) in [(420.0_f32, 240.0_f32), (240.0, 200.0)] {
+            let mut state = LicenseState::new();
+            let mut bench = Bench::new((vw, vh));
+            bench.ui.set_color_tokens(&tokens.color_tokens());
+            bench.frame(Input::default(), &mut |ui| {
+                let out = license_card(
+                    ui,
+                    &tokens,
+                    &mut state,
+                    &vm,
+                    true,
+                    Some(matari::logo(&tokens, tokens.size.icon)),
+                );
+                let (overlay, _) =
+                    shell_overlay_frame(ui, &tokens, ShellModal::License, true, out.el, None);
+                overlay.expect("overlay rendered")
+            });
+
+            let card = bench.rect("license.modal");
+            let body = bench.rect("license.modal.body");
+            assert!(
+                card.x >= -0.5
+                    && card.y >= -0.5
+                    && card.x + card.w <= vw + 0.5
+                    && card.y + card.h <= vh + 0.5,
+                "branded busy card overflowed {vw}x{vh}: {card:?}"
+            );
+            for id in [
+                "license.header.logo",
+                "license.header.separator",
+                "license.title",
+                "license.status.dot",
+                "license.status",
+                "license.modal.close",
+            ] {
+                let r = bench.rect(id);
+                assert!(
+                    r.w > 0.0
+                        && r.h > 0.0
+                        && r.x >= card.x - 0.5
+                        && r.x + r.w <= card.x + card.w + 0.5
+                        && r.y >= card.y - 0.5
+                        && r.y + r.h <= body.y + 0.5,
+                    "header element `{id}` overflowed at {vw}x{vh}: rect={r:?} card={card:?} body={body:?}"
+                );
+            }
+            assert!(
+                body.h > 20.0
+                    && body.x >= card.x - 0.5
+                    && body.x + body.w <= card.x + card.w + 0.5
+                    && body.y + body.h <= card.y + card.h + 0.5,
+                "body overflowed at {vw}x{vh}: body={body:?} card={card:?}"
             );
         }
     }
