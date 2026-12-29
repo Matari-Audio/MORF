@@ -330,6 +330,7 @@ pub struct Ui {
     last_wheel_momentum: bool,
     last_wheel_inverted: bool,
     last_ime: Vec<Ime>,
+    clipboard_write_seq: u64,
     pending_clipboard_write_result: Option<bool>,
     clipboard_write_result: Option<bool>,
     pending_clipboard: Option<String>,
@@ -887,6 +888,7 @@ impl Ui {
             last_wheel_momentum: false,
             last_wheel_inverted: false,
             last_ime: Vec::new(),
+            clipboard_write_seq: 0,
             pending_clipboard_write_result: None,
             clipboard_write_result: None,
             pending_clipboard: None,
@@ -2640,19 +2642,56 @@ impl Ui {
     pub fn wheel_direction_inverted(&self) -> bool {
         self.last_wheel_inverted
     }
+    /// Queues a host clipboard write and returns its non-zero sequence number.
+    ///
+    /// Advances the write sequence and discards any buffered or pending acknowledgement from an
+    /// earlier write so a superseded caller cannot observe another writer's result.
+    #[inline]
+    #[must_use]
+    pub fn set_clipboard_tracked(&mut self, text: impl Into<String>) -> u64 {
+        let next = self.clipboard_write_seq.wrapping_add(1);
+        self.clipboard_write_seq = if next == 0 { 1 } else { next };
+        self.clipboard_write_result = None;
+        self.pending_clipboard_write_result = None;
+        self.pending_clipboard = Some(text.into());
+        self.clipboard_write_seq
+    }
+
     #[inline]
     pub fn set_clipboard(&mut self, text: impl Into<String>) {
-        self.clipboard_write_result = None;
-        self.pending_clipboard = Some(text.into());
+        let _ = self.set_clipboard_tracked(text);
+    }
+
+    /// Sequence number of the most recent clipboard write (`0` if none has been queued).
+    #[inline]
+    #[must_use]
+    pub fn clipboard_write_seq(&self) -> u64 {
+        self.clipboard_write_seq
     }
 
     /// Host acknowledgement for the most recent clipboard write. Never retains clipboard data.
+    ///
+    /// Ignored while a newer write is still queued and unflushed to the host.
     pub fn acknowledge_clipboard_write(&mut self, success: bool) {
-        self.pending_clipboard_write_result = Some(success);
+        if self.pending_clipboard.is_none() {
+            self.pending_clipboard_write_result = Some(success);
+        }
     }
 
     /// Consumes the native write result during the first build after acknowledgement.
     pub fn take_clipboard_write_result(&mut self) -> Option<bool> {
+        self.clipboard_write_result.take()
+    }
+
+    /// Consumes the native write result only if `seq` is still the latest clipboard write.
+    ///
+    /// Returns `None` without consuming the stored result when `seq == 0` or a newer write has
+    /// superseded `seq`.
+    #[inline]
+    pub fn take_clipboard_write_result_for(&mut self, seq: u64) -> Option<bool> {
+        if seq == 0 || seq != self.clipboard_write_seq {
+            return None;
+        }
         self.clipboard_write_result.take()
     }
     /// Request an on-demand OS clipboard read from the host (delivered on the next frame via
@@ -7235,5 +7274,90 @@ mod nested_overlay_tests {
             "corrective frame must be strictly bounded to 1 frame"
         );
         assert!(driver.advance(1.0 / 60.0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod clipboard_write_seq_tests {
+    use super::*;
+    use crate::dsl::block;
+
+    #[test]
+    fn set_clipboard_advances_seq_and_invalidates_prior_tracked_writer() {
+        let mut ui = Ui::default();
+        let vp = Size::new(200.0, 100.0);
+        assert_eq!(ui.clipboard_write_seq(), 0);
+
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let seq_a = ui.set_clipboard_tracked("cut text");
+        assert!(seq_a >= 1);
+        assert_eq!(ui.clipboard_write_seq(), seq_a);
+        ui.set_clipboard("other text");
+        let seq_b = ui.clipboard_write_seq();
+        assert_ne!(seq_b, seq_a);
+        assert!(seq_b >= 1);
+        assert_eq!(
+            ui.end_frame(block(10.0, 10.0)).clipboard.as_deref(),
+            Some("other text")
+        );
+
+        ui.acknowledge_clipboard_write(true);
+        ui.begin_frame(Input::default(), vp, 0.016);
+        assert_eq!(ui.take_clipboard_write_result_for(seq_a), None);
+        assert_eq!(ui.take_clipboard_write_result_for(seq_b), Some(true));
+        assert_eq!(ui.take_clipboard_write_result_for(seq_b), None);
+    }
+
+    #[test]
+    fn take_clipboard_write_result_for_does_not_steal_newer_writers_ack() {
+        let mut ui = Ui::default();
+        let vp = Size::new(200.0, 100.0);
+
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let seq_a = ui.set_clipboard_tracked("widget_a");
+        let seq_b = ui.set_clipboard_tracked("widget_b");
+        assert_ne!(seq_a, seq_b);
+        assert_eq!(
+            ui.end_frame(block(10.0, 10.0)).clipboard.as_deref(),
+            Some("widget_b")
+        );
+
+        ui.acknowledge_clipboard_write(true);
+        ui.begin_frame(Input::default(), vp, 0.016);
+        assert_eq!(ui.take_clipboard_write_result_for(seq_a), None);
+        assert_eq!(ui.take_clipboard_write_result_for(0), None);
+        assert_eq!(ui.take_clipboard_write_result_for(seq_b), Some(true));
+        assert_eq!(ui.take_clipboard_write_result_for(seq_b), None);
+    }
+
+    #[test]
+    fn superseded_write_clears_stale_pending_ack() {
+        let mut ui = Ui::default();
+        let vp = Size::new(200.0, 100.0);
+
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let seq_a = ui.set_clipboard_tracked("first");
+        let _ = ui.end_frame(block(10.0, 10.0));
+        ui.acknowledge_clipboard_write(true);
+
+        // Superseding write before next frame clears the pending ack for `seq_a`.
+        let seq_b = ui.set_clipboard_tracked("second");
+        // Late host ack arriving while `seq_b` is still unflushed must be ignored.
+        ui.acknowledge_clipboard_write(true);
+
+        ui.begin_frame(Input::default(), vp, 0.016);
+        assert_eq!(ui.take_clipboard_write_result_for(seq_a), None);
+        assert_eq!(ui.take_clipboard_write_result_for(seq_b), None);
+        assert_eq!(ui.take_clipboard_write_result(), None);
+        assert_eq!(
+            ui.end_frame(block(10.0, 10.0)).clipboard.as_deref(),
+            Some("second")
+        );
+
+        // Once flushed, the host's acknowledgement belongs to `seq_b`.
+        ui.acknowledge_clipboard_write(false);
+        ui.begin_frame(Input::default(), vp, 0.016);
+        assert_eq!(ui.take_clipboard_write_result_for(seq_a), None);
+        assert_eq!(ui.take_clipboard_write_result_for(seq_b), Some(false));
     }
 }
