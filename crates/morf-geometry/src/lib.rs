@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Exact 2D geometry primitives, SVG path parsing, vector stroke expansion, and image utilities.
+//! Exact 2D geometry primitives, SVG path parsing, vector paths, and image utilities.
 
 pub mod image;
 pub mod svg;
@@ -12,7 +12,7 @@ pub use svg::{SvgDocument, SvgError, SvgShape, parse_svg_color, parse_svg_path_d
 pub use vector::{
     Border, BorderAlign, CanvasCache, Cap, ColorStop, ColorStops, Draw, DrawFont, DrawFontMetrics,
     DrawText, DrawTextAlign, FillRule, Gradient, Join, Paint, Path, PathCmd, SpreadMode,
-    StrokeStyle, dash_polyline, expand_stroke,
+    StrokeStyle, dash_polyline,
 };
 
 use std::ops::{Add, Mul, Neg, Sub};
