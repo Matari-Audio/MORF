@@ -19,7 +19,10 @@ use morf::geometry::Rect;
 use morf::prelude::{A11y, Align, Color, Cursor, El, Font, Ime, Key, Len, Mods, row};
 use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
 use morf_kit::paint::{fill_at, outline, solid};
-use morf_kit::{Face, Response, Side, Tokens, Tone, Type, icon};
+use morf_kit::{
+    ClipboardWriteStatus, ClipboardWriteToken, Face, Response, Side, Tokens, Tone, Type, icon,
+    take_clipboard_write_result_for, write_clipboard,
+};
 use morf_kit_controls::{MenuItem, context_menu, item, separator};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +31,14 @@ enum EntryMenuAction {
     Copy,
     Paste,
     SelectAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingCut {
+    expected_value: String,
+    lo: usize,
+    hi: usize,
+    token: Option<ClipboardWriteToken>,
 }
 
 /// What only an entry remembers between frames.
@@ -46,6 +57,7 @@ pub struct EntryState {
     menu_open: bool,
     menu_pos: (f32, f32),
     pending_paste: bool,
+    pending_cut: Option<PendingCut>,
     secondary_was_down: bool,
 }
 
@@ -64,6 +76,7 @@ impl EntryState {
         self.redo.clear();
         self.menu_open = false;
         self.pending_paste = false;
+        self.pending_cut = None;
         self.secondary_was_down = false;
     }
 }
@@ -215,27 +228,30 @@ fn push_undo(st: &mut EntryState, v: &str) {
     st.redo.clear();
 }
 
-fn cut_selection(
-    st: &mut EntryState,
-    value: &mut String,
-    secret: bool,
-    copy: &mut Option<String>,
-    changed: &mut bool,
-) {
+fn cut_selection(st: &mut EntryState, value: &str, secret: bool, copy: &mut Option<String>) {
+    if secret {
+        // Cut is disabled on secret entries (matching the context menu) so keyboard Cut never
+        // leaks secret text or silently deletes it without copying.
+        st.pending_cut = None;
+        return;
+    }
     let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
     if lo < hi {
-        push_undo(st, value);
-        if !secret {
-            *copy = Some(value[lo..hi].to_owned());
-        }
-        value.drain(lo..hi);
-        (st.caret, st.anchor) = (lo, lo);
-        *changed = true;
+        // Defer deletion until the host confirms this exact clipboard write succeeded so a locked
+        // or unavailable OS clipboard (or a superseding write) never destroys selected text.
+        *copy = Some(value[lo..hi].to_owned());
+        st.pending_cut = Some(PendingCut {
+            expected_value: value.to_owned(),
+            lo,
+            hi,
+            token: None,
+        });
     }
 }
 
-fn copy_selection(st: &EntryState, value: &str, secret: bool, copy: &mut Option<String>) {
+fn copy_selection(st: &mut EntryState, value: &str, secret: bool, copy: &mut Option<String>) {
     if !secret {
+        st.pending_cut = None;
         let (lo, hi) = (st.caret.min(st.anchor), st.caret.max(st.anchor));
         *copy = Some(if lo < hi {
             value[lo..hi].to_owned()
@@ -350,9 +366,14 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
     let dragging = ui.active(id) && ui.last_buttons().primary && !pressed;
     let secondary_down = ui.last_buttons().secondary;
     let hovered = ui.hovered(id);
-    let (menu_was_open, pending_paste_was_set, sec_was_down) = {
+    let (menu_was_open, pending_paste_was_set, pending_cut_token, sec_was_down) = {
         let st = ui.local::<EntryState>(id);
-        let prev = (st.menu_open, st.pending_paste, st.secondary_was_down);
+        let prev = (
+            st.menu_open,
+            st.pending_paste,
+            st.pending_cut.as_ref().and_then(|p| p.token),
+            st.secondary_was_down,
+        );
         st.secondary_was_down = secondary_down;
         prev
     };
@@ -379,6 +400,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
     } else {
         None
     };
+    let clip_write_status = pending_cut_token.map(|tok| take_clipboard_write_result_for(ui, tok));
     let mut paste = if focused { ui.take_paste() } else { None };
     let clip_in = if focused { ui.clipboard_in() } else { None };
     let (mut changed, mut submitted, mut copy, mut request_clipboard, mut ime_rect) =
@@ -386,8 +408,32 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
     let (mut menu_open, menu_pos, lo, hi) = {
         let st = ui.local::<EntryState>(id);
         st.submitted = false;
+        match clip_write_status {
+            Some(ClipboardWriteStatus::Completed(succeeded)) => {
+                if let Some(pending) = st.pending_cut.take()
+                    && succeeded
+                    && *value == pending.expected_value
+                    && pending.lo < pending.hi
+                    && pending.hi <= value.len()
+                    && value.is_char_boundary(pending.lo)
+                    && value.is_char_boundary(pending.hi)
+                {
+                    push_undo(st, value);
+                    value.drain(pending.lo..pending.hi);
+                    (st.caret, st.anchor) = (pending.lo, pending.lo);
+                    changed = true;
+                }
+            }
+            Some(ClipboardWriteStatus::Superseded) => {
+                // Another widget queued a newer clipboard write; abandon this cut without
+                // stealing the newer acknowledgement or deleting uncopied text.
+                st.pending_cut = None;
+            }
+            Some(ClipboardWriteStatus::Pending) | None => {}
+        }
         if let Some(clip_opt) = async_clip {
             st.pending_paste = false;
+            st.pending_cut = None;
             (st.caret, st.anchor) = (clamp(value, st.caret), clamp(value, st.anchor));
             if let Some(p) = clip_opt {
                 paste_text(st, value, &p, opts.max_len, &mut changed);
@@ -405,6 +451,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
             st.undo.clear();
             st.redo.clear();
             st.pending_paste = false;
+            st.pending_cut = None;
         }
         if focused {
             if !st.was_focused {
@@ -415,6 +462,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
             }
         } else if !menu_was_open {
             (st.pre_edit, st.was_focused, st.pending_paste) = (None, false, false);
+            st.pending_cut = None;
         }
         (st.caret, st.anchor) = (clamp(value, st.caret), clamp(value, st.anchor));
         let local_x =
@@ -466,7 +514,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
                 };
                 match k.key {
                     Key::Delete if shift_only => {
-                        cut_selection(st, value, opts.secret, &mut copy, &mut changed);
+                        cut_selection(st, value, opts.secret, &mut copy);
                     }
                     Key::Backspace | Key::Delete if lo < hi => {
                         push_undo(st, value);
@@ -572,7 +620,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
                         }
                     }
                     Key::Char('x' | 'X') if accel && lo < hi => {
-                        cut_selection(st, value, opts.secret, &mut copy, &mut changed);
+                        cut_selection(st, value, opts.secret, &mut copy);
                     }
                     Key::Char('c' | 'C') if accel && !opts.secret => {
                         copy_selection(st, value, opts.secret, &mut copy);
@@ -605,7 +653,11 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
                 .into_iter()
                 .flatten()
             {
+                st.pending_cut = None;
                 paste_text(st, value, &text, opts.max_len, &mut changed);
+            }
+            if changed && copy.is_none() {
+                st.pending_cut = None;
             }
         }
         let mut menu_open = st.menu_open;
@@ -668,7 +720,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
             (st.caret, st.anchor) = (clamp(value, st.caret), clamp(value, st.anchor));
             match act {
                 EntryMenuAction::Cut => {
-                    cut_selection(st, value, opts.secret, &mut copy, &mut changed);
+                    cut_selection(st, value, opts.secret, &mut copy);
                 }
                 EntryMenuAction::Copy => {
                     copy_selection(st, value, opts.secret, &mut copy);
@@ -694,6 +746,7 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
         st.menu_pos = menu_pos;
         if menu_closed_unfocused {
             (st.pre_edit, st.was_focused, st.pending_paste) = (None, false, false);
+            st.pending_cut = None;
         }
     }
     let eff_focused = (focused || refocus_entry) && !submitted;
@@ -742,7 +795,11 @@ pub fn entry(ui: &mut Ui, t: &Tokens, id: &str, value: &mut String, opts: &Entry
         }
     };
     if let Some(c) = copy {
-        ui.set_clipboard(c);
+        let token = write_clipboard(ui, c);
+        let st = ui.local::<EntryState>(id);
+        if let Some(pending) = st.pending_cut.as_mut() {
+            pending.token = Some(token);
+        }
     }
     if request_clipboard {
         ui.request_clipboard();
@@ -1169,5 +1226,279 @@ mod tests {
             drv.advance(1.0 / 60.0).is_none(),
             "idle entry() must not read last_pointer() and defeat Driver skip_hover"
         );
+    }
+
+    #[test]
+    fn cut_defers_deletion_until_clipboard_write_succeeds_and_preserves_on_failure() {
+        use morf::prelude::{Input, KeyPress, Size};
+
+        let (t, opts) = (Tokens::studio(), EntryOpts::default());
+        let (mut ui, mut value) = (Ui::default(), "hello world".to_owned());
+        let cmd = Mods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+
+        let step = |ui: &mut Ui, input: Input, value: &mut String| {
+            ui.begin_frame(input, Size::new(240.0, 48.0), 1.0 / 60.0);
+            let resp = entry(ui, &t, "cut_entry", value, &opts);
+            let changed = resp.changed;
+            let out = ui.end_frame(resp.el);
+            (changed, out.clipboard)
+        };
+
+        // Initial layout + focus + select all.
+        let _ = step(&mut ui, Input::default(), &mut value);
+        ui.focus("cut_entry");
+        let _ = step(
+            &mut ui,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('a'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut value,
+        );
+
+        // 1. Ctrl/Cmd+X queues clipboard payload WITHOUT deleting text before host ack.
+        let (changed, clip) = step(
+            &mut ui,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('x'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut value,
+        );
+        assert!(
+            !changed,
+            "cut must not mutate value before clipboard write ack"
+        );
+        assert_eq!(clip.as_deref(), Some("hello world"));
+        assert_eq!(value, "hello world");
+
+        // 2. Host reports clipboard write failure -> text & selection remain intact.
+        ui.acknowledge_clipboard_write(false);
+        let (changed, clip) = step(&mut ui, Input::default(), &mut value);
+        assert!(
+            !changed,
+            "failed clipboard write must leave entry unchanged"
+        );
+        assert_eq!(clip, None);
+        assert_eq!(value, "hello world");
+        {
+            let st = ui.local::<EntryState>("cut_entry");
+            assert_eq!(st.anchor.min(st.caret), 0);
+            assert_eq!(st.anchor.max(st.caret), value.len());
+        }
+
+        // 3. Shift+Delete queues clipboard payload, and host ack(true) deletes selection + records undo.
+        let (changed, clip) = step(
+            &mut ui,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Delete,
+                    mods: shift,
+                }],
+                ..Input::default()
+            },
+            &mut value,
+        );
+        assert!(!changed);
+        assert_eq!(clip.as_deref(), Some("hello world"));
+        assert_eq!(value, "hello world");
+
+        ui.acknowledge_clipboard_write(true);
+        let (changed, _) = step(&mut ui, Input::default(), &mut value);
+        assert!(
+            changed,
+            "successful clipboard write ack must delete selection"
+        );
+        assert_eq!(value, "");
+
+        // Undo restores the cut text cleanly.
+        let (changed, _) = step(
+            &mut ui,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('z'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut value,
+        );
+        assert!(changed);
+        assert_eq!(value, "hello world");
+    }
+
+    #[test]
+    fn superseded_cut_does_not_steal_newer_writers_ack_or_delete_text() {
+        use morf::prelude::{Input, KeyPress, Size, col};
+
+        let (t, opts) = (Tokens::studio(), EntryOpts::default());
+        let (mut ui, mut a, mut b) = (
+            Ui::default(),
+            "entry alpha".to_owned(),
+            "entry beta".to_owned(),
+        );
+        let cmd = Mods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+
+        let step = |ui: &mut Ui, input: Input, a: &mut String, b: &mut String| {
+            ui.begin_frame(input, Size::new(240.0, 96.0), 1.0 / 60.0);
+            let ra = entry(ui, &t, "entry_a", a, &opts);
+            let rb = entry(ui, &t, "entry_b", b, &opts);
+            let changed_a = ra.changed;
+            let changed_b = rb.changed;
+            let out = ui.end_frame(col([ra.el, rb.el]));
+            (changed_a, changed_b, out.clipboard)
+        };
+
+        let _ = step(&mut ui, Input::default(), &mut a, &mut b);
+        // Focus Entry A, select all, and start Cut (no ack yet).
+        ui.focus("entry_a");
+        let _ = step(
+            &mut ui,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('a'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut a,
+            &mut b,
+        );
+        let (ca, _, clip) = step(
+            &mut ui,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('x'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut a,
+            &mut b,
+        );
+        assert!(!ca);
+        assert_eq!(clip.as_deref(), Some("entry alpha"));
+        assert_eq!(a, "entry alpha");
+
+        // Before Entry A's ack arrives, Entry B cuts its selection (superseding Entry A).
+        ui.focus("entry_b");
+        let _ = step(
+            &mut ui,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('a'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut a,
+            &mut b,
+        );
+        let (_, cb, clip_b) = step(
+            &mut ui,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('x'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut a,
+            &mut b,
+        );
+        assert!(!cb);
+        assert_eq!(clip_b.as_deref(), Some("entry beta"));
+
+        // Host acknowledges Entry B's write -> Entry A renders first in tree order and must NOT
+        // steal the ack or delete "entry alpha", while Entry B receives the ack and cuts cleanly.
+        ui.acknowledge_clipboard_write(true);
+        let (ca, cb, _) = step(&mut ui, Input::default(), &mut a, &mut b);
+        assert!(!ca, "superseded Entry A must not delete text");
+        assert!(cb, "newer writer Entry B must receive the write ack");
+        assert_eq!(a, "entry alpha");
+        assert_eq!(b, "");
+    }
+
+    #[test]
+    fn direct_ui_set_clipboard_supersedes_pending_entry_cut() {
+        use morf::prelude::{Input, KeyPress, Size};
+
+        let (t, opts) = (Tokens::studio(), EntryOpts::default());
+        let (mut ui, mut value) = (Ui::default(), "uncopied entry".to_owned());
+        let cmd = Mods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+
+        let step = |ui: &mut Ui, input: Input, value: &mut String, direct_plugin_copy: bool| {
+            ui.begin_frame(input, Size::new(240.0, 48.0), 1.0 / 60.0);
+            let resp = entry(ui, &t, "direct_cut", value, &opts);
+            let changed = resp.changed;
+            if direct_plugin_copy {
+                // Direct `Ui::set_clipboard` bypassing `morf_kit::write_clipboard` (e.g. plugin view).
+                ui.set_clipboard("plugin text");
+            }
+            let out = ui.end_frame(resp.el);
+            (changed, out.clipboard)
+        };
+
+        let _ = step(&mut ui, Input::default(), &mut value, false);
+        ui.focus("direct_cut");
+        let _ = step(
+            &mut ui,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('a'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut value,
+            false,
+        );
+        // Entry starts Cut and a direct `ui.set_clipboard("plugin text")` supersedes it in the same frame.
+        let (changed, clip) = step(
+            &mut ui,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('x'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut value,
+            true,
+        );
+        assert!(!changed);
+        assert_eq!(clip.as_deref(), Some("plugin text"));
+        assert_eq!(value, "uncopied entry");
+
+        // Host acknowledges `"plugin text"` write -> Entry must NOT delete `"uncopied entry"`.
+        ui.acknowledge_clipboard_write(true);
+        let (changed, _) = step(&mut ui, Input::default(), &mut value, false);
+        assert!(
+            !changed,
+            "direct ui.set_clipboard must supersede pending entry cut"
+        );
+        assert_eq!(value, "uncopied entry");
     }
 }

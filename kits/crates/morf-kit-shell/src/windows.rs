@@ -2,9 +2,12 @@
 //! plugin elsewhere.
 
 use std::cell::{RefCell, RefMut};
+use std::fmt;
 use std::rc::Rc;
 
-use moose_morf::{EditorWindows, PopupWindowHost, PopupWindowSpec, supports_native_popups};
+use moose_morf::{
+    EditorWindows, FloatingWindowRole, PopupWindowHost, PopupWindowSpec, supports_native_popups,
+};
 use morf::host::View;
 use morf::prelude::{El, Key, Mods, Ui};
 use morf_kit::Tokens;
@@ -29,6 +32,58 @@ pub const ABOUT_WINDOW: (u32, u32) = (680, 460);
 
 /// Compact native popup window size for a single-column About modal (no changelog).
 pub const ABOUT_COMPACT_WINDOW: (u32, u32) = (380, 260);
+
+/// Maps a [`ShellModal`] to its semantic [`FloatingWindowRole`] so native child windows are
+/// attributed accurately in diagnostics without inferring roles from localized titles.
+#[must_use]
+pub const fn modal_window_role(modal: ShellModal) -> FloatingWindowRole {
+    match modal {
+        ShellModal::Settings => FloatingWindowRole::Settings,
+        ShellModal::About => FloatingWindowRole::About,
+        ShellModal::Diagnostics => FloatingWindowRole::Diagnostics,
+        ShellModal::License => FloatingWindowRole::License,
+        ShellModal::None => FloatingWindowRole::Popup,
+    }
+}
+
+/// Reason a shell modal fell back from a native floating window to an inline overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupFallbackReason {
+    /// Host window capabilities do not allow native floating child windows.
+    UnsupportedHost,
+    /// Hosted macOS plugins keep License activation inline for reliable input delivery.
+    HostedMacOsInline,
+    /// Native popup open was refused by the platform window manager.
+    PlatformRefused,
+    /// An open native child popup window failed while ticking and fell back inline.
+    ChildTickFailed,
+}
+
+impl fmt::Display for PopupFallbackReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedHost => f.write_str("host does not support native floating popups"),
+            Self::HostedMacOsInline => f.write_str("hosted macOS keeps license activation inline"),
+            Self::PlatformRefused => f.write_str("platform refused native popup window open"),
+            Self::ChildTickFailed => f.write_str("native popup child window failed while ticking"),
+        }
+    }
+}
+
+/// Diagnostic record retained by [`ShellWindows`] when a native popup is refused or falls back
+/// to an inline overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupRefusalRecord {
+    pub modal: ShellModal,
+    pub role: FloatingWindowRole,
+    pub reason: PopupFallbackReason,
+}
+
+impl fmt::Display for PopupRefusalRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} ({:?}): {}", self.modal, self.role, self.reason)
+    }
+}
 
 /// What a plugin shows in its surfaces, whichever window they are in.
 pub trait Pages: 'static {
@@ -56,6 +111,8 @@ pub struct ShellWindows<P> {
     popups: PopupWindowHost<ShellModal>,
     shared: Rc<RefCell<Shared<P>>>,
     about_compact: Option<bool>,
+    last_popup_refusal: Option<PopupRefusalRecord>,
+    reported_fallback_modal: Option<ShellModal>,
     #[cfg(test)]
     hosted_macos_override: Option<bool>,
 }
@@ -72,9 +129,18 @@ impl<P: Pages> ShellWindows<P> {
     /// The surfaces of the plugin `name`.
     #[must_use]
     pub fn new(name: &'static str, windows: EditorWindows, host: ShellHost, pages: P) -> Self {
+        let mut popups = PopupWindowHost::new(supports_native_popups(&windows));
+        for modal in [
+            ShellModal::Settings,
+            ShellModal::About,
+            ShellModal::Diagnostics,
+            ShellModal::License,
+        ] {
+            popups.set_window_role(modal, modal_window_role(modal));
+        }
         Self {
             name,
-            popups: PopupWindowHost::new(supports_native_popups(&windows)),
+            popups,
             windows,
             shared: Rc::new(RefCell::new(Shared {
                 shell: Shell::new(host),
@@ -82,9 +148,23 @@ impl<P: Pages> ShellWindows<P> {
                 acted: false,
             })),
             about_compact: None,
+            last_popup_refusal: None,
+            reported_fallback_modal: None,
             #[cfg(test)]
             hosted_macos_override: None,
         }
+    }
+
+    /// Most recent native popup refusal or inline fallback diagnostic, if any.
+    #[must_use]
+    pub const fn last_popup_refusal(&self) -> Option<PopupRefusalRecord> {
+        self.last_popup_refusal
+    }
+
+    /// Takes and clears the most recent native popup refusal diagnostic, if any.
+    #[must_use]
+    pub fn take_popup_refusal(&mut self) -> Option<PopupRefusalRecord> {
+        self.last_popup_refusal.take()
     }
 
     fn is_hosted_macos(&self) -> bool {
@@ -127,12 +207,16 @@ impl<P: Pages> ShellWindows<P> {
     pub fn show(&mut self, ui: &mut Ui, t: &Tokens) -> Option<El> {
         self.poll();
         let modal = self.active();
+        if !modal.is_open() || self.reported_fallback_modal.is_some_and(|m| m != modal) {
+            self.reported_fallback_modal = None;
+        }
         if modal != ShellModal::About {
             self.about_compact = None;
         }
         let mut size = if modal == ShellModal::License && self.is_hosted_macos() {
             // Keep license activation inline inside hosted macOS plugins where floating child
             // windows can be obscured or rendered unclickable by host window servers.
+            self.record_fallback_once(ShellModal::License, PopupFallbackReason::HostedMacOsInline);
             None
         } else {
             modal
@@ -153,6 +237,10 @@ impl<P: Pages> ShellWindows<P> {
             }
         }
         let spec = size.map(|size| (modal, self.spec(modal, size)));
+        if let Some((m, _)) = &spec {
+            self.popups.set_window_role(*m, modal_window_role(*m));
+        }
+        let was_native = self.popups.is_native_active();
         let shared = &self.shared;
         let native = self.popups.sync(&self.windows, spec.as_slice(), |modal| {
             Box::new(Window {
@@ -161,8 +249,16 @@ impl<P: Pages> ShellWindows<P> {
                 held: false,
             })
         });
+        if !native && let Some((m, _)) = &spec {
+            if !supports_native_popups(&self.windows) {
+                self.record_fallback_once(*m, PopupFallbackReason::UnsupportedHost);
+            } else if was_native && !self.popups.is_native_active() {
+                self.record_fallback(*m, PopupFallbackReason::PlatformRefused);
+            }
+        }
         let Shared { shell, pages, .. } = &mut *self.shared.borrow_mut();
         if native && spec.is_some() {
+            self.reported_fallback_modal = None;
             shell.apply(ui);
             return None;
         }
@@ -174,22 +270,48 @@ impl<P: Pages> ShellWindows<P> {
         self.poll() | std::mem::take(&mut self.shared.borrow_mut().acted)
     }
 
+    fn record_fallback(&mut self, modal: ShellModal, reason: PopupFallbackReason) {
+        self.reported_fallback_modal = Some(modal);
+        self.last_popup_refusal = Some(PopupRefusalRecord {
+            modal,
+            role: modal_window_role(modal),
+            reason,
+        });
+    }
+
+    fn record_fallback_once(&mut self, modal: ShellModal, reason: PopupFallbackReason) {
+        if self.reported_fallback_modal != Some(modal) {
+            self.record_fallback(modal, reason);
+        }
+    }
+
     /// Learns which windows opened, failed, or were closed.
     fn poll(&mut self) -> bool {
+        let was_native = self.popups.is_native_active();
+        let active_modal = self.active();
         let changed = self.popups.poll(&self.windows);
         let failed = self.popups.take_failed();
         let closed = self.popups.take_closed();
-        self.apply_poll_outcomes(changed, &failed, &closed)
+        let became_refused = was_native && !self.popups.is_native_active();
+        self.apply_poll_outcomes(changed, became_refused, active_modal, &failed, &closed)
     }
 
     /// Reconciles drained popup outcomes: intentional closes dismiss `shell`, while native popup
-    /// failures leave `shell.active()` open so the next `show()` renders inline as a fallback.
+    /// failures leave `shell.active()` open so the next `show()` renders inline as a fallback and
+    /// retain the refusal diagnostic for callers.
     fn apply_poll_outcomes(
         &mut self,
         changed: bool,
+        became_refused: bool,
+        active_modal: ShellModal,
         failed: &[ShellModal],
         closed: &[ShellModal],
     ) -> bool {
+        if let Some(&modal) = failed.first() {
+            self.record_fallback(modal, PopupFallbackReason::ChildTickFailed);
+        } else if became_refused && active_modal.is_open() {
+            self.record_fallback(active_modal, PopupFallbackReason::PlatformRefused);
+        }
         for &modal in closed {
             let shell = &mut self.shared.borrow_mut().shell;
             if shell.active() == modal {
@@ -615,10 +737,13 @@ mod tests {
         // 3. Child tick failure (`take_failed()`) wakes the main view without closing `shell`,
         //    whereas `take_closed()` dismisses `shell`.
         assert!(
-            fallback_h
-                .view
-                .0
-                .apply_poll_outcomes(false, &[ShellModal::License], &[]),
+            fallback_h.view.0.apply_poll_outcomes(
+                false,
+                true,
+                ShellModal::License,
+                &[ShellModal::License],
+                &[],
+            ),
             "non-empty `failed` must wake the main view even when `changed` is false"
         );
         assert_eq!(
@@ -627,16 +752,159 @@ mod tests {
             "failed popup must keep the modal active for inline fallback"
         );
         assert!(fallback_h.view.0.covers());
+        assert_eq!(
+            fallback_h.view.0.last_popup_refusal(),
+            Some(PopupRefusalRecord {
+                modal: ShellModal::License,
+                role: FloatingWindowRole::License,
+                reason: PopupFallbackReason::ChildTickFailed,
+            })
+        );
 
-        let _ = fallback_h
-            .view
-            .0
-            .apply_poll_outcomes(false, &[], &[ShellModal::License]);
+        let _ = fallback_h.view.0.apply_poll_outcomes(
+            false,
+            false,
+            ShellModal::License,
+            &[],
+            &[ShellModal::License],
+        );
         assert_eq!(
             fallback_h.view.0.active(),
             ShellModal::None,
             "closed popup must dismiss `shell`"
         );
         assert!(!fallback_h.view.0.covers());
+    }
+
+    #[test]
+    fn semantic_modal_roles_and_refusal_reasons_are_retained() {
+        // Every ShellModal variant maps to its semantic FloatingWindowRole.
+        assert_eq!(
+            modal_window_role(ShellModal::Settings),
+            FloatingWindowRole::Settings
+        );
+        assert_eq!(
+            modal_window_role(ShellModal::About),
+            FloatingWindowRole::About
+        );
+        assert_eq!(
+            modal_window_role(ShellModal::Diagnostics),
+            FloatingWindowRole::Diagnostics
+        );
+        assert_eq!(
+            modal_window_role(ShellModal::License),
+            FloatingWindowRole::License
+        );
+        assert_eq!(
+            modal_window_role(ShellModal::None),
+            FloatingWindowRole::Popup
+        );
+
+        // 1. Unsupported host retains UnsupportedHost refusal with semantic role once per opening.
+        let (mut unsupported, _) = plugin(WindowCaps::default());
+        unsupported.click("open");
+        unsupported.frame(Input::default());
+        assert!(unsupported.view.0.covers());
+        let rec = unsupported
+            .view
+            .0
+            .take_popup_refusal()
+            .expect("unsupported refusal recorded");
+        assert_eq!(
+            rec,
+            PopupRefusalRecord {
+                modal: ShellModal::Settings,
+                role: FloatingWindowRole::Settings,
+                reason: PopupFallbackReason::UnsupportedHost,
+            }
+        );
+        assert!(rec.to_string().contains("Settings"));
+        // Subsequent frames while Settings remains open must NOT regenerate the refusal record.
+        for _ in 0..3 {
+            unsupported.frame(Input::default());
+            assert_eq!(unsupported.view.0.take_popup_refusal(), None);
+        }
+        // Closing and reopening Settings records a fresh fallback transition.
+        unsupported.view.0.shell().close();
+        unsupported.frame(Input::default());
+        unsupported.view.0.shell().open(ShellModal::Settings);
+        unsupported.frame(Input::default());
+        assert_eq!(
+            unsupported.view.0.take_popup_refusal(),
+            Some(PopupRefusalRecord {
+                modal: ShellModal::Settings,
+                role: FloatingWindowRole::Settings,
+                reason: PopupFallbackReason::UnsupportedHost,
+            })
+        );
+
+        // 2. Hosted macOS inline License retains HostedMacOsInline with License role once per opening.
+        let caps = native_caps();
+        let (mut hosted, _) = plugin(caps);
+        hosted.view.0.set_hosted_macos_for_test(true);
+        hosted.click("license");
+        hosted.frame(Input::default());
+        assert_eq!(
+            hosted.view.0.take_popup_refusal(),
+            Some(PopupRefusalRecord {
+                modal: ShellModal::License,
+                role: FloatingWindowRole::License,
+                reason: PopupFallbackReason::HostedMacOsInline,
+            })
+        );
+        for _ in 0..3 {
+            hosted.frame(Input::default());
+            assert_eq!(hosted.view.0.take_popup_refusal(), None);
+        }
+        hosted.view.0.shell().close();
+        hosted.frame(Input::default());
+        hosted.view.0.shell().open(ShellModal::License);
+        hosted.frame(Input::default());
+        assert_eq!(
+            hosted.view.0.take_popup_refusal(),
+            Some(PopupRefusalRecord {
+                modal: ShellModal::License,
+                role: FloatingWindowRole::License,
+                reason: PopupFallbackReason::HostedMacOsInline,
+            })
+        );
+
+        // 3. Platform refusal during open retains PlatformRefused while recovering inline.
+        let owner = headless_owner(caps);
+        let mut refusing_manager = PluginWindowManager::new(WindowCaps::default());
+        let (mut refused, refused_windows) = plugin(caps);
+        refused.view.0.shell().open(ShellModal::Diagnostics);
+        refused.frame(Input::default());
+        assert!(refused_windows.flush_into(&mut refusing_manager, &owner));
+        assert!(refused.view.changed());
+        assert_eq!(refused.view.0.active(), ShellModal::Diagnostics);
+        assert!(refused.view.0.covers());
+        assert_eq!(
+            refused.view.0.last_popup_refusal(),
+            Some(PopupRefusalRecord {
+                modal: ShellModal::Diagnostics,
+                role: FloatingWindowRole::Diagnostics,
+                reason: PopupFallbackReason::PlatformRefused,
+            })
+        );
+        assert!(refused.view.0.take_popup_refusal().is_some());
+        assert_eq!(refused.view.0.last_popup_refusal(), None);
+
+        // 4. Native popups for all 4 modals open cleanly with semantic roles registered.
+        let mut manager = PluginWindowManager::new(owner.window_caps());
+        let (mut ok, ok_windows) = plugin(caps);
+        for modal in [
+            ShellModal::Settings,
+            ShellModal::About,
+            ShellModal::Diagnostics,
+            ShellModal::License,
+        ] {
+            ok.view.0.shell().open(modal);
+            ok.frame(Input::default());
+            assert!(ok_windows.flush_into(&mut manager, &owner));
+            assert_eq!(manager.count(), 1, "expected native popup for {modal:?}");
+            assert!(!ok.view.0.covers());
+            assert_eq!(ok.view.0.last_popup_refusal(), None);
+        }
     }
 }

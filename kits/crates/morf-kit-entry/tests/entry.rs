@@ -465,7 +465,8 @@ fn secret_entry_masks_ime_preedit_and_never_leaks_on_cut() {
         "secret IME preedit must NOT render raw unmasked characters"
     );
 
-    // Ctrl+X cut on a secret entry deletes selected text without leaking to clipboard.
+    // Ctrl+X cut on a secret entry is disabled (matching the context menu): it emits zero
+    // clipboard payload and preserves the secret text rather than silently deleting it.
     let mut secret_val = String::from("topsecret");
     let opts = EntryOpts {
         secret: true,
@@ -483,7 +484,10 @@ fn secret_entry_masks_ime_preedit_and_never_leaks_on_cut() {
     press_key(&mut b, Key::Char('x'), true, &mut build);
     let cut_clip = b.clipboard.take();
     drop(build);
-    assert_eq!(secret_val, "");
+    assert_eq!(
+        secret_val, "topsecret",
+        "secret Ctrl+X must not silently delete text without copying"
+    );
     assert_eq!(
         cut_clip, None,
         "secret Ctrl+X must emit zero clipboard payload"
@@ -527,7 +531,7 @@ fn entry_supports_cua_clipboard_chords_and_secret_guard() {
     );
     assert_eq!(b.clipboard.as_deref(), Some("alpha beta"));
 
-    // Shift+Delete cuts selection to clipboard and supports Undo.
+    // Shift+Delete cuts selection to clipboard once write succeeds, and supports Undo.
     b.frame(
         Input {
             keys: vec![KeyPress {
@@ -542,6 +546,9 @@ fn entry_supports_cua_clipboard_chords_and_secret_guard() {
         &mut |ui| build(ui, &mut value),
     );
     assert_eq!(b.clipboard.as_deref(), Some("alpha beta"));
+    assert_eq!(value, "alpha beta");
+    b.ui.acknowledge_clipboard_write(true);
+    b.frame(Input::default(), &mut |ui| build(ui, &mut value));
     assert_eq!(value, "");
 
     // Shift+Insert without immediate clipboard requests clipboard from host, then pastes on response
@@ -648,7 +655,10 @@ fn entry_supports_cua_clipboard_chords_and_secret_guard() {
         &mut |ui| build_s(ui, &mut secret_val),
     );
     assert_eq!(bs.clipboard, None);
-    assert_eq!(secret_val, "");
+    assert_eq!(
+        secret_val, "s3cr3t",
+        "secret Shift+Delete must not silently delete text without copying"
+    );
 }
 
 #[test]
@@ -725,11 +735,23 @@ fn entry_right_click_context_menu_supports_cut_copy_paste_select_all_and_secret_
     b.click(copy_pt, &mut |ui| build(ui, &mut value));
     assert_eq!(b.clipboard.as_deref(), Some("hello world"));
 
-    // 3. Right-click -> "Cut" (row 0) cuts selected text to clipboard and is undoable.
+    // 3. Right-click -> "Cut" (row 0) preserves selection when clipboard write fails and deletes
+    // selected text (with undo) once clipboard write succeeds.
     right_click(&mut b, entry_center, &mut |ui| build(ui, &mut value));
     let cut_pt = centre(b.rect("ctx:0"));
     b.click(cut_pt, &mut |ui| build(ui, &mut value));
     assert_eq!(b.clipboard.as_deref(), Some("hello world"));
+    assert_eq!(value, "hello world");
+    b.ui.acknowledge_clipboard_write(false);
+    b.frame(Input::default(), &mut |ui| build(ui, &mut value));
+    assert_eq!(value, "hello world");
+
+    right_click(&mut b, entry_center, &mut |ui| build(ui, &mut value));
+    let cut_pt = centre(b.rect("ctx:0"));
+    b.click(cut_pt, &mut |ui| build(ui, &mut value));
+    assert_eq!(b.clipboard.as_deref(), Some("hello world"));
+    b.ui.acknowledge_clipboard_write(true);
+    b.frame(Input::default(), &mut |ui| build(ui, &mut value));
     assert_eq!(value, "");
 
     // 4. Right-click -> "Paste" (row 2) requests clipboard, then pastes cleanly on next frame.

@@ -42,6 +42,7 @@ pub struct InlineEditState {
     clipboard_out: Option<String>,
     clipboard_request: bool,
     pending_paste: bool,
+    pending_cut: Option<String>,
 }
 
 impl InlineEditState {
@@ -88,6 +89,7 @@ impl InlineEditState {
         self.clipboard_out = None;
         self.clipboard_request = false;
         self.pending_paste = false;
+        self.pending_cut = None;
     }
 
     /// Replaces the selection, or `cut` around the caret, with `text`.
@@ -104,6 +106,7 @@ impl InlineEditState {
         let cut = if self.all { 0..next.len() } else { cut };
         self.caret = cut.start + text.len();
         self.all = false;
+        self.pending_cut = None;
         next.replace_range(cut, text);
         self.tx.preview(value, next, out);
     }
@@ -147,6 +150,7 @@ impl Behavior for InlineEdit {
             _ if event.cancels() => {
                 s.clipboard_request = false;
                 s.pending_paste = false;
+                s.pending_cut = None;
                 s.tx.cancel(value, &mut out);
             }
             Event::Blur
@@ -161,6 +165,7 @@ impl Behavior for InlineEdit {
                 let valid = self.valid.is_none_or(|ok| ok(live));
                 s.clipboard_request = false;
                 s.pending_paste = false;
+                s.pending_cut = None;
                 if valid {
                     s.tx.commit(&mut out);
                 } else {
@@ -196,26 +201,32 @@ impl Behavior for InlineEdit {
                     Key::Backspace => s.splice(value, left..at, "", &mut out),
                     Key::Delete if shift_only => {
                         if !live.is_empty() {
-                            s.clipboard_out = Some(live.to_owned());
-                            s.splice(value, 0..len, "", &mut out);
+                            let text = live.to_owned();
+                            s.clipboard_out = Some(text.clone());
+                            s.pending_cut = Some(text);
                         }
                     }
                     Key::Delete => s.splice(value, at..right, "", &mut out),
                     Key::Char('a' | 'A') if press.mods.command() => s.all = true,
                     Key::Char('c' | 'C') if press.mods.command() => {
                         if !live.is_empty() {
-                            s.clipboard_out = Some(live.to_owned());
+                            let text = live.to_owned();
+                            s.pending_cut = None;
+                            s.clipboard_out = Some(text);
                         }
                     }
                     Key::Insert if ctrl_only => {
                         if !live.is_empty() {
-                            s.clipboard_out = Some(live.to_owned());
+                            let text = live.to_owned();
+                            s.pending_cut = None;
+                            s.clipboard_out = Some(text);
                         }
                     }
                     Key::Char('x' | 'X') if press.mods.command() => {
                         if !live.is_empty() {
-                            s.clipboard_out = Some(live.to_owned());
-                            s.splice(value, 0..len, "", &mut out);
+                            let text = live.to_owned();
+                            s.clipboard_out = Some(text.clone());
+                            s.pending_cut = Some(text);
                         }
                     }
                     Key::Char('v' | 'V') if press.mods.command() => {
@@ -260,6 +271,30 @@ impl Behavior for InlineEdit {
 
     fn wants_clipboard_response(s: &InlineEditState) -> bool {
         s.pending_paste
+    }
+
+    fn wants_clipboard_write_result(s: &InlineEditState) -> bool {
+        s.pending_cut.is_some()
+    }
+
+    fn on_clipboard_write_result(
+        &self,
+        s: &mut InlineEditState,
+        value: &mut String,
+        succeeded: bool,
+    ) -> Flow<Edit<String>> {
+        let Some(expected) = s.pending_cut.take() else {
+            return Flow::default();
+        };
+        if !succeeded || value.as_str() != expected {
+            return Flow::default();
+        }
+        let Some(len) = s.draft().filter(|&d| d == expected).map(str::len) else {
+            return Flow::default();
+        };
+        let mut out = Vec::new();
+        s.splice(value, 0..len, "", &mut out);
+        Flow::used(out)
     }
 }
 
@@ -387,24 +422,41 @@ mod tests {
         let _ = b.event(&mut s, &mut v, &Event::Paste(" dB"), &g);
         assert_eq!(s.draft(), Some("-6.25 dB"));
 
-        // Platform Command+X cuts the buffer to clipboard and clears draft.
+        // Platform Command+X queues clipboard payload and waits for write ack before clearing draft.
         let flow = b.event(&mut s, &mut v, &key(Key::Char('x'), cmd), &g);
         assert!(flow.consumed);
         assert_eq!(s.take_clipboard().as_deref(), Some("-6.25 dB"));
+        assert_eq!(s.draft(), Some("-6.25 dB"));
+        // Failed clipboard write preserves the draft intact.
+        let flow = b.on_clipboard_write_result(&mut s, &mut v, false);
+        assert!(!flow.consumed);
+        assert_eq!(s.draft(), Some("-6.25 dB"));
+
+        // Retry Command+X and acknowledge success -> draft clears cleanly.
+        let flow = b.event(&mut s, &mut v, &key(Key::Char('x'), cmd), &g);
+        assert!(flow.consumed);
+        assert_eq!(s.take_clipboard().as_deref(), Some("-6.25 dB"));
+        let flow = b.on_clipboard_write_result(&mut s, &mut v, true);
+        assert!(flow.consumed);
         assert_eq!(s.draft(), Some(""));
 
-        // Paste back and test Shift+Delete (CUA Cut) + Cmd+X.
+        // Paste back and test Shift+Delete (CUA Cut) + Cmd+X with write acknowledgements.
         let _ = b.event(&mut s, &mut v, &Event::Paste("440"), &g);
         assert_eq!(s.draft(), Some("440"));
         let flow = b.event(&mut s, &mut v, &key(Key::Delete, shift), &g);
         assert!(flow.consumed);
         assert_eq!(s.take_clipboard().as_deref(), Some("440"));
+        assert_eq!(s.draft(), Some("440"));
+        let flow = b.on_clipboard_write_result(&mut s, &mut v, true);
+        assert!(flow.consumed);
         assert_eq!(s.draft(), Some(""));
 
         let _ = b.event(&mut s, &mut v, &Event::Paste("880"), &g);
         let flow = b.event(&mut s, &mut v, &key(Key::Char('x'), cmd), &g);
         assert!(flow.consumed);
         assert_eq!(s.take_clipboard().as_deref(), Some("880"));
+        let flow = b.on_clipboard_write_result(&mut s, &mut v, true);
+        assert!(flow.consumed);
         assert_eq!(s.draft(), Some(""));
     }
 
@@ -516,7 +568,7 @@ mod tests {
         assert!(!bench.clipboard_requested);
         assert_eq!(text, "250 Hz +");
 
-        // Ctrl+X copies full buffer and clears draft.
+        // Ctrl+X queues clipboard payload and preserves draft on failed write ack.
         run(
             &mut bench,
             Input {
@@ -530,6 +582,218 @@ mod tests {
             &mut open_once,
         );
         assert_eq!(bench.clipboard.as_deref(), Some("250 Hz +"));
+        assert_eq!(text, "250 Hz +");
+        bench.ui.acknowledge_clipboard_write(false);
+        run(&mut bench, Input::default(), &mut text, &mut open_once);
+        assert_eq!(text, "250 Hz +");
+
+        // Retrying Ctrl+X with a successful write ack clears the draft.
+        run(
+            &mut bench,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('x'),
+                    mods: ctrl,
+                }],
+                ..Input::default()
+            },
+            &mut text,
+            &mut open_once,
+        );
+        assert_eq!(bench.clipboard.as_deref(), Some("250 Hz +"));
+        bench.ui.acknowledge_clipboard_write(true);
+        run(&mut bench, Input::default(), &mut text, &mut open_once);
         assert_eq!(text, "");
+    }
+
+    #[test]
+    fn inline_edit_preserves_external_model_replacement_and_superseded_cut() {
+        use morf::prelude::{A11y, Input, block};
+
+        use crate::behavior::Cx;
+        use crate::testing::Bench;
+
+        // 1. Direct reducer: if the external model replaces `value` while a cut is pending,
+        //    `on_clipboard_write_result(true)` must NOT overwrite the external replacement.
+        let (b, g) = (InlineEdit::new(), Geometry::default());
+        let (mut s, mut v) = (InlineEditState::default(), "120 Hz".to_owned());
+        let cmd = Mods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        let _ = b.event(
+            &mut s,
+            &mut v,
+            &Event::Key {
+                press: KeyPress {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                },
+                ring: true,
+            },
+            &g,
+        );
+        let _ = b.event(
+            &mut s,
+            &mut v,
+            &Event::Key {
+                press: KeyPress {
+                    key: Key::Char('x'),
+                    mods: cmd,
+                },
+                ring: true,
+            },
+            &g,
+        );
+        assert_eq!(s.take_clipboard().as_deref(), Some("120 Hz"));
+        // External model updates `v` before the clipboard write ack arrives.
+        v = "999 Hz".to_owned();
+        let flow = b.on_clipboard_write_result(&mut s, &mut v, true);
+        assert!(!flow.consumed);
+        assert_eq!(v, "999 Hz", "external model replacement must be preserved");
+
+        // 2. Through Cx: if another widget issues a newer `write_clipboard` before ack arrives,
+        //    InlineEdit must treat its cut as superseded and NOT steal the newer ack or clear text.
+        let mut bench = Bench::new((160.0, 40.0));
+        let mut text = "440 Hz".to_owned();
+        let mut open_once = true;
+        let mut newer_token = None;
+        let mut newer_result = None;
+        let step = |bench: &mut Bench,
+                    input: Input,
+                    text: &mut String,
+                    open_once: &mut bool,
+                    queue_newer: bool,
+                    newer_token: &mut Option<crate::ClipboardWriteToken>,
+                    newer_result: &mut Option<crate::ClipboardWriteStatus>| {
+            bench.frame(input, &mut |ui| {
+                let mut cx = Cx::new(ui);
+                if std::mem::take(open_once) {
+                    cx.open_edit("freq", text);
+                }
+                let _ = cx.run("freq", &InlineEdit::new(), text);
+                if let Some(tok) = *newer_token {
+                    let status = crate::take_clipboard_write_result_for(ui, tok);
+                    if !matches!(status, crate::ClipboardWriteStatus::Pending) {
+                        *newer_token = None;
+                    }
+                    *newer_result = Some(status);
+                }
+                if queue_newer {
+                    *newer_token = Some(crate::write_clipboard(ui, "other payload"));
+                }
+                block(120.0, 24.0)
+                    .control(A11y::new("Frequency", "textbox"))
+                    .id("freq")
+            });
+        };
+
+        step(
+            &mut bench,
+            Input::default(),
+            &mut text,
+            &mut open_once,
+            false,
+            &mut newer_token,
+            &mut newer_result,
+        );
+        // InlineEdit queues Cut AND another widget queues a newer write in the same frame.
+        step(
+            &mut bench,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('x'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut text,
+            &mut open_once,
+            true,
+            &mut newer_token,
+            &mut newer_result,
+        );
+        assert_eq!(text, "440 Hz");
+        // Host acknowledges the newer write -> InlineEdit must NOT delete `text`, while the newer
+        // writer receives `Completed(true)`.
+        bench.ui.acknowledge_clipboard_write(true);
+        step(
+            &mut bench,
+            Input::default(),
+            &mut text,
+            &mut open_once,
+            false,
+            &mut newer_token,
+            &mut newer_result,
+        );
+        assert_eq!(
+            text, "440 Hz",
+            "superseded InlineEdit cut must not delete text"
+        );
+        assert_eq!(
+            newer_result,
+            Some(crate::ClipboardWriteStatus::Completed(true)),
+            "newer clipboard writer must receive the ack untouched"
+        );
+
+        // 3. Direct `ui.set_clipboard("plugin text")` (bypassing `morf_kit::write_clipboard`)
+        //    must also supersede a pending InlineEdit cut so `ack(true)` preserves `text`.
+        let mut direct_bench = Bench::new((160.0, 40.0));
+        let mut direct_text = "880 Hz".to_owned();
+        let mut direct_open = true;
+        let run_direct = |bench: &mut Bench,
+                          input: Input,
+                          text: &mut String,
+                          open_once: &mut bool,
+                          direct_copy: bool| {
+            bench.frame(input, &mut |ui| {
+                let mut cx = Cx::new(ui);
+                if std::mem::take(open_once) {
+                    cx.open_edit("freq", text);
+                }
+                let _ = cx.run("freq", &InlineEdit::new(), text);
+                if direct_copy {
+                    ui.set_clipboard("plugin text");
+                }
+                block(120.0, 24.0)
+                    .control(A11y::new("Frequency", "textbox"))
+                    .id("freq")
+            });
+        };
+        run_direct(
+            &mut direct_bench,
+            Input::default(),
+            &mut direct_text,
+            &mut direct_open,
+            false,
+        );
+        run_direct(
+            &mut direct_bench,
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Char('x'),
+                    mods: cmd,
+                }],
+                ..Input::default()
+            },
+            &mut direct_text,
+            &mut direct_open,
+            true,
+        );
+        assert_eq!(direct_bench.clipboard.as_deref(), Some("plugin text"));
+        assert_eq!(direct_text, "880 Hz");
+        direct_bench.ui.acknowledge_clipboard_write(true);
+        run_direct(
+            &mut direct_bench,
+            Input::default(),
+            &mut direct_text,
+            &mut direct_open,
+            false,
+        );
+        assert_eq!(
+            direct_text, "880 Hz",
+            "direct ui.set_clipboard must supersede pending InlineEdit cut"
+        );
     }
 }

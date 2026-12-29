@@ -159,6 +159,7 @@ struct Slot<S> {
     other: Option<(Button, Id)>,
     at: Vec2,
     focused: bool,
+    pending_clipboard_token: Option<crate::ClipboardWriteToken>,
 }
 
 /// The value from before a [`Bind`] gesture, in the model's own type.
@@ -233,6 +234,41 @@ impl<'u> Cx<'u> {
         }
 
         let mut slot = std::mem::take(ui.local::<Slot<B::State>>(id));
+        if B::wants_clipboard_write_result(&slot.state) {
+            if let Some(token) = slot.pending_clipboard_token {
+                match crate::take_clipboard_write_result_for(ui, token) {
+                    crate::ClipboardWriteStatus::Pending => {}
+                    crate::ClipboardWriteStatus::Superseded => {
+                        slot.pending_clipboard_token = None;
+                        let Flow {
+                            out,
+                            consumed,
+                            wake,
+                        } = behavior.on_clipboard_write_result(&mut slot.state, value, false);
+                        action.out.extend(out);
+                        action.consumed |= consumed;
+                        if wake {
+                            ui.request_frame();
+                        }
+                    }
+                    crate::ClipboardWriteStatus::Completed(succeeded) => {
+                        slot.pending_clipboard_token = None;
+                        let Flow {
+                            out,
+                            consumed,
+                            wake,
+                        } = behavior.on_clipboard_write_result(&mut slot.state, value, succeeded);
+                        action.out.extend(out);
+                        action.consumed |= consumed;
+                        if wake {
+                            ui.request_frame();
+                        }
+                    }
+                }
+            }
+        } else {
+            slot.pending_clipboard_token = None;
+        }
         let (text, paste_text, empty_clip_response) = if B::wants_text(&slot.state) {
             let typed = ui.take_text(id).unwrap_or_default();
             let mut pasted = ui.focused(id).then(|| ui.take_paste()).flatten();
@@ -285,7 +321,11 @@ impl<'u> Cx<'u> {
             router::consume_escape(ui);
         }
         if let Some(clip) = B::take_clipboard(&mut slot.state) {
-            ui.set_clipboard(clip);
+            let token = crate::write_clipboard(ui, clip);
+            slot.pending_clipboard_token =
+                B::wants_clipboard_write_result(&slot.state).then_some(token);
+        } else if !B::wants_clipboard_write_result(&slot.state) {
+            slot.pending_clipboard_token = None;
         }
         if B::take_clipboard_request(&mut slot.state) {
             ui.request_clipboard();
@@ -295,7 +335,10 @@ impl<'u> Cx<'u> {
         router::mark_slot_state(
             ui,
             key,
-            slot.focused || slot.primary.is_some() || slot.other.is_some(),
+            slot.focused
+                || slot.primary.is_some()
+                || slot.other.is_some()
+                || slot.pending_clipboard_token.is_some(),
         );
         *ui.local::<Slot<B::State>>(id) = slot;
         action

@@ -93,6 +93,22 @@ pub trait Behavior {
     fn wants_clipboard_response(_state: &Self::State) -> bool {
         false
     }
+
+    /// Whether `state` is awaiting a native clipboard write acknowledgement
+    /// (`Ui::take_clipboard_write_result`).
+    fn wants_clipboard_write_result(_state: &Self::State) -> bool {
+        false
+    }
+
+    /// Delivers the OS clipboard write acknowledgement to `state`.
+    fn on_clipboard_write_result(
+        &self,
+        _state: &mut Self::State,
+        _value: &mut Self::Value,
+        _succeeded: bool,
+    ) -> Flow<Self::Out> {
+        Flow::default()
+    }
 }
 
 /// A behaviour's lasting state, for driving it by hand: tests, or a surface with its own events.
