@@ -2408,29 +2408,6 @@ pub(crate) fn keyed_fns_frame() {
     });
 }
 
-pub fn icon_svg(anim: &morf_geometry::AnimatedSvg, time_s: f32, size_px: f32) -> El {
-    let sampled = anim.sample(time_s);
-    let draw = if anim.width > 0.0 && anim.height > 0.0 {
-        sampled.transform(size_px / anim.width, size_px / anim.height, 0.0, 0.0)
-    } else {
-        sampled
-    };
-    canvas(vec![draw]).size(size_px, size_px)
-}
-
-pub fn icon_morph(from: &Path, to: &Path, t: f32, size_px: f32, color: Color) -> El {
-    let mut morphed = morf_geometry::morph_paths(from, to, t, 32);
-    let b = morphed.bounds();
-    if b.w > 0.0 && b.h > 0.0 && b.max_x() <= 1.05 && b.max_y() <= 1.05 && size_px > 1.5 {
-        morphed = morphed.map_points(|p| morf_geometry::Point::new(p.x * size_px, p.y * size_px));
-    }
-    canvas(vec![Draw::fill(
-        morphed,
-        Paint::Solid(color.to_linear_rgba().to_array()),
-    )])
-    .size(size_px, size_px)
-}
-
 #[inline]
 pub const fn pct(v: f32) -> Len {
     Len::Pct(v)

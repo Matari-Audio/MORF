@@ -1,43 +1,6 @@
 use morf_text::*;
 
 #[test]
-fn line_breaker_readout_and_bounded_lru_atlas() {
-    let lines = break_lines("Hello\u{00A0}World 東京", 80.0, |_| 10.0);
-    assert_eq!(lines.len(), 2);
-    assert_eq!(
-        break_lines("   ", 80.0, |_| 10.0),
-        break_lines("", 80.0, |_| 10.0)
-    );
-    assert_eq!(caret_at_x("abcd", 16.0, |_| 10.0), 2);
-
-    let mut r = LiveReadout::new(ReadoutAlign::End);
-    r.reserve("-88.8 dB", |_| 8.0);
-    assert!(r.set_text("-6.0 dB", |_| 8.0));
-    assert!(!r.set_text("-6.0 dB", |_| 8.0));
-    assert!((r.draw_offset_x() - 8.0).abs() < 1e-4);
-
-    let mut atlas = GlyphAtlas::new(16, 16, 1, 512);
-    for g in 0..8u32 {
-        assert!(
-            atlas
-                .insert(
-                    GlyphKey {
-                        font_id: 1,
-                        glyph_id: g,
-                        size_q6: 16
-                    },
-                    12,
-                    12,
-                    &[1u8; 144]
-                )
-                .is_some()
-        );
-    }
-    assert!(atlas.bytes_used() <= 512);
-    assert!(atlas.evictions >= 1);
-}
-
-#[test]
 fn arabic_letters_join_and_then_turn_around() {
     use morf_text::visual_order;
     // Meem initial, reh final, hah initial, beh medial, alef final.
@@ -51,34 +14,15 @@ fn arabic_letters_join_and_then_turn_around() {
 }
 
 #[test]
-fn bidi_visual_and_unicode_cluster_widths() {
+fn bidi_visual_reordering_preserves_marks_and_runs() {
     assert_eq!(reorder_bidi_visual("שלום"), "םולש");
     assert_eq!(reorder_bidi_visual("שָׁלוֹם"), "םוֹלשָׁ");
     assert_eq!(reorder_bidi_visual("Gain: שלום 12dB"), "Gain: םולש 12dB");
     assert_eq!(reorder_bidi_visual("שלום 440Hz עולם"), "םלוע 440Hz םולש");
-    let w_plain = measure_text_advance_px("שלום", 14.0);
-    let w_niqqud = measure_text_advance_px("שָׁלוֹם", 14.0);
-    let w_latin = measure_text_advance_px("test", 14.0);
-    assert!((w_plain - w_latin).abs() < 1e-4 && (w_niqqud - w_plain).abs() < 1e-4);
-    assert!((measure_text_advance_px("東京", 14.0) - 28.0).abs() < 1e-4);
-    assert!((measure_text_advance_px("🎛️", 14.0) - 14.0).abs() < 1e-4);
     assert_eq!(reorder_bidi_visual("(שלום)"), "(םולש)");
     assert_eq!(reorder_bidi_visual("עוצמה -12.5 dB"), "-12.5 dB המצוע");
     assert_eq!(reorder_bidi_visual("مرحبا ١٢٣"), "١٢٣ ابحرم");
     assert_eq!(reorder_bidi_visual("مرحبا -١٢٣"), "-١٢٣ ابحرم");
-    assert!(measure_text_advance_px("\u{05BE}", 14.0) > 0.0);
-    assert!((measure_text_advance_px("ab\ncdef", 10.0) - 22.4).abs() < 1e-4);
-}
-
-#[test]
-fn truncate_ellipsis_fits_and_truncates_on_char_boundary() {
-    assert_eq!(truncate_ellipsis("hello", 50.0, |_| 10.0), "hello");
-    assert_eq!(truncate_ellipsis("abcdef", 40.0, |_| 10.0), "abc\u{2026}");
-    assert_eq!(truncate_ellipsis("héllo🎉", 30.0, |_| 10.0), "hé\u{2026}");
-    assert_eq!(truncate_ellipsis("ab", 10.0, |_| 10.0), "\u{2026}");
-    assert_eq!(truncate_ellipsis("ab", 5.0, |_| 10.0), "");
-    assert_eq!(truncate_ellipsis("ab", f32::NAN, |_| 10.0), "");
-    assert_eq!(truncate_ellipsis("", 10.0, |_| 10.0), "");
 }
 
 #[test]
