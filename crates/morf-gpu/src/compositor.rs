@@ -457,6 +457,10 @@ fn parallel_rows<F>(
 }
 
 impl LinearFramebuffer {
+    /// Upper byte cap above which oversized framebuffer capacity is trimmed when shrinking to less
+    /// than half the allocated buffer, avoiding both per-drag reallocation and unbounded retention.
+    pub const MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+
     /// Allocates a transparent black premultiplied linear-light framebuffer.
     pub fn new(width: u32, height: u32) -> Self {
         Self {
@@ -476,11 +480,88 @@ impl LinearFramebuffer {
         }
     }
 
-    /// Resizes the framebuffer in place, clearing pixels to transparent black while reusing existing capacity and scratch buffers.
+    /// Heap capacity currently allocated for the linear pixel buffer in bytes.
+    #[inline]
+    #[must_use]
+    pub fn capacity_bytes(&self) -> usize {
+        self.pixels
+            .capacity()
+            .saturating_mul(std::mem::size_of::<[f32; 4]>())
+    }
+
+    /// Total heap capacity currently held by layer patch pool and effect scratch buffers in bytes.
+    #[inline]
+    #[must_use]
+    pub fn scratch_capacity_bytes(&self) -> usize {
+        let elem_bytes = std::mem::size_of::<[f32; 4]>();
+        let pool_elems: usize = self.patch_pool.iter().map(Vec::capacity).sum();
+        self.effect_scratch
+            .capacity()
+            .saturating_add(pool_elems)
+            .saturating_mul(elem_bytes)
+    }
+
+    #[inline]
+    fn trim_retained_vec(buf: &mut Vec<[f32; 4]>, needed_len: usize) {
+        let elem_bytes = std::mem::size_of::<[f32; 4]>();
+        let needed_bytes = needed_len.saturating_mul(elem_bytes);
+        let cap_bytes = buf.capacity().saturating_mul(elem_bytes);
+        if cap_bytes > needed_bytes.saturating_mul(2) && cap_bytes > Self::MAX_RETAINED_BYTES {
+            buf.shrink_to(needed_len);
+        }
+    }
+
+    fn trim_patch_pool(&mut self, needed_len: usize) {
+        let elem_bytes = std::mem::size_of::<[f32; 4]>();
+        let needed_bytes = needed_len.saturating_mul(elem_bytes);
+        for patch in &mut self.patch_pool {
+            Self::trim_retained_vec(patch, needed_len);
+        }
+        let mut total_bytes: usize = self
+            .patch_pool
+            .iter()
+            .map(|p| p.capacity().saturating_mul(elem_bytes))
+            .sum();
+        while self.patch_pool.len() > 1
+            && total_bytes > needed_bytes.saturating_mul(2)
+            && total_bytes > Self::MAX_RETAINED_BYTES
+        {
+            if let Some(dropped) = self.patch_pool.pop() {
+                total_bytes =
+                    total_bytes.saturating_sub(dropped.capacity().saturating_mul(elem_bytes));
+            }
+        }
+    }
+
+    /// Releases the backing linear pixel buffer and temporary layer/scratch allocations.
+    pub fn release(&mut self) {
+        self.width = 0;
+        self.height = 0;
+        self.pixels = Vec::new();
+        self.clip_rect = None;
+        self.clip_masks.clear();
+        self.clip_masks.shrink_to_fit();
+        self.layers.clear();
+        self.layers.shrink_to_fit();
+        self.blend_mode = BlendMode::SrcOver;
+        self.effect_scratch = Vec::new();
+        self.patch_pool = Vec::new();
+    }
+
+    /// Resizes the framebuffer in place, clearing pixels to transparent black while reusing
+    /// existing capacity and scratch buffers (shrinking only when capacity exceeds both `2×`
+    /// needed bytes and [`Self::MAX_RETAINED_BYTES`]).
     pub fn resize(&mut self, width: u32, height: u32) {
         let len = (width as usize).saturating_mul(height as usize);
         self.pixels.clear();
         self.pixels.resize(len, [0.0; 4]);
+        Self::trim_retained_vec(&mut self.pixels, len);
+        self.effect_scratch.clear();
+        Self::trim_retained_vec(&mut self.effect_scratch, len);
+        for patch in &mut self.patch_pool {
+            patch.clear();
+        }
+        self.trim_patch_pool(len);
         (self.width, self.height) = (width, height);
         self.clip_rect = None;
         self.clip_masks.clear();
@@ -516,6 +597,7 @@ impl LinearFramebuffer {
             lh as usize,
             &mut saved_patch,
         );
+        Self::trim_retained_vec(&mut saved_patch, (lw as usize).saturating_mul(lh as usize));
         let fb_w = self.width as usize;
         for dy in 0..lh as usize {
             let row = (ly as usize + dy) * fb_w + lx as usize;
@@ -548,9 +630,14 @@ impl LinearFramebuffer {
         let ([lx, ly], [lw, lh]) = (frame.origin, frame.extent);
         (self.clip_rect, self.clip_masks) = (frame.saved_clip, frame.saved_masks);
         if lw == 0 || lh == 0 {
-            self.patch_pool.push(frame.saved_patch);
+            let mut saved_patch = frame.saved_patch;
+            saved_patch.clear();
+            Self::trim_retained_vec(&mut saved_patch, 0);
+            self.patch_pool.push(saved_patch);
+            self.trim_patch_pool((self.width as usize).saturating_mul(self.height as usize));
             return;
         }
+        let patch_len = (lw as usize).saturating_mul(lh as usize);
         let mut layer_buf = std::mem::take(&mut self.effect_scratch);
         self.copy_patch_into(
             lx as usize,
@@ -559,13 +646,18 @@ impl LinearFramebuffer {
             lh as usize,
             &mut layer_buf,
         );
+        Self::trim_retained_vec(&mut layer_buf, patch_len);
         let fb_w = self.width as usize;
         for dy in 0..lh as usize {
             let (row, src_row) = ((ly as usize + dy) * fb_w + lx as usize, dy * lw as usize);
             self.pixels[row..row + lw as usize]
                 .copy_from_slice(&frame.saved_patch[src_row..src_row + lw as usize]);
         }
-        self.patch_pool.push(frame.saved_patch);
+        let mut saved_patch = frame.saved_patch;
+        saved_patch.clear();
+        Self::trim_retained_vec(&mut saved_patch, patch_len);
+        self.patch_pool.push(saved_patch);
+        self.trim_patch_pool((self.width as usize).saturating_mul(self.height as usize));
         let (steps, tail) = crate::effects::fold_effects(ops);
         crate::effects::run_effect_chain(&mut layer_buf, lw, lh, &steps, false);
         let (has_tail, [bx, by, bw, bh]) = (!tail.is_identity(), frame.bounds);
@@ -608,6 +700,11 @@ impl LinearFramebuffer {
                 *dst = blend_premul(src, *dst, frame.blend);
             }
         }
+        layer_buf.clear();
+        Self::trim_retained_vec(
+            &mut layer_buf,
+            (self.width as usize).saturating_mul(self.height as usize),
+        );
         self.effect_scratch = layer_buf;
     }
 
@@ -3343,6 +3440,70 @@ mod tests {
                 "pool must remain healthy after panic"
             );
         }
+    }
+
+    #[test]
+    fn p5_layer_patch_and_effect_scratch_reuse_and_trim_oversized() {
+        let mut fb = LinearFramebuffer::new(1200, 800);
+        fb.push_layer(
+            [0, 0, 1200, 800],
+            [0.0, 0.0, 1200.0, 800.0],
+            0.9,
+            BlendMode::SrcOver,
+            None,
+        );
+        fb.pop_layer(&[]);
+        let envelope_scratch_cap = fb.scratch_capacity_bytes();
+        assert!(
+            envelope_scratch_cap >= 1200 * 800 * std::mem::size_of::<[f32; 4]>() * 2,
+            "layer push/pop should allocate patch_pool and effect_scratch"
+        );
+
+        // Live resizes inside the bounded 1200×800 envelope reuse scratch without reallocating.
+        for (w, h) in [(900, 600), (640, 400), (1024, 700), (1200, 800)] {
+            fb.resize(w, h);
+            fb.push_layer(
+                [0, 0, w, h],
+                [0.0, 0.0, w as f32, h as f32],
+                0.8,
+                BlendMode::SrcOver,
+                None,
+            );
+            fb.pop_layer(&[]);
+            assert_eq!(
+                fb.scratch_capacity_bytes(),
+                envelope_scratch_cap,
+                "P5: layer patch/effect scratch must reuse capacity within bounded envelope at {w}×{h}"
+            );
+        }
+
+        // Oversized 2400×1600 layer (~61 MiB per scratch buffer, ~123 MiB total) trims cleanly
+        // once resized down to 400×300 (~1.92 MiB per buffer).
+        fb.resize(2400, 1600);
+        fb.push_layer(
+            [0, 0, 2400, 1600],
+            [0.0, 0.0, 2400.0, 1600.0],
+            0.9,
+            BlendMode::SrcOver,
+            None,
+        );
+        fb.pop_layer(&[]);
+        let oversized_scratch_cap = fb.scratch_capacity_bytes();
+        assert!(
+            oversized_scratch_cap > LinearFramebuffer::MAX_RETAINED_BYTES * 2,
+            "expected oversized layer scratch (>64 MiB), got {oversized_scratch_cap}"
+        );
+
+        fb.resize(400, 300);
+        let trimmed_scratch_cap = fb.scratch_capacity_bytes();
+        assert!(
+            trimmed_scratch_cap < oversized_scratch_cap / 4,
+            "P5: oversized layer patch/effect scratch must trim on shrink (was {oversized_scratch_cap}, now {trimmed_scratch_cap})"
+        );
+        assert!(
+            trimmed_scratch_cap <= LinearFramebuffer::MAX_RETAINED_BYTES,
+            "P5: trimmed scratch capacity {trimmed_scratch_cap} must stay bounded"
+        );
     }
 }
 

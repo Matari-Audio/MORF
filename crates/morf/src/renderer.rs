@@ -192,6 +192,10 @@ impl PartialEq for Pixmap {
 impl Eq for Pixmap {}
 
 impl Pixmap {
+    /// Upper byte cap above which oversized pixmap capacity is trimmed when shrinking to less
+    /// than half the allocated buffer, avoiding both per-drag reallocation and unbounded retention.
+    pub const MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+
     fn fresh_id() -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -211,6 +215,55 @@ impl Pixmap {
             id: Self::fresh_id(),
             generation: 0,
         }
+    }
+    /// Resizes the pixmap in place while reusing its existing `Vec<u8>` capacity across live
+    /// resizes (shrinking only when capacity exceeds both `2×` needed bytes and
+    /// [`Self::MAX_RETAINED_BYTES`]).
+    pub fn resize_in_place(&mut self, width: u32, height: u32) {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .expect("pixmap overflow");
+        if self.width == width && self.height == height && self.data.len() == len {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        if len <= self.data.capacity() {
+            let old_len = self.data.len();
+            if len <= old_len {
+                self.data.truncate(len);
+                self.data.fill(0);
+            } else {
+                self.data.fill(0);
+                self.data.resize(len, 0);
+            }
+        } else {
+            self.data.clear();
+            self.data.resize(len, 0);
+        }
+        let cap = self.data.capacity();
+        if cap > len.saturating_mul(2) && cap > Self::MAX_RETAINED_BYTES {
+            self.data.shrink_to(len);
+        }
+        self.bump_generation();
+    }
+    /// Releases the pixel buffer back to `0×0` with zero heap capacity (e.g. when a GPU editor
+    /// recovers cleanly from CPU fallback).
+    pub fn release(&mut self) {
+        if self.width == 0 && self.height == 0 && self.data.capacity() == 0 {
+            return;
+        }
+        self.width = 0;
+        self.height = 0;
+        self.data = Vec::new();
+        self.bump_generation();
+    }
+    /// Heap capacity currently allocated for pixel storage in bytes.
+    #[inline]
+    #[must_use]
+    pub fn capacity_bytes(&self) -> usize {
+        self.data.capacity()
     }
     #[inline]
     pub fn width(&self) -> u32 {
@@ -424,16 +477,36 @@ impl SoftwareRenderer {
         self.last_skipped_group_cmds
     }
     /// The linear framebuffer is allocated by the first CPU render at a size, so GPU-presented editors never hold it.
-    /// Drops the pixels for a `w` x `h` frame. The diff baseline stays, so [`Self::prepare_scaled`] damages only what
-    /// changed plus the newly exposed edge; [`Self::render_scene_scaled`] repaints its new framebuffer in full.
+    /// Invalidates cached CPU pixels for a `w` x `h` frame while retaining backing `LinearFramebuffer`
+    /// capacity for in-place reuse across live resizes. The diff baseline stays, so [`Self::prepare_scaled`]
+    /// damages only what changed plus the newly exposed edge; [`Self::render_scene_scaled`] repaints in full.
     pub fn resize(&mut self, w: u32, h: u32) {
-        self.fb = LinearFramebuffer::new(0, 0);
         self.tile_grid.resize(w, h);
-        self.static_fb = None;
         self.static_prefix_len = 0;
         self.static_prefix_hash = 0;
         self.last_target = None;
         self.last_damage_rects.clear();
+        self.pixels_stale = true;
+    }
+    /// Releases CPU linear framebuffers (`fb` and `static_fb`) while preserving the diff baseline
+    /// so GPU-presented editors do not retain stranded CPU raster memory after fallback recovery.
+    pub fn release_cpu_buffers(&mut self) {
+        self.fb.release();
+        self.static_fb = None;
+        self.static_prefix_len = 0;
+        self.static_prefix_hash = 0;
+        self.last_target = None;
+        self.pixels_stale = true;
+    }
+    /// Total heap capacity currently held by CPU linear framebuffers (`fb` + `static_fb`) in bytes.
+    #[inline]
+    #[must_use]
+    pub fn cpu_buffer_capacity_bytes(&self) -> usize {
+        self.fb.capacity_bytes()
+            + self
+                .static_fb
+                .as_ref()
+                .map_or(0, LinearFramebuffer::capacity_bytes)
     }
     pub fn render_scene(&mut self, scene: &ResolvedScene, pixmap: &mut Pixmap) {
         self.render_scene_scaled(scene, self.scale, pixmap);
@@ -661,6 +734,17 @@ impl SoftwareRenderer {
         }
         if self.fb.width != out.width || self.fb.height != out.height {
             self.fb.resize(out.width, out.height);
+            let needed_fb_bytes = (out.width as usize)
+                .saturating_mul(out.height as usize)
+                .saturating_mul(std::mem::size_of::<[f32; 4]>());
+            if let Some(sfb) = self.static_fb.as_mut() {
+                let sfb_cap = sfb.capacity_bytes();
+                if sfb_cap > needed_fb_bytes.saturating_mul(2)
+                    && sfb_cap > LinearFramebuffer::MAX_RETAINED_BYTES
+                {
+                    self.static_fb = None;
+                }
+            }
             self.tile_grid.resize(out.width, out.height);
             self.static_prefix_len = 0;
             self.static_prefix_hash = 0;
@@ -3411,5 +3495,121 @@ mod tests {
         let prefix = diff.tile_damage(&mut grid, 256, 256);
         assert_eq!(prefix, Some(0));
         assert_eq!(diff.skipped_records, 0);
+    }
+
+    #[test]
+    fn p5_live_resize_20_steps_reuses_capacity_and_trims_oversized() {
+        let make_scene = |w: u32, h: u32, r: f32| ResolvedScene {
+            commands: vec![PaintCmd::Quad {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: w as f32,
+                    h: h as f32,
+                },
+                radius: [0.0; 4],
+                squircle_n: 2.0,
+                fill: Some(Paint::Solid([r, 0.35, 0.65, 1.0])),
+                stroke: None,
+            }],
+            node_count: 1,
+            keyed: Vec::new(),
+            groups: Vec::new(),
+        };
+
+        // 20 live resize steps within a bounded envelope (peak 1200×800 -> 15.36 MiB fb, 3.84 MiB pixmap).
+        // Step 0 jumps to peak so steps 1..20 exercise shrink/grow/return reuse inside the envelope.
+        let steps: [(u32, u32); 20] = [
+            (1200, 800),
+            (1120, 740),
+            (960, 640),
+            (800, 520),
+            (640, 420),
+            (480, 320),
+            (400, 300),
+            (520, 360),
+            (680, 460),
+            (840, 560),
+            (1000, 680),
+            (1160, 780),
+            (1200, 800),
+            (900, 600),
+            (720, 480),
+            (560, 380),
+            (760, 500),
+            (980, 660),
+            (1100, 720),
+            (800, 500),
+        ];
+
+        let mut ren = SoftwareRenderer::new(steps[0].0, steps[0].1);
+        let mut pm = Pixmap::new(0, 0);
+
+        pm.resize_in_place(steps[0].0, steps[0].1);
+        ren.render_scene(&make_scene(steps[0].0, steps[0].1, 0.25), &mut pm);
+        let peak_pm_ptr = pm.data().as_ptr();
+        let peak_pm_cap = pm.capacity_bytes();
+        let peak_fb_ptr = ren.fb.pixels.as_ptr();
+        let peak_fb_cap = ren.cpu_buffer_capacity_bytes();
+        assert!(peak_pm_cap >= (1200 * 800 * 4));
+        assert!(peak_fb_cap >= (1200 * 800 * 16));
+
+        let mut pm_reallocs = 0usize;
+        let mut fb_reallocs = 0usize;
+        for (idx, &(w, h)) in steps.iter().enumerate().skip(1) {
+            ren.resize(w, h);
+            pm.resize_in_place(w, h);
+            let scene = make_scene(w, h, 0.2 + (idx as f32) * 0.03);
+            ren.render_scene(&scene, &mut pm);
+            assert_eq!((pm.width(), pm.height()), (w, h));
+            assert_eq!(pm.data().len(), (w as usize) * (h as usize) * 4);
+            if pm.data().as_ptr() != peak_pm_ptr || pm.capacity_bytes() != peak_pm_cap {
+                pm_reallocs += 1;
+            }
+            if ren.fb.pixels.as_ptr() != peak_fb_ptr
+                || ren.cpu_buffer_capacity_bytes() != peak_fb_cap
+            {
+                fb_reallocs += 1;
+            }
+        }
+        assert_eq!(
+            pm_reallocs, 0,
+            "Pixmap must reuse capacity with zero reallocations across all 19 post-peak steps"
+        );
+        assert_eq!(
+            fb_reallocs, 0,
+            "LinearFramebuffer must reuse capacity with zero reallocations across all 19 post-peak steps"
+        );
+
+        // Verify pixel output on the final step matches a fresh oracle identically.
+        let (fw, fh) = *steps.last().expect("steps non-empty");
+        let final_scene = make_scene(fw, fh, 0.2 + ((steps.len() - 1) as f32) * 0.03);
+        let mut oracle_pm = Pixmap::new(fw, fh);
+        let mut oracle_ren = SoftwareRenderer::new(fw, fh);
+        oracle_ren.render_scene(&final_scene, &mut oracle_pm);
+        assert_eq!(
+            pm.data(),
+            oracle_pm.data(),
+            "reused CPU framebuffer output must match fresh oracle pixel-for-pixel"
+        );
+
+        // Upper-cap trim check: grow past MAX_RETAINED_BYTES (2400×1400 -> 53.76 MiB fb), then
+        // shrink to 640×400 (4.10 MiB, <0.5× cap) and verify oversized capacity is trimmed back.
+        ren.resize(2400, 1400);
+        pm.resize_in_place(2400, 1400);
+        ren.render_scene(&make_scene(2400, 1400, 0.4), &mut pm);
+        assert!(
+            ren.cpu_buffer_capacity_bytes() > LinearFramebuffer::MAX_RETAINED_BYTES,
+            "oversized render must exceed 32 MiB cap"
+        );
+        ren.resize(640, 400);
+        pm.resize_in_place(640, 400);
+        ren.render_scene(&make_scene(640, 400, 0.6), &mut pm);
+        assert!(
+            ren.cpu_buffer_capacity_bytes() < 16 * 1024 * 1024,
+            "shrinking from >32 MiB to <0.5× needed must trim retained LinearFramebuffer capacity (got {} bytes)",
+            ren.cpu_buffer_capacity_bytes()
+        );
+        assert_eq!((pm.width(), pm.height()), (640, 400));
     }
 }

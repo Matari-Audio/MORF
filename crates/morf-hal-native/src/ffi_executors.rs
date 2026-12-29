@@ -159,6 +159,15 @@ impl DryRunFfiVerifier {
         self.atlases.retain(|a| a.id != desc.id);
         self.atlases.push(desc);
     }
+    /// Removes all registered atlas descriptors (used when rebuilding a backend device).
+    pub fn clear_atlases(&mut self) {
+        self.atlases.clear();
+    }
+    /// Whether an atlas with `id` is currently registered.
+    #[must_use]
+    pub fn has_atlas(&self, id: AtlasTextureId) -> bool {
+        self.atlases.iter().any(|a| a.id == id)
+    }
     /// Clears per-frame state and telemetry; keeps registered atlases.
     pub fn reset(&mut self, staging_capacity: usize) {
         *self = Self {
@@ -369,6 +378,10 @@ pub struct GpuSubmitReceipt {
     pub viewport: [u32; 2],
     pub command_count: usize,
     pub draw_calls: usize,
+    /// True when queued GPU compute dispatches were executed in this submission.
+    pub compute_dispatched: bool,
+    /// Number of persistent record-arena copies executed in this submission.
+    pub record_copies: usize,
     pub atlas_uploads: usize,
     pub atlas_bytes: usize,
     /// Primitive/style bytes copied again after they were serialized (0 when written in place in the GPU's ring).
@@ -383,6 +396,31 @@ pub struct GpuSubmitReceipt {
     pub gpu_ns: Option<u64>,
     /// Presentation outcome of this frame (`Shown`, `Busy`, `Hidden`, or `Retry`).
     pub present_outcome: crate::PresentOutcome,
+}
+
+impl GpuSubmitReceipt {
+    /// True when this receipt reflects an actual hardware GPU submission with executed work
+    /// (graphics/atlas commands, draws, compute dispatches, or record-arena copies), excluding
+    /// zero-command preflight skips such as ring-slot busy short-circuits.
+    #[inline]
+    #[must_use]
+    pub const fn executed_gpu_work(&self) -> bool {
+        self.hardware_dispatched
+            && (self.command_count > 0
+                || self.draw_calls > 0
+                || self.compute_dispatched
+                || self.record_copies > 0)
+    }
+
+    /// True when this receipt confirms hardware GPU progress eligible to clear recovery or
+    /// device-loss debt (`executed_gpu_work` + `Shown` + actual executed graphics or compute work).
+    #[inline]
+    #[must_use]
+    pub const fn confirms_gpu_recovery(&self) -> bool {
+        self.executed_gpu_work()
+            && (self.draw_calls > 0 || self.damage_px > 0 || self.compute_dispatched)
+            && matches!(self.present_outcome, crate::PresentOutcome::Shown)
+    }
 }
 
 /// The brightest colour a primitive of `frame` paints with: clip rects, path records and column spans also live in
@@ -564,6 +602,7 @@ pub struct GpuPresenter {
 fn rebuild_presenter_backend(presenter: &mut GpuPresenter) -> Result<bool, FfiError> {
     presenter.caps = CPU_CAPS;
     presenter.glyph_cache = morf_gpu::glyph::GlyphAtlasCache::default();
+    presenter.verifier.clear_atlases();
     presenter.record_copies.clear();
     presenter.splits.clear();
     presenter.probe_error = None;
@@ -1249,6 +1288,13 @@ impl GpuPresenter {
         Ok(())
     }
 
+    /// Whether an atlas with `id` has been registered on this presenter.
+    #[inline]
+    #[must_use]
+    pub fn has_registered_atlas(&self, id: AtlasTextureId) -> bool {
+        self.verifier.has_atlas(id)
+    }
+
     /// Encodes and dispatches one frame. `FrameDamage::None` with no atlas uploads submits nothing.
     /// A lost GPU device degrades the presenter to `ParallelCpu` and returns the error.
     pub fn submit_frame(
@@ -1609,6 +1655,8 @@ impl GpuPresenter {
                     viewport: frame.viewport,
                     command_count: 0,
                     draw_calls: 0,
+                    compute_dispatched: false,
+                    record_copies: 0,
                     atlas_uploads: 0,
                     atlas_bytes: 0,
                     copied_bytes: 0,
@@ -1786,6 +1834,8 @@ impl GpuPresenter {
             viewport: frame.viewport,
             command_count: stream.len(),
             draw_calls: 0,
+            compute_dispatched: false,
+            record_copies: 0,
             atlas_uploads: 0,
             atlas_bytes: 0,
             copied_bytes: 0,
@@ -1809,6 +1859,8 @@ impl GpuPresenter {
         if let Some(dev) = active_dev.as_deref_mut()
             && (!stream.is_empty() || !self.record_copies.is_empty() || dev.has_pending_compute())
         {
+            let had_compute = dev.has_pending_compute();
+            let record_copy_count = self.record_copies.len();
             let ssbo = [
                 (slices[0].offset_bytes, prim_len),
                 (slices[1].offset_bytes, style_len),
@@ -1841,8 +1893,19 @@ impl GpuPresenter {
                 self.glyph_cache.invalidate();
             }
             result = Some(res);
-            (receipt.hardware_dispatched, receipt.gpu_ns, receipt.direct) =
-                (true, dev.last_gpu_ns(), dev.direct());
+            (
+                receipt.hardware_dispatched,
+                receipt.compute_dispatched,
+                receipt.record_copies,
+                receipt.gpu_ns,
+                receipt.direct,
+            ) = (
+                true,
+                had_compute,
+                record_copy_count,
+                dev.last_gpu_ns(),
+                dev.direct(),
+            );
         }
         if result.is_none() && !stream.is_empty() {
             if self.require_gpu || gpu_required() {
@@ -1964,6 +2027,8 @@ impl GpuPresenter {
             viewport: [width, height],
             command_count: 0,
             draw_calls: 0,
+            compute_dispatched: false,
+            record_copies: 0,
             atlas_uploads: 0,
             atlas_bytes: 0,
             copied_bytes: 0,
@@ -2591,6 +2656,59 @@ mod backdrop_merge_tests {
             PresentOutcome::Shown
         );
         assert_eq!(dev.exec_count, 4);
+
+        // 6. Compute-only submission (`FrameDamage::None`, empty graphics stream, pending compute):
+        //    executes on GPU (`executed_gpu_work == true`) even though `command_count == 0` and
+        //    `draw_calls == 0`, preserving compute receipts & upload accounting. While prior
+        //    present outcome is Busy/Hidden, `confirms_gpu_recovery` stays false; once Shown it
+        //    confirms recovery.
+        let compute_only_frame = GpuFrame {
+            damage: FrameDamage::None,
+            prims: &[],
+            styles: &[],
+            atlas_uploads: &[],
+            viewport: [128, 128],
+            clear_color: None,
+            shaders: &[],
+        };
+        presenter.last_present_outcome = PresentOutcome::Hidden;
+        dev.pending_compute = true;
+        let (res, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &compute_only_frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        let compute_hidden = res.expect("compute-only hidden submit");
+        assert_eq!(dev.exec_count, 5);
+        assert!(compute_hidden.hardware_dispatched);
+        assert_eq!(compute_hidden.command_count, 0);
+        assert_eq!(compute_hidden.draw_calls, 0);
+        assert!(compute_hidden.compute_dispatched);
+        assert!(
+            compute_hidden.executed_gpu_work(),
+            "01: compute-only submission with empty graphics stream must count as executed GPU work"
+        );
+        assert_eq!(compute_hidden.present_outcome, PresentOutcome::Hidden);
+        assert!(
+            !compute_hidden.confirms_gpu_recovery(),
+            "01: compute-only submission while Hidden must not clear presentation recovery debt"
+        );
+
+        presenter.last_present_outcome = PresentOutcome::Shown;
+        let (res, _) = presenter.submit_frame_with_device(
+            Some(&mut dev),
+            &compute_only_frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+        );
+        let compute_shown = res.expect("compute-only shown submit");
+        assert_eq!(dev.exec_count, 6);
+        assert_eq!(compute_shown.command_count, 0);
+        assert_eq!(compute_shown.draw_calls, 0);
+        assert!(compute_shown.compute_dispatched);
+        assert!(compute_shown.executed_gpu_work());
+        assert!(compute_shown.confirms_gpu_recovery());
     }
 
     struct StubFailingDevice {
@@ -3083,5 +3201,106 @@ mod backdrop_merge_tests {
             GpuActiveBackend::ParallelCpu
         );
         assert_eq!(presenter.take_last_error_domain_and_frame(), None);
+    }
+
+    #[test]
+    fn gpu_submit_receipt_recovery_credit_excludes_busy_hidden_retry_and_zero_command_frames() {
+        let base = GpuSubmitReceipt {
+            backend: GpuActiveBackend::Vulkan,
+            hardware_dispatched: true,
+            frame_index: 1,
+            primitive_count: 4,
+            style_count: 4,
+            uploaded_bytes: 256,
+            viewport: [640, 400],
+            command_count: 4,
+            draw_calls: 2,
+            compute_dispatched: false,
+            record_copies: 0,
+            atlas_uploads: 0,
+            atlas_bytes: 0,
+            copied_bytes: 0,
+            damage_px: 640 * 400,
+            direct: true,
+            gpu_ns: None,
+            present_outcome: crate::PresentOutcome::Shown,
+        };
+        assert!(base.executed_gpu_work());
+        assert!(base.confirms_gpu_recovery());
+
+        let preflight_busy = GpuSubmitReceipt {
+            command_count: 0,
+            draw_calls: 0,
+            damage_px: 0,
+            present_outcome: crate::PresentOutcome::Busy,
+            ..base
+        };
+        assert!(!preflight_busy.executed_gpu_work());
+        assert!(!preflight_busy.confirms_gpu_recovery());
+
+        for non_shown in [
+            crate::PresentOutcome::Busy,
+            crate::PresentOutcome::Hidden,
+            crate::PresentOutcome::Retry,
+        ] {
+            let r = GpuSubmitReceipt {
+                present_outcome: non_shown,
+                ..base
+            };
+            assert!(r.executed_gpu_work());
+            assert!(
+                !r.confirms_gpu_recovery(),
+                "{non_shown:?} must never earn GPU recovery credit"
+            );
+        }
+
+        let zero_work_shown = GpuSubmitReceipt {
+            command_count: 0,
+            draw_calls: 0,
+            damage_px: 0,
+            present_outcome: crate::PresentOutcome::Shown,
+            ..base
+        };
+        assert!(!zero_work_shown.executed_gpu_work());
+        assert!(!zero_work_shown.confirms_gpu_recovery());
+
+        let upload_only_non_presenting = GpuSubmitReceipt {
+            command_count: 1,
+            draw_calls: 0,
+            damage_px: 0,
+            atlas_uploads: 1,
+            present_outcome: crate::PresentOutcome::Shown,
+            ..base
+        };
+        assert!(upload_only_non_presenting.executed_gpu_work());
+        assert!(!upload_only_non_presenting.confirms_gpu_recovery());
+
+        let clear_only_shown = GpuSubmitReceipt {
+            command_count: 2,
+            draw_calls: 0,
+            damage_px: 640 * 400,
+            present_outcome: crate::PresentOutcome::Shown,
+            ..base
+        };
+        assert!(clear_only_shown.executed_gpu_work());
+        assert!(clear_only_shown.confirms_gpu_recovery());
+
+        let compute_only_shown = GpuSubmitReceipt {
+            command_count: 0,
+            draw_calls: 0,
+            damage_px: 0,
+            compute_dispatched: true,
+            present_outcome: crate::PresentOutcome::Shown,
+            ..base
+        };
+        assert!(compute_only_shown.executed_gpu_work());
+        assert!(compute_only_shown.confirms_gpu_recovery());
+
+        let compute_only_busy = GpuSubmitReceipt {
+            present_outcome: crate::PresentOutcome::Busy,
+            ..compute_only_shown
+        };
+        assert!(compute_only_busy.executed_gpu_work());
+        assert!(!compute_only_busy.confirms_gpu_recovery());
     }
 }

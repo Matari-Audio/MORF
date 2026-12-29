@@ -560,8 +560,8 @@ mod linux_bench {
             .unwrap_or_default();
         eprintln!(
             "FRAME {}x{} px, {} GPU primitives, first frame {first:.1} ms, RSS {rss}, load {}",
-            ed.pixmap().width(),
-            ed.pixmap().height(),
+            ed.physical_size().0,
+            ed.physical_size().1,
             ed.gpu_encoder().prims().len(),
             load.trim()
         );
@@ -701,7 +701,7 @@ mod linux_bench {
             "FRAME stage tick {tick:.3} ms: View::build {build:.3}, scroll keys {scroll:.3}, layout {layout:.3}, emit {emit:.3}, the rest {:.3}",
             tick - build - scroll - layout - emit
         );
-        let [w, h] = [ed.pixmap().width(), ed.pixmap().height()];
+        let (w, h) = ed.physical_size();
         let (mut renderer, mut encoder) = (
             morf::SoftwareRenderer::new(w, h),
             moose_morf::GpuSceneEncoder::new(),

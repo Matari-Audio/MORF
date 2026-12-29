@@ -163,7 +163,7 @@ fn partial_damage_frames_match_a_full_gpu_frame_and_upload_less() {
         .read_present_rgba8()
         .expect("reference readback");
     assert_eq!(got.len(), want.len());
-    let w = ed.pixmap().width() as usize;
+    let w = ed.physical_size().0 as usize;
     let diff: Vec<_> = got
         .as_chunks::<4>()
         .0
@@ -344,7 +344,7 @@ fn resizes_keep_the_target_and_draw_only_what_changed() {
             want.len(),
             "{w}x{h}: size differs from the fresh editor's"
         );
-        let pw = ed.pixmap().width().max(1) as usize;
+        let pw = ed.physical_size().0.max(1) as usize;
         let diff: Vec<_> = got
             .as_chunks::<4>()
             .0
