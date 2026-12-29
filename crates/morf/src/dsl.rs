@@ -410,13 +410,7 @@ pub(crate) fn measure_text_with_face(
         .filter_map(|(tag, val)| std::str::from_utf8(tag).ok().map(|s| (s, *val)))
         .collect();
     let w = face.measure_text_width(text, size_px, &axis_pairs).max(0.0);
-    let h = if face.units_per_em > 0 {
-        ((f32::from(face.ascent) - f32::from(face.descent) + f32::from(face.line_gap.max(0)))
-            * (size_px / f32::from(face.units_per_em)))
-        .max(size_px)
-    } else {
-        size_px * 1.25
-    };
+    let h = morf_font::placement::LineMetrics::for_face(Some(face), size_px).line_h;
     let out = Size::new(w, h);
     let entry = MeasureEntry {
         hash,

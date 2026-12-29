@@ -1820,3 +1820,73 @@ fn single_row_grid_stretches_growing_pane_and_clamps_tall_scrollable_pane() {
         );
     }
 }
+
+#[test]
+fn wrapped_text_with_tight_font_metrics_honors_placement_line_height_floor() {
+    let mut face = FontFace::from_bytes(&synth_ttf()).expect("synth font");
+    // Tighten metrics below the 1.15x placement floor (ratio = 1.077, matching tight custom fonts).
+    face.ascent = 1750;
+    face.descent = -620;
+    face.line_gap = 0;
+    face.units_per_em = 2200;
+
+    let size_px = 12.0;
+    let placed = morf_font::placement::LineMetrics::for_face(Some(&face), size_px);
+    let mut font = morf::Font::new("TightTest", size_px, 400);
+    font.face = Some(Arc::new(face));
+
+    let measured = font.measure("M", size_px, &[]);
+    assert!(
+        (measured.h - placed.line_h).abs() < 1e-4,
+        "Font::measure ({}) must match LineMetrics::for_face ({})",
+        measured.h,
+        placed.line_h
+    );
+    assert!(
+        measured.h >= size_px * 1.15 - 1e-4,
+        "tight-metric font must enforce 1.15x line height floor, got {}",
+        measured.h
+    );
+
+    // Lay out a heading directly above a multi-line wrapped paragraph in a column: the rendered
+    // block top_y must never creep above rect.y into the heading above it.
+    let mut ui = Ui::default();
+    ui.set_default_font(font);
+    let body_text = (0..12)
+        .map(|i| format!("• Release note bullet {i} describing a layout change."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tree = col([
+        text("1.0.6 (2026-12-28)").text_size(12.0).id("heading"),
+        text(&body_text).text_size(12.0).wrap_text().id("body"),
+    ])
+    .gap(4.0)
+    .w(240.0);
+    ui.frame(
+        tree,
+        Some(Size::new(240.0, 600.0)),
+        Input::default(),
+        1.0 / 60.0,
+    )
+    .expect("tight-metric wrapped frame");
+    let heading = ui.rect("heading").expect("heading rect");
+    let body = ui.rect("body").expect("body rect");
+    assert!(
+        body.y >= heading.y + heading.h + 3.5,
+        "body rect {body:?} must sit below heading {heading:?}"
+    );
+    let n_lines = (body.h / placed.line_h).round() as usize;
+    assert!(
+        n_lines >= 12,
+        "expected >= 12 wrapped lines, got {n_lines} (body.h={}, line_h={})",
+        body.h,
+        placed.line_h
+    );
+    let top_y = morf_font::placement::text_block_top_y(body.y, body.h, n_lines, &placed);
+    assert!(
+        top_y >= body.y - 0.5,
+        "rendered text top_y ({top_y}) must not bleed above body.y ({}) into heading ({})",
+        body.y,
+        heading.y + heading.h
+    );
+}
