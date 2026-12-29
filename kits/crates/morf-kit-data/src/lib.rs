@@ -51,7 +51,9 @@ use std::time::Instant;
 use morf::dsl::image;
 use morf::geometry::{Point, Rect};
 use morf::prelude::{Align, Color, El, IntoEl, Len, Ui, block, col, row, spacer, stack};
-use morf::raw::{CanvasKey, Cap, ColorStop, Draw, Gradient, Paint, Path, canvas_keyed};
+use morf::raw::{
+    CanvasKey, Cap, ColorStop, Draw, Gradient, Paint, Path, canvas_keyed, canvas_sized,
+};
 use morf::{Image, ImageFilter, ImageFormat};
 use morf_kit::paint::{box_fade, outline, solid};
 use morf_kit::{Face, Shape, Tokens, Tone, Type, art, at, ink_text};
@@ -1220,22 +1222,40 @@ pub fn guide_line(pts: Arc<[(f32, f32)]>, color: Color, width: f32, dashed: bool
             .bool(dashed),
         &pts,
     );
-    canvas_keyed(key, move |r| {
-        if pts.len() < 2 {
-            return vec![];
-        }
-        let mapped: Vec<Point> = pts
-            .iter()
-            .map(|&(x, y)| Point::new(r.x + x * r.w, r.y + y * r.h))
-            .collect();
-        let mut st = morf_kit::paint::stroke(width, true);
-        if dashed {
-            st.dash = vec![5.0, 4.0];
-        }
-        vec![Draw::stroke(Path::polyline(&mapped), solid(color), st)]
-    })
-    .full()
-    .pass_through()
+    canvas_keyed(key, move |r| draw_guide_line(&pts, color, width, dashed, r))
+        .full()
+        .pass_through()
+}
+
+/// Unkeyed dynamic variant of [`guide_line`] for live 60 Hz audio traces and animated overlays.
+///
+/// Routes through MORF's transient inline geometry ring instead of persistent `RecordArena` caching.
+#[must_use]
+pub fn guide_line_dynamic(pts: Arc<[(f32, f32)]>, color: Color, width: f32, dashed: bool) -> El {
+    canvas_sized(move |r| draw_guide_line(&pts, color, width, dashed, r))
+        .full()
+        .pass_through()
+}
+
+fn draw_guide_line(
+    pts: &[(f32, f32)],
+    color: Color,
+    width: f32,
+    dashed: bool,
+    r: morf::Rect,
+) -> Vec<Draw> {
+    if pts.len() < 2 {
+        return vec![];
+    }
+    let mapped: Vec<Point> = pts
+        .iter()
+        .map(|&(x, y)| Point::new(r.x + x * r.w, r.y + y * r.h))
+        .collect();
+    let mut st = morf_kit::paint::stroke(width, true);
+    if dashed {
+        st.dash = vec![5.0, 4.0];
+    }
+    vec![Draw::stroke(Path::polyline(&mapped), solid(color), st)]
 }
 
 /// A horizontal translucent band between normalized heights `y0` and `y1` (`0..=1`, 0 at top)
@@ -1271,20 +1291,144 @@ pub fn band_fill(y0: f32, y1: f32, color: Color) -> El {
 #[must_use]
 pub fn poly_fill(pts: Arc<[(f32, f32)]>, color: Color) -> El {
     let key = pts_key(CanvasKey::new(0x706f_6c79).color(color), &pts);
-    canvas_keyed(key, move |r| {
-        if pts.len() < 3 {
-            return vec![];
+    canvas_keyed(key, move |r| draw_poly_fill(&pts, color, r))
+        .full()
+        .pass_through()
+}
+
+/// Unkeyed dynamic variant of [`poly_fill`] for live 60 Hz audio fills and ribbons.
+///
+/// Routes through MORF's transient inline geometry ring instead of persistent `RecordArena` caching.
+#[must_use]
+pub fn poly_fill_dynamic(pts: Arc<[(f32, f32)]>, color: Color) -> El {
+    canvas_sized(move |r| draw_poly_fill(&pts, color, r))
+        .full()
+        .pass_through()
+}
+
+/// Renders multiple closed filled polygons in a single unkeyed `canvas_sized` draw callback.
+#[must_use]
+pub fn poly_fills_dynamic(polys: Vec<(Vec<(f32, f32)>, Color)>) -> El {
+    canvas_sized(move |r| {
+        let mut out = Vec::with_capacity(polys.len());
+        for (pts, color) in &polys {
+            if pts.len() < 3 {
+                continue;
+            }
+            let mut path = Path::new();
+            path.move_to(Point::new(r.x + pts[0].0 * r.w, r.y + pts[0].1 * r.h));
+            for &(x, y) in &pts[1..] {
+                path.line_to(Point::new(r.x + x * r.w, r.y + y * r.h));
+            }
+            path.close();
+            out.push(Draw::fill(path, solid(*color)));
         }
-        let mut path = Path::new();
-        path.move_to(Point::new(r.x + pts[0].0 * r.w, r.y + pts[0].1 * r.h));
-        for &(x, y) in &pts[1..] {
-            path.line_to(Point::new(r.x + x * r.w, r.y + y * r.h));
-        }
-        path.close();
-        vec![Draw::fill(path, solid(color))]
+        out
     })
     .full()
     .pass_through()
+}
+
+/// Renders multiple colored polylines in a single unkeyed `canvas_sized` draw callback.
+#[must_use]
+pub fn polylines_dynamic(segments: Vec<(Vec<(f32, f32)>, Color)>, width: f32) -> El {
+    canvas_sized(move |r| {
+        let mut st = morf_kit::paint::stroke(width, true);
+        st.cap = Cap::Round;
+        let mut out = Vec::with_capacity(segments.len());
+        for (pts, color) in &segments {
+            if pts.len() < 2 {
+                continue;
+            }
+            let mapped: Vec<Point> = pts
+                .iter()
+                .map(|&(x, y)| Point::new(r.x + x * r.w, r.y + y * r.h))
+                .collect();
+            out.push(Draw::stroke(
+                Path::polyline(&mapped),
+                solid(*color),
+                st.clone(),
+            ));
+        }
+        out
+    })
+    .full()
+    .pass_through()
+}
+
+/// Unkeyed translucent spotlight band (`[lo, hi]`) plus crisp center hairline for live band audition.
+///
+/// When `vertical` is `false`, `lo..hi` and `center` are normalized X coordinates (`0..=1`);
+/// when `vertical` is `true`, they are normalized Y coordinates (`0..=1`, top to bottom).
+#[must_use]
+pub fn audition_band_overlay(
+    lo: f32,
+    hi: f32,
+    center: f32,
+    fill: Color,
+    line: Color,
+    line_w: f32,
+    vertical: bool,
+) -> El {
+    let lo = if lo.is_finite() { lo } else { 0.0 };
+    let hi = if hi.is_finite() { hi } else { lo };
+    let center = if center.is_finite() {
+        center
+    } else {
+        0.5 * (lo + hi)
+    };
+    let (a, b) = (lo.min(hi).clamp(0.0, 1.0), lo.max(hi).clamp(0.0, 1.0));
+    let c = center.clamp(0.0, 1.0);
+    canvas_sized(move |r| {
+        let mut out = Vec::with_capacity(2);
+        let rect = if vertical {
+            Rect {
+                x: r.x,
+                y: r.y + a * r.h,
+                w: r.w,
+                h: ((b - a) * r.h).max(line_w),
+            }
+        } else {
+            Rect {
+                x: r.x + a * r.w,
+                y: r.y,
+                w: ((b - a) * r.w).max(line_w),
+                h: r.h,
+            }
+        };
+        let mut band = Path::new();
+        band.rect(rect);
+        out.push(Draw::fill(band, solid(fill)));
+        let (p0, p1) = if vertical {
+            (
+                Point::new(r.x, r.y + c * r.h),
+                Point::new(r.x + r.w, r.y + c * r.h),
+            )
+        } else {
+            (
+                Point::new(r.x + c * r.w, r.y),
+                Point::new(r.x + c * r.w, r.y + r.h),
+            )
+        };
+        let st = morf_kit::paint::stroke(line_w, true);
+        out.push(Draw::stroke(Path::polyline(&[p0, p1]), solid(line), st));
+        out
+    })
+    .full()
+    .pass_through()
+}
+
+fn draw_poly_fill(pts: &[(f32, f32)], color: Color, r: morf::Rect) -> Vec<Draw> {
+    if pts.len() < 3 {
+        return vec![];
+    }
+    let mut path = Path::new();
+    path.move_to(Point::new(r.x + pts[0].0 * r.w, r.y + pts[0].1 * r.h));
+    for &(x, y) in &pts[1..] {
+        path.line_to(Point::new(r.x + x * r.w, r.y + y * r.h));
+    }
+    path.close();
+    vec![Draw::fill(path, solid(color))]
 }
 
 /// Filled rectangles over the parent: `tiles[i] = [x0, x1, y0, y1]`, each in `0..=1` of the width
@@ -1940,5 +2084,41 @@ mod tests {
             bg_one,
             "single-point curve_glow must still draw the head dot"
         );
+    }
+
+    #[test]
+    fn dynamic_plot_helpers_paint_unkeyed_geometry() {
+        let t = Tokens::studio();
+        let accent = t.tone(Tone::Accent);
+        let danger = t.tone(Tone::Danger);
+
+        let mut bench = Bench::new((120.0, 80.0));
+        bench.frame(Input::default(), &mut |_| {
+            stack([
+                poly_fill_dynamic(
+                    Arc::from([(0.0, 0.5), (0.5, 0.2), (1.0, 0.5)]),
+                    accent.with_alpha(0.35),
+                ),
+                poly_fills_dynamic(vec![(
+                    vec![(0.0, 0.5), (0.5, 0.8), (1.0, 0.5)],
+                    danger.with_alpha(0.35),
+                )]),
+                polylines_dynamic(
+                    vec![
+                        (vec![(0.0, 0.5), (0.5, 0.2)], accent),
+                        (vec![(0.5, 0.5), (1.0, 0.8)], danger),
+                    ],
+                    2.0,
+                ),
+                guide_line_dynamic(Arc::from([(0.0, 0.5), (1.0, 0.5)]), accent, 1.5, false),
+                audition_band_overlay(0.4, 0.6, 0.5, accent.with_alpha(0.2), accent, 1.5, false),
+            ])
+            .fill(t.tone(Tone::Well))
+            .w(Len::Fill)
+            .h(Len::Fill)
+        });
+        let px = bench.render(1.0);
+        let bg = px.pixel(2, 2);
+        assert_ne!(px.pixel(60, 40), bg, "dynamic overlays must paint center");
     }
 }

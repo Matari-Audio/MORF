@@ -4,7 +4,7 @@
 
 use morf::geometry::{ColorStop, Point, Rect};
 use morf::prelude::{Align, Color, El, IntoEl, Len, block, row, stack};
-use morf::raw::{CanvasKey, Cap, Draw, Gradient, Paint, Path, canvas_keyed};
+use morf::raw::{CanvasKey, Cap, Draw, Gradient, Paint, Path, canvas_keyed, canvas_sized};
 use morf_kit::paint::{solid, stroke as stroke_style};
 use morf_kit::{Tokens, Tone};
 
@@ -40,6 +40,9 @@ pub struct ResponsePlotCanvas {
     pub glow_layers: usize,
     pub glow_step_px: f32,
     pub trace_soften: usize,
+    /// When `true`, renders the dynamic trace layer via unkeyed `canvas_sized` (transient inline
+    /// ring) so 60 Hz live audio curves never pollute MORF's persistent `RecordArena` cache.
+    pub dynamic_unkeyed: bool,
 }
 
 impl Default for ResponsePlotCanvas {
@@ -71,6 +74,7 @@ impl Default for ResponsePlotCanvas {
             glow_layers: 3,
             glow_step_px: 3.0,
             trace_soften: 1,
+            dynamic_unkeyed: false,
         }
     }
 }
@@ -223,6 +227,14 @@ impl ResponsePlotCanvas {
     #[must_use]
     pub fn diverging(mut self, above: Color, below: Color) -> Self {
         self.diverging = Some((above, below));
+        self
+    }
+
+    /// Routes the dynamic trace layer through MORF's unkeyed transient geometry path (`canvas_sized`)
+    /// while keeping the static backdrop/grid keyed in `RecordArena`.
+    #[must_use]
+    pub const fn dynamic_unkeyed(mut self, unkeyed: bool) -> Self {
+        self.dynamic_unkeyed = unkeyed;
         self
     }
 
@@ -676,7 +688,8 @@ impl DynamicTraces {
 #[must_use]
 pub fn response_plot_canvas(spec: ResponsePlotCanvas) -> El {
     let b_key = backdrop_key(&spec);
-    let d_key = dynamic_key(&spec);
+    let dynamic_unkeyed = spec.dynamic_unkeyed;
+    let d_key = (!dynamic_unkeyed).then(|| dynamic_key(&spec));
 
     let backdrop = StaticBackdrop {
         levels: spec.levels,
@@ -724,14 +737,25 @@ pub fn response_plot_canvas(spec: ResponsePlotCanvas) -> El {
         return backdrop_el.w(Len::Fill).h(Len::Fill);
     }
 
-    let dynamic_el = canvas_keyed(d_key, move |bounds| {
-        dynamic.draw(Rect {
-            x: bounds.x,
-            y: bounds.y,
-            w: bounds.w,
-            h: bounds.h,
+    let dynamic_el = if let Some(d_key) = d_key {
+        canvas_keyed(d_key, move |bounds| {
+            dynamic.draw(Rect {
+                x: bounds.x,
+                y: bounds.y,
+                w: bounds.w,
+                h: bounds.h,
+            })
         })
-    });
+    } else {
+        canvas_sized(move |bounds| {
+            dynamic.draw(Rect {
+                x: bounds.x,
+                y: bounds.y,
+                w: bounds.w,
+                h: bounds.h,
+            })
+        })
+    };
 
     stack([
         backdrop_el.full().pass_through(),
@@ -966,5 +990,17 @@ mod tests {
             }
         ));
         assert!(matches!(&grad_draws[1], Draw::Stroke { .. }));
+    }
+
+    #[test]
+    fn dynamic_unkeyed_keeps_backdrop_keyed_and_builds_transient_trace() {
+        let plot = ResponsePlotCanvas::from_tokens(&Tokens::studio())
+            .curve(vec![(0.0, 0.4), (0.5, 0.7), (1.0, 0.3)])
+            .grid(vec![0.5], vec![0.5])
+            .zero(0.5)
+            .dynamic_unkeyed(true);
+        assert!(plot.dynamic_unkeyed);
+        let el = plot.el();
+        assert_eq!(el.children.len(), 2);
     }
 }
