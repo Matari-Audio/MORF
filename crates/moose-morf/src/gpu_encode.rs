@@ -416,6 +416,12 @@ impl GpuSceneEncoder {
     pub const fn atlas_reset(&self) -> bool {
         self.atlas_reset
     }
+    /// Whether an atlas reset is already queued for the next [`Self::encode`] call.
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_atlas_reset(&self) -> bool {
+        self.pending_atlas_reset
+    }
     #[inline]
     #[must_use]
     pub const fn glyph_curves(&self) -> &GlyphCurves {
@@ -1009,19 +1015,11 @@ impl GpuSceneEncoder {
                         None if border[3] > 0.0 => ([0.0; 4], 0.0),
                         None => continue,
                         Some(Paint::Gradient(grad)) => {
-                            let (stops, dir) = match grad {
-                                // `quad_exact` let through only edge-to-edge horizontal (dir 0) or vertical (dir 1) ramps.
-                                Gradient::Linear { start, end, stops } => {
-                                    (stops.as_slice(), u32::from(start.x == end.x))
-                                }
-                                Gradient::Radial { stops, .. }
-                                | Gradient::Conic { stops, .. }
-                                | Gradient::LinearEx { stops, .. }
-                                | Gradient::FocalRadial { stops, .. }
-                                | Gradient::ConicEx { stops, .. }
-                                | Gradient::BoxLinear { stops, .. }
-                                | Gradient::BoxRadial { stops, .. } => (stops.as_slice(), 3u32),
+                            let dir = match grad {
+                                Gradient::Linear { start, end, .. } => u32::from(start.x == end.x),
+                                _ => 3,
                             };
+                            let stops = gradient_stops(grad);
                             (
                                 gradient_peak_rgba(stops),
                                 (self.bake_stops(stops) * 4 + dir + 1) as f32,
@@ -3715,6 +3713,181 @@ fn draw_extent(draw: &Draw, s: f32) -> Option<[f32; 4]> {
 #[inline]
 fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+
+/// Upfront GPU effect/HDR/tile-merge requirements scanned from a `ResolvedScene` before encoding.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct SceneGpuReq {
+    pub scene_has_effects: bool,
+    pub tile_merges_tiles: bool,
+    pub tile_has_effects: bool,
+    pub tile_hdr_peak: f32,
+    pub merged_hdr_peak: f32,
+}
+
+pub(crate) fn gradient_stops(g: &Gradient) -> &[morf::geometry::vector::ColorStop] {
+    match g {
+        Gradient::Linear { stops, .. }
+        | Gradient::LinearEx { stops, .. }
+        | Gradient::Radial { stops, .. }
+        | Gradient::FocalRadial { stops, .. }
+        | Gradient::Conic { stops, .. }
+        | Gradient::ConicEx { stops, .. }
+        | Gradient::BoxLinear { stops, .. }
+        | Gradient::BoxRadial { stops, .. } => stops,
+    }
+}
+
+fn rgb_peak(c: [f32; 4]) -> f32 {
+    0.0f32.max(c[0]).max(c[1]).max(c[2])
+}
+
+fn paint_peak(p: &Paint) -> f32 {
+    match p {
+        Paint::Solid(c) => rgb_peak(*c),
+        Paint::Gradient(g) => gradient_stops(g)
+            .iter()
+            .fold(0.0f32, |m, st| m.max(rgb_peak(st.rgba))),
+    }
+}
+
+fn draw_peak(d: &Draw) -> f32 {
+    match d {
+        Draw::Fill { paint, .. }
+        | Draw::Stroke { paint, .. }
+        | Draw::Polyline { paint, .. }
+        | Draw::Wedge { paint, .. } => paint_peak(paint),
+        Draw::Columns { peak, .. } => rgb_peak(*peak),
+        Draw::GraphFill { fill_pos, .. } => rgb_peak(*fill_pos),
+        Draw::Text(t) => rgb_peak(t.color),
+        Draw::Image { style, .. } => rgb_peak(style.tint),
+        Draw::Clip { ops, .. } | Draw::ClipRounded { ops, .. } | Draw::ClipPath { ops, .. } => {
+            ops.iter().fold(0.0f32, |m, op| m.max(draw_peak(op)))
+        }
+        Draw::Hit { .. } => 0.0,
+    }
+}
+
+fn cmd_is_gpu_effect(cmd: &PaintCmd) -> bool {
+    matches!(
+        cmd,
+        PaintCmd::BackdropBlur { .. }
+            | PaintCmd::BackdropEffect { .. }
+            | PaintCmd::PushLayer { .. }
+            | PaintCmd::Shader { .. }
+    ) || matches!(cmd, PaintCmd::SetBlend(m) if *m != BlendMode::SrcOver)
+}
+
+/// Whether `scene` declares any effect/shader/non-SrcOver-blend command (same predicate as
+/// [`scan_scene_gpu_requirements`], so full-frame tracking never disagrees with partial scans on
+/// culled/offscreen effect commands).
+pub(crate) fn scene_has_gpu_effects(scene: &ResolvedScene) -> bool {
+    scene.commands.iter().any(cmd_is_gpu_effect)
+}
+
+pub(crate) fn scan_scene_gpu_requirements(
+    scene: &ResolvedScene,
+    s: f32,
+    tiles: &[[u32; 4]],
+    merged: Option<[u32; 4]>,
+) -> SceneGpuReq {
+    let mut tbuf = [[0.0f32; 4]; 16];
+    let tlen = tiles.len().min(tbuf.len());
+    for (dst, src) in tbuf[..tlen].iter_mut().zip(tiles) {
+        *dst = src.map(|v| v as f32);
+    }
+    let tf = &tbuf[..tlen];
+    let mf = merged.map(|m| m.map(|v| v as f32));
+    let color_peak = |c: morf::Color| rgb_peak(c.to_linear_rgba().to_array());
+    let mut req = SceneGpuReq::default();
+    let mut blend = BlendMode::SrcOver;
+    for cmd in &scene.commands {
+        req.scene_has_effects |= cmd_is_gpu_effect(cmd);
+        let (r, peak) = match cmd {
+            PaintCmd::SetBlend(m) => {
+                blend = *m;
+                continue;
+            }
+            PaintCmd::BackdropBlur { rect, blur_px, .. } => {
+                let b = pad_rect(scaled_rect(*rect, s), blur_px.max(0.0) * s * 3.0 + 4.0);
+                if tf.iter().any(|&t| overlaps(b, t)) {
+                    req.tile_merges_tiles = true;
+                    req.tile_has_effects = true;
+                }
+                continue;
+            }
+            PaintCmd::BackdropEffect { rect, effects, .. }
+            | PaintCmd::PushLayer {
+                bounds: rect,
+                effects,
+                ..
+            } => {
+                let b = pad_rect(scaled_rect(*rect, s), effects.reach_px(s) + 2.0);
+                if tf.iter().any(|&t| overlaps(b, t)) {
+                    req.tile_merges_tiles = true;
+                    req.tile_has_effects = true;
+                }
+                continue;
+            }
+            PaintCmd::Shader { rect, .. } => {
+                req.tile_has_effects |= tf
+                    .iter()
+                    .any(|&t| overlaps(pad_rect(scaled_rect(*rect, s), 2.0), t));
+                continue;
+            }
+            PaintCmd::Quad {
+                rect, fill, stroke, ..
+            } => {
+                let pad = stroke.as_ref().map_or(0.0, |b| b.width.max(0.0) * s) + 2.0;
+                let p = fill
+                    .as_ref()
+                    .map_or(0.0, paint_peak)
+                    .max(stroke.as_ref().map_or(0.0, |b| paint_peak(&b.paint)));
+                (Some(pad_rect(scaled_rect(*rect, s), pad)), p)
+            }
+            PaintCmd::TopSpecular { rect, color, .. } | PaintCmd::Text { rect, color, .. } => (
+                Some(pad_rect(scaled_rect(*rect, s), 4.0)),
+                color_peak(*color),
+            ),
+            PaintCmd::Shadow {
+                rect,
+                offset,
+                blur,
+                spread,
+                color,
+                ..
+            } => {
+                let pad = (blur.abs() * 3.0 + spread.abs() + offset[0].abs().max(offset[1].abs()))
+                    * s
+                    + 4.0;
+                (
+                    Some(pad_rect(scaled_rect(*rect, s), pad)),
+                    color_peak(*color),
+                )
+            }
+            PaintCmd::Image { rect, style, .. } => (
+                Some(pad_rect(scaled_rect(*rect, s), 2.0)),
+                rgb_peak(style.tint),
+            ),
+            PaintCmd::Weld { fill, stroke, .. } => (
+                None,
+                color_peak(*fill).max(stroke.as_ref().map_or(0.0, |b| paint_peak(&b.paint))),
+            ),
+            PaintCmd::Draw(d) => (None, draw_peak(d)),
+            PaintCmd::Draws { draws, .. } => {
+                (None, draws.iter().fold(0.0f32, |m, d| m.max(draw_peak(d))))
+            }
+            _ => continue,
+        };
+        if r.is_none_or(|b| tf.iter().any(|&t| overlaps(b, t))) {
+            req.tile_hdr_peak = req.tile_hdr_peak.max(peak);
+            req.tile_has_effects |= blend != BlendMode::SrcOver;
+        }
+        if mf.is_some_and(|m| r.is_none_or(|b| overlaps(b, m))) {
+            req.merged_hdr_peak = req.merged_hdr_peak.max(peak);
+        }
+    }
+    req
 }
 
 impl GpuSceneEncoder {

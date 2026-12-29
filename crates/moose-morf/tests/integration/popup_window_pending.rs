@@ -160,15 +160,6 @@ mod x11_child_pending {
             )
             .expect("open X11 child window");
 
-        // Drain initial map/configure/expose frames until settled.
-        for _ in 0..8 {
-            let _ = mgr.tick_all(1.0 / 60.0);
-        }
-        assert!(
-            !mgr.has_pending_events(),
-            "settled X11 child window must have no pending events"
-        );
-
         let child_win = mgr.window(opened.id).expect("child window");
         let Some(RawSurfaceHandle::Xlib {
             display: child_dpy,
@@ -180,27 +171,52 @@ mod x11_child_pending {
         let child_fd = child_win.event_fd().expect("child event_fd");
         let child_dpy = child_dpy as *mut c_void;
 
-        // Put an Expose event directly into Xlib's userspace event queue (identical to what
-        // happens when an Xlib round-trip drains an arriving event out of the kernel socket).
         // SAFETY: `libX11.so.6` is already loaded by `NativeWindow::open`; symbols match libX11 ABI.
-        unsafe {
+        let (lib, put_back, pending, sync) = unsafe {
             let lib = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY);
             assert!(!lib.is_null(), "dlopen(libX11.so.6) must succeed");
             let put_back_sym = dlsym(lib, c"XPutBackEvent".as_ptr());
             let pending_sym = dlsym(lib, c"XPending".as_ptr());
+            let sync_sym = dlsym(lib, c"XSync".as_ptr());
             assert!(
-                !put_back_sym.is_null() && !pending_sym.is_null(),
-                "XPutBackEvent / XPending symbols must exist"
+                !put_back_sym.is_null() && !pending_sym.is_null() && !sync_sym.is_null(),
+                "XPutBackEvent / XPending / XSync symbols must exist"
             );
-            let put_back = std::mem::transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(*mut c_void, *mut XExposeEvent) -> c_int,
-            >(put_back_sym);
-            let pending = std::mem::transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(*mut c_void) -> c_int,
-            >(pending_sym);
+            (
+                lib,
+                std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut c_void, *mut XExposeEvent) -> c_int,
+                >(put_back_sym),
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> c_int>(
+                    pending_sym,
+                ),
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, c_int) -> c_int>(
+                    sync_sym,
+                ),
+            )
+        };
 
+        // Drain initial map/configure/expose frames plus any async MIT-SHM completion event.
+        for _ in 0..8 {
+            let _ = mgr.tick_all(1.0 / 60.0);
+        }
+        // SAFETY: `child_dpy` is owned by the live child `NativeWindow` inside `mgr` and
+        // `sync` is the valid `XSync` symbol resolved from `libX11.so.6`.
+        unsafe {
+            sync(child_dpy, 0);
+        }
+        let _ = mgr.tick_all(1.0 / 60.0);
+        assert!(
+            !mgr.has_pending_events(),
+            "settled X11 child window must have no pending events"
+        );
+
+        // Put an Expose event directly into Xlib's userspace event queue (identical to what
+        // happens when an Xlib round-trip drains an arriving event out of the kernel socket).
+        // SAFETY: `child_dpy` is live, `ev` is a valid initialized `XExposeEvent`, `child_fd` is
+        // the live X11 socket fd, and `put_back`/`pending` are valid `libX11.so.6` symbols.
+        unsafe {
             let mut ev = XExposeEvent {
                 ev_type: X_EXPOSE,
                 serial: 0,
@@ -230,7 +246,6 @@ mod x11_child_pending {
                 pending(child_dpy) > 0,
                 "precondition: child Xlib queue must have buffered Expose event"
             );
-            dlclose(lib);
         }
 
         // Before ticking, `PluginWindowManager::has_pending_events()` must detect the buffered
@@ -240,8 +255,28 @@ mod x11_child_pending {
             "PluginWindowManager::has_pending_events must return true when child XPending > 0"
         );
 
-        // Ticking drains the buffered event and clears `has_pending_events()`.
-        let _ = mgr.tick_all(1.0 / 60.0);
+        // Ticking drains the buffered Expose event. Under X11 MIT-SHM non-blocking present, the
+        // resulting repaint emits an async XShmCompletionEvent back on `child_dpy`; sync and drain
+        // that completion event without triggering another redraw, then verify the queue is empty.
+        assert!(
+            mgr.tick_all(1.0 / 60.0),
+            "tick_all must process and present the buffered Expose event"
+        );
+        // SAFETY: `child_dpy` is still live inside `mgr` and `sync` is `libX11.so.6`'s `XSync`.
+        unsafe {
+            sync(child_dpy, 0);
+        }
+        if mgr.has_pending_events() {
+            assert!(
+                !mgr.tick_all(1.0 / 60.0),
+                "draining async XShmCompletionEvent after Expose must not trigger another redraw"
+            );
+        }
+        // SAFETY: `lib` is the non-null handle returned by `dlopen` above and no symbols from it
+        // are invoked after this `dlclose`.
+        unsafe {
+            dlclose(lib);
+        }
         assert!(
             !mgr.has_pending_events(),
             "PluginWindowManager::has_pending_events must return false after tick_all drains child Xlib queue"
