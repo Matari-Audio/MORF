@@ -23,17 +23,13 @@ use morf_hal_core::ffi::FfiError;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
-use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLLibrary, MTLPixelFormat,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLPixelFormat,
     MTLResourceOptions, MTLSize as MetalSize, MTLTexture, MTLTextureUsage,
 };
 
-use crate::device::{
-    ActiveBlitEnc, ActiveComputeEnc, compile_lib, handle_cb_error, log_ns_error,
-    make_tex_with_usage,
-};
+use crate::device::{ActiveBlitEnc, ActiveComputeEnc, handle_cb_error, make_tex_with_usage};
 use crate::{FRAMES_IN_FLIGHT, compute_workgroup_limits};
 use morf_hal_core::resilience::GpuErrorClass;
 
@@ -218,7 +214,13 @@ impl MetalComputeState {
 
     pub(crate) fn register_pipeline(
         &mut self,
-        device: &ProtocolObject<dyn MTLDevice>,
+        compile_pso: impl FnOnce(
+            &str,
+            &str,
+        ) -> Result<
+            Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+            FfiError,
+        >,
         desc: ComputePipelineDesc,
     ) -> Result<(), FfiError> {
         autoreleasepool(|_| {
@@ -250,17 +252,7 @@ impl MetalComputeState {
                     ));
                 }
             }
-            let lib = compile_lib(device, msl)?;
-            let entry = NSString::from_str(desc.resolved_msl_entry_point());
-            let func = lib.newFunctionWithName(&entry).ok_or(FfiError::Backend(
-                "Metal compute entry point missing in MSL library",
-            ))?;
-            let pso = device
-                .newComputePipelineStateWithFunction_error(&func)
-                .map_err(|err| {
-                    log_ns_error("newComputePipelineStateWithFunction:error: failed", &err);
-                    FfiError::Backend("Metal compute pipeline state creation failed")
-                })?;
+            let pso = compile_pso(msl, desc.resolved_msl_entry_point())?;
             let max_threads = pso.maxTotalThreadsPerThreadgroup();
             if max_threads > 0 && wg_inv > max_threads as u64 {
                 return Err(FfiError::Backend(

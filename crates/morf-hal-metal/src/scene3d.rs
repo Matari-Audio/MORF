@@ -22,6 +22,7 @@
 
 use core::ptr::NonNull;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use morf_hal_core::atlas::AtlasTextureDesc;
 use morf_hal_core::ffi::FfiError;
@@ -36,28 +37,36 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer,
-    MTLClearColor as MetalClearColor, MTLColorWriteMask, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLCommandQueue, MTLCompareFunction, MTLCullMode, MTLDepthStencilDescriptor,
-    MTLDepthStencilState, MTLDevice, MTLFunction, MTLGPUFamily, MTLIndexType, MTLLibrary,
-    MTLLoadAction, MTLOrigin as MetalOrigin, MTLPixelFormat, MTLPrimitiveType,
-    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
-    MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLSize as MetalSize,
+    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor as MetalClearColor,
+    MTLColorWriteMask, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue,
+    MTLCompareFunction, MTLCullMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLFunction, MTLGPUFamily, MTLIndexType, MTLLibrary, MTLLoadAction, MTLPixelFormat,
+    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode,
+    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState,
     MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
     MTLTextureUsage, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction,
     MTLViewport as MetalViewport, MTLWinding,
 };
 
 use crate::device::{
-    ActiveBlitEnc, ActiveRenderEnc, compile_lib, handle_cb_error, log_ns_error, make_tex_with_usage,
+    ActiveRenderEnc, MetalCompletedShared, clear_tex_async, compile_lib, handle_cb_error,
+    log_ns_error, make_tex_with_usage,
 };
+use crate::{AsyncClearFlag, AsyncClearedTex};
 use morf_hal_core::resilience::GpuErrorClass;
 
 type MtlTex = Retained<ProtocolObject<dyn MTLTexture>>;
 type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
 type MtlFn = Retained<ProtocolObject<dyn MTLFunction>>;
 type MtlPso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+
+/// Per-submission Metal device, queue, and async completion state for [`MetalScene3dState::execute_pass`].
+pub(crate) struct Scene3dSubmitCtx<'a> {
+    pub device: &'a ProtocolObject<dyn MTLDevice>,
+    pub queue: &'a ProtocolObject<dyn MTLCommandQueue>,
+    pub completed_shared: &'a Arc<MetalCompletedShared>,
+}
 type MtlDepthStencil = Retained<ProtocolObject<dyn MTLDepthStencilState>>;
 type MtlSampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
 type MtlCmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
@@ -323,7 +332,7 @@ pub(crate) struct MetalScene3dState {
     sampler_linear_clamp: MtlSampler,
     depth_disabled: MtlDepthStencil,
     dummy_buf: Option<MtlBuf>,
-    dummy_tex: Option<MtlTex>,
+    dummy_tex: AsyncClearedTex<MtlTex>,
     targets: BTreeMap<Scene3dTargetId, MetalScene3dTarget>,
     buffers: BTreeMap<MeshBufferId, MetalMeshBuffer>,
     pipelines: BTreeMap<Scene3dPipelineId, MetalScene3dPipeline>,
@@ -344,7 +353,7 @@ impl MetalScene3dState {
             sampler_linear_clamp,
             depth_disabled,
             dummy_buf: None,
-            dummy_tex: None,
+            dummy_tex: AsyncClearedTex::default(),
             targets: BTreeMap::new(),
             buffers: BTreeMap::new(),
             pipelines: BTreeMap::new(),
@@ -363,6 +372,7 @@ impl MetalScene3dState {
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         queue: &ProtocolObject<dyn MTLCommandQueue>,
+        completed_shared: &Arc<MetalCompletedShared>,
         device_lost: &mut bool,
     ) -> Result<(), FfiError> {
         if self.dummy_buf.is_none() {
@@ -381,50 +391,27 @@ impl MetalScene3dState {
             }
             self.dummy_buf = Some(buf);
         }
-        if self.dummy_tex.is_none() {
+        // J12: Drop & re-initialize `dummy_tex` if its prior async clear reported a GPU completion error.
+        self.dummy_tex.invalidate_if_failed();
+        if !self.dummy_tex.is_present() {
             let tex = make_tex_with_usage(
                 device,
                 1,
                 1,
                 MTLPixelFormat::RGBA8Unorm,
-                MTLTextureUsage::ShaderRead,
+                MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
             )?;
-            let src = self
-                .dummy_buf
-                .as_deref()
-                .ok_or(FfiError::Backend("Metal scene3d dummy buffer missing"))?;
-            let Some(cb) = queue.commandBuffer() else {
-                *device_lost = true;
-                return Err(FfiError::Backend("Metal commandBuffer failed"));
-            };
-            let blit = ActiveBlitEnc::new(
-                cb.blitCommandEncoder()
-                    .ok_or(FfiError::Backend("Metal blitCommandEncoder failed"))?,
-            );
-            let sz = MetalSize {
-                width: 1,
-                height: 1,
-                depth: 1,
-            };
-            let orig = MetalOrigin { x: 0, y: 0, z: 0 };
-            // SAFETY: `src` contains 4096 zeroed bytes (>= 4 bytes for 1×1 RGBA8Unorm) and `tex` is 1×1 RGBA8Unorm.
-            unsafe {
-                blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    src, 0, 4, 4, sz, &tex, 0, 0, orig,
-                );
-            }
-            blit.end();
-            cb.commit();
-            cb.waitUntilCompleted();
-            if cb.status() == MTLCommandBufferStatus::Error {
-                let (class, err) =
-                    handle_cb_error("scene3d dummy texture initialization failed", &cb);
-                if class == GpuErrorClass::DeviceLost {
-                    *device_lost = true;
-                }
-                return Err(err);
-            }
-            self.dummy_tex = Some(tex);
+            let failed_flag = AsyncClearFlag::new();
+            // Zero-initialize asynchronously on the shared queue with dedicated auxiliary
+            // completion-handler error tracking; do not cache `tex` if submission fails.
+            clear_tex_async(
+                queue,
+                &tex,
+                completed_shared,
+                &failed_flag.clone_arc(),
+                device_lost,
+            )?;
+            self.dummy_tex.insert(tex, failed_flag);
         }
         Ok(())
     }
@@ -753,17 +740,21 @@ impl MetalScene3dState {
         self.pipelines.remove(&id);
     }
 
-    /// Executes an offscreen 3D render pass on `queue`, resolving MSAA directly into the target's
+    /// Executes an offscreen 3D render pass on `ctx.queue`, resolving MSAA directly into the target's
     /// registered atlas texture. Strict queue ordering guarantees the subsequent 2D pass on the
     /// same `MTLCommandQueue` reads the resolved atlas with zero CPU readback.
     pub(crate) fn execute_pass(
         &mut self,
-        device: &ProtocolObject<dyn MTLDevice>,
-        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        ctx: Scene3dSubmitCtx<'_>,
         atlases: &[(MtlTex, AtlasTextureDesc)],
         pass: &Scene3dPass<'_>,
         device_lost: &mut bool,
     ) -> Result<Scene3dReceipt, FfiError> {
+        let Scene3dSubmitCtx {
+            device,
+            queue,
+            completed_shared,
+        } = ctx;
         pass.validate()?;
 
         let target_desc = self
@@ -887,7 +878,7 @@ impl MetalScene3dState {
 
         autoreleasepool(|_| {
             self.reap_pending(MAX_INFLIGHT_COMMAND_BUFFERS, device_lost)?;
-            self.ensure_dummy_resources(device, queue, device_lost)?;
+            self.ensure_dummy_resources(device, queue, completed_shared, device_lost)?;
 
             let target = self
                 .targets
@@ -1167,6 +1158,6 @@ impl MetalScene3dState {
         self.buffers.clear();
         self.pipelines.clear();
         self.dummy_buf = None;
-        self.dummy_tex = None;
+        self.dummy_tex.clear();
     }
 }
