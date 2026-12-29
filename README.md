@@ -22,7 +22,7 @@ MORF_REQUIRE_GPU=1 cargo test --workspace --features moose-morf/vulkan-ffi,morf-
 - **`morf`** — Ergonomic declarative element DSL (`row`, `col`, `stack`, `grid`, `canvas_keyed`, `El::nudge`, nested memoization).
 - **`morf-core`** — Scale-free geometry (`Rect`, `Size`), compile-time `WidgetId` hashing, wait-free `AtomicParam` & `TripleBuffer<N>` audio telemetry, `WakeFlag` 0 Hz idle latch, and pure hexagonal ports.
 - **`morf-theme`** — Exact OKLCH / OKLab / linear sRGB math with chroma gamut clamping, APCA-W3 perceptual contrast enforcement, concentric corner radii, and depth-aware self-theming.
-- **`morf-geometry`** & **`morf-weld`** — Vector paths, Bézier curves, and smooth-min SDF plate welding (`weld_n.wgsl`).
+- **`morf-geometry`** — Vector paths and Bézier curves.
 - **`morf-layout`** — Incremental subtree layout caching, flex/grid/pin/wrap/container-query helpers, analytical spring/tween motion, and device-pixel snapping.
 - **`morf-interact`** — Hit-testing, pointer drag/wheel/focus routing, gesture capture, and keyboard navigation.
 - **`morf-text`** & **`morf-font`** — GPU outline & R16F glyph rendering, HarfBuzz-compatible shaping, SMuFL music glyph origins, and 4096×4096 LRU atlas packing.

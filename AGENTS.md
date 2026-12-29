@@ -1,6 +1,6 @@
 # frameworks/morf-next — MORF 2 Framework Guide
 
-Native GPU-first UI framework (`morf`, `morf-core`, `morf-geometry`, `morf-theme`, `morf-layout`, `morf-text`, `morf-font`, `morf-gpu`, `morf-hal-*`, `morf-os`, `morf-interact`, `morf-weld`, `morf-native-dialog`, `moose-morf`).
+Native GPU-first UI framework (`morf`, `morf-core`, `morf-geometry`, `morf-theme`, `morf-layout`, `morf-text`, `morf-font`, `morf-gpu`, `morf-hal-*`, `morf-os`, `morf-interact`, `morf-native-dialog`, `moose-morf`).
 
 ## Public Mirror Boundary
 - Exported via Copybara (`morf2`) to `Matari-Audio/MORF` (`branch = "v2"`), alongside `frameworks/morf-kits` (`kits/`) and `frameworks/morf-shade` (`shade/`).

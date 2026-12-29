@@ -5,7 +5,6 @@ members = [
     "crates/morf-core",
     "crates/morf-theme",
     "crates/morf-geometry",
-    "crates/morf-weld",
     "crates/morf-layout",
     "crates/morf-interact",
     "crates/morf-text",
@@ -32,7 +31,6 @@ license = "MIT"
 morf-core = { path = "crates/morf-core" }
 morf-theme = { path = "crates/morf-theme" }
 morf-geometry = { path = "crates/morf-geometry" }
-morf-weld = { path = "crates/morf-weld" }
 morf-layout = { path = "crates/morf-layout" }
 morf-interact = { path = "crates/morf-interact" }
 morf-text = { path = "crates/morf-text" }

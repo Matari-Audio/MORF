@@ -5090,38 +5090,6 @@ impl PluginEditor {
         false
     }
 
-    /// Opens a top-level floating OS window using the native backend for the current OS
-    /// (Wayland with X11 fallback on Linux, Win32 top-level window on Windows, AppKit
-    /// `NSPanel` via `ParentWindow::AppKit(0)` on macOS), never leaking DAW `host_scale_override`.
-    pub fn open_floating(
-        &mut self,
-        context: PluginContext,
-        title: &str,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        self.open_top_level(context, title, None, closed)
-    }
-
-    /// Opens a top-level Win32 floating window (`ParentWindow::Win32(0)`).
-    pub fn open_floating_win32(
-        &mut self,
-        context: PluginContext,
-        title: &str,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        self.open_top_level_parent(ParentWindow::Win32(0), context, title, None, None, closed)
-    }
-
-    /// Opens a top-level macOS AppKit floating panel (`ParentWindow::AppKit(0)`).
-    pub fn open_floating_macos(
-        &mut self,
-        context: PluginContext,
-        title: &str,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        self.open_top_level_parent(ParentWindow::AppKit(0), context, title, None, None, closed)
-    }
-
     /// Opens a headless top-level floating editor (never inheriting DAW `host_scale_override`).
     pub fn open_floating_headless(
         &mut self,
@@ -5142,42 +5110,6 @@ impl PluginEditor {
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         self.open_top_level(context, title, Some(dock), closed)
-    }
-
-    /// Opens a top-level docked editor strip on Wayland (`zwlr_layer_shell_v1` with `xdg_toplevel` fallback).
-    pub fn open_docked_wayland(
-        &mut self,
-        context: PluginContext,
-        title: &str,
-        dock: DockOptions,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        self.open_top_level_parent(
-            ParentWindow::Wayland(0),
-            context,
-            title,
-            Some(dock),
-            None,
-            closed,
-        )
-    }
-
-    /// Opens a top-level docked editor strip on X11 (`_NET_WM_WINDOW_TYPE_DOCK` + `_NET_WM_STRUT_PARTIAL`).
-    pub fn open_docked_x11(
-        &mut self,
-        context: PluginContext,
-        title: &str,
-        dock: DockOptions,
-        closed: Arc<dyn Fn() + Send + Sync>,
-    ) -> bool {
-        self.open_top_level_parent(
-            ParentWindow::X11(0),
-            context,
-            title,
-            Some(dock),
-            None,
-            closed,
-        )
     }
 
     /// Opens a headless docked editor strip (for integration testing with optional custom work area).

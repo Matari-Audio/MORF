@@ -18,7 +18,6 @@ morf-interact.workspace = true
 morf-geometry = { workspace = true, features = ["png"] }
 morf-font = { path = "../morf-font" }
 morf-text = { path = "../morf-text" }
-morf-weld.workspace = true
 morf-gpu.workspace = true
 morf-hal-core.workspace = true
 morf-os.workspace = true
