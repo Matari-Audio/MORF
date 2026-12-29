@@ -20,6 +20,7 @@ pub use ash;
 pub use ash::vk;
 use ash::vk::Handle;
 
+mod allocator;
 #[path = "vulkan_compute.rs"]
 pub mod compute;
 #[path = "vulkan_effects.rs"]
@@ -27,10 +28,13 @@ mod fx;
 #[cfg(feature = "scene3d")]
 #[path = "vulkan_scene3d.rs"]
 pub mod scene3d;
+mod shared;
+
+pub use allocator::BlockAllocatorStats;
 
 use core::ffi::{CStr, c_char, c_void};
 use core::ptr::{self, null_mut};
-use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 pub const VK_SUCCESS: i32 = vk::Result::SUCCESS.as_raw();
@@ -112,13 +116,36 @@ pub const fn is_fatal_vulkan_error(err: &FfiError) -> bool {
 ///
 /// Dropping an armed guard (via any early `?` error or unwind between `vkAcquireNextImageKHR`
 /// and `vkQueueSubmit` taking ownership of the acquire semaphore) latches `aborted = true` so
-/// the device marks the swapchain dirty and invalidates frame ages before the next acquire.
-#[must_use = "dropping an armed AcquiredImageGuard marks the swapchain dirty"]
+/// Optional `VK_EXT_swapchain_maintenance1` / `VK_KHR_swapchain_maintenance1` release context
+/// attached to [`AcquiredImageGuard`] so post-acquire errors release the acquired image back to
+/// the presentation engine cleanly via `vkReleaseSwapchainImages{EXT,KHR}` instead of forcing a
+/// swapchain rebuild.
+#[derive(Debug)]
+struct SwapchainReleaseCtx {
+    maint1: shared::SwapchainMaintenance1,
+    device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+    slot: usize,
+    released_slot: Arc<AtomicUsize>,
+    released_count: Arc<AtomicU64>,
+}
+
+/// RAII guard armed immediately after a successful `vkAcquireNextImageKHR`.
+///
+/// Must be disarmed via [`Self::disarm`] once `vkQueueSubmit` takes ownership of the acquire
+/// semaphore. If dropped while armed (early `?` error return or unwind before submit):
+/// - when `VK_EXT_swapchain_maintenance1` / `VK_KHR_swapchain_maintenance1` is enabled, releases
+///   the acquired image via `vkReleaseSwapchainImages{EXT,KHR}` and records the slot so its
+///   acquire semaphore is rotated cleanly without rebuilding the swapchain;
+/// - otherwise latches `aborted` so the device marks the swapchain dirty and invalidates frame
+///   ages before the next acquire.
+#[must_use = "dropping an armed AcquiredImageGuard releases or invalidates the acquired image"]
 #[derive(Debug)]
 pub struct AcquiredImageGuard {
     image_index: u32,
     armed: bool,
     aborted: Arc<AtomicBool>,
+    release: Option<SwapchainReleaseCtx>,
 }
 
 impl AcquiredImageGuard {
@@ -128,6 +155,20 @@ impl AcquiredImageGuard {
             image_index,
             armed: true,
             aborted,
+            release: None,
+        }
+    }
+
+    fn arm_with_release(
+        image_index: u32,
+        aborted: Arc<AtomicBool>,
+        release: Option<SwapchainReleaseCtx>,
+    ) -> Self {
+        Self {
+            image_index,
+            armed: true,
+            aborted,
+            release,
         }
     }
 
@@ -136,7 +177,7 @@ impl AcquiredImageGuard {
         self.armed = false;
     }
 
-    /// Returns `true` while the guard will trigger swapchain invalidation on drop.
+    /// Returns `true` while the guard will trigger release/invalidation on drop.
     #[must_use]
     pub const fn is_armed(&self) -> bool {
         self.armed
@@ -152,6 +193,19 @@ impl AcquiredImageGuard {
 impl Drop for AcquiredImageGuard {
     fn drop(&mut self) {
         if self.armed {
+            if let Some(ctx) = self.release.as_ref() {
+                let indices = [self.image_index];
+                let info = vk::ReleaseSwapchainImagesInfoEXT::default()
+                    .swapchain(ctx.swapchain)
+                    .image_indices(&indices);
+                // SAFETY: `ctx.device` and `ctx.swapchain` are live handles owned by this session
+                // and `self.image_index` was acquired and never submitted to any queue.
+                if unsafe { ctx.maint1.release_swapchain_images(ctx.device, &info) }.is_ok() {
+                    ctx.released_slot.store(ctx.slot, AtomicOrdering::Release);
+                    ctx.released_count.fetch_add(1, AtomicOrdering::Relaxed);
+                    return;
+                }
+            }
             self.aborted.store(true, AtomicOrdering::Release);
         }
     }
@@ -186,9 +240,12 @@ struct DeviceLossInner {
 #[derive(Debug, Clone, Default)]
 struct DeviceLossGate(Arc<DeviceLossInner>);
 
-fn destroy_unpublished_image(d: &ash::Device, img: VulkanImage) {
+#[cfg(feature = "scene3d")]
+fn destroy_unpublished_image(shared: &shared::SharedVulkan, d: &ash::Device, img: VulkanImage) {
+    let managed = shared.lock_allocator().free_image(d, img.image);
     // SAFETY: each non-null handle belongs to this device, is idle (callers drain the frames in flight
-    // first), and is destroyed once.
+    // first), and is destroyed once. Suballocated memory is returned to `BlockAllocator` above and
+    // NEVER passed directly to `vkFreeMemory`.
     unsafe {
         if !img.view.is_null() {
             d.destroy_image_view(img.view, None);
@@ -196,7 +253,7 @@ fn destroy_unpublished_image(d: &ash::Device, img: VulkanImage) {
         if !img.image.is_null() {
             d.destroy_image(img.image, None);
         }
-        if !img.memory.is_null() {
+        if !managed && !img.memory.is_null() {
             d.free_memory(img.memory, None);
         }
     }
@@ -317,6 +374,7 @@ impl DeviceLossGate {
     }
 
     /// Maps a Vulkan result to [`FfiError`], latching device loss on `VK_ERROR_DEVICE_LOST`.
+    #[cfg(any(test, feature = "scene3d"))]
     #[inline]
     fn check_vk_result<T>(
         &self,
@@ -359,6 +417,7 @@ impl DeviceLossGate {
 
     /// Interprets a `vkWaitForFences` result: retires the generation immediately on both
     /// `VK_TIMEOUT` and `VK_ERROR_DEVICE_LOST`, while keeping the two states distinct for teardown.
+    #[cfg(test)]
     #[inline]
     fn check_fence_wait(&self, res: ash::prelude::VkResult<()>) -> Result<(), FfiError> {
         self.check_fence_wait_call("vkWaitForFences", res)
@@ -368,6 +427,7 @@ impl DeviceLossGate {
     /// `wait_idle` (`vkDeviceWaitIdle`). When the device is already retired—or `drain_fences`
     /// observes a fence timeout / device loss—returns `VK_ERROR_DEVICE_LOST` immediately and
     /// never calls `wait_idle`.
+    #[cfg(test)]
     fn wait_idle_bounded(
         &self,
         drain_fences: impl FnOnce() -> Result<(), FfiError>,
@@ -387,6 +447,7 @@ impl DeviceLossGate {
     /// Skips both `drain_fences` and `wait_idle` once the device is lost or timed out, while
     /// returning [`TeardownIdleState::TimedOutInFlight`] when a fence timed out without
     /// driver-confirmed device loss so callers defer object destruction off the UI thread.
+    #[cfg(test)]
     fn wait_idle_for_teardown(
         &self,
         drain_fences: impl FnOnce() -> Result<(), FfiError>,
@@ -730,11 +791,7 @@ fn vk_err(call: &'static str, result: vk::Result) -> FfiError {
     }
 }
 
-fn shader_error(
-    rejected: &mut Vec<morf_hal_core::frame::ShaderKey>,
-    key: morf_hal_core::frame::ShaderKey,
-    err: FfiError,
-) -> FfiError {
+fn shader_error<K: PartialEq>(rejected: &mut Vec<K>, key: K, err: FfiError) -> FfiError {
     let FfiError::Vulkan { result, .. } = &err else {
         return err;
     };
@@ -742,7 +799,7 @@ fn shader_error(
         vk::Result::ERROR_OUT_OF_HOST_MEMORY
         | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
         | vk::Result::ERROR_DEVICE_LOST => return err,
-        vk::Result::ERROR_INVALID_SHADER_NV => {
+        vk::Result::ERROR_INVALID_SHADER_NV if !rejected.contains(&key) => {
             if rejected.len() >= 256 {
                 rejected.remove(0);
             }
@@ -795,6 +852,10 @@ pub fn set_pipeline_cache_dir(dir: Option<Option<std::path::PathBuf>>) {
     if let Ok(mut slot) = CACHE_DIR_OVERRIDE.lock() {
         *slot = dir;
     }
+}
+
+fn current_pipeline_cache_dir_override() -> Option<Option<std::path::PathBuf>> {
+    CACHE_DIR_OVERRIDE.lock().ok().and_then(|slot| slot.clone())
 }
 
 /// On-disk `VkPipelineCache` path keyed by `(vendor_id, device_id, driver_version, pipelineCacheUUID)`.
@@ -1032,6 +1093,29 @@ pub struct SwapchainStatus {
     pub rebuilds: u32,
 }
 
+/// Window-system surface kind governing swapchain present-mode and image-count defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapchainSurfaceKind {
+    /// X11 (Xlib / XCB): prefers `MAILBOX` (`min_image_count + 1`) because `FIFO` can stall
+    /// unmapped or reparented XEmbed child windows.
+    X11,
+    /// Wayland: prefers `FIFO` with `caps.min_image_count` because `wl_surface.frame` paces
+    /// frames and avoids 4-image `MAILBOX` VRAM bloat across multiple open editors.
+    Wayland,
+}
+
+/// Whether the swapchain presentation path preserves untouched pixels across frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapchainPixelRetention {
+    /// `PresentAges` partial present (`record_copy` partial tiles / `record_post` `LOAD_OP_LOAD`):
+    /// requires `clipped = false` so occluded pixels are not discarded by the presentation engine.
+    PartialPresent,
+    /// Full-frame overwrite on every present: allows `clipped = true` so the driver may skip
+    /// writing occluded regions.
+    #[cfg(test)]
+    FullFrame,
+}
+
 /// Native window handle stored so [`VulkanDevice`] can recreate `VkSurfaceKHR` on `VK_ERROR_SURFACE_LOST_KHR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VulkanSurfaceSource {
@@ -1039,10 +1123,52 @@ enum VulkanSurfaceSource {
     Xcb { connection: usize, window: u32 },
 }
 
+impl VulkanSurfaceSource {
+    #[inline]
+    const fn surface_kind(self) -> SwapchainSurfaceKind {
+        match self {
+            Self::Native(NativeSurface::Wayland { .. }) => SwapchainSurfaceKind::Wayland,
+            Self::Native(_) | Self::Xcb { .. } => SwapchainSurfaceKind::X11,
+        }
+    }
+}
+
+/// Retired swapchain generation held until all of its in-flight submissions, acquire fences, and
+/// presents finish without ever calling `vkDeviceWaitIdle`.
+struct RetiredSwapchain {
+    handle: vk::SwapchainKHR,
+    images: Vec<(vk::Image, vk::ImageView, vk::Semaphore)>,
+    acquire: [vk::Semaphore; FRAMES_IN_FLIGHT],
+    acquire_fences: [vk::Fence; FRAMES_IN_FLIGHT],
+    acquire_fence_in_use: [bool; FRAMES_IN_FLIGHT],
+    /// Aborted-acquire `(semaphore, fence)` pairs rotated out after `vkReleaseSwapchainImages{EXT,KHR}`,
+    /// destroyed only once their acquire fence signals.
+    pending_aborted_acquires: Vec<(vk::Semaphore, vk::Fence)>,
+    /// Under `swapchain_maintenance1`: present fences attached via `VkSwapchainPresentFenceInfoEXT`
+    /// on successful (`Ok`) presents.
+    present_fences: Vec<vk::Fence>,
+    /// Present fences passed to a `vkQueuePresentKHR` call that returned an error (such as
+    /// `ERROR_OUT_OF_DATE_KHR` or `ERROR_SURFACE_LOST_KHR`); signaling is driver-dependent so these
+    /// are NEVER recycled while unsignaled and are synchronized via `vkQueueWaitIdle` on teardown.
+    error_present_fences: Vec<vk::Fence>,
+    /// Last session frame number whose submission may still reference `images` or `acquire`.
+    last_submit_frame: u64,
+    /// Fallback (without `swapchain_maintenance1`, or after an error present fence): reap once
+    /// `VulkanDevice::total_presents >= threshold`.
+    retire_after_presents: Option<u64>,
+    /// True when this retired generation had presents without `swapchain_maintenance1` present
+    /// fences, so blocking teardown must synchronize via `vkQueueWaitIdle` before destroying it.
+    needs_fallback_queue_sync: bool,
+}
+
 /// `images` holds `(image, view, render-done semaphore)`; null `handle` while the window is minimised or awaiting recovery.
-/// `acquire` has one semaphore per frame slot, so a frame in flight never shares one. `dirty` forces a rebuild
-/// (out of date, surface lost, an acquired image never submitted); `surface_lost` recreates `VkSurfaceKHR` before
-/// rebuilding the swapchain; `recheck` (suboptimal) rebuilds only when the surface's extent differs from the swapchain's.
+/// `view` is created lazily on first `vkAcquireNextImageKHR` of each image index (satisfying
+/// `VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT` and eliminating 2× resize VRAM spikes).
+/// `acquire` and `acquire_fences` have one semaphore + fence per frame slot, so a frame in flight
+/// never shares one and aborted acquires never destroy a pending semaphore before its fence signals.
+/// `dirty` forces a rebuild (out of date, surface lost, an acquired image never submitted);
+/// `surface_lost` recreates `VkSurfaceKHR` before rebuilding the swapchain; `recheck` (suboptimal)
+/// rebuilds only when the surface's extent differs from the swapchain's.
 #[derive(Default)]
 struct Swapchain {
     source: Option<VulkanSurfaceSource>,
@@ -1057,6 +1183,22 @@ struct Swapchain {
     requested: [u32; 2],
     images: Vec<(vk::Image, vk::ImageView, vk::Semaphore)>,
     acquire: [vk::Semaphore; FRAMES_IN_FLIGHT],
+    acquire_fences: [vk::Fence; FRAMES_IN_FLIGHT],
+    acquire_fence_in_use: [bool; FRAMES_IN_FLIGHT],
+    /// Aborted-acquire `(semaphore, fence)` pairs rotated out after `vkReleaseSwapchainImages{EXT,KHR}`,
+    /// destroyed only once their acquire fence signals.
+    pending_aborted_acquires: Vec<(vk::Semaphore, vk::Fence)>,
+    /// Present fences submitted via `VkSwapchainPresentFenceInfoEXT` on successful presents.
+    in_flight_presents: Vec<vk::Fence>,
+    /// Present fences whose `vkQueuePresentKHR` returned an error (`OUT_OF_DATE`, `SURFACE_LOST`, etc.);
+    /// never recycled while unsignaled.
+    error_present_fences: Vec<vk::Fence>,
+    /// True when at least one present on the current `handle` ran without a `maintenance1` present fence.
+    presented_without_maint1: bool,
+    /// Presents completed on the current `handle` generation (reset on each swapchain rebuild).
+    gen_presents: u64,
+    /// True when `handle` was created with `VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT`.
+    deferred_alloc: bool,
     present_mode: vk::PresentModeKHR,
     dirty: bool,
     surface_lost: bool,
@@ -1074,14 +1216,15 @@ struct Swapchain {
 }
 
 impl Swapchain {
-    /// True only when this swapchain generation holds a live handle, at least one image view,
-    /// and a full set of non-null acquire semaphores (preventing `VUID-01780`).
+    /// True only when this swapchain generation holds a live handle, at least one image,
+    /// and a full set of non-null acquire semaphores and fences (preventing `VUID-01780`).
     #[inline]
     #[must_use]
     fn is_ready_for_acquire(&self) -> bool {
         !self.handle.is_null()
             && !self.images.is_empty()
             && self.acquire.iter().all(|a| !a.is_null())
+            && self.acquire_fences.iter().all(|f| !f.is_null())
     }
 }
 
@@ -1128,46 +1271,68 @@ impl SwapchainCreateConfig {
     }
 }
 
-/// Chooses swapchain parameters from surface capabilities and present modes.
+/// Chooses swapchain parameters from surface capabilities, present modes, surface kind, and pixel
+/// retention contract.
 ///
-/// Primary (`conservative == false`) prefers `MAILBOX` over `FIFO`, requests one extra image when
-/// `max_image_count` allows, and includes `TRANSFER_DST` when supported.
+/// Primary (`conservative == false`):
+/// - On **Wayland**, selects `FIFO` with `caps.min_image_count` (avoiding 4-image `MAILBOX` VRAM
+///   bloat across multiple open plugin editors while `wl_surface.frame` paces frames).
+/// - On **X11**, prefers `MAILBOX` over `FIFO` and requests one extra image when `max_image_count`
+///   allows (avoiding `FIFO` stalls on unmapped/reparented XEmbed child windows).
+/// - Includes `TRANSFER_DST` when supported.
 ///
 /// Conservative (`conservative == true`) is used once as a fallback when `vkCreateSwapchainKHR`
 /// returns `VK_ERROR_INITIALIZATION_FAILED`: it drops to `FIFO`, `caps.min_image_count`, and
-/// `COLOR_ATTACHMENT`-only usage (clearing `copy_dst`) while keeping `clipped = false` so partial
-/// presents still preserve untouched pixels.
+/// `COLOR_ATTACHMENT`-only usage (clearing `copy_dst`).
+///
+/// `clipped` is enabled only for [`SwapchainPixelRetention::FullFrame`] presents; MORF's
+/// `PresentAges` partial-present path passes [`SwapchainPixelRetention::PartialPresent`]
+/// (`clipped = false`) because `record_copy` and `record_post` (`LOAD_OP_LOAD`) rely on untouched
+/// swapchain pixels surviving across presents.
 fn choose_swapchain_config(
     caps: &vk::SurfaceCapabilitiesKHR,
     modes: &[vk::PresentModeKHR],
+    surface_kind: SwapchainSurfaceKind,
+    retention: SwapchainPixelRetention,
     conservative: bool,
 ) -> SwapchainCreateConfig {
+    let clipped = match retention {
+        SwapchainPixelRetention::PartialPresent => false,
+        #[cfg(test)]
+        SwapchainPixelRetention::FullFrame => true,
+    };
     if conservative {
         SwapchainCreateConfig {
             present_mode: vk::PresentModeKHR::FIFO,
             min_image_count: caps.min_image_count,
             image_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            clipped: false,
+            clipped,
         }
     } else {
-        let present_mode = if modes.contains(&vk::PresentModeKHR::MAILBOX) {
-            vk::PresentModeKHR::MAILBOX
-        } else {
-            vk::PresentModeKHR::FIFO
+        let (present_mode, min_image_count) = match surface_kind {
+            SwapchainSurfaceKind::Wayland => (vk::PresentModeKHR::FIFO, caps.min_image_count),
+            SwapchainSurfaceKind::X11 => {
+                let present_mode = if modes.contains(&vk::PresentModeKHR::MAILBOX) {
+                    vk::PresentModeKHR::MAILBOX
+                } else {
+                    vk::PresentModeKHR::FIFO
+                };
+                let max_images = if caps.max_image_count == 0 {
+                    u32::MAX
+                } else {
+                    caps.max_image_count
+                };
+                let min_image_count = caps.min_image_count.saturating_add(1).min(max_images);
+                (present_mode, min_image_count)
+            }
         };
-        let max_images = if caps.max_image_count == 0 {
-            u32::MAX
-        } else {
-            caps.max_image_count
-        };
-        let min_image_count = caps.min_image_count.saturating_add(1).min(max_images);
         let image_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             | (caps.supported_usage_flags & vk::ImageUsageFlags::TRANSFER_DST);
         SwapchainCreateConfig {
             present_mode,
             min_image_count,
             image_usage,
-            clipped: false,
+            clipped,
         }
     }
 }
@@ -1397,7 +1562,6 @@ struct PostChain {
     output_recreates: u64,
     presented: bool,
     generation: u64,
-    present_pipes: Vec<(vk::Format, vk::Pipeline)>,
 }
 
 use morf_hal_core::device::StagingReads;
@@ -1608,18 +1772,6 @@ impl RenderPassCtx<'_> {
     }
 }
 
-/// Device memory of retired target-sized images, kept for the next image of a similar size. A resize then
-/// reuses memory instead of allocating fresh VRAM, which the kernel clears before the GPU may touch it (ms of
-/// GPU time per resize). A block is only spare once every frame that used its image has finished.
-#[derive(Debug, Default)]
-struct MemoryPool {
-    blocks: Vec<(vk::DeviceMemory, u64, u32)>,
-    spare: Vec<vk::DeviceMemory>,
-}
-
-/// Spare blocks kept for the next resize; older ones are freed.
-const SPARE_BLOCKS: usize = 4;
-
 const fn bloom_extent(e: [u32; 2], level: usize) -> [u32; 2] {
     [max1(e[0] >> (level + 1)), max1(e[1] >> (level + 1))]
 }
@@ -1627,12 +1779,17 @@ const fn max1(v: u32) -> u32 {
     if v == 0 { 1 } else { v }
 }
 
-/// Offscreen Vulkan 1.1+ device selected through [`AdapterFilter`]. All resources are released on drop.
+/// Zero-sized compatibility placeholder retained for [`VulkanDevice::create_image_in`];
+/// memory reuse across resizes is handled by [`allocator::BlockAllocator`] on [`shared::SharedVulkan`].
+struct MemoryPool;
+
+/// Offscreen Vulkan 1.1+ session sharing a process-local `SharedVulkan` instance,
+/// logical device, serialized queue, pipeline cache, compiled pipelines, and block memory
+/// suballocator. All per-session resources are released on drop without calling `vkDeviceWaitIdle`.
 pub struct VulkanDevice {
-    _entry: Option<ash::Entry>,
+    shared: Arc<shared::SharedVulkan>,
     instance: ash::Instance,
     device: Option<ash::Device>,
-    queue: vk::Queue,
     mem: vk::PhysicalDeviceMemoryProperties,
     has_memory_budget: bool,
     pool: vk::CommandPool,
@@ -1647,15 +1804,36 @@ pub struct VulkanDevice {
     graveyard: Vec<(u64, VulkanImage)>,
     /// Superseded staging / device-ring / records buffers kept alive until their last submitted frame completes.
     retired_buffers: Vec<(u64, VulkanBuffer)>,
+    /// Retired swapchains waiting for their present fences (or `FRAMES_IN_FLIGHT + 1` presents in fallback mode).
+    retired_swapchains: Vec<RetiredSwapchain>,
+    /// Reusable unsignaled present fences pooled for `VkSwapchainPresentFenceInfoEXT`.
+    free_present_fences: Vec<vk::Fence>,
+    /// Session-wide error present fences retained until `vkGetFenceStatus == SUCCESS` or teardown
+    /// `vkQueueWaitIdle` (never recycled while unsignaled).
+    error_present_fences: Vec<vk::Fence>,
+    /// Monotonic completed present count persisted across `Swapchain` take/rebuild cycles so
+    /// fallback retirement never substitutes `u64::MAX`.
+    total_presents: u64,
     /// Queued `(old_records, new_records, used_bytes)` copies encoded into the next submitted frame command buffer.
     pending_record_grows: Vec<(VulkanBuffer, VulkanBuffer, u64)>,
     fresh_target: bool,
-    recycled: MemoryPool,
     staging: VulkanStaging,
     staging_memory: vk::DeviceMemory,
     atlas_slot_bytes: usize,
-    /// `DEVICE_LOCAL` SSBO mirror of the 3-slot staging ring (bindings 0 & 1) and persistent record arena (binding 6).
+    /// `DEVICE_LOCAL` SSBO mirror of the 3-slot staging ring (bindings 0 & 1), or an alias of
+    /// `staging.buffer` when `zero_copy_ring` is active on UMA / ReBAR / CPU adapters.
     device_ring: VulkanBuffer,
+    /// True when `staging.buffer` is allocated in `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`
+    /// memory and bound directly as `device_ring` without a duplicate staging mirror or `vkCmdCopyBuffer`.
+    zero_copy_ring: bool,
+    /// Test-only override to force the discrete staging + `vkCmdCopyBuffer` path on UMA/ReBAR hardware.
+    force_staging_ring: bool,
+    /// Test-only override to exercise the fallback swapchain retirement path on `maintenance1` hardware.
+    force_disable_maintenance1: bool,
+    /// Cumulative `vkCmdCopyBuffer` ring-mirror copy batches recorded on this session.
+    ring_copy_count: core::cell::Cell<u64>,
+    /// Cumulative `vkDeviceWaitIdle` calls made by this session (must stay 0 during swapchain resize & teardown).
+    device_wait_idle_calls: AtomicU64,
     records_buf: VulkanBuffer,
     records_used: usize,
     atlases: Vec<(AtlasTextureDesc, VulkanImage)>,
@@ -1663,25 +1841,18 @@ pub struct VulkanDevice {
     /// The target image's own size: at least the viewport `target` names, so a resize within it keeps the pixels.
     target_cap: [u32; 2],
     /// The target a reallocation replaced, with its viewport: the next frame copies its picture into the new
-    /// target (zgui's `composed_survives_configure`), then retires it.
+    /// target, then retires it.
     grown_from: Option<([u32; 2], VulkanImage)>,
     /// The target's format: `TARGET_FORMAT`, or an 8-bit sRGB format for direct frames ([`PresentConfig::direct`]);
-    /// the quad pipelines for each `(format, spec)` built on demand; whether the last full frame cleared to an opaque
-    /// colour; the frame before which the HDR target stays after HDR content was drawn; whether the last frame was direct.
+    /// whether the last full frame cleared to an opaque colour; the frame before which the HDR target stays
+    /// after HDR content was drawn; whether the last frame was direct.
     target_format: vk::Format,
-    quad_pipes: Vec<(vk::Format, u32, vk::Pipeline)>,
     opaque: bool,
     last_clear_color: [f32; 4],
     hdr_until: u64,
     direct: bool,
-    modules: [vk::ShaderModule; 6],
     layout: vk::PipelineLayout,
     pipeline_cache: vk::PipelineCache,
-    pipeline_cache_path: Option<std::path::PathBuf>,
-    pipeline_cache_loaded_bytes: usize,
-    pipeline_cache_tracker: core::cell::Cell<morf_hal_core::cache::CacheSaveTracker>,
-    stroke_pipes: Vec<(vk::Format, u32, vk::Pipeline)>,
-    stroke_cov_pipe: vk::Pipeline,
     glyph_atlas: VulkanImage,
     glyph_bake_pipe: vk::Pipeline,
     adapter: AdapterInfo,
@@ -1691,7 +1862,7 @@ pub struct VulkanDevice {
     dummies: [VulkanImage; 2],
     /// Cached Vulkan 1.1 `VkRenderPass` and `VkFramebuffer` objects.
     rp_cache: core::cell::RefCell<RenderPassCache>,
-    /// Post set layout and pipeline layout; `[opaque, additive, src_over]` pipelines.
+    /// Post set layout and pipeline layout; `[opaque, additive, src_over]` pipelines (mirrored from `shared`).
     post_set_layout: vk::DescriptorSetLayout,
     post_pipe_layout: vk::PipelineLayout,
     post_pipes: [vk::Pipeline; 3],
@@ -1701,24 +1872,20 @@ pub struct VulkanDevice {
     blur: ([u32; 2], VulkanImage),
     /// Per-slot pooled RGBA16F layer/effect targets and resettable post descriptor pools.
     fx_pools: [fx::FxPool; FRAMES_IN_FLIGHT],
-    /// Custom effect shaders (`post.vert` + user SPIR-V) seen so far; this frame's pipelines by slot.
-    effect_shaders: Vec<(morf_hal_core::frame::ShaderKey, vk::Pipeline)>,
-    /// Custom fill shader modules by shader id; graphics pipelines keyed by `(shader_id, format, BlendMode, uncovered_pass, clip)`.
-    shader_modules: Vec<(morf_hal_core::frame::ShaderKey, vk::ShaderModule)>,
-    rejected_shaders: Vec<morf_hal_core::frame::ShaderKey>,
-    blended_pipes: Vec<(morf_hal_core::frame::PipelineKey<vk::Format>, vk::Pipeline)>,
     frame_pipes: morf_hal_core::device::FramePipelines<vk::Pipeline>,
     phys: vk::PhysicalDevice,
     family: u32,
     wsi: Option<ash::khr::surface::Instance>,
-    xlib: Option<ash::khr::xlib_surface::Instance>,
-    xcb: Option<ash::khr::xcb_surface::Instance>,
-    wayland: Option<ash::khr::wayland_surface::Instance>,
     sc: Option<ash::khr::swapchain::Device>,
     swapchain: Option<Swapchain>,
     /// Atomic abort latch set by [`AcquiredImageGuard::drop`] whenever a post-acquire step errors
-    /// or unwinds before `vkQueueSubmit` takes ownership of the acquire semaphore.
+    /// or unwinds before `vkQueueSubmit` takes ownership of the acquire semaphore (without `maintenance1`).
     acquire_aborted: Arc<AtomicBool>,
+    /// Slot index whose acquired image was cleanly released via `vkReleaseSwapchainImages{EXT,KHR}`
+    /// (`usize::MAX` when none).
+    acquire_released_slot: Arc<AtomicUsize>,
+    /// Counter of post-acquire images cleanly released via `vkReleaseSwapchainImages{EXT,KHR}`.
+    acquire_released_count: Arc<AtomicU64>,
     /// Sticky device-loss latch set on fence timeout (`VK_TIMEOUT`) or `VK_ERROR_DEVICE_LOST`.
     device_loss: DeviceLossGate,
     /// Timestamp query pool, two per slot (null when the queue cannot time); ns per tick; valid-bit mask;
@@ -1953,60 +2120,17 @@ pub fn probe_driver_fingerprint() -> AdapterProbeInfo {
 }
 
 impl VulkanDevice {
-    /// Loads Vulkan dynamically via `ash::Entry::load()`, picks the adapter `filter` selects among
-    /// Vulkan 1.1+ devices, and builds the queue, command buffer, fence, and pipelines. WSI extensions
-    /// are enabled when offered. Errors (and partial resources) are torn down.
+    /// Acquires the process-local shared Vulkan device matching `filter` (creating one on first
+    /// open or after device loss) and initializes per-session command pools, fences, descriptor
+    /// pools, timestamp queries, and stand-in/glyph images.
     pub fn new(filter: &AdapterFilter) -> Result<Self, FfiError> {
-        // SAFETY: dynamically loads `libvulkan.so.1` via `libloading`; zero link-time `DT_NEEDED`.
-        // `_entry` is dropped last in `VulkanDevice` after `destroy_instance`.
-        let entry = unsafe { ash::Entry::load() }
-            .map_err(|_| FfiError::NoHardwareAdapter(crate::FallbackReason::NoAdaptersFound))?;
-        // SAFETY: global-level loader query with no layer filter.
-        let offered =
-            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
-        let has_surface = has_extension(&offered, ash::khr::surface::NAME);
-        let has_xlib = has_surface && has_extension(&offered, ash::khr::xlib_surface::NAME);
-        let has_xcb = has_surface && has_extension(&offered, ash::khr::xcb_surface::NAME);
-        let has_wayland = has_surface && has_extension(&offered, ash::khr::wayland_surface::NAME);
-        let mut enabled_exts: Vec<*const c_char> = Vec::with_capacity(4);
-        if has_surface {
-            enabled_exts.push(ash::khr::surface::NAME.as_ptr());
-        }
-        if has_xlib {
-            enabled_exts.push(ash::khr::xlib_surface::NAME.as_ptr());
-        }
-        if has_xcb {
-            enabled_exts.push(ash::khr::xcb_surface::NAME.as_ptr());
-        }
-        if has_wayland {
-            enabled_exts.push(ash::khr::wayland_surface::NAME.as_ptr());
-        }
-        let app = vk::ApplicationInfo::default()
-            .application_name(c"MORF")
-            .application_version(1)
-            .engine_name(c"MORF")
-            .engine_version(1)
-            .api_version(vk::API_VERSION_1_1);
-        let ici = vk::InstanceCreateInfo::default()
-            .application_info(&app)
-            .enabled_extension_names(&enabled_exts);
-        // SAFETY: `app` and `enabled_exts` outlive `create_instance`; `entry` lives inside `VulkanDevice`.
-        let instance = match unsafe { entry.create_instance(&ici, None) } {
-            Ok(inst) => inst,
-            Err(r) => return Err(classify_vk_create_instance_error(r)),
-        };
-        let wsi = has_surface.then(|| ash::khr::surface::Instance::new(&entry, &instance));
-        let xlib = has_xlib.then(|| ash::khr::xlib_surface::Instance::new(&entry, &instance));
-        let xcb = has_xcb.then(|| ash::khr::xcb_surface::Instance::new(&entry, &instance));
-        let wayland =
-            has_wayland.then(|| ash::khr::wayland_surface::Instance::new(&entry, &instance));
+        let shared = shared::SharedVulkan::acquire(filter)?;
+        let device = shared.dev()?.clone();
         let mut dev = Self {
-            _entry: Some(entry),
-            instance,
-            device: None,
-            queue: vk::Queue::null(),
-            mem: vk::PhysicalDeviceMemoryProperties::default(),
-            has_memory_budget: false,
+            instance: shared.instance.clone(),
+            device: Some(device.clone()),
+            mem: shared.mem,
+            has_memory_budget: shared.has_memory_budget,
             pool: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
@@ -2016,9 +2140,12 @@ impl VulkanDevice {
             done: 0,
             graveyard: Vec::new(),
             retired_buffers: Vec::new(),
+            retired_swapchains: Vec::new(),
+            free_present_fences: Vec::new(),
+            error_present_fences: Vec::new(),
+            total_presents: 0,
             pending_record_grows: Vec::new(),
             fresh_target: false,
-            recycled: MemoryPool::default(),
             staging: VulkanStaging {
                 buffer: vk::Buffer::null(),
                 ptr: null_mut(),
@@ -2029,6 +2156,11 @@ impl VulkanDevice {
             staging_memory: vk::DeviceMemory::null(),
             atlas_slot_bytes: ATLAS_STAGING_BYTES,
             device_ring: VulkanBuffer::default(),
+            zero_copy_ring: false,
+            force_staging_ring: false,
+            force_disable_maintenance1: false,
+            ring_copy_count: core::cell::Cell::new(0),
+            device_wait_idle_calls: AtomicU64::new(0),
             records_buf: VulkanBuffer::default(),
             records_used: 0,
             atlases: Vec::new(),
@@ -2036,308 +2168,53 @@ impl VulkanDevice {
             target_cap: [0; 2],
             grown_from: None,
             target_format: TARGET_FORMAT,
-            quad_pipes: Vec::new(),
             opaque: false,
             last_clear_color: [0.0, 0.0, 0.0, 1.0],
             hdr_until: 0,
             direct: false,
-            modules: [vk::ShaderModule::null(); 6],
-            layout: vk::PipelineLayout::null(),
-            pipeline_cache: vk::PipelineCache::null(),
-            pipeline_cache_path: None,
-            pipeline_cache_loaded_bytes: 0,
-            pipeline_cache_tracker: core::cell::Cell::new(
-                morf_hal_core::cache::CacheSaveTracker::new(),
-            ),
-            stroke_pipes: Vec::new(),
-            stroke_cov_pipe: vk::Pipeline::null(),
+            layout: shared.layout,
+            pipeline_cache: shared.pipeline_cache,
             glyph_atlas: VulkanImage::default(),
             glyph_bake_pipe: vk::Pipeline::null(),
-            adapter: AdapterInfo {
-                name: String::new(),
-                vendor_id: 0,
-                device_id: 0,
-                device_type: DeviceType::Other,
-                driver_name: String::new(),
-                vram_bytes: 0,
-            },
-            sampler: vk::Sampler::null(),
-            set_layout: vk::DescriptorSetLayout::null(),
+            adapter: shared.adapter.clone(),
+            sampler: shared.sampler,
+            set_layout: shared.set_layout,
             pool_desc: vk::DescriptorPool::null(),
             dummies: [VulkanImage::default(); 2],
             rp_cache: core::cell::RefCell::new(RenderPassCache::default()),
-            post_set_layout: vk::DescriptorSetLayout::null(),
-            post_pipe_layout: vk::PipelineLayout::null(),
+            post_set_layout: shared.post_set_layout,
+            post_pipe_layout: shared.post_pipe_layout,
             post_pipes: [vk::Pipeline::null(); 3],
             post: PostChain::default(),
             config: None,
             blur: ([0; 2], VulkanImage::default()),
             fx_pools: core::array::from_fn(|_| fx::FxPool::default()),
-            effect_shaders: Vec::new(),
-            shader_modules: Vec::new(),
-            rejected_shaders: Vec::new(),
-            blended_pipes: Vec::new(),
             frame_pipes: Default::default(),
-            phys: vk::PhysicalDevice::null(),
-            family: 0,
-            wsi,
-            xlib,
-            xcb,
-            wayland,
-            sc: None,
+            phys: shared.phys,
+            family: shared.family,
+            wsi: shared.wsi.clone(),
+            sc: shared.sc.clone(),
             swapchain: None,
             acquire_aborted: Arc::new(AtomicBool::new(false)),
+            acquire_released_slot: Arc::new(AtomicUsize::new(usize::MAX)),
+            acquire_released_count: Arc::new(AtomicU64::new(0)),
             device_loss: DeviceLossGate::default(),
             timer: (vk::QueryPool::null(), 0.0, 0, None),
-            compute_cap: crate::ComputeCapability::unsupported(),
+            compute_cap: shared.compute_cap,
             compute: None,
             pending_compute: Default::default(),
             #[cfg(feature = "scene3d")]
-            scene3d_cap: morf_hal_core::scene3d::Scene3dCapability::unsupported(),
+            scene3d_cap: shared.scene3d_cap,
             #[cfg(feature = "scene3d")]
-            scene3d_min_ubo_align: 256,
+            scene3d_min_ubo_align: shared.scene3d_min_ubo_align,
             #[cfg(feature = "scene3d")]
             scene3d: None,
-            shared_mem_bytes: 0,
-            max_image_dimension2_d: 4096,
+            shared_mem_bytes: shared.shared_mem_bytes,
+            max_image_dimension2_d: shared.max_image_dimension2_d,
             stage_hook: None,
+            shared,
         };
 
-        // SAFETY: live instance created above.
-        let phys = vk_res("vkEnumeratePhysicalDevices", unsafe {
-            dev.instance.enumerate_physical_devices()
-        })?;
-        let (mut infos, mut metas, mut rejected) = (Vec::new(), Vec::new(), Vec::new());
-        for pd in phys {
-            // SAFETY: `pd` came from `enumerate_physical_devices` on `dev.instance`.
-            let (props, mem) = unsafe {
-                (
-                    dev.instance.get_physical_device_properties(pd),
-                    dev.instance.get_physical_device_memory_properties(pd),
-                )
-            };
-            let name = props
-                .device_name_as_c_str()
-                .map_or_else(|_| String::new(), |c| c.to_string_lossy().into_owned());
-            let device_type = match props.device_type {
-                vk::PhysicalDeviceType::INTEGRATED_GPU => DeviceType::IntegratedGpu,
-                vk::PhysicalDeviceType::DISCRETE_GPU => DeviceType::DiscreteGpu,
-                vk::PhysicalDeviceType::VIRTUAL_GPU => DeviceType::VirtualGpu,
-                vk::PhysicalDeviceType::CPU => DeviceType::Cpu,
-                _ => DeviceType::Other,
-            };
-            if props.api_version < vk::API_VERSION_1_1 {
-                rejected.push(RejectedAdapter {
-                    name,
-                    vendor_id: props.vendor_id,
-                    device_id: props.device_id,
-                    device_type,
-                    reason: AdapterRejectReason::ApiVersionTooOld(props.api_version),
-                });
-                continue;
-            }
-            let heaps = mem
-                .memory_heaps
-                .get(..mem.memory_heap_count as usize)
-                .unwrap_or(&[]);
-            let (vram_bytes, shared_bytes) = adapter_memory_bytes(device_type, heaps);
-            infos.push(AdapterInfo {
-                name,
-                vendor_id: props.vendor_id,
-                device_id: props.device_id,
-                device_type,
-                driver_name: format_vk_driver_version(props.vendor_id, props.driver_version),
-                vram_bytes,
-            });
-            metas.push((
-                pd,
-                mem,
-                timestamp_period(&props),
-                pipeline_cache_path(&props),
-                props,
-                shared_bytes,
-            ));
-        }
-        // A headless compute GPU can outrank the GPU that drives the display, so only adapters with a
-        // graphics queue that can present to the window stay in the running.
-        let target = match (filter.present_to, dev.wsi.as_ref()) {
-            (Some(surface), Some(wsi)) => Some((
-                wsi,
-                dev.create_vk_surface(VulkanSurfaceSource::Native(surface))?,
-            )),
-            _ => None,
-        };
-        let family_of = |pd: vk::PhysicalDevice| {
-            // SAFETY: `pd` is a valid physical device on `dev.instance`.
-            let props = unsafe { dev.instance.get_physical_device_queue_family_properties(pd) };
-            let mut saw_graphics = false;
-            for (i, f) in (0u32..).zip(&props) {
-                if !f.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
-                    continue;
-                }
-                saw_graphics = true;
-                let presents = target.as_ref().is_none_or(|(wsi, surface)| {
-                    // SAFETY: live physical device, in-range family index and live surface.
-                    unsafe { wsi.get_physical_device_surface_support(pd, i, *surface) }
-                        .unwrap_or(false)
-                });
-                if presents {
-                    return QueueFamilyProbe::Found(i, f.queue_flags, f.timestamp_valid_bits);
-                }
-            }
-            if saw_graphics {
-                QueueFamilyProbe::NoSurfaceSupport
-            } else {
-                QueueFamilyProbe::NoGraphicsQueue
-            }
-        };
-        let families: Vec<_> = metas.iter().map(|(pd, ..)| family_of(*pd)).collect();
-        if let Some((wsi, surface)) = target {
-            // SAFETY: `surface` was created above and has no swapchain.
-            unsafe { wsi.destroy_surface(surface, None) };
-        }
-        let mut usable_infos = Vec::with_capacity(infos.len());
-        let mut usable_metas = Vec::with_capacity(metas.len());
-        for ((info, meta), probe) in infos.into_iter().zip(metas).zip(families) {
-            match probe {
-                QueueFamilyProbe::Found(family, qflags, bits) => {
-                    usable_infos.push(info);
-                    usable_metas.push((meta, (family, qflags, bits)));
-                }
-                QueueFamilyProbe::NoGraphicsQueue => rejected.push(RejectedAdapter {
-                    name: info.name,
-                    vendor_id: info.vendor_id,
-                    device_id: info.device_id,
-                    device_type: info.device_type,
-                    reason: AdapterRejectReason::NoGraphicsQueue,
-                }),
-                QueueFamilyProbe::NoSurfaceSupport => rejected.push(RejectedAdapter {
-                    name: info.name,
-                    vendor_id: info.vendor_id,
-                    device_id: info.device_id,
-                    device_type: info.device_type,
-                    reason: AdapterRejectReason::NoSurfaceSupport,
-                }),
-            }
-        }
-        let mut infos = usable_infos;
-        let mut metas = usable_metas;
-        if infos.is_empty() {
-            let reason = crate::FallbackReason::NoAdaptersFound;
-            if should_log_rejected_adapters(filter) {
-                eprintln!(
-                    "[morf-hal-vulkan] {}",
-                    format_rejected_adapters_summary(reason, &rejected)
-                );
-            }
-            return Err(FfiError::NoHardwareAdapter(reason));
-        }
-        let allow_sw =
-            std::env::var_os("MORF_ALLOW_SOFTWARE_GPU").is_some_and(|v| !v.is_empty() && v != "0");
-        let chosen = match filter.select_hardware(&infos) {
-            HardwareSelection::Hardware(a) => infos.iter().position(|i| ptr::eq(i, a)),
-            HardwareSelection::FallbackToCpu {
-                reason: crate::FallbackReason::OnlySoftwareAdapters,
-                ..
-            } if allow_sw && filter.min_vram_bytes < u64::MAX => infos
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| a.vram_bytes >= filter.min_vram_bytes)
-                .max_by_key(|(_, a)| a.vram_bytes)
-                .or_else(|| {
-                    (filter.min_vram_bytes <= AdapterFilter::default().min_vram_bytes)
-                        .then(|| infos.iter().enumerate().max_by_key(|(_, a)| a.vram_bytes))
-                        .flatten()
-                })
-                .map(|(i, _)| i),
-            HardwareSelection::FallbackToCpu { reason, .. } => {
-                if should_log_rejected_adapters(filter) {
-                    for info in &infos {
-                        rejected.push(RejectedAdapter {
-                            name: info.name.clone(),
-                            vendor_id: info.vendor_id,
-                            device_id: info.device_id,
-                            device_type: info.device_type,
-                            reason: classify_filter_rejection(info, filter),
-                        });
-                    }
-                    eprintln!(
-                        "[morf-hal-vulkan] {}",
-                        format_rejected_adapters_summary(reason, &rejected)
-                    );
-                }
-                return Err(FfiError::NoHardwareAdapter(reason));
-            }
-        };
-        let Some((
-            ((pd, mem, period, cache_path, chosen_props, shared_bytes), (family, qflags, bits)),
-            adapter,
-        )) = chosen.map(|i| (metas.swap_remove(i), infos.swap_remove(i)))
-        else {
-            return Err(FfiError::Backend("adapter selection"));
-        };
-        (
-            dev.mem,
-            dev.adapter,
-            dev.phys,
-            dev.pipeline_cache_path,
-            dev.shared_mem_bytes,
-        ) = (mem, adapter, pd, cache_path, shared_bytes);
-
-        dev.family = family;
-        // SAFETY: `pd` is a valid physical device handle.
-        let rgba8_fmt = unsafe {
-            dev.instance
-                .get_physical_device_format_properties(pd, vk_format(AtlasFormat::Rgba8Unorm))
-        };
-        dev.max_image_dimension2_d = chosen_props.limits.max_image_dimension2_d;
-        dev.compute_cap = compute::query_compute_capability(
-            &chosen_props.limits,
-            qflags,
-            rgba8_fmt.optimal_tiling_features,
-        );
-        #[cfg(feature = "scene3d")]
-        {
-            // SAFETY: `pd` is a valid physical device handle on `dev.instance`.
-            let (rgba16f_fmt, d32f_fmt) = unsafe {
-                (
-                    dev.instance
-                        .get_physical_device_format_properties(pd, vk::Format::R16G16B16A16_SFLOAT),
-                    dev.instance
-                        .get_physical_device_format_properties(pd, vk::Format::D32_SFLOAT),
-                )
-            };
-            dev.scene3d_cap = scene3d::query_scene3d_capability(
-                &chosen_props.limits,
-                rgba8_fmt.optimal_tiling_features,
-                rgba16f_fmt.optimal_tiling_features,
-                d32f_fmt.optimal_tiling_features,
-            );
-            dev.scene3d_min_ubo_align = chosen_props.limits.min_uniform_buffer_offset_alignment;
-        }
-        // SAFETY: valid physical device handle.
-        let dev_exts =
-            unsafe { dev.instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
-        let swap_ext = dev.wsi.is_some() && has_extension(&dev_exts, ash::khr::swapchain::NAME);
-        dev.has_memory_budget = has_extension(&dev_exts, ash::ext::memory_budget::NAME);
-        let prios = [1.0f32];
-        let qcis = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(dev.family)
-            .queue_priorities(&prios)];
-        let swap_ext_names = [ash::khr::swapchain::NAME.as_ptr()];
-        let dci = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&qcis)
-            .enabled_extension_names(if swap_ext { &swap_ext_names } else { &[] });
-        // SAFETY: create-info chain lives on the stack for the call; `pd` belongs to `dev.instance`.
-        let device = vk_res("vkCreateDevice", unsafe {
-            dev.instance.create_device(pd, &dci, None)
-        })?;
-        if swap_ext {
-            dev.sc = Some(ash::khr::swapchain::Device::new(&dev.instance, &device));
-        }
-        dev.device = Some(device.clone());
-        // SAFETY: queue 0 of `dev.family` was requested at device creation.
-        dev.queue = unsafe { device.get_device_queue(dev.family, 0) };
         let pci = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(dev.family);
@@ -2365,7 +2242,8 @@ impl VulkanDevice {
             // SAFETY: unsignalled fence create-info on live `device`.
             *fence = vk_res("vkCreateFence", unsafe { device.create_fence(&fci, None) })?;
         }
-        dev.create_pipelines(&device)?;
+        dev.create_descriptor_pool(&device)?;
+        let (bits, period) = (dev.shared.timestamp_valid_bits, dev.shared.timestamp_period);
         if bits > 0 && period > 0.0 {
             let qci = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
@@ -2507,15 +2385,164 @@ impl VulkanDevice {
     pub fn last_gpu_ns(&self) -> Option<u64> {
         self.timer.3.map(|(_, ns)| ns)
     }
-    /// Returns `true` once this logical device has observed a fence timeout or `VK_ERROR_DEVICE_LOST`.
+    /// Returns `true` once this session or its shared Vulkan device has observed a fence timeout
+    /// or `VK_ERROR_DEVICE_LOST`.
     #[must_use]
     pub fn is_device_lost(&self) -> bool {
-        self.device_loss.is_lost()
+        self.device_loss.is_lost() || self.shared.is_lost()
     }
 
-    /// Waits until every frame in flight has finished.
+    /// Snapshot of the shared block memory suballocator statistics.
+    #[must_use]
+    pub fn allocator_stats(&self) -> BlockAllocatorStats {
+        self.shared.lock_allocator().stats()
+    }
+
+    /// True when this session uses the direct zero-copy `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`
+    /// ring buffer without a duplicate staging mirror or `vkCmdCopyBuffer`.
+    #[must_use]
+    pub const fn is_zero_copy_ring(&self) -> bool {
+        self.zero_copy_ring
+    }
+
+    /// True when the shared device has `VK_EXT_swapchain_maintenance1` or `VK_KHR_swapchain_maintenance1` active.
+    #[must_use]
+    pub fn supports_swapchain_maintenance1(&self) -> bool {
+        self.active_maint1().is_some()
+    }
+
+    #[inline]
+    fn active_maint1(&self) -> Option<shared::SwapchainMaintenance1> {
+        if self.force_disable_maintenance1 {
+            None
+        } else {
+            self.shared.swapchain_maintenance1
+        }
+    }
+
+    /// Cumulative `vkCmdCopyBuffer` ring-mirror copy batches recorded on this session.
+    #[must_use]
+    pub fn ring_copy_count(&self) -> u64 {
+        self.ring_copy_count.get()
+    }
+
+    /// Cumulative `vkDeviceWaitIdle` calls made by this session (must stay 0 across resize/teardown).
+    #[must_use]
+    pub fn device_wait_idle_count(&self) -> u64 {
+        self.device_wait_idle_calls.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Number of retired swapchains currently awaiting fence/present completion.
+    #[must_use]
+    pub fn retired_swapchain_count(&self) -> usize {
+        self.retired_swapchains.len()
+    }
+
+    /// Raw handle identifiers for the shared `VkInstance`, `VkDevice`, and `VkPipelineCache`.
+    #[must_use]
+    pub fn shared_handles_raw(&self) -> (u64, u64, u64) {
+        (
+            self.shared.instance.handle().as_raw(),
+            self.shared
+                .device
+                .as_ref()
+                .map_or(0, |d| d.handle().as_raw()),
+            self.shared.pipeline_cache.as_raw(),
+        )
+    }
+
+    #[inline]
+    fn propagate_shared_device_loss(&self) {
+        if self.device_loss.is_driver_lost() {
+            self.shared.invalidate_on_device_loss();
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_vk_err(&self, call: &'static str, result: vk::Result) -> FfiError {
+        self.shared.note_vk_error(result);
+        self.device_loss.record_vk_err(call, result)
+    }
+
+    #[inline]
+    pub(super) fn check_vk_result<T>(
+        &self,
+        call: &'static str,
+        res: ash::prelude::VkResult<T>,
+    ) -> Result<T, FfiError> {
+        res.map_err(|r| self.record_vk_err(call, r))
+    }
+
+    #[inline]
+    fn check_fence_wait_call(
+        &self,
+        call: &'static str,
+        res: ash::prelude::VkResult<()>,
+    ) -> Result<(), FfiError> {
+        if let Err(r) = res {
+            self.shared.note_vk_error(r);
+        }
+        self.device_loss.check_fence_wait_call(call, res)
+    }
+
+    #[inline]
+    fn check_fence_wait(&self, res: ash::prelude::VkResult<()>) -> Result<(), FfiError> {
+        self.check_fence_wait_call("vkWaitForFences", res)
+    }
+
+    /// Synchronizes the shared graphics/present queue via `vkQueueWaitIdle` ONLY during blocking
+    /// teardown/detach of fallback-without-`maint1` swapchains or unsignaled error present fences.
+    ///
+    /// Never calls `vkDeviceWaitIdle` and is never invoked during steady-state `maint1` resizes.
+    fn wait_queue_idle_for_fallback_teardown(&self, d: &ash::Device) -> bool {
+        if self.device_loss.is_driver_lost() {
+            return true;
+        }
+        if self.device_loss.should_leak_on_teardown() {
+            return false;
+        }
+        let queue_guard = self.shared.lock_queue();
+        // SAFETY: `d` is live and `*queue_guard` is externally synchronized by `queue_guard`.
+        let res = unsafe { d.queue_wait_idle(*queue_guard) };
+        drop(queue_guard);
+        match self.check_vk_result("vkQueueWaitIdle", res) {
+            Ok(()) => true,
+            Err(_) => self.device_loss.is_driver_lost(),
+        }
+    }
+
+    /// Waits until every frame in flight on this session has finished.
     pub fn finish(&mut self) -> Result<(), FfiError> {
         (0..FRAMES_IN_FLIGHT).try_for_each(|k| self.wait_slot(k))
+    }
+
+    /// Non-blocking poll of any signaled per-slot submission fences to advance `self.done` and
+    /// release retired images, buffers, and swapchains without stalling.
+    fn poll_completed_slots(&mut self) {
+        if self.is_device_lost() {
+            return;
+        }
+        let Ok(d) = self.dev().cloned() else {
+            return;
+        };
+        for k in 0..FRAMES_IN_FLIGHT {
+            let frame = self.slots[k].frame;
+            if frame == 0 {
+                continue;
+            }
+            let fence = self.slots[k].fence;
+            // SAFETY: `fence` belongs to `d` and was submitted with `frame`.
+            match unsafe { d.get_fence_status(fence) } {
+                Ok(true) => {
+                    let _ = self.wait_slot(k);
+                }
+                Ok(false) => {}
+                Err(r) => {
+                    let _ = self.record_vk_err("vkGetFenceStatus", r);
+                    break;
+                }
+            }
+        }
     }
 
     fn fence_timeout_ns(&self) -> u64 {
@@ -2529,31 +2556,53 @@ impl VulkanDevice {
         acquire_timeout_for_missed(missed)
     }
 
-    fn wait_device_idle_bounded(&mut self, d: &ash::Device) -> Result<(), FfiError> {
-        let gate = self.device_loss.clone();
-        gate.wait_idle_bounded(
-            || self.finish(),
-            || {
-                // SAFETY: live device; `finish()` already drained every submitted frame fence.
-                unsafe { d.device_wait_idle() }
-            },
-        )
+    /// Waits on this session's submission fences and any in-flight present fences (bounded, zero
+    /// `vkDeviceWaitIdle` so sibling editors sharing the `VkDevice` are never stalled).
+    fn drain_session_fences_bounded(&mut self, d: &ash::Device) -> Result<(), FfiError> {
+        self.finish()?;
+        let mut fences = Vec::new();
+        if let Some(s) = self.swapchain.as_ref() {
+            fences.extend_from_slice(&s.in_flight_presents);
+        }
+        for ret in &self.retired_swapchains {
+            fences.extend_from_slice(&ret.present_fences);
+        }
+        if !fences.is_empty() {
+            let timeout = self.fence_timeout_ns();
+            let hook = self.stage_hook.clone();
+            // SAFETY: all fences in `fences` were submitted to `vkQueuePresentKHR` on this session.
+            let waited = morf_hal_core::with_hal_stage(
+                hook.as_deref(),
+                morf_hal_core::HalWatchdogStage::FenceWait,
+                || unsafe { d.wait_for_fences(&fences, true, timeout) },
+            );
+            let res = self.check_fence_wait(waited);
+            res?;
+        }
+        Ok(())
     }
 
-    fn wait_device_idle_for_teardown(&mut self, d: &ash::Device) -> TeardownIdleState {
-        let gate = self.device_loss.clone();
-        gate.wait_idle_for_teardown(
-            || self.finish(),
-            || {
-                // SAFETY: live device; `finish()` already drained every submitted frame fence.
-                unsafe { d.device_wait_idle() }
-            },
-        )
+    fn drain_session_for_teardown(&mut self, d: &ash::Device) -> TeardownIdleState {
+        if self.device_loss.is_driver_lost() {
+            return TeardownIdleState::DriverLost;
+        }
+        if self.device_loss.should_leak_on_teardown() {
+            return TeardownIdleState::TimedOutInFlight;
+        }
+        if self.drain_session_fences_bounded(d).is_err() {
+            if self.device_loss.is_driver_lost() {
+                return TeardownIdleState::DriverLost;
+            }
+            if self.device_loss.should_leak_on_teardown() {
+                return TeardownIdleState::TimedOutInFlight;
+            }
+        }
+        TeardownIdleState::Idle
     }
 
     /// Waits for frame slot `k` (if it was submitted), resets its fence, and reads its timestamps.
     fn wait_slot(&mut self, k: usize) -> Result<(), FfiError> {
-        if self.device_loss.is_lost() {
+        if self.is_device_lost() {
             return Err(vk_err("vkWaitForFences", vk::Result::ERROR_DEVICE_LOST));
         }
         let d = self.dev()?.clone();
@@ -2571,10 +2620,10 @@ impl VulkanDevice {
             morf_hal_core::HalWatchdogStage::FenceWait,
             || unsafe { d.wait_for_fences(&[fence], true, timeout) },
         );
-        self.device_loss.check_fence_wait(waited)?;
+        self.check_fence_wait(waited)?;
         // SAFETY: the fence is signalled and no longer in use.
         let reset = unsafe { d.reset_fences(&[fence]) };
-        self.device_loss.check_vk_result("vkResetFences", reset)?;
+        self.check_vk_result("vkResetFences", reset)?;
         self.slots[k].frame = 0;
         self.slots[k].staging_use = StagingReads::default();
         // One queue: frames finish in submission order, so every frame up to `frame` is done.
@@ -2595,6 +2644,7 @@ impl VulkanDevice {
             let (_, buf) = self.retired_buffers.swap_remove(i);
             self.destroy_buffer(&d, buf);
         }
+        self.reap_retired_swapchains(false);
         let (pool, period, mask, last) = self.timer;
         let mut ticks = [0u64; 2];
         // SAFETY: the finished submit wrote the slot's two queries; `ticks` holds two 64-bit results.
@@ -2627,8 +2677,8 @@ impl VulkanDevice {
     }
     /// Whether `VK_KHR_xcb_surface` + `VK_KHR_swapchain` are enabled.
     #[must_use]
-    pub const fn supports_xcb_surface(&self) -> bool {
-        self.wsi.is_some() && self.sc.is_some() && self.xcb.is_some()
+    pub fn supports_xcb_surface(&self) -> bool {
+        self.wsi.is_some() && self.sc.is_some() && self.shared.xcb.is_some()
     }
     /// Number of cached Vulkan 1.1 `VkRenderPass` handles on this device.
     #[must_use]
@@ -2648,73 +2698,9 @@ impl VulkanDevice {
         self.config = config;
     }
 
-    /// Create a shader module from build-time words on first use.
-    fn builtin_module(&mut self, idx: usize) -> Result<vk::ShaderModule, FfiError> {
-        if !self.modules[idx].is_null() {
-            return Ok(self.modules[idx]);
-        }
-        static MODULES: [&[u32]; 6] = include!(concat!(env!("OUT_DIR"), "/modules.rs"));
-        let spv = MODULES[idx];
-        let d = self.dev()?;
-        let ci = vk::ShaderModuleCreateInfo::default().code(spv);
-        // SAFETY: `spv` is a static word-aligned SPIR-V module that outlives the call.
-        let module = vk_res("vkCreateShaderModule", unsafe {
-            d.create_shader_module(&ci, None)
-        })?;
-        self.modules[idx] = module;
-        Ok(module)
-    }
-
-    /// Creates descriptor layouts, descriptor sets, pipeline layouts, and loads the on-disk `VkPipelineCache`.
-    /// Built-in shader modules and graphics pipelines are compiled lazily on first use (ported from zgui's
-    /// `Pipelines::new`, `crates/zgui-render-wgpu/src/pipeline/mod.rs:24-27`), so cold first-open only pays
-    /// for the exact `(format, spec)` pipelines the first frame actually binds.
-    fn create_pipelines(&mut self, d: &ash::Device) -> Result<(), FfiError> {
-        let sci = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::LINEAR)
-            .min_filter(vk::Filter::LINEAR)
-            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
-        // SAFETY: stack create-info (linear, clamp-to-edge, single mip) on live `d`.
-        self.sampler = vk_res("vkCreateSampler", unsafe { d.create_sampler(&sci, None) })?;
-
-        let binding = |binding, ty, stage_flags| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(binding)
-                .descriptor_type(ty)
-                .descriptor_count(1)
-                .stage_flags(stage_flags)
-        };
-        let frag = vk::ShaderStageFlags::FRAGMENT;
-        let quad = [
-            binding(0, vk::DescriptorType::STORAGE_BUFFER, PUSH_STAGES),
-            binding(1, vk::DescriptorType::STORAGE_BUFFER, PUSH_STAGES),
-            binding(2, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag),
-            binding(3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag),
-            binding(4, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag),
-            binding(5, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag),
-            binding(6, vk::DescriptorType::STORAGE_BUFFER, PUSH_STAGES),
-            binding(7, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag),
-            binding(8, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag),
-        ];
-        let post = [
-            binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag),
-            binding(1, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag),
-            binding(2, vk::DescriptorType::STORAGE_BUFFER, frag),
-            binding(3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, frag),
-        ];
-        let quad_lci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&quad);
-        // SAFETY: `quad` outlives the call on live `d`.
-        self.set_layout = vk_res("vkCreateDescriptorSetLayout", unsafe {
-            d.create_descriptor_set_layout(&quad_lci, None)
-        })?;
-        let post_lci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&post);
-        // SAFETY: `post` outlives the call on live `d`.
-        self.post_set_layout = vk_res("vkCreateDescriptorSetLayout", unsafe {
-            d.create_descriptor_set_layout(&post_lci, None)
-        })?;
-
+    /// Allocates this session's per-slot descriptor pool and descriptor sets from the shared
+    /// descriptor set layouts owned by [`shared::SharedVulkan`].
+    fn create_descriptor_pool(&mut self, d: &ash::Device) -> Result<(), FfiError> {
         const F: u32 = FRAMES_IN_FLIGHT as u32;
         let sizes = [
             vk::DescriptorPoolSize::default()
@@ -2756,84 +2742,23 @@ impl VulkanDevice {
         {
             (slot.set, slot.coverage_set, slot.post) = (set, coverage_set, *post_chunk);
         }
-
-        let quad_set_layouts = [self.set_layout];
-        let quad_push = [vk::PushConstantRange::default()
-            .stage_flags(PUSH_STAGES)
-            .offset(0)
-            .size(32)]; // Strokes append layer origin and clamped window origin (8 u32 words).
-        let quad_plci = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&quad_set_layouts)
-            .push_constant_ranges(&quad_push);
-        // SAFETY: set layout and push range live for the call on live `d`.
-        self.layout = vk_res("vkCreatePipelineLayout", unsafe {
-            d.create_pipeline_layout(&quad_plci, None)
-        })?;
-
-        let post_set_layouts = [self.post_set_layout];
-        let post_push = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            .offset(0)
-            .size(32)];
-        let post_plci = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&post_set_layouts)
-            .push_constant_ranges(&post_push);
-        // SAFETY: set layout and push range live for the call on live `d`.
-        self.post_pipe_layout = vk_res("vkCreatePipelineLayout", unsafe {
-            d.create_pipeline_layout(&post_plci, None)
-        })?;
-
-        let initial = self
-            .pipeline_cache_path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .filter(|b| b.len() <= (64 << 20))
-            .unwrap_or_default();
-        let create_cache = |data: &[u8]| {
-            let mut pcci = vk::PipelineCacheCreateInfo::default();
-            if !data.is_empty() {
-                pcci = pcci.initial_data(data);
-            }
-            // SAFETY: stack create-info; `data` outlives the call and the driver validates its own header/UUID.
-            unsafe { d.create_pipeline_cache(&pcci, None) }
-        };
-        let (cache, loaded_bytes) = if initial.is_empty() {
-            (vk_res("vkCreatePipelineCache", create_cache(&[]))?, 0)
-        } else {
-            match create_cache(&initial) {
-                Ok(c) => (c, initial.len()),
-                Err(_) => {
-                    // Corrupt or driver-rejected initial cache blob: fall back cleanly to an empty cache.
-                    (vk_res("vkCreatePipelineCache", create_cache(&[]))?, 0)
-                }
-            }
-        };
-        self.pipeline_cache = cache;
-        self.pipeline_cache_loaded_bytes = loaded_bytes;
         Ok(())
     }
 
-    /// Number of graphics pipelines compiled on this device so far.
+    /// Number of graphics pipelines compiled on the shared Vulkan device so far.
     #[must_use]
     pub fn compiled_pipeline_count(&self) -> usize {
-        self.quad_pipes.len()
-            + self.stroke_pipes.len()
-            + usize::from(!self.stroke_cov_pipe.is_null())
-            + self.post_pipes.iter().filter(|p| !p.is_null()).count()
-            + usize::from(!self.glyph_bake_pipe.is_null())
-            + self.post.present_pipes.len()
-            + self.blended_pipes.len()
-            + self.effect_shaders.len()
+        self.shared.lock_pipelines().compiled_count()
     }
 
-    /// Bytes loaded from the on-disk `VkPipelineCache` at device startup (`0` on a cold cache).
+    /// Bytes loaded from the on-disk `VkPipelineCache` at shared device startup (`0` on a cold cache).
     #[inline]
     #[must_use]
-    pub const fn pipeline_cache_loaded_bytes(&self) -> usize {
-        self.pipeline_cache_loaded_bytes
+    pub fn pipeline_cache_loaded_bytes(&self) -> usize {
+        self.shared.pipeline_cache_loaded_bytes
     }
 
-    /// Current serialized size (bytes) of the live `VkPipelineCache`.
+    /// Current serialized size (bytes) of the live shared `VkPipelineCache`.
     #[must_use]
     pub fn pipeline_cache_bytes(&self) -> usize {
         if self.pipeline_cache.is_null() {
@@ -2846,7 +2771,7 @@ impl VulkanDevice {
         unsafe { d.get_pipeline_cache_data(self.pipeline_cache) }.map_or(0, |v| v.len())
     }
 
-    /// Pre-compiles custom fragment shaders into the `VkPipelineCache` and persists it to disk so the
+    /// Pre-compiles custom fragment shaders into the shared `VkPipelineCache` and persists it to disk so the
     /// first frame using those shaders does not stall on PSO compilation.
     pub fn warm_shaders(&mut self, shaders: &[(u64, &[u32])]) -> Result<(), FfiError> {
         for &(id, words) in shaders {
@@ -2859,101 +2784,24 @@ impl VulkanDevice {
                 false,
             )?;
         }
-        if let Ok(d) = self.dev() {
-            let d = d.clone();
-            self.save_pipeline_cache(&d, false);
-        }
+        self.shared.save_pipeline_cache(false);
         Ok(())
     }
 
     pub(super) fn mark_pipeline_cache_dirty(&self) {
-        let mut tracker = self.pipeline_cache_tracker.get();
-        tracker.mark_dirty();
-        self.pipeline_cache_tracker.set(tracker);
+        self.shared.mark_pipeline_cache_dirty();
     }
 
-    fn save_pipeline_cache(&self, d: &ash::Device, force: bool) {
-        if self.pipeline_cache.is_null() {
-            return;
-        }
-        let mut tracker = self.pipeline_cache_tracker.get();
-        let pending_gen = if force {
-            tracker.pending_generation_force()
-        } else {
-            tracker.pending_generation()
-        };
-        let Some(generation) = pending_gen else {
-            return;
-        };
-        let Some(path) = self.pipeline_cache_path.as_ref() else {
-            return;
-        };
-        // SAFETY: live device & pipeline cache.
-        let Ok(data) = (unsafe { d.get_pipeline_cache_data(self.pipeline_cache) }) else {
-            return;
-        };
-        if data.is_empty() {
-            return;
-        }
-        let wrote_ok = morf_hal_core::cache::write_cache_atomic_if_changed(path, &data).is_ok();
-        tracker.finish_attempt(generation, wrote_ok);
-        self.pipeline_cache_tracker.set(tracker);
-    }
-
-    /// Custom effect pipelines (`post.vert` + user effect SPIR-V, `post_pipe_layout`, opaque), cached by shader id.
+    /// Custom effect pipelines (`post.vert` + user effect SPIR-V, `post_pipe_layout`, opaque), cached on `SharedVulkan`.
     fn effect_pipes(
         &mut self,
         shaders: &[GpuShader<'_>],
         out: &mut Vec<vk::Pipeline>,
     ) -> Result<(), FfiError> {
-        out.clear();
-        for sh in shaders {
-            let key = morf_hal_core::frame::ShaderKey::Effect(sh.id);
-            if let Some(pipe) = morf_hal_core::frame::lookup(&self.effect_shaders, key) {
-                out.push(pipe);
-                continue;
-            }
-            let post_vert = self.builtin_module(2)?;
-            let module = self.shader_module(key, sh.spirv)?;
-            let pipe = self
-                .graphics_pipeline(
-                    self.dev()?,
-                    [post_vert, module],
-                    self.post_pipe_layout,
-                    TARGET_FORMAT,
-                    None,
-                    0,
-                )
-                .map_err(|e| shader_error(&mut self.rejected_shaders, key, e))?;
-            self.effect_shaders.push((key, pipe));
-            out.push(pipe);
-        }
-        Ok(())
+        self.shared.effect_pipes(shaders, out)
     }
 
-    fn shader_module(
-        &mut self,
-        key: morf_hal_core::frame::ShaderKey,
-        words: &[u32],
-    ) -> Result<vk::ShaderModule, FfiError> {
-        if self.rejected_shaders.contains(&key) {
-            return Err(FfiError::Backend("custom shader rejected by the driver"));
-        }
-        if let Some(module) = morf_hal_core::frame::lookup(&self.shader_modules, key) {
-            return Ok(module);
-        }
-        let d = self.dev()?;
-        let ci = vk::ShaderModuleCreateInfo::default().code(words);
-        // SAFETY: `words` is a word-aligned SPIR-V module (morf-shade output) that outlives the call.
-        let module = vk_res("vkCreateShaderModule", unsafe {
-            d.create_shader_module(&ci, None)
-        })
-        .map_err(|e| shader_error(&mut self.rejected_shaders, key, e))?;
-        self.shader_modules.push((key, module));
-        Ok(module)
-    }
-
-    /// Pipeline cached by `(shader_id, format, BlendMode, uncovered_pass, clip)` (`shader == None` = built-in `quad.frag`).
+    /// Pipeline cached by `(shader_id, format, BlendMode, uncovered_pass, clip)` on `SharedVulkan`.
     fn blend_pipe(
         &mut self,
         shader: Option<(u64, &[u32])>,
@@ -2963,108 +2811,12 @@ impl VulkanDevice {
         ldr: bool,
         has_clip: bool,
     ) -> Result<vk::Pipeline, FfiError> {
-        let shader_id = shader.map_or(0, |(id, _)| id);
-        let clip = has_clip && shader.is_none();
-        if shader.is_none() && blend == crate::BlendMode::SrcOver && !uncovered {
-            return self.quad_pipe(format, u32::from(ldr) | (u32::from(clip) << 1));
-        }
-        use morf_hal_core::frame::{PipelineKey, ShaderKey, lookup};
-        let key = PipelineKey {
-            shader: if shader.is_some() {
-                ShaderKey::Fill(shader_id)
-            } else {
-                ShaderKey::Builtin
-            },
-            format,
-            blend,
-            uncovered,
-            clip,
-        };
-        if let Some(pipe) = lookup(&self.blended_pipes, key) {
-            return Ok(pipe);
-        }
-        let vert = self.builtin_module(0)?;
-        let frag = match shader {
-            Some((_, w)) => self.shader_module(key.shader, w)?,
-            None => self.builtin_module(1)?,
-        };
-        let d = self.dev()?.clone();
-        let spec = if shader.is_none() {
-            u32::from(ldr) | (u32::from(clip) << 1)
-        } else {
-            0
-        };
-        let pipe = self
-            .graphics_pipeline_att(
-                &d,
-                [vert, frag],
-                self.layout,
-                format,
-                blend_attachment(blend, uncovered),
-                spec,
-            )
-            .map_err(|e| shader_error(&mut self.rejected_shaders, key.shader, e))?;
-        self.blended_pipes.push((key, pipe));
-        Ok(pipe)
+        self.shared
+            .blend_pipe(shader, format, blend, uncovered, ldr, has_clip)
     }
 
-    /// Pipeline over the vertex and fragment `modules` rendering to `format`; `blend` is `(src, dst, op)` for
-    /// colour and alpha (`None` disables blending).
-    /// `spec_flags` sets fragment specialization constants: bit 0 = `LDR` (dither), bit 1 = `CLIP` (clip chain + discard).
-    fn graphics_pipeline(
-        &self,
-        d: &ash::Device,
-        modules: [vk::ShaderModule; 2],
-        layout: vk::PipelineLayout,
-        format: vk::Format,
-        blend: Option<(vk::BlendFactor, vk::BlendFactor, vk::BlendOp)>,
-        spec_flags: u32,
-    ) -> Result<vk::Pipeline, FfiError> {
-        let (src, dst, op) = blend.unwrap_or((
-            vk::BlendFactor::ONE,
-            vk::BlendFactor::ZERO,
-            vk::BlendOp::ADD,
-        ));
-        let att = vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(blend.is_some())
-            .src_color_blend_factor(src)
-            .dst_color_blend_factor(dst)
-            .color_blend_op(op)
-            .src_alpha_blend_factor(src)
-            .dst_alpha_blend_factor(dst)
-            .alpha_blend_op(op)
-            .color_write_mask(vk::ColorComponentFlags::RGBA);
-        self.graphics_pipeline_att(d, modules, layout, format, att, spec_flags)
-    }
-
-    fn graphics_pipeline_att(
-        &self,
-        d: &ash::Device,
-        modules: [vk::ShaderModule; 2],
-        layout: vk::PipelineLayout,
-        format: vk::Format,
-        att: vk::PipelineColorBlendAttachmentState,
-        spec_flags: u32,
-    ) -> Result<vk::Pipeline, FfiError> {
-        let render_pass =
-            self.rp_cache
-                .borrow_mut()
-                .get_or_create_pass(d, format, vk::AttachmentLoadOp::LOAD)?;
-        let pipe = create_graphics_pipeline_raw(
-            d,
-            self.pipeline_cache,
-            modules,
-            layout,
-            render_pass,
-            att,
-            spec_flags,
-        )?;
-        self.mark_pipeline_cache_dirty();
-        Ok(pipe)
-    }
-
-    /// Lazily ensures only the built-in pipelines this frame will actually bind, assembling missing SPIR-V
-    /// modules and compiling ≥2 missing pipelines in parallel via `std::thread::scope` (fast path: 0 threads).
+    /// Lazily ensures only the built-in pipelines this frame will actually bind, cached across
+    /// all sessions in [`shared::SharedVulkan`].
     #[allow(clippy::too_many_arguments)]
     fn ensure_frame_pipes(
         &mut self,
@@ -3077,213 +2829,19 @@ impl VulkanDevice {
         need_bloom: bool,
         need_fx: bool,
     ) -> Result<(vk::Pipeline, vk::Pipeline, vk::Pipeline), FfiError> {
-        let mut first = self
-            .quad_pipes
-            .iter()
-            .find(|&&(f, s, _)| f == format && s == quad_spec)
-            .map_or(vk::Pipeline::null(), |&(_, _, p)| p);
-        let mut stroke_direct = if need_stroke {
-            self.stroke_pipes
-                .iter()
-                .find(|&&(f, s, _)| f == format && s == stroke_spec)
-                .map_or(vk::Pipeline::null(), |&(_, _, p)| p)
-        } else {
-            vk::Pipeline::null()
-        };
-        let mut stroke_cov = if need_stroke_cov {
-            self.stroke_cov_pipe
-        } else {
-            vk::Pipeline::null()
-        };
-
-        #[derive(Clone, Copy)]
-        enum SlotKind {
-            Quad,
-            Stroke,
-            StrokeCov,
-            GlyphBake,
-            Post(usize),
-        }
-        #[derive(Clone, Copy)]
-        struct Job {
-            kind: SlotKind,
-            mods: [usize; 2],
-            layout: vk::PipelineLayout,
-            format: vk::Format,
-            render_pass: vk::RenderPass,
-            blend: Option<(vk::BlendFactor, vk::BlendFactor, vk::BlendOp)>,
-            spec: u32,
-        }
-
-        const SRC_OVER: (vk::BlendFactor, vk::BlendFactor, vk::BlendOp) = (
-            vk::BlendFactor::ONE,
-            vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
-            vk::BlendOp::ADD,
-        );
-        const ADDITIVE: (vk::BlendFactor, vk::BlendFactor, vk::BlendOp) =
-            (vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::ADD);
-        const MAX_BLEND: (vk::BlendFactor, vk::BlendFactor, vk::BlendOp) =
-            (vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::MAX);
-
-        let mut jobs = [None; 7];
-        let mut n = 0usize;
-        let mut push = |kind, mods, format, blend, spec| {
-            let layout = if matches!(kind, SlotKind::Post(_)) {
-                self.post_pipe_layout
-            } else {
-                self.layout
-            };
-            jobs[n] = Some(Job {
-                kind,
-                mods,
-                layout,
+        let (first, stroke_direct, stroke_cov, glyph_bake, post_pipes) =
+            self.shared.ensure_frame_pipes(
                 format,
-                render_pass: vk::RenderPass::null(),
-                blend,
-                spec,
-            });
-            n += 1;
-        };
-        if first.is_null() {
-            push(SlotKind::Quad, [0, 1], format, Some(SRC_OVER), quad_spec);
-        }
-        if need_stroke && stroke_direct.is_null() {
-            push(
-                SlotKind::Stroke,
-                [4, 5],
-                format,
-                Some(SRC_OVER),
+                quad_spec,
                 stroke_spec,
-            );
-        }
-        if need_stroke_cov && stroke_cov.is_null() {
-            push(
-                SlotKind::StrokeCov,
-                [4, 5],
-                TARGET_FORMAT,
-                Some(MAX_BLEND),
-                0,
-            );
-        }
-        if need_glyph && self.glyph_bake_pipe.is_null() {
-            push(SlotKind::GlyphBake, [0, 1], GLYPH_ATLAS_FORMAT, None, 0);
-        }
-        if need_bloom || need_fx {
-            for (i, blend) in [None, Some(ADDITIVE), Some(SRC_OVER)]
-                .into_iter()
-                .enumerate()
-            {
-                if (i < 2 || need_fx) && self.post_pipes[i].is_null() {
-                    push(SlotKind::Post(i), [2, 3], TARGET_FORMAT, blend, 0);
-                }
-            }
-        }
-        if n == 0 {
-            return Ok((first, stroke_direct, stroke_cov));
-        }
-
-        for job in jobs[..n].iter().flatten() {
-            for idx in job.mods {
-                self.builtin_module(idx)?;
-            }
-        }
-
-        let d = self.dev()?.clone();
-        // Resolve every compatible Vulkan 1.1 `VkRenderPass` on the calling thread before spawning workers.
-        for job in jobs[..n].iter_mut().flatten() {
-            job.render_pass = self.rp_cache.borrow_mut().get_or_create_pass(
-                &d,
-                job.format,
-                vk::AttachmentLoadOp::LOAD,
+                need_stroke,
+                need_stroke_cov,
+                need_glyph,
+                need_bloom,
+                need_fx,
             )?;
-        }
-        let d_ref = &d;
-        let cache = self.pipeline_cache;
-        let mods = self.modules;
-        let mut results: [Option<Result<vk::Pipeline, FfiError>>; 7] = [const { None }; 7];
-        let compile = |j: Job| -> Result<vk::Pipeline, FfiError> {
-            let (src, dst, op) = j.blend.unwrap_or((
-                vk::BlendFactor::ONE,
-                vk::BlendFactor::ZERO,
-                vk::BlendOp::ADD,
-            ));
-            let att = vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(j.blend.is_some())
-                .src_color_blend_factor(src)
-                .dst_color_blend_factor(dst)
-                .color_blend_op(op)
-                .src_alpha_blend_factor(src)
-                .dst_alpha_blend_factor(dst)
-                .alpha_blend_op(op)
-                .color_write_mask(vk::ColorComponentFlags::RGBA);
-            create_graphics_pipeline_raw(
-                d_ref,
-                cache,
-                [mods[j.mods[0]], mods[j.mods[1]]],
-                j.layout,
-                j.render_pass,
-                att,
-                j.spec,
-            )
-        };
-        if n == 1 {
-            if let Some(job) = jobs[0] {
-                results[0] = Some(compile(job));
-            }
-        } else {
-            // Vulkan 1.1 §10.6: `vkCreateGraphicsPipelines` is thread-safe on `VkDevice` and on a
-            // `VkPipelineCache` created with `flags == 0` (internally synchronized).
-            std::thread::scope(|s| {
-                for (&j, out) in jobs[..n].iter().zip(&mut results[..n]) {
-                    if let Some(job) = j {
-                        s.spawn(move || {
-                            *out = Some(compile(job));
-                        });
-                    }
-                }
-            });
-        }
-        if let Some(err) = results[..n]
-            .iter()
-            .flatten()
-            .find_map(|r| r.as_ref().err().copied())
-        {
-            for res in results[..n].iter().flatten() {
-                if let Ok(p) = *res
-                    && !p.is_null()
-                {
-                    // SAFETY: newly created pipeline on this device that is never exposed.
-                    unsafe { d.destroy_pipeline(p, None) };
-                }
-            }
-            return Err(err);
-        }
-        self.mark_pipeline_cache_dirty();
-        for (&j, &res) in jobs[..n].iter().zip(&results[..n]) {
-            let (Some(job), Some(Ok(pipe))) = (j, res) else {
-                continue;
-            };
-            match job.kind {
-                SlotKind::Quad => {
-                    self.quad_pipes.push((format, quad_spec, pipe));
-                    first = pipe;
-                }
-                SlotKind::Stroke => {
-                    self.stroke_pipes.push((format, stroke_spec, pipe));
-                    stroke_direct = pipe;
-                }
-                SlotKind::StrokeCov => {
-                    self.stroke_cov_pipe = pipe;
-                    stroke_cov = pipe;
-                }
-                SlotKind::GlyphBake => {
-                    self.glyph_bake_pipe = pipe;
-                }
-                SlotKind::Post(i) => {
-                    self.post_pipes[i] = pipe;
-                }
-            }
-        }
+        self.glyph_bake_pipe = glyph_bake;
+        self.post_pipes = post_pipes;
         Ok((first, stroke_direct, stroke_cov))
     }
 
@@ -3317,7 +2875,19 @@ impl VulkanDevice {
         if !img.view.is_null() {
             self.rp_cache.borrow_mut().destroy_view_fbs(d, img.view);
         }
-        destroy_unpublished_image(d, img);
+        let managed = self.shared.lock_allocator().free_image(d, img.image);
+        // SAFETY: each non-null handle belongs to this device, is idle, and is destroyed once.
+        unsafe {
+            if !img.view.is_null() {
+                d.destroy_image_view(img.view, None);
+            }
+            if !img.image.is_null() {
+                d.destroy_image(img.image, None);
+            }
+            if !managed && !img.memory.is_null() {
+                d.free_memory(img.memory, None);
+            }
+        }
     }
 
     fn image_view(
@@ -3349,7 +2919,7 @@ impl VulkanDevice {
         self.create_image_in(d, width, height, format, usage, None)
     }
 
-    /// [`Self::create_image`] with memory from the recycled blocks (see [`MemoryPool`]).
+    /// [`Self::create_image`] backed by [`shared::SharedVulkan`]'s shared block suballocator.
     fn create_pooled(
         &mut self,
         d: &ash::Device,
@@ -3358,31 +2928,12 @@ impl VulkanDevice {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
     ) -> Result<VulkanImage, FfiError> {
-        let mut pool = core::mem::take(&mut self.recycled);
-        let img = self.create_image_in(d, width, height, format, usage, Some(&mut pool));
-        self.recycled = pool;
-        img
+        self.create_image_in(d, width, height, format, usage, None)
     }
 
-    /// Destroys `img`; memory from the pool goes back to it (the oldest spare beyond [`SPARE_BLOCKS`] is freed).
+    /// Destroys `img` and returns its suballocated range to the shared block suballocator.
     fn release(&mut self, d: &ash::Device, img: VulkanImage) {
-        if !self.recycled.blocks.iter().any(|b| b.0 == img.memory) {
-            return self.destroy_image(d, img);
-        }
-        self.destroy_image(
-            d,
-            VulkanImage {
-                memory: vk::DeviceMemory::null(),
-                ..img
-            },
-        );
-        self.recycled.spare.push(img.memory);
-        while self.recycled.spare.len() > SPARE_BLOCKS {
-            let m = self.recycled.spare.remove(0);
-            self.recycled.blocks.retain(|b| b.0 != m);
-            // SAFETY: a spare block backs no image and no pending frame; it is freed once.
-            unsafe { d.free_memory(m, None) };
-        }
+        self.destroy_image(d, img);
     }
 
     pub(super) fn validate_image_extent_2d(&self, width: u32, height: u32) -> Result<(), FfiError> {
@@ -3396,7 +2947,7 @@ impl VulkanDevice {
         height: u32,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
-        pool: Option<&mut MemoryPool>,
+        _pool: Option<&mut MemoryPool>,
     ) -> Result<VulkanImage, FfiError> {
         self.attachment(
             d,
@@ -3405,9 +2956,10 @@ impl VulkanDevice {
             vk::SampleCountFlags::TYPE_1,
             usage,
             COLOR_RANGE,
-            pool,
+            None,
         )
     }
+
     #[allow(clippy::too_many_arguments)]
     fn attachment(
         &self,
@@ -3417,7 +2969,7 @@ impl VulkanDevice {
         samples: vk::SampleCountFlags,
         usage: vk::ImageUsageFlags,
         range: vk::ImageSubresourceRange,
-        mut pool: Option<&mut MemoryPool>,
+        _pool: Option<&mut MemoryPool>,
     ) -> Result<VulkanImage, FfiError> {
         self.validate_image_extent_2d(width, height)?;
         let mut img = VulkanImage::default();
@@ -3439,60 +2991,24 @@ impl VulkanDevice {
                 .initial_layout(vk::ImageLayout::UNDEFINED);
             // SAFETY: stack create-info on live `d`.
             img.image = vk_res("vkCreateImage", unsafe { d.create_image(&ci, None) })?;
-            // SAFETY: live image handle on `d`.
-            let req = unsafe { d.get_image_memory_requirements(img.image) };
-            img.memory = match pool.as_deref_mut() {
-                None => self.allocate(d, req, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
-                Some(p) => {
-                    // A spare block that fits without wasting more than half of itself, else a new one with headroom
-                    // so a growing drag-resize keeps fitting.
-                    let fits = |&&(m, size, ty): &&(vk::DeviceMemory, u64, u32)| {
-                        p.spare.contains(&m)
-                            && size >= req.size
-                            && size / 2 <= req.size
-                            && req.memory_type_bits & (1 << ty) != 0
-                    };
-                    match p.blocks.iter().find(fits).map(|b| b.0) {
-                        Some(m) => {
-                            p.spare.retain(|&s| s != m);
-                            m
-                        }
-                        None => {
-                            let ty = self.memory_type(
-                                req.memory_type_bits,
-                                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                            )?;
-                            let size = req.size + req.size / 4;
-                            let m = self.allocate(
-                                d,
-                                vk::MemoryRequirements {
-                                    size,
-                                    memory_type_bits: 1 << ty,
-                                    ..req
-                                },
-                                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                            )?;
-                            p.blocks.push((m, size, ty));
-                            m
-                        }
-                    }
-                }
-            };
-            // SAFETY: fresh image; the memory holds at least its required size at offset 0 and backs no other image.
-            vk_res("vkBindImageMemory", unsafe {
-                d.bind_image_memory(img.image, img.memory, 0)
-            })?;
+            let (req, wants_dedicated) =
+                allocator::query_image_memory_requirements(d, self.shared.api_version, img.image);
+            let mem_type =
+                self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            let bound = self.shared.lock_allocator().allocate_and_bind_image(
+                d,
+                img.image,
+                req,
+                mem_type,
+                wants_dedicated,
+            )?;
+            img.memory = bound.memory;
             img.view = self.image_view(d, img.image, format, range)?;
             Ok(())
         };
         match build() {
             Ok(()) => Ok(img),
             Err(e) => {
-                if let Some(p) = pool
-                    && p.blocks.iter().any(|b| b.0 == img.memory)
-                {
-                    p.spare.push(core::mem::take(&mut img.memory));
-                }
                 self.destroy_image(d, img);
                 Err(e)
             }
@@ -3500,16 +3016,13 @@ impl VulkanDevice {
     }
 
     fn destroy_staging(&mut self, d: &ash::Device) {
-        // SAFETY: buffer and memory belong to this device, are idle, and are destroyed once; freeing unmaps.
-        unsafe {
-            if !self.staging.buffer.is_null() {
-                d.destroy_buffer(self.staging.buffer, None);
-            }
-            if !self.staging_memory.is_null() {
-                d.free_memory(self.staging_memory, None);
-            }
-        }
-        (self.staging, self.staging_memory) = (
+        let old_staging = VulkanBuffer {
+            buffer: self.staging.buffer,
+            memory: self.staging_memory,
+            capacity: self.staging.capacity,
+        };
+        let was_zero_copy = self.zero_copy_ring;
+        (self.staging, self.staging_memory, self.zero_copy_ring) = (
             VulkanStaging {
                 buffer: vk::Buffer::null(),
                 ptr: null_mut(),
@@ -3518,9 +3031,13 @@ impl VulkanDevice {
                 capacity: 0,
             },
             vk::DeviceMemory::null(),
+            false,
         );
+        self.destroy_buffer(d, old_staging);
         let ring = core::mem::take(&mut self.device_ring);
-        self.destroy_buffer(d, ring);
+        if !was_zero_copy {
+            self.destroy_buffer(d, ring);
+        }
     }
 
     pub(super) fn create_device_buffer(
@@ -3535,41 +3052,47 @@ impl VulkanDevice {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: stack create-info on live `d`.
         let buffer = vk_res("vkCreateBuffer", unsafe { d.create_buffer(&ci, None) })?;
-        // SAFETY: live buffer handle on `d`.
-        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
-        let memory = match self.allocate(d, req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-            Ok(m) => m,
+        let (req, wants_dedicated) =
+            allocator::query_buffer_memory_requirements(d, self.shared.api_version, buffer);
+        let mem_type =
+            match self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                Ok(t) => t,
+                Err(e) => {
+                    // SAFETY: fresh buffer created above; freed on error before returning.
+                    unsafe { d.destroy_buffer(buffer, None) };
+                    return Err(e);
+                }
+            };
+        let bound = match self.shared.lock_allocator().allocate_and_bind_buffer(
+            d,
+            buffer,
+            req,
+            mem_type,
+            false,
+            wants_dedicated,
+        ) {
+            Ok(b) => b,
             Err(e) => {
                 // SAFETY: fresh buffer created above; freed on error before returning.
                 unsafe { d.destroy_buffer(buffer, None) };
                 return Err(e);
             }
         };
-        // SAFETY: fresh buffer and DEVICE_LOCAL memory sized by its requirements.
-        if let Err(e) = vk_res("vkBindBufferMemory", unsafe {
-            d.bind_buffer_memory(buffer, memory, 0)
-        }) {
-            // SAFETY: fresh handles created above; destroyed once on bind failure.
-            unsafe {
-                d.destroy_buffer(buffer, None);
-                d.free_memory(memory, None);
-            }
-            return Err(e);
-        }
         Ok(VulkanBuffer {
             buffer,
-            memory,
+            memory: bound.memory,
             capacity,
         })
     }
 
     pub(super) fn destroy_buffer(&self, d: &ash::Device, buf: VulkanBuffer) {
+        let managed = self.shared.lock_allocator().free_buffer(d, buf.buffer);
         // SAFETY: buffer and memory belong to this device, are idle, and are destroyed once.
         unsafe {
             if !buf.buffer.is_null() {
                 d.destroy_buffer(buf.buffer, None);
             }
-            if !buf.memory.is_null() {
+            if !managed && !buf.memory.is_null() {
                 d.free_memory(buf.memory, None);
             }
         }
@@ -3592,12 +3115,8 @@ impl VulkanDevice {
             memory: self.staging_memory,
             capacity: self.staging.capacity,
         };
-        if !self.staging_memory.is_null() && !self.staging.ptr.is_null() {
-            // Host unmap does not invalidate in-flight GPU `TRANSFER_SRC` reads from the backing memory.
-            // SAFETY: `self.staging_memory` is mapped and not accessed by the CPU after this point.
-            unsafe { d.unmap_memory(self.staging_memory) };
-        }
-        (self.staging, self.staging_memory) = (
+        let was_zero_copy = self.zero_copy_ring;
+        (self.staging, self.staging_memory, self.zero_copy_ring) = (
             VulkanStaging {
                 buffer: vk::Buffer::null(),
                 ptr: null_mut(),
@@ -3606,19 +3125,26 @@ impl VulkanDevice {
                 capacity: 0,
             },
             vk::DeviceMemory::null(),
+            false,
         );
         for slot in &mut self.slots {
             slot.staging_use = StagingReads::default();
         }
         self.retire_buffer(d, old_staging);
         let ring = core::mem::take(&mut self.device_ring);
-        self.retire_buffer(d, ring);
+        if !was_zero_copy {
+            self.retire_buffer(d, ring);
+        }
     }
 
-    /// Ensures a mapped staging buffer whose ring region holds `ring_len` bytes plus
+    /// Ensures a mapped ring + atlas staging buffer holding `ring_len` bytes plus
     /// `FRAMES_IN_FLIGHT * atlas_slot_bytes` (one disjoint atlas staging slice per in-flight slot, at least
-    /// `ATLAS_STAGING_BYTES` and grown dynamically in 2 MiB steps when larger atlas uploads arrive),
-    /// and a matching `DEVICE_LOCAL` ring buffer (`device_ring`) that shaders read at bindings 0 and 1.
+    /// `ATLAS_STAGING_BYTES` and grown dynamically in 2 MiB steps when larger atlas uploads arrive).
+    ///
+    /// On UMA / ReBAR / CPU adapters with eligible `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory,
+    /// allocates a single unified zero-copy buffer bound directly as `device_ring` (skipping the duplicate
+    /// staging mirror and per-frame `vkCmdCopyBuffer`). On non-ReBAR discrete GPUs, pairs the host-visible
+    /// staging buffer with a separate `DEVICE_LOCAL` `device_ring` mirror.
     pub(super) fn ensure_staging(
         &mut self,
         ring_len: usize,
@@ -3662,43 +3188,14 @@ impl VulkanDevice {
                     required: usize::MAX,
                     capacity: 0,
                 })?;
-        let capacity =
-            ring_capacity
-                .checked_add(atlas_total)
-                .ok_or(FfiError::AtlasStagingFull {
-                    required: usize::MAX,
-                    capacity: 0,
-                })?;
+        let capacity = ring_capacity
+            .checked_add(atlas_total)
+            .ok_or(FfiError::AtlasStagingFull {
+                required: usize::MAX,
+                capacity: 0,
+            })?
+            .max(device_ring_capacity);
 
-        struct StagingAllocGuard<'a> {
-            d: &'a ash::Device,
-            buffer: vk::Buffer,
-            memory: vk::DeviceMemory,
-            mapped: bool,
-        }
-        impl Drop for StagingAllocGuard<'_> {
-            fn drop(&mut self) {
-                if self.mapped && !self.memory.is_null() {
-                    // SAFETY: `self.memory` was mapped on `self.d` and never committed to `self`.
-                    unsafe { self.d.unmap_memory(self.memory) };
-                }
-                if !self.buffer.is_null() {
-                    // SAFETY: uncommitted buffer owned solely by this guard; no GPU commands reference it.
-                    unsafe { self.d.destroy_buffer(self.buffer, None) };
-                }
-                if !self.memory.is_null() {
-                    // SAFETY: uncommitted memory owned solely by this guard; buffer is already destroyed.
-                    unsafe { self.d.free_memory(self.memory, None) };
-                }
-            }
-        }
-
-        let mut guard = StagingAllocGuard {
-            d: &d,
-            buffer: vk::Buffer::null(),
-            memory: vk::DeviceMemory::null(),
-            mapped: false,
-        };
         let ci = vk::BufferCreateInfo::default()
             .size(capacity as u64)
             .usage(
@@ -3708,58 +3205,85 @@ impl VulkanDevice {
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: stack create-info on live `d`.
-        guard.buffer = vk_res("vkCreateBuffer", unsafe { d.create_buffer(&ci, None) })?;
-        // SAFETY: live buffer handle on `d`.
-        let req = unsafe { d.get_buffer_memory_requirements(guard.buffer) };
-        guard.memory = self.allocate(
+        let new_buffer = vk_res("vkCreateBuffer", unsafe { d.create_buffer(&ci, None) })?;
+        let (req, wants_dedicated) =
+            allocator::query_buffer_memory_requirements(&d, self.shared.api_version, new_buffer);
+
+        let uma_mem_type = (!self.force_staging_ring)
+            .then_some(self.shared.uma_zero_copy_mem_type)
+            .flatten()
+            .filter(|&ty| (req.memory_type_bits & (1u32 << ty)) != 0);
+        let (mem_type, use_zero_copy) = match uma_mem_type {
+            Some(ty) => (ty, true),
+            None => match self.memory_type(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ) {
+                Ok(ty) => (ty, false),
+                Err(e) => {
+                    // SAFETY: fresh uncommitted buffer; destroyed on error.
+                    unsafe { d.destroy_buffer(new_buffer, None) };
+                    return Err(e);
+                }
+            },
+        };
+        let bound = match self.shared.lock_allocator().allocate_and_bind_buffer(
             &d,
+            new_buffer,
             req,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
-        // SAFETY: fresh buffer and host-visible memory sized by its requirements.
-        vk_res("vkBindBufferMemory", unsafe {
-            d.bind_buffer_memory(guard.buffer, guard.memory, 0)
-        })?;
-        // SAFETY: host-visible allocation of at least `capacity` bytes, mapped once for its lifetime.
-        let mapped = vk_res("vkMapMemory", unsafe {
-            d.map_memory(
-                guard.memory,
-                0,
-                capacity as u64,
-                vk::MemoryMapFlags::empty(),
-            )
-        })?;
-        if mapped.is_null() {
-            return Err(FfiError::Backend("vkMapMemory returned null"));
-        }
-        guard.mapped = true;
+            mem_type,
+            true,
+            wants_dedicated,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: fresh uncommitted buffer; destroyed on error.
+                unsafe { d.destroy_buffer(new_buffer, None) };
+                return Err(e);
+            }
+        };
 
-        // Allocate the matching device-local ring before retiring the previous staging/ring pair
-        // so any partial allocation failure leaves `self.staging` intact with zero leaked handles.
-        // +256 bytes keeps empty-slice descriptor ranges (`range = 16`) in bounds even at `offset == ring_capacity`.
-        let new_device_ring = self.create_device_buffer(
-            &d,
-            device_ring_capacity,
-            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
-        )?;
-
-        let new_buffer = core::mem::replace(&mut guard.buffer, vk::Buffer::null());
-        let new_memory = core::mem::replace(&mut guard.memory, vk::DeviceMemory::null());
-        guard.mapped = false;
+        let new_device_ring = if use_zero_copy {
+            VulkanBuffer {
+                buffer: new_buffer,
+                memory: vk::DeviceMemory::null(),
+                capacity: device_ring_capacity,
+            }
+        } else {
+            match self.create_device_buffer(
+                &d,
+                device_ring_capacity,
+                vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+            ) {
+                Ok(ring) => ring,
+                Err(e) => {
+                    self.destroy_buffer(
+                        &d,
+                        VulkanBuffer {
+                            buffer: new_buffer,
+                            memory: bound.memory,
+                            capacity,
+                        },
+                    );
+                    return Err(e);
+                }
+            }
+        };
 
         // Non-blocking growth: retire the superseded staging and device-ring buffers into `retired_buffers`
         // so in-flight frames finish reading them asynchronously while the new buffers take over immediately.
         self.retire_staging(&d);
         self.atlas_slot_bytes = want_atlas;
-        self.staging_memory = new_memory;
+        self.staging_memory = bound.memory;
         self.staging = VulkanStaging {
             buffer: new_buffer,
-            ptr: mapped.cast(),
+            ptr: bound.mapped_ptr,
             ring_capacity,
             atlas_offset: ring_capacity,
             capacity,
         };
         self.device_ring = new_device_ring;
+        self.zero_copy_ring = use_zero_copy;
         // `slots[k].post[0..7]` binds `device_ring.buffer` at binding 2; bump generation so every slot rebinds it.
         self.post.generation = self.post.generation.wrapping_add(1);
         if self.records_buf.buffer.is_null() {
@@ -3849,10 +3373,10 @@ impl VulkanDevice {
             morf_hal_core::HalWatchdogStage::FenceWait,
             || unsafe { d.wait_for_fences(&[self.fence], true, timeout) },
         );
-        self.device_loss.check_fence_wait(waited)?;
+        self.check_fence_wait(waited)?;
         // SAFETY: the fence is signalled and no longer in use.
         let reset = unsafe { d.reset_fences(&[self.fence]) };
-        self.device_loss.check_vk_result("vkResetFences", reset)?;
+        self.check_vk_result("vkResetFences", reset)?;
         Ok(out)
     }
 
@@ -3866,7 +3390,7 @@ impl VulkanDevice {
         wait_stage: vk::PipelineStageFlags,
         record: impl FnOnce(&Self, &ash::Device, vk::CommandBuffer) -> Result<R, FfiError>,
     ) -> Result<R, FfiError> {
-        if self.device_loss.is_lost() {
+        if self.is_device_lost() {
             return Err(vk_err("vkQueueSubmit", vk::Result::ERROR_DEVICE_LOST));
         }
         let d = self.dev()?;
@@ -3905,10 +3429,14 @@ impl VulkanDevice {
             .wait_dst_stage_mask(wait_stages)
             .command_buffers(&cmds)
             .signal_semaphores(sig_sems);
+        // Vulkan requires external synchronization on `VkQueue` across all sessions sharing `VkDevice`.
+        let queue_guard = self.shared.lock_queue();
         // SAFETY: executable command buffer, unsignalled fence, stack submit-info; semaphores are live.
-        self.device_loss.check_vk_result("vkQueueSubmit", unsafe {
-            d.queue_submit(self.queue, &[si], fence)
-        })?;
+        let res = self.check_vk_result("vkQueueSubmit", unsafe {
+            d.queue_submit(*queue_guard, &[si], fence)
+        });
+        drop(queue_guard);
+        res?;
         Ok(out)
     }
 
@@ -3928,9 +3456,22 @@ impl VulkanDevice {
             format,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | usage,
         )?;
-        let mut guard = self
-            .device_loss
-            .guard_images(|| destroy_unpublished_image(&d, img));
+        let shared = Arc::clone(&self.shared);
+        let mut guard = self.device_loss.guard_images(move || {
+            let managed = shared.lock_allocator().free_image(&d, img.image);
+            // SAFETY: unpublished image owned solely by this rollback guard.
+            unsafe {
+                if !img.view.is_null() {
+                    d.destroy_image_view(img.view, None);
+                }
+                if !img.image.is_null() {
+                    d.destroy_image(img.image, None);
+                }
+                if !managed && !img.memory.is_null() {
+                    d.free_memory(img.memory, None);
+                }
+            }
+        });
         self.submit([vk::Semaphore::null(); 2], |_, d, cmd| {
             clear_sampled_image(d, cmd, img.image);
             Ok(())
@@ -4757,17 +4298,21 @@ impl VulkanDevice {
                     // SAFETY: recording buffer outside any render pass; both buffers stay live until this frame's fence signals.
                     unsafe { d.cmd_copy_buffer(cmd, old_buf.buffer, dst_buf.buffer, &[region]) };
                 }
-                // Copy only the active SSBO slices and changed persistent record ranges from staging into DEVICE_LOCAL VRAM.
+                // Copy active SSBO slices from staging into `device_ring` on discrete non-ReBAR GPUs
+                // (skipped completely on zero-copy UMA / ReBAR / CPU adapters where `staging` IS `device_ring`),
+                // plus any changed persistent record ranges into `records_buf`.
                 let mut ring_copies = [vk::BufferCopy::default(); 2];
                 let mut ring_n = 0usize;
-                for (offset, len) in ssbo {
-                    if len > 0 {
-                        ring_copies[ring_n] = vk::BufferCopy {
-                            src_offset: offset as u64,
-                            dst_offset: offset as u64,
-                            size: len as u64,
-                        };
-                        ring_n += 1;
+                if !dev.zero_copy_ring {
+                    for (offset, len) in ssbo {
+                        if len > 0 {
+                            ring_copies[ring_n] = vk::BufferCopy {
+                                src_offset: offset as u64,
+                                dst_offset: offset as u64,
+                                size: len as u64,
+                            };
+                            ring_n += 1;
+                        }
                     }
                 }
                 let has_record_copies = record_copies.iter().any(|&(_, _, len)| len > 0);
@@ -4802,6 +4347,8 @@ impl VulkanDevice {
                             &ring_copies[..ring_n],
                         );
                     }
+                    dev.ring_copy_count
+                        .set(dev.ring_copy_count.get().saturating_add(1));
                 }
                 let mut copied_records = false;
                 for chunk in record_copies.chunks(8) {
@@ -4949,12 +4496,87 @@ impl VulkanDevice {
     }
 
     /// Reconciles any aborted post-acquire frame latched by [`AcquiredImageGuard::drop`].
+    ///
+    /// When `VK_EXT_swapchain_maintenance1` / `VK_KHR_swapchain_maintenance1` released the image
+    /// cleanly via `vkReleaseSwapchainImages{EXT,KHR}`, rotates that slot's acquire `(semaphore, fence)`
+    /// pair into `pending_aborted_acquires` so the old semaphore is ONLY destroyed after its
+    /// acquire fence signals (never reusing or destroying an in-flight acquire semaphore).
     fn reconcile_aborted_acquire(&mut self) {
+        let released_slot = self
+            .acquire_released_slot
+            .swap(usize::MAX, AtomicOrdering::AcqRel);
+        if released_slot < FRAMES_IN_FLIGHT {
+            let rotated = if let Ok(d) = self.dev().cloned() {
+                match self.semaphore(&d) {
+                    Ok(fresh_sem) => match self.create_fence(&d) {
+                        Ok(fresh_fence) => {
+                            if let Some(s) = self.swapchain.as_mut() {
+                                let old_sem =
+                                    core::mem::replace(&mut s.acquire[released_slot], fresh_sem);
+                                let old_fence = core::mem::replace(
+                                    &mut s.acquire_fences[released_slot],
+                                    fresh_fence,
+                                );
+                                let was_in_use = core::mem::replace(
+                                    &mut s.acquire_fence_in_use[released_slot],
+                                    false,
+                                );
+                                if !old_sem.is_null() {
+                                    if was_in_use && !old_fence.is_null() {
+                                        s.pending_aborted_acquires.push((old_sem, old_fence));
+                                    } else {
+                                        // SAFETY: semaphore and fence were never queued to acquire.
+                                        unsafe {
+                                            d.destroy_semaphore(old_sem, None);
+                                            if !old_fence.is_null() {
+                                                d.destroy_fence(old_fence, None);
+                                            }
+                                        }
+                                    }
+                                } else if !old_fence.is_null() {
+                                    // SAFETY: fence belongs to `d` and is unused.
+                                    unsafe { d.destroy_fence(old_fence, None) };
+                                }
+                                true
+                            } else {
+                                // SAFETY: freshly created handles belong to `d` and were never queued.
+                                unsafe {
+                                    d.destroy_semaphore(fresh_sem, None);
+                                    d.destroy_fence(fresh_fence, None);
+                                }
+                                false
+                            }
+                        }
+                        Err(_) => {
+                            // SAFETY: `fresh_sem` was just created on `d` and never queued.
+                            unsafe { d.destroy_semaphore(fresh_sem, None) };
+                            false
+                        }
+                    },
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if !rotated && let Some(s) = self.swapchain.as_mut() {
+                s.dirty = true;
+            }
+            self.ages.invalidate();
+        }
         if self.acquire_aborted.swap(false, AtomicOrdering::AcqRel) {
             if let Some(s) = self.swapchain.as_mut() {
                 s.dirty = true;
             }
             self.ages.invalidate();
+        }
+        if let Ok(d) = self.dev().cloned() {
+            let mut pending = self.swapchain.as_mut().map_or_else(Vec::new, |s| {
+                core::mem::take(&mut s.pending_aborted_acquires)
+            });
+            self.poll_aborted_acquires(&d, &mut pending);
+            if let Some(s) = self.swapchain.as_mut() {
+                s.pending_aborted_acquires = pending;
+            }
         }
     }
 
@@ -5001,6 +4623,7 @@ impl VulkanDevice {
                 let mut pool = core::mem::take(&mut self.fx_pools[i]);
                 pool.destroy(&d, |img| self.destroy_image(&d, img));
             }
+            self.shared.lock_allocator().reclaim_empty_blocks(&d);
         }
         self.ages.invalidate();
     }
@@ -5142,41 +4765,7 @@ impl VulkanDevice {
     }
 
     fn present_pipe(&mut self, format: vk::Format) -> Result<vk::Pipeline, FfiError> {
-        if let Some(&(_, p)) = self.post.present_pipes.iter().find(|(f, _)| *f == format) {
-            return Ok(p);
-        }
-        let (v, fg) = (self.builtin_module(2)?, self.builtin_module(3)?);
-        let d = self.dev()?.clone();
-        let pipe = self.graphics_pipeline(&d, [v, fg], self.post_pipe_layout, format, None, 0)?;
-        self.post.present_pipes.push((format, pipe));
-        Ok(pipe)
-    }
-
-    /// The quad pipeline for `(format, spec)`, created on first use (`LDR` / `CLIP` spec constants).
-    fn quad_pipe(&mut self, format: vk::Format, spec: u32) -> Result<vk::Pipeline, FfiError> {
-        if let Some(&(_, _, p)) = self
-            .quad_pipes
-            .iter()
-            .find(|&&(f, s, _)| f == format && s == spec)
-        {
-            return Ok(p);
-        }
-        let (v, fg) = (self.builtin_module(0)?, self.builtin_module(1)?);
-        let d = self.dev()?.clone();
-        let pipe = self.graphics_pipeline(
-            &d,
-            [v, fg],
-            self.layout,
-            format,
-            Some((
-                vk::BlendFactor::ONE,
-                vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
-                vk::BlendOp::ADD,
-            )),
-            spec,
-        )?;
-        self.quad_pipes.push((format, spec, pipe));
-        Ok(pipe)
+        self.shared.present_pipe(format)
     }
 
     /// The 8-bit sRGB target format whose bytes copy unchanged into this frame's image (the swapchain's channel
@@ -5471,6 +5060,7 @@ impl VulkanDevice {
     /// `begin_present`) so `s.copy_dst` and `s.format` are up to date before selecting `ldr`.
     fn prepare_swapchain_for_viewport(&mut self, viewport: [u32; 2]) -> Result<(), FfiError> {
         self.reconcile_aborted_acquire();
+        self.reap_retired_swapchains(false);
         // A new viewport, suboptimal present, null minimized handle, or active fixed-extent recheck asks the
         // surface first: while a fixed-extent WSI surface has not applied a resize yet, keep a bounded recheck
         // budget so subsequent frames converge without rebuilding the same swapchain or spinning forever.
@@ -5587,6 +5177,41 @@ impl VulkanDevice {
             } else {
                 self.present_pipe(sc_format)?
             };
+            let active_maint1 = self.active_maint1();
+            let d_clone = self.dev()?.clone();
+            let dev_handle = d_clone.handle();
+            let fence_timeout = self.fence_timeout_ns();
+            let hook = self.stage_hook.clone();
+            // Ensure this slot's acquire fence is unsignaled before passing it to `vkAcquireNextImageKHR`.
+            // In steady state, `wait_slot(slot)` already completed, so `get_fence_status` returns `Ok(true)` immediately.
+            let prev_fence = self
+                .swapchain
+                .as_ref()
+                .filter(|s| s.acquire_fence_in_use[slot])
+                .map(|s| s.acquire_fences[slot]);
+            if let Some(prev_f) = prev_fence {
+                // SAFETY: `prev_f` belongs to `d_clone` and was passed to a prior acquire on `slot`.
+                let ready = match unsafe { d_clone.get_fence_status(prev_f) } {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        let waited = morf_hal_core::with_hal_stage(
+                            hook.as_deref(),
+                            morf_hal_core::HalWatchdogStage::FenceWait,
+                            // SAFETY: `prev_f` was queued by a prior acquire on `slot`.
+                            || unsafe { d_clone.wait_for_fences(&[prev_f], true, fence_timeout) },
+                        );
+                        self.check_fence_wait(waited)
+                    }
+                    Err(r) => Err(self.record_vk_err("vkGetFenceStatus", r)),
+                };
+                ready?;
+                // SAFETY: `prev_f` is signaled and no longer referenced by any acquire.
+                let reset = unsafe { d_clone.reset_fences(&[prev_f]) };
+                self.check_vk_result("vkResetFences", reset)?;
+                if let Some(s) = self.swapchain.as_mut() {
+                    s.acquire_fence_in_use[slot] = false;
+                }
+            }
             let (Some(sc), Some(s)) = (self.sc.clone(), self.swapchain.as_mut()) else {
                 break;
             };
@@ -5597,25 +5222,78 @@ impl VulkanDevice {
                 break;
             }
             let acquire_sem = s.acquire[slot];
-            let hook = self.stage_hook.clone();
-            // SAFETY: `is_ready_for_acquire()` guarantees a live swapchain and a non-null,
-            // unsignalled acquire semaphore for this slot (`VUID-01780`).
+            let acquire_fence = s.acquire_fences[slot];
+            // SAFETY: `is_ready_for_acquire()` guarantees a live swapchain and non-null,
+            // unsignalled acquire semaphore + fence for this slot (`VUID-01780`).
             let r = morf_hal_core::with_hal_stage(
                 hook.as_deref(),
                 morf_hal_core::HalWatchdogStage::NextDrawable,
-                || unsafe {
-                    sc.acquire_next_image(s.handle, timeout, acquire_sem, vk::Fence::null())
-                },
+                || unsafe { sc.acquire_next_image(s.handle, timeout, acquire_sem, acquire_fence) },
             );
-            match apply_acquire_result(s, &self.device_loss, attempt, r)? {
+            if r.is_ok() {
+                s.acquire_fence_in_use[slot] = true;
+            } else {
+                // SAFETY: `acquire_fence` belongs to `d_clone`; if a failing acquire signaled it,
+                // reset before reuse so it stays unsignaled.
+                match unsafe { d_clone.get_fence_status(acquire_fence) } {
+                    Ok(true) => {
+                        // SAFETY: `acquire_fence` is signaled and belongs to `d_clone`.
+                        let _ = unsafe { d_clone.reset_fences(&[acquire_fence]) };
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.shared.note_vk_error(err);
+                    }
+                }
+            }
+            let step = match apply_acquire_result(s, &self.device_loss, attempt, r) {
+                Ok(step) => step,
+                Err(e) => {
+                    if self.device_loss.is_driver_lost() {
+                        self.shared.invalidate_on_device_loss();
+                    }
+                    return Err(e);
+                }
+            };
+            match step {
                 AcquireStep::Ready(index) => {
                     // Arm RAII guard IMMEDIATELY on acquire success so ANY subsequent `?` before
-                    // `vkQueueSubmit` cleanly dirties the swapchain and invalidates ages.
-                    let guard = AcquiredImageGuard::arm(index, Arc::clone(&self.acquire_aborted));
-                    let &(image, view, done) = s
+                    // `vkQueueSubmit` cleanly releases the image (via `vkReleaseSwapchainImages`
+                    // under `swapchain_maintenance1`) or dirties the swapchain and invalidates ages.
+                    let release_ctx = active_maint1.map(|maint1| SwapchainReleaseCtx {
+                        maint1,
+                        device: dev_handle,
+                        swapchain: s.handle,
+                        slot,
+                        released_slot: Arc::clone(&self.acquire_released_slot),
+                        released_count: Arc::clone(&self.acquire_released_count),
+                    });
+                    let guard = AcquiredImageGuard::arm_with_release(
+                        index,
+                        Arc::clone(&self.acquire_aborted),
+                        release_ctx,
+                    );
+                    let sc_format = s.format;
+                    let entry = s
                         .images
-                        .get(index as usize)
+                        .get_mut(index as usize)
                         .ok_or(FfiError::Backend("swapchain image index"))?;
+                    // Lazily create `VkImageView` on first acquire of this image index (required
+                    // by `VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT` and avoids
+                    // allocating views for swapchain images that are never acquired during resize).
+                    if entry.1.is_null() {
+                        let d = self.shared.dev()?;
+                        let vci = vk::ImageViewCreateInfo::default()
+                            .image(entry.0)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(sc_format)
+                            .subresource_range(COLOR_RANGE);
+                        // SAFETY: stack create-info for a live acquired swapchain image on `d`.
+                        entry.1 = vk_res("vkCreateImageView", unsafe {
+                            d.create_image_view(&vci, None)
+                        })?;
+                    }
+                    let (image, view, done) = *entry;
                     let (format, extent, srgb_hw, acquire) =
                         (s.format, s.extent, s.srgb_hw, s.acquire[slot]);
                     let premul = s.transparent
@@ -5974,54 +5652,7 @@ impl VulkanDevice {
     }
 
     fn create_vk_surface(&self, source: VulkanSurfaceSource) -> Result<vk::SurfaceKHR, FfiError> {
-        let created = match source {
-            VulkanSurfaceSource::Native(NativeSurface::Xlib { display, window })
-                if display != 0 && window != 0 =>
-            {
-                if let Some(x) = self.xlib.as_ref() {
-                    let ci = vk::XlibSurfaceCreateInfoKHR::default()
-                        .dpy(ptr::with_exposed_provenance_mut(display))
-                        .window(window as vk::Window);
-                    // SAFETY: caller-owned live Display* and Window (NativeSurface contract); stack create-info.
-                    Some(unsafe { x.create_xlib_surface(&ci, None) })
-                } else if let Some(xcb) = self.xcb.as_ref() {
-                    // Fallback when a driver exposes `VK_KHR_xcb_surface` without `VK_KHR_xlib_surface`.
-                    let conn = xlib_display_to_xcb_connection(display)?;
-                    let win = u32::try_from(window)
-                        .map_err(|_| FfiError::Backend("X11 window id exceeds xcb_window_t"))?;
-                    let ci = vk::XcbSurfaceCreateInfoKHR::default()
-                        .connection(conn)
-                        .window(win);
-                    // SAFETY: caller-owned Display* owns `conn` (`XGetXCBConnection`); stack create-info.
-                    Some(unsafe { xcb.create_xcb_surface(&ci, None) })
-                } else {
-                    None
-                }
-            }
-            VulkanSurfaceSource::Xcb { connection, window } if connection != 0 && window != 0 => {
-                self.xcb.as_ref().map(|xcb| {
-                    let ci = vk::XcbSurfaceCreateInfoKHR::default()
-                        .connection(ptr::with_exposed_provenance_mut(connection))
-                        .window(window);
-                    // SAFETY: caller-owned live `xcb_connection_t*` and `xcb_window_t`; stack create-info.
-                    unsafe { xcb.create_xcb_surface(&ci, None) }
-                })
-            }
-            VulkanSurfaceSource::Native(NativeSurface::Wayland { display, surface })
-                if display != 0 && surface != 0 =>
-            {
-                self.wayland.as_ref().map(|wl| {
-                    let ci = vk::WaylandSurfaceCreateInfoKHR::default()
-                        .display(ptr::with_exposed_provenance_mut(display))
-                        .surface(ptr::with_exposed_provenance_mut(surface));
-                    // SAFETY: caller-owned live wl_display* and wl_surface* (NativeSurface contract); stack create-info.
-                    unsafe { wl.create_wayland_surface(&ci, None) }
-                })
-            }
-            _ => None,
-        };
-        let res = created.ok_or(FfiError::Backend("null or unsupported native surface"))?;
-        vk_res("vkCreate*SurfaceKHR", res)
+        self.shared.create_vk_surface(source)
     }
 
     fn attach_surface_source(
@@ -6147,19 +5778,59 @@ impl VulkanDevice {
         ) else {
             return;
         };
-        let idle_state = self.wait_device_idle_for_teardown(&d);
+        let idle_state = self.drain_session_for_teardown(&d);
         self.ages.reset(1, self.post.extent);
         if idle_state == TeardownIdleState::TimedOutInFlight {
+            self.propagate_shared_device_loss();
             return;
         }
+        // Drain every retired swapchain on this surface BEFORE destroying `s.surface`
+        // (`VUID-vkDestroySurfaceKHR-surface-01266`). If ANY dependent retired swapchain cannot be
+        // safely retired, retain `s` and skip `vkDestroySurfaceKHR` rather than violating the VUID.
+        let all_retired_drained = self.reap_retired_swapchains(true);
+        if !all_retired_drained
+            || !self.retired_swapchains.is_empty()
+            || self.device_loss.should_leak_on_teardown()
+        {
+            self.propagate_shared_device_loss();
+            return;
+        }
+        // Wait on this swapchain's in-flight present fences and acquire fences (never `vkDeviceWaitIdle`).
+        if !self.drain_present_fences_blocking(&d, &mut s.in_flight_presents)
+            || !self.drain_swapchain_acquire_fences_blocking(
+                &d,
+                &mut s.acquire_fences,
+                &mut s.acquire_fence_in_use,
+                &mut s.pending_aborted_acquires,
+            )
+        {
+            self.propagate_shared_device_loss();
+            return;
+        }
+        // On fallback drivers without `swapchain_maintenance1` (or if an error present fence
+        // remained unsignaled), synchronize the queue via `vkQueueWaitIdle` before destroying the
+        // swapchain and its `render_finished` semaphores.
+        self.poll_error_present_fences(&d, &mut s.error_present_fences);
+        if (s.presented_without_maint1 || !s.error_present_fences.is_empty())
+            && !self.wait_queue_idle_for_fallback_teardown(&d)
+        {
+            return;
+        }
+        self.destroy_error_present_fences(&d, &mut s.error_present_fences);
         self.release_swapchain_images(&d, &mut s);
-        // SAFETY: both handles belong to this device / instance, are idle (or driver confirmed lost),
-        // and are destroyed once (swapchain first).
+        // SAFETY: both handles belong to this session/instance, all session submissions and
+        // present fences have completed (or driver confirmed lost), and swapchain is destroyed
+        // before its surface (`VUID-vkDestroySurfaceKHR-surface-01266`).
         unsafe {
             if !s.handle.is_null() {
                 sc.destroy_swapchain(s.handle, None);
             }
-            if !s.surface.is_null() {
+            if !s.surface.is_null()
+                && Self::can_destroy_surface(
+                    self.retired_swapchains.len(),
+                    self.swapchain.is_some(),
+                )
+            {
                 wsi.destroy_surface(s.surface, None);
             }
         }
@@ -6207,7 +5878,6 @@ impl VulkanDevice {
             {
                 held += 1;
                 if self
-                    .device_loss
                     .check_fence_wait(d.wait_for_fences(&[fence], true, timeout))
                     .is_err()
                 {
@@ -6231,13 +5901,491 @@ impl VulkanDevice {
         })
     }
 
+    fn create_fence(&self, d: &ash::Device) -> Result<vk::Fence, FfiError> {
+        // SAFETY: stack create-info on live `d`.
+        vk_res("vkCreateFence", unsafe {
+            d.create_fence(&vk::FenceCreateInfo::default(), None)
+        })
+    }
+
+    /// Acquires a pooled unsignaled `VkFence` for `VkSwapchainPresentFenceInfoEXT`, creating one if empty.
+    fn acquire_present_fence(&mut self, d: &ash::Device) -> Result<vk::Fence, FfiError> {
+        if let Some(f) = self.free_present_fences.pop() {
+            return Ok(f);
+        }
+        self.create_fence(d)
+    }
+
+    /// Non-blockingly polls a list of in-flight present fences, recycling signaled ones to
+    /// `free_present_fences` and keeping unsignaled ones in `fences`.
+    fn poll_present_fences(&mut self, d: &ash::Device, fences: &mut Vec<vk::Fence>) {
+        if fences.is_empty() {
+            return;
+        }
+        let mut idx = 0;
+        while idx < fences.len() {
+            let f = fences[idx];
+            // SAFETY: `f` is a live fence owned by this session.
+            let signaled = unsafe { d.get_fence_status(f) };
+            match signaled {
+                Ok(true) => {
+                    fences.swap_remove(idx);
+                    // SAFETY: `f` is signaled and no longer referenced by any queue op.
+                    if unsafe { d.reset_fences(&[f]) }.is_ok() {
+                        self.free_present_fences.push(f);
+                    } else {
+                        // SAFETY: destroy unresettable fence once.
+                        unsafe { d.destroy_fence(f, None) };
+                    }
+                }
+                Ok(false) => {
+                    idx += 1;
+                }
+                Err(r) => {
+                    let _ = self.record_vk_err("vkGetFenceStatus", r);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Non-blockingly polls error present fences (never recycles unsignaled ones; recycles only
+    /// when `vkGetFenceStatus == Ok(true)`).
+    fn poll_error_present_fences(&mut self, d: &ash::Device, fences: &mut Vec<vk::Fence>) {
+        self.poll_present_fences(d, fences);
+    }
+
+    /// Destroys remaining error present fences after the queue is synchronized (`vkQueueWaitIdle`)
+    /// or `DEVICE_LOST` was confirmed.
+    fn destroy_error_present_fences(&self, d: &ash::Device, fences: &mut Vec<vk::Fence>) {
+        for f in fences.drain(..) {
+            if !f.is_null() {
+                // SAFETY: caller proved queue idle or driver lost; fence belongs to `d` and is destroyed once.
+                unsafe { d.destroy_fence(f, None) };
+            }
+        }
+    }
+
+    /// Non-blockingly polls aborted-acquire `(semaphore, fence)` pairs, destroying each pair ONLY
+    /// once its acquire fence signals (`vkGetFenceStatus == Ok(true)`).
+    fn poll_aborted_acquires(
+        &mut self,
+        d: &ash::Device,
+        pending: &mut Vec<(vk::Semaphore, vk::Fence)>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let mut idx = 0;
+        while idx < pending.len() {
+            let (sem, fence) = pending[idx];
+            // SAFETY: `fence` belongs to `d` and was passed to `vkAcquireNextImageKHR`.
+            match unsafe { d.get_fence_status(fence) } {
+                Ok(true) => {
+                    pending.swap_remove(idx);
+                    // SAFETY: acquire fence signaled, so `sem` is no longer referenced by WSI.
+                    unsafe {
+                        if !sem.is_null() {
+                            d.destroy_semaphore(sem, None);
+                        }
+                        if !fence.is_null() {
+                            d.destroy_fence(fence, None);
+                        }
+                    }
+                }
+                Ok(false) => {
+                    idx += 1;
+                }
+                Err(r) => {
+                    let _ = self.record_vk_err("vkGetFenceStatus", r);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Non-blockingly polls in-use per-slot acquire fences; returns `true` if ALL acquire fences
+    /// and aborted-acquire semaphores are complete.
+    fn poll_retired_acquires(&mut self, d: &ash::Device, retired: &mut RetiredSwapchain) -> bool {
+        self.poll_aborted_acquires(d, &mut retired.pending_aborted_acquires);
+        if self.device_loss.is_driver_lost() {
+            return true;
+        }
+        if !retired.pending_aborted_acquires.is_empty() {
+            return false;
+        }
+        for k in 0..FRAMES_IN_FLIGHT {
+            if !retired.acquire_fence_in_use[k] {
+                continue;
+            }
+            let f = retired.acquire_fences[k];
+            if f.is_null() {
+                retired.acquire_fence_in_use[k] = false;
+                continue;
+            }
+            // SAFETY: `f` belongs to `d` and was passed to `vkAcquireNextImageKHR`.
+            match unsafe { d.get_fence_status(f) } {
+                Ok(true) => {
+                    retired.acquire_fence_in_use[k] = false;
+                }
+                Ok(false) => return false,
+                Err(r) => {
+                    let _ = self.record_vk_err("vkGetFenceStatus", r);
+                    return self.device_loss.is_driver_lost();
+                }
+            }
+        }
+        true
+    }
+
+    /// Waits with bounded timeout on all in-use acquire fences and aborted-acquire fences before
+    /// destroying acquire semaphores and the swapchain.
+    fn drain_swapchain_acquire_fences_blocking(
+        &mut self,
+        d: &ash::Device,
+        acquire_fences: &mut [vk::Fence; FRAMES_IN_FLIGHT],
+        in_use: &mut [bool; FRAMES_IN_FLIGHT],
+        aborted: &mut Vec<(vk::Semaphore, vk::Fence)>,
+    ) -> bool {
+        if self.device_loss.is_driver_lost() {
+            for (sem, fence) in aborted.drain(..) {
+                // SAFETY: driver confirmed lost; handles belong to `d`.
+                unsafe {
+                    if !sem.is_null() {
+                        d.destroy_semaphore(sem, None);
+                    }
+                    if !fence.is_null() {
+                        d.destroy_fence(fence, None);
+                    }
+                }
+            }
+            *in_use = [false; FRAMES_IN_FLIGHT];
+            return true;
+        }
+        if self.device_loss.should_leak_on_teardown() {
+            return false;
+        }
+        self.poll_aborted_acquires(d, aborted);
+        let mut wait_list = Vec::with_capacity(FRAMES_IN_FLIGHT + aborted.len());
+        for k in 0..FRAMES_IN_FLIGHT {
+            if in_use[k] && !acquire_fences[k].is_null() {
+                wait_list.push(acquire_fences[k]);
+            }
+        }
+        for &(_, f) in aborted.iter() {
+            if !f.is_null() {
+                wait_list.push(f);
+            }
+        }
+        if !wait_list.is_empty() {
+            let timeout = self.fence_timeout_ns();
+            let hook = self.stage_hook.clone();
+            // SAFETY: every fence in `wait_list` was queued by a successful `vkAcquireNextImageKHR`.
+            let waited = morf_hal_core::with_hal_stage(
+                hook.as_deref(),
+                morf_hal_core::HalWatchdogStage::FenceWait,
+                || unsafe { d.wait_for_fences(&wait_list, true, timeout) },
+            );
+            if self.check_fence_wait(waited).is_err() {
+                if self.device_loss.is_driver_lost() {
+                    for (sem, fence) in aborted.drain(..) {
+                        // SAFETY: driver confirmed lost.
+                        unsafe {
+                            if !sem.is_null() {
+                                d.destroy_semaphore(sem, None);
+                            }
+                            if !fence.is_null() {
+                                d.destroy_fence(fence, None);
+                            }
+                        }
+                    }
+                    *in_use = [false; FRAMES_IN_FLIGHT];
+                    return true;
+                }
+                return false;
+            }
+        }
+        *in_use = [false; FRAMES_IN_FLIGHT];
+        for (sem, fence) in aborted.drain(..) {
+            // SAFETY: acquire fences signaled above; safe to destroy semaphores and fences.
+            unsafe {
+                if !sem.is_null() {
+                    d.destroy_semaphore(sem, None);
+                }
+                if !fence.is_null() {
+                    d.destroy_fence(fence, None);
+                }
+            }
+        }
+        true
+    }
+
+    /// Waits with bounded timeout on every fence in `fences` (never `vkDeviceWaitIdle`) and
+    /// recycles them into `free_present_fences`. Returns `false` if a fence timed out without
+    /// driver-confirmed `DEVICE_LOST` (caller must retain handles to avoid `VUID-05149`).
+    fn drain_present_fences_blocking(
+        &mut self,
+        d: &ash::Device,
+        fences: &mut Vec<vk::Fence>,
+    ) -> bool {
+        if fences.is_empty() {
+            return true;
+        }
+        if self.device_loss.is_driver_lost() {
+            for f in fences.drain(..) {
+                // SAFETY: driver confirmed lost; fence belongs to `d`.
+                unsafe { d.destroy_fence(f, None) };
+            }
+            return true;
+        }
+        if self.device_loss.should_leak_on_teardown() {
+            return false;
+        }
+        let timeout = self.fence_timeout_ns();
+        let hook = self.stage_hook.clone();
+        // SAFETY: every fence in `fences` was attached to a queued present on `d`.
+        let waited = morf_hal_core::with_hal_stage(
+            hook.as_deref(),
+            morf_hal_core::HalWatchdogStage::FenceWait,
+            || unsafe { d.wait_for_fences(fences, true, timeout) },
+        );
+        if self.check_fence_wait(waited).is_err() {
+            if self.device_loss.should_leak_on_teardown() {
+                return false;
+            }
+            if self.device_loss.is_driver_lost() {
+                for f in fences.drain(..) {
+                    // SAFETY: driver confirmed lost; fence belongs to `d`.
+                    unsafe { d.destroy_fence(f, None) };
+                }
+                return true;
+            }
+            return false;
+        }
+        for f in fences.drain(..) {
+            // SAFETY: `f` is signaled and no longer referenced by any present.
+            if unsafe { d.reset_fences(&[f]) }.is_ok() {
+                self.free_present_fences.push(f);
+            } else {
+                // SAFETY: destroy unresettable fence once.
+                unsafe { d.destroy_fence(f, None) };
+            }
+        }
+        true
+    }
+
+    fn destroy_retired_swapchain(
+        &self,
+        d: &ash::Device,
+        sc: &ash::khr::swapchain::Device,
+        mut retired: RetiredSwapchain,
+    ) {
+        let mut cache = self.rp_cache.borrow_mut();
+        // SAFETY: all submissions referencing `retired.images` / `retired.acquire`, all acquire
+        // fences, and all presents on `retired.handle` have completed (or driver confirmed lost).
+        unsafe {
+            for (_, view, sem) in retired.images.drain(..) {
+                if !view.is_null() {
+                    cache.destroy_view_fbs(d, view);
+                    d.destroy_image_view(view, None);
+                }
+                if !sem.is_null() {
+                    d.destroy_semaphore(sem, None);
+                }
+            }
+            for a in retired.acquire {
+                if !a.is_null() {
+                    d.destroy_semaphore(a, None);
+                }
+            }
+            for f in retired.acquire_fences {
+                if !f.is_null() {
+                    d.destroy_fence(f, None);
+                }
+            }
+            for (sem, fence) in retired.pending_aborted_acquires.drain(..) {
+                if !sem.is_null() {
+                    d.destroy_semaphore(sem, None);
+                }
+                if !fence.is_null() {
+                    d.destroy_fence(fence, None);
+                }
+            }
+            for f in retired.error_present_fences.drain(..) {
+                if !f.is_null() {
+                    d.destroy_fence(f, None);
+                }
+            }
+            if !retired.handle.is_null() {
+                sc.destroy_swapchain(retired.handle, None);
+            }
+        }
+    }
+
+    /// Pure retirement policy for a superseded swapchain generation (`J03`/`J04`/`J05`).
+    ///
+    /// Returns `(retire_after_presents, needs_fallback_queue_sync)`. Even a first-frame failed
+    /// fallback present (`presented_without_maint1 == true`, `gen_presents == 0`) requires both
+    /// deferred present-count retirement and blocking `vkQueueWaitIdle` sync on teardown.
+    #[inline]
+    fn retired_swapchain_policy(
+        maint1_active: bool,
+        presented_without_maint1: bool,
+        gen_presents: u64,
+        had_error_presents: bool,
+        total_presents: u64,
+    ) -> (Option<u64>, bool) {
+        let had_fallback_present = presented_without_maint1 || (!maint1_active && gen_presents > 0);
+        let retire_after_presents = if maint1_active && !had_error_presents && !had_fallback_present
+        {
+            None
+        } else if !had_fallback_present && !had_error_presents {
+            // Old swapchain never attempted a fallback/error present; only submission/acquire fences matter.
+            Some(total_presents)
+        } else {
+            Some(total_presents.saturating_add(FRAMES_IN_FLIGHT as u64 + 1))
+        };
+        let needs_fallback_queue_sync = had_fallback_present || had_error_presents;
+        (retire_after_presents, needs_fallback_queue_sync)
+    }
+
+    /// `VUID-vkDestroySurfaceKHR-surface-01266` guard: a `VkSurfaceKHR` may ONLY be destroyed when
+    /// zero active or retired swapchains remain associated with it.
+    #[inline]
+    const fn can_destroy_surface(retired_count: usize, has_active_swapchain: bool) -> bool {
+        retired_count == 0 && !has_active_swapchain
+    }
+
+    /// Reaps retired swapchain generations once their session submissions, acquire fences, and
+    /// present fences (or monotonic fallback `FRAMES_IN_FLIGHT + 1` present threshold) have completed.
+    ///
+    /// Returns `true` iff `self.retired_swapchains` is empty after reaping.
+    /// Never calls `vkDeviceWaitIdle`. When `blocking == true`, waits on this session's submission
+    /// fences, acquire fences, and present fences, and uses `vkQueueWaitIdle` (via `lock_queue()`)
+    /// ONLY if a retired fallback-without-`maint1` swapchain or unsignaled error present fence
+    /// requires presentation-engine synchronization before destruction.
+    fn reap_retired_swapchains(&mut self, blocking: bool) -> bool {
+        let Ok(d) = self.dev().cloned() else {
+            return self.retired_swapchains.is_empty();
+        };
+        let mut session_err_fences = core::mem::take(&mut self.error_present_fences);
+        self.poll_error_present_fences(&d, &mut session_err_fences);
+        self.error_present_fences = session_err_fences;
+
+        if self.retired_swapchains.is_empty() {
+            return true;
+        }
+        let Some(sc) = self.sc.clone() else {
+            return false;
+        };
+        if self.device_loss.should_leak_on_teardown() {
+            return false;
+        }
+        if blocking {
+            if self.drain_session_fences_bounded(&d).is_err()
+                && self.device_loss.should_leak_on_teardown()
+            {
+                return false;
+            }
+        } else {
+            self.poll_completed_slots();
+        }
+        // Use monotonic `self.total_presents` (persisted across `self.swapchain.take()` rebuilds)
+        // so fallback retirement NEVER fabricates `u64::MAX` and prematurely destroys swapchains.
+        let current_presents = self.total_presents;
+        let mut remaining = Vec::with_capacity(self.retired_swapchains.len());
+        let mut retired_list = core::mem::take(&mut self.retired_swapchains);
+
+        let mut fallback_queue_synced = self.device_loss.is_driver_lost();
+        if blocking && !fallback_queue_synced {
+            for r in &mut retired_list {
+                self.poll_error_present_fences(&d, &mut r.error_present_fences);
+            }
+            let needs_queue_sync = retired_list.iter().any(|r| {
+                !r.error_present_fences.is_empty()
+                    || (r.needs_fallback_queue_sync
+                        && r.retire_after_presents
+                            .is_none_or(|threshold| current_presents < threshold))
+            });
+            if needs_queue_sync {
+                fallback_queue_synced = self.wait_queue_idle_for_fallback_teardown(&d);
+            }
+        }
+
+        for mut retired in retired_list {
+            if blocking {
+                if !self.drain_present_fences_blocking(&d, &mut retired.present_fences)
+                    || !self.drain_swapchain_acquire_fences_blocking(
+                        &d,
+                        &mut retired.acquire_fences,
+                        &mut retired.acquire_fence_in_use,
+                        &mut retired.pending_aborted_acquires,
+                    )
+                {
+                    remaining.push(retired);
+                    continue;
+                }
+                let needs_sync = !retired.error_present_fences.is_empty()
+                    || (retired.needs_fallback_queue_sync
+                        && retired
+                            .retire_after_presents
+                            .is_none_or(|threshold| current_presents < threshold));
+                if needs_sync && !fallback_queue_synced {
+                    remaining.push(retired);
+                    continue;
+                }
+                self.destroy_retired_swapchain(&d, &sc, retired);
+                continue;
+            }
+            if self.done < retired.last_submit_frame && !self.device_loss.is_driver_lost() {
+                remaining.push(retired);
+                continue;
+            }
+            if !self.poll_retired_acquires(&d, &mut retired) {
+                remaining.push(retired);
+                continue;
+            }
+            if !retired.present_fences.is_empty() {
+                self.poll_present_fences(&d, &mut retired.present_fences);
+                if !retired.present_fences.is_empty() && !self.device_loss.is_driver_lost() {
+                    remaining.push(retired);
+                    continue;
+                }
+            }
+            // NEVER destroy a retired swapchain generation while ANY of its `error_present_fences`
+            // remain unsignaled: retain the entire generation until all signal (`Ok(true)`) or
+            // blocking teardown synchronizes via `wait_queue_idle_for_fallback_teardown`.
+            if !retired.error_present_fences.is_empty() {
+                self.poll_error_present_fences(&d, &mut retired.error_present_fences);
+                if !retired.error_present_fences.is_empty() && !self.device_loss.is_driver_lost() {
+                    remaining.push(retired);
+                    continue;
+                }
+            }
+            if let Some(threshold) = retired.retire_after_presents
+                && current_presents < threshold
+                && !self.device_loss.is_driver_lost()
+            {
+                remaining.push(retired);
+                continue;
+            }
+            self.destroy_retired_swapchain(&d, &sc, retired);
+        }
+        self.retired_swapchains = remaining;
+        self.retired_swapchains.is_empty()
+    }
+
     fn release_swapchain_images(&self, d: &ash::Device, s: &mut Swapchain) {
         let mut cache = self.rp_cache.borrow_mut();
-        // SAFETY: views and semaphores belong to this device, are idle (callers wait idle), and are destroyed once.
+        // SAFETY: views, semaphores, and acquire fences belong to this device, are idle (callers
+        // drained session submission, acquire, and present fences or synchronized the queue), and
+        // are destroyed once.
         unsafe {
             for (_, view, sem) in s.images.drain(..) {
-                cache.destroy_view_fbs(d, view);
-                d.destroy_image_view(view, None);
+                if !view.is_null() {
+                    cache.destroy_view_fbs(d, view);
+                    d.destroy_image_view(view, None);
+                }
                 if !sem.is_null() {
                     d.destroy_semaphore(sem, None);
                 }
@@ -6247,8 +6395,23 @@ impl VulkanDevice {
                     d.destroy_semaphore(a, None);
                 }
             }
+            for f in s.acquire_fences {
+                if !f.is_null() {
+                    d.destroy_fence(f, None);
+                }
+            }
+            for (sem, fence) in s.pending_aborted_acquires.drain(..) {
+                if !sem.is_null() {
+                    d.destroy_semaphore(sem, None);
+                }
+                if !fence.is_null() {
+                    d.destroy_fence(fence, None);
+                }
+            }
         }
         s.acquire = [vk::Semaphore::null(); FRAMES_IN_FLIGHT];
+        s.acquire_fences = [vk::Fence::null(); FRAMES_IN_FLIGHT];
+        s.acquire_fence_in_use = [false; FRAMES_IN_FLIGHT];
     }
 
     fn semaphore(&self, d: &ash::Device) -> Result<vk::Semaphore, FfiError> {
@@ -6259,8 +6422,9 @@ impl VulkanDevice {
         })
     }
 
-    /// Destroys the lost swapchain and `VkSurfaceKHR` (in Vulkan spec order) and recreates a fresh
-    /// `VkSurfaceKHR` from the retained native window handle without tearing down [`VulkanDevice`].
+    /// Destroys the lost swapchain (plus any retired generations) and `VkSurfaceKHR` in Vulkan spec
+    /// order and recreates a fresh `VkSurfaceKHR` from the retained native window handle without
+    /// calling `vkDeviceWaitIdle` or tearing down [`VulkanDevice`].
     fn recreate_surface(
         &mut self,
         d: &ash::Device,
@@ -6268,16 +6432,50 @@ impl VulkanDevice {
         sc: &ash::khr::swapchain::Device,
         s: &mut Swapchain,
     ) -> Result<(), FfiError> {
-        self.wait_device_idle_bounded(d)?;
+        self.drain_session_fences_bounded(d)
+            .inspect_err(|_| self.propagate_shared_device_loss())?;
+        // Every retired swapchain associated with `s.surface` must be destroyed before
+        // `vkDestroySurfaceKHR` (`VUID-vkDestroySurfaceKHR-surface-01266`).
+        let all_retired_drained = self.reap_retired_swapchains(true);
+        if !all_retired_drained
+            || !self.retired_swapchains.is_empty()
+            || self.device_loss.should_leak_on_teardown()
+        {
+            return Err(vk_err("vkWaitForFences", vk::Result::ERROR_DEVICE_LOST));
+        }
+        if !self.drain_present_fences_blocking(d, &mut s.in_flight_presents)
+            || !self.drain_swapchain_acquire_fences_blocking(
+                d,
+                &mut s.acquire_fences,
+                &mut s.acquire_fence_in_use,
+                &mut s.pending_aborted_acquires,
+            )
+        {
+            return Err(vk_err("vkWaitForFences", vk::Result::ERROR_DEVICE_LOST));
+        }
+        self.poll_error_present_fences(d, &mut s.error_present_fences);
+        if (s.presented_without_maint1 || !s.error_present_fences.is_empty())
+            && !self.wait_queue_idle_for_fallback_teardown(d)
+        {
+            return Err(vk_err("vkQueueWaitIdle", vk::Result::ERROR_DEVICE_LOST));
+        }
+        self.destroy_error_present_fences(d, &mut s.error_present_fences);
+        s.gen_presents = 0;
+        s.presented_without_maint1 = false;
         self.release_swapchain_images(d, s);
         let old_sc = core::mem::take(&mut s.handle);
         let old_surf = core::mem::take(&mut s.surface);
-        // SAFETY: swapchain is destroyed before its surface (VUID-vkDestroySurfaceKHR-surface-01266).
+        // SAFETY: all swapchains on `old_surf` are destroyed before `old_surf` (`VUID-vkDestroySurfaceKHR-surface-01266`).
         unsafe {
             if !old_sc.is_null() {
                 sc.destroy_swapchain(old_sc, None);
             }
-            if !old_surf.is_null() {
+            if !old_surf.is_null()
+                && Self::can_destroy_surface(
+                    self.retired_swapchains.len(),
+                    self.swapchain.is_some(),
+                )
+            {
                 wsi.destroy_surface(old_surf, None);
             }
         }
@@ -6304,9 +6502,7 @@ impl VulkanDevice {
             Err(res) => {
                 // SAFETY: fresh surface has no child swapchain; destroy on validation failure.
                 unsafe { wsi.destroy_surface(new_surface, None) };
-                Err(self
-                    .device_loss
-                    .record_vk_err("vkGetPhysicalDeviceSurfaceSupportKHR", res))
+                Err(self.record_vk_err("vkGetPhysicalDeviceSurfaceSupportKHR", res))
             }
         }
     }
@@ -6331,11 +6527,9 @@ impl VulkanDevice {
         s: &Swapchain,
     ) -> Result<(vk::SurfaceCapabilitiesKHR, [u32; 2]), FfiError> {
         // SAFETY: live physical device and surface.
-        let caps = self
-            .device_loss
-            .check_vk_result("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", unsafe {
-                wsi.get_physical_device_surface_capabilities(self.phys, s.surface)
-            })?;
+        let caps = self.check_vk_result("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", unsafe {
+            wsi.get_physical_device_surface_capabilities(self.phys, s.surface)
+        })?;
         let (cur, lo, hi) = (
             caps.current_extent,
             caps.min_image_extent,
@@ -6352,17 +6546,19 @@ impl VulkanDevice {
         Ok((caps, extent))
     }
 
-    /// Recreates the swapchain transactionally from the surface capabilities: UNORM BGRA/RGBA when
-    /// offered, MAILBOX else FIFO, the window's extent (or `requested`). A zero extent (minimised)
-    /// leaves no swapchain. Images are not clipped: a partial present keeps every pixel it does not
-    /// redraw, covered or not.
+    /// Recreates the swapchain transactionally from surface capabilities WITHOUT ever calling
+    /// `vkDeviceWaitIdle` (which would stall every other editor sharing `SharedVulkan`).
     ///
-    /// Fallible surface/format queries run BEFORE releasing old image views/semaphores so a failed
-    /// query leaves an existing swapchain intact. Once `oldSwapchain` is retired, the replacement
-    /// swapchain + acquire semaphores + image views + render-done semaphores are constructed into a
-    /// staged bundle and only committed once complete (cleaning up any partial allocations and
-    /// leaving `s.handle = VK_NULL_HANDLE` on error so `vkAcquireNextImageKHR` can never observe
-    /// null semaphores / `VUID-01780`).
+    /// - When `VK_EXT_swapchain_maintenance1` / `VK_KHR_swapchain_maintenance1` is active:
+    ///   creates the replacement swapchain immediately (passing `old_swapchain` and enabling
+    ///   `VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT`), moves the previous generation
+    ///   and its present fences into `self.retired_swapchains` for non-blocking fence-driven
+    ///   reaping, and creates `VkImageView`s lazily on first acquire.
+    /// - Fallback when `swapchain_maintenance1` is unavailable: waits ONLY on this session's
+    ///   `FRAMES_IN_FLIGHT` submission fences (`self.finish()`), passes `old_swapchain`, and
+    ///   retires the previous generation into `self.retired_swapchains` for destruction after
+    ///   `FRAMES_IN_FLIGHT + 1` completed presents on the new swapchain (or immediately on
+    ///   teardown/surface loss).
     fn build_swapchain(
         &mut self,
         wsi: &ash::khr::surface::Instance,
@@ -6370,6 +6566,16 @@ impl VulkanDevice {
         s: &mut Swapchain,
     ) -> Result<(), FfiError> {
         let d = self.dev()?.clone();
+        self.reap_retired_swapchains(false);
+        // Keep retired swapchain backlog bounded under rapid resizes without presents (never `vkDeviceWaitIdle`).
+        const MAX_RETIRED_SWAPCHAINS: usize = 8;
+        if self.retired_swapchains.len() >= MAX_RETIRED_SWAPCHAINS {
+            self.reap_retired_swapchains(true);
+        }
+        let surface_kind = s
+            .source
+            .map_or(SwapchainSurfaceKind::X11, VulkanSurfaceSource::surface_kind);
+        let maint1_active = self.supports_swapchain_maintenance1();
         for attempt in 0..2 {
             if s.surface_lost || s.surface.is_null() {
                 self.recreate_surface(&d, wsi, sc, s)?;
@@ -6403,20 +6609,55 @@ impl VulkanDevice {
                 .or(formats.first())
                 .copied()
                 .ok_or(FfiError::Backend("surface reports no formats"))?;
-            // All fallible surface/format queries succeeded; now drain the device and retire the
-            // old generation atomically before invoking `vkCreateSwapchainKHR`.
-            self.wait_device_idle_bounded(&d)?;
-            self.release_swapchain_images(&d, s);
-            let mut old = core::mem::take(&mut s.handle);
+            // All fallible surface/format queries succeeded.
+            // Fallback without `swapchain_maintenance1`: wait ONLY on this session's in-flight
+            // frame fences (never `vkDeviceWaitIdle`) before retiring the old generation.
+            if !maint1_active && !s.handle.is_null() {
+                self.finish()?;
+            }
+            let old_handle = core::mem::take(&mut s.handle);
+            let old_images = core::mem::take(&mut s.images);
+            let old_acquire =
+                core::mem::replace(&mut s.acquire, [vk::Semaphore::null(); FRAMES_IN_FLIGHT]);
+            let old_acquire_fences =
+                core::mem::replace(&mut s.acquire_fences, [vk::Fence::null(); FRAMES_IN_FLIGHT]);
+            let old_acquire_in_use =
+                core::mem::replace(&mut s.acquire_fence_in_use, [false; FRAMES_IN_FLIGHT]);
+            let old_pending_aborted = core::mem::take(&mut s.pending_aborted_acquires);
+            let mut old_present_fences = core::mem::take(&mut s.in_flight_presents);
+            let mut old_error_present_fences = core::mem::take(&mut s.error_present_fences);
+            let old_gen_presents = core::mem::replace(&mut s.gen_presents, 0);
+            let old_presented_without_maint1 =
+                core::mem::replace(&mut s.presented_without_maint1, false);
+            let has_old_resources = !old_handle.is_null()
+                || !old_images.is_empty()
+                || old_acquire.iter().any(|a| !a.is_null())
+                || old_acquire_fences.iter().any(|f| !f.is_null())
+                || !old_pending_aborted.is_empty()
+                || !old_present_fences.is_empty()
+                || !old_error_present_fences.is_empty();
             s.extent = extent;
             let composite_alpha =
                 pick_composite_alpha(caps.supported_composite_alpha, s.transparent);
-            let mut cfg = choose_swapchain_config(&caps, &modes, false);
+            // MORF's `PresentAges` partial present (`record_copy` partial tiles and `record_post`
+            // `LOAD_OP_LOAD`) relies on untouched swapchain pixels surviving across presents, so
+            // request `PartialPresent` (`clipped = false`).
+            let mut cfg = choose_swapchain_config(
+                &caps,
+                &modes,
+                surface_kind,
+                SwapchainPixelRetention::PartialPresent,
+                false,
+            );
+            let mut deferred_alloc = false;
             let created = if extent.contains(&0) {
                 Ok(vk::SwapchainKHR::null())
             } else {
-                let make_ci = |c: SwapchainCreateConfig, old_sc: vk::SwapchainKHR| {
+                let make_ci = |c: SwapchainCreateConfig,
+                               old_sc: vk::SwapchainKHR,
+                               flags: vk::SwapchainCreateFlagsKHR| {
                     vk::SwapchainCreateInfoKHR::default()
+                        .flags(flags)
                         .surface(s.surface)
                         .min_image_count(c.min_image_count)
                         .image_format(fmt.format)
@@ -6434,27 +6675,70 @@ impl VulkanDevice {
                         .clipped(c.clipped)
                         .old_swapchain(old_sc)
                 };
-                let ci = make_ci(cfg, old);
-                // SAFETY: stack create-info naming the live surface and the retired swapchain.
+                let primary_flags = if maint1_active {
+                    vk::SwapchainCreateFlagsKHR::DEFERRED_MEMORY_ALLOCATION_EXT
+                } else {
+                    vk::SwapchainCreateFlagsKHR::empty()
+                };
+                let ci = make_ci(cfg, old_handle, primary_flags);
+                // SAFETY: stack create-info naming the live surface and retired `old_handle`.
                 let first = unsafe { sc.create_swapchain(&ci, None) };
-                if !old.is_null() {
-                    // SAFETY: `vkCreateSwapchainKHR` retires `old` even on failure; device is idle.
-                    unsafe { sc.destroy_swapchain(old, None) };
-                    old = vk::SwapchainKHR::null();
-                }
                 match first {
+                    Ok(h) => {
+                        deferred_alloc = maint1_active;
+                        Ok(h)
+                    }
                     Err(vk::Result::ERROR_INITIALIZATION_FAILED) => {
-                        cfg = choose_swapchain_config(&caps, &modes, true);
-                        let retry_ci = make_ci(cfg, vk::SwapchainKHR::null());
-                        // SAFETY: stack create-info naming the live surface; retired `old` was already destroyed.
+                        cfg = choose_swapchain_config(
+                            &caps,
+                            &modes,
+                            surface_kind,
+                            SwapchainPixelRetention::PartialPresent,
+                            true,
+                        );
+                        // `old_handle` was already retired by the first call; pass null on retry.
+                        let retry_ci = make_ci(
+                            cfg,
+                            vk::SwapchainKHR::null(),
+                            vk::SwapchainCreateFlagsKHR::empty(),
+                        );
+                        // SAFETY: stack create-info naming the live surface.
                         unsafe { sc.create_swapchain(&retry_ci, None) }
                     }
                     other => other,
                 }
             };
-            if !old.is_null() {
-                // SAFETY: the retired swapchain is idle (device waited) and destroyed once.
-                unsafe { sc.destroy_swapchain(old, None) };
+            // Always retire the previous generation into `self.retired_swapchains` for deferred
+            // fence/present-count destruction (never destroy immediately while presents may still
+            // reference `old_handle` or its render-done semaphores!).
+            if has_old_resources {
+                self.poll_present_fences(&d, &mut old_present_fences);
+                self.poll_error_present_fences(&d, &mut old_error_present_fences);
+                let had_error_presents = !old_error_present_fences.is_empty();
+                let (retire_after_presents, needs_fallback_queue_sync) =
+                    Self::retired_swapchain_policy(
+                        maint1_active,
+                        old_presented_without_maint1,
+                        old_gen_presents,
+                        had_error_presents,
+                        self.total_presents,
+                    );
+                self.retired_swapchains.push(RetiredSwapchain {
+                    handle: old_handle,
+                    images: old_images,
+                    acquire: old_acquire,
+                    acquire_fences: old_acquire_fences,
+                    acquire_fence_in_use: old_acquire_in_use,
+                    pending_aborted_acquires: old_pending_aborted,
+                    present_fences: old_present_fences,
+                    error_present_fences: old_error_present_fences,
+                    last_submit_frame: self.frames,
+                    retire_after_presents,
+                    needs_fallback_queue_sync,
+                });
+                // Non-blocking reap cleans up immediately when nothing was in flight (e.g. first
+                // resize before any present), using monotonic `self.total_presents` (never `u64::MAX`).
+                self.reap_retired_swapchains(false);
             }
             let handle = match created {
                 Ok(h) => h,
@@ -6470,44 +6754,41 @@ impl VulkanDevice {
                     }
                     SwapchainCreateRecovery::Fail => {
                         s.dirty = true;
-                        return Err(self.device_loss.record_vk_err("vkCreateSwapchainKHR", r));
+                        return Err(self.record_vk_err("vkCreateSwapchainKHR", r));
                     }
                 },
             };
             if handle.is_null() {
+                s.deferred_alloc = false;
                 s.dirty = false;
                 apply_built_swapchain_extent(s, caps.current_extent.width, extent);
                 return Ok(());
             }
-            // Stage every semaphore, image, and image view BEFORE publishing `s.handle` so any
-            // allocation error rolls back cleanly and leaves `s.handle == VK_NULL_HANDLE`.
+            // Stage every semaphore, acquire fence, and swapchain image handle BEFORE publishing
+            // `s.handle` so any allocation error rolls back cleanly and leaves `s.handle == VK_NULL_HANDLE`.
+            // `VkImageView`s stay null here and are created lazily on first acquire in
+            // `begin_present` (satisfying `VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT`).
             let mut staged_acquire = [vk::Semaphore::null(); FRAMES_IN_FLIGHT];
+            let mut staged_acquire_fences = [vk::Fence::null(); FRAMES_IN_FLIGHT];
             let mut staged_images: Vec<(vk::Image, vk::ImageView, vk::Semaphore)> = Vec::new();
             let staged_res = (|| -> Result<(), FfiError> {
                 for a in &mut staged_acquire {
                     *a = self.semaphore(&d)?;
                 }
+                for f in &mut staged_acquire_fences {
+                    *f = self.create_fence(&d)?;
+                }
                 // SAFETY: `handle` is a newly created live swapchain on `d`.
-                let images = self
-                    .device_loss
-                    .check_vk_result("vkGetSwapchainImagesKHR", unsafe {
-                        sc.get_swapchain_images(handle)
-                    })?;
+                let images = self.check_vk_result("vkGetSwapchainImagesKHR", unsafe {
+                    sc.get_swapchain_images(handle)
+                })?;
                 if images.is_empty() {
                     return Err(FfiError::Backend("swapchain returned no images"));
                 }
                 staged_images.reserve(images.len());
                 for image in images {
-                    let view = self.image_view(&d, image, fmt.format, COLOR_RANGE)?;
-                    let done = match self.semaphore(&d) {
-                        Ok(sem) => sem,
-                        Err(e) => {
-                            // SAFETY: `view` was just created on `d` and never used.
-                            unsafe { d.destroy_image_view(view, None) };
-                            return Err(e);
-                        }
-                    };
-                    staged_images.push((image, view, done));
+                    let done = self.semaphore(&d)?;
+                    staged_images.push((image, vk::ImageView::null(), done));
                 }
                 Ok(())
             })();
@@ -6528,9 +6809,15 @@ impl VulkanDevice {
                             d.destroy_semaphore(a, None);
                         }
                     }
+                    for f in staged_acquire_fences {
+                        if !f.is_null() {
+                            d.destroy_fence(f, None);
+                        }
+                    }
                     sc.destroy_swapchain(handle, None);
                 }
                 s.handle = vk::SwapchainKHR::null();
+                s.deferred_alloc = false;
                 s.dirty = true;
                 return Err(e);
             }
@@ -6544,8 +6831,11 @@ impl VulkanDevice {
             s.copy_dst = cfg.copy_dst();
             s.composite_alpha = composite_alpha;
             s.present_mode = cfg.present_mode;
+            s.deferred_alloc = deferred_alloc;
             s.rebuilds += 1;
             s.acquire = staged_acquire;
+            s.acquire_fences = staged_acquire_fences;
+            s.acquire_fence_in_use = [false; FRAMES_IN_FLIGHT];
             s.images = staged_images;
             s.dirty = false;
             apply_built_swapchain_extent(s, caps.current_extent.width, extent);
@@ -6562,24 +6852,128 @@ impl VulkanDevice {
         index: u32,
         wait: vk::Semaphore,
     ) -> Result<morf_hal_core::PresentOutcome, FfiError> {
-        let (Some(sc), Some(s)) = (self.sc.as_ref(), self.swapchain.as_mut()) else {
+        let Some(sc) = self.sc.clone() else {
             return Ok(morf_hal_core::PresentOutcome::Shown);
         };
+        if self.swapchain.is_none() {
+            return Ok(morf_hal_core::PresentOutcome::Shown);
+        }
+        let d = self.dev()?.clone();
+        let maint1_active = self.supports_swapchain_maintenance1();
+        if maint1_active {
+            // Reclaim signaled present fences on the active swapchain before acquiring a new one.
+            let mut active_fences = self
+                .swapchain
+                .as_mut()
+                .map_or_else(Vec::new, |s| core::mem::take(&mut s.in_flight_presents));
+            self.poll_present_fences(&d, &mut active_fences);
+            if let Some(s) = self.swapchain.as_mut() {
+                s.in_flight_presents = active_fences;
+            }
+        }
+        let present_fence = if maint1_active {
+            Some(self.acquire_present_fence(&d)?)
+        } else {
+            None
+        };
+        let handle = match self.swapchain.as_ref() {
+            Some(s) => s.handle,
+            None => {
+                if let Some(f) = present_fence {
+                    self.free_present_fences.push(f);
+                }
+                return Ok(morf_hal_core::PresentOutcome::Shown);
+            }
+        };
         let wait_sems = [wait];
-        let swapchains = [s.handle];
+        let swapchains = [handle];
         let indices = [index];
-        let info = vk::PresentInfoKHR::default()
+        let present_fences = [present_fence.unwrap_or(vk::Fence::null())];
+        let mut fence_info = vk::SwapchainPresentFenceInfoEXT::default().fences(&present_fences);
+        let mut info = vk::PresentInfoKHR::default()
             .wait_semaphores(&wait_sems)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        if present_fence.is_some() {
+            info = info.push_next(&mut fence_info);
+        }
         let hook = self.stage_hook.clone();
-        // SAFETY: `index` was acquired this frame and `wait` is signalled by the completed submit; stack info.
         let res = morf_hal_core::with_hal_stage(
             hook.as_deref(),
             morf_hal_core::HalWatchdogStage::Present,
-            || unsafe { sc.queue_present(self.queue, &info) },
+            || {
+                let queue_guard = self.shared.lock_queue();
+                // SAFETY: `index` was acquired this frame, `wait` is signalled by the completed submit,
+                // `present_fence` (if present) is unsignaled and owned by this session, and queue access
+                // is externally synchronized via `queue_guard`.
+                unsafe { sc.queue_present(*queue_guard, &info) }
+            },
         );
-        apply_queue_present_result(s, &self.device_loss, res)
+        // Record fallback present BEFORE interpreting `res` so even a first-frame failed present
+        // (`OUT_OF_DATE` / `SURFACE_LOST`) without `maint1` still requires queue sync before
+        // destroying the swapchain or its `render_finished` semaphores.
+        if present_fence.is_none()
+            && let Some(s) = self.swapchain.as_mut()
+        {
+            s.presented_without_maint1 = true;
+        }
+        if res.is_ok() {
+            self.total_presents = self.total_presents.saturating_add(1);
+            if let Some(s) = self.swapchain.as_mut() {
+                s.gen_presents = s.gen_presents.saturating_add(1);
+                if let Some(f) = present_fence {
+                    s.in_flight_presents.push(f);
+                }
+            }
+        } else if let Some(f) = present_fence {
+            // Under `VK_EXT/KHR_swapchain_maintenance1`, `vkQueuePresentKHR` returning
+            // `OUT_OF_DATE` / `SURFACE_LOST` may still signal `f` asynchronously. NEVER return
+            // an unsignaled fence to `free_present_fences`!
+            // SAFETY: `f` is owned by this session.
+            match unsafe { d.get_fence_status(f) } {
+                Ok(true) => {
+                    // SAFETY: `f` is already signaled and no longer referenced by the queue.
+                    if unsafe { d.reset_fences(&[f]) }.is_ok() {
+                        self.free_present_fences.push(f);
+                    } else {
+                        // SAFETY: destroy unresettable fence once.
+                        unsafe { d.destroy_fence(f, None) };
+                    }
+                }
+                Ok(false) => {
+                    if let Some(s) = self.swapchain.as_mut() {
+                        s.error_present_fences.push(f);
+                    } else {
+                        self.error_present_fences.push(f);
+                    }
+                }
+                Err(r) => {
+                    let _ = self.record_vk_err("vkGetFenceStatus", r);
+                    if self.device_loss.is_driver_lost() {
+                        // SAFETY: driver confirmed lost; fence belongs to `d`.
+                        unsafe { d.destroy_fence(f, None) };
+                    } else if let Some(s) = self.swapchain.as_mut() {
+                        s.error_present_fences.push(f);
+                    } else {
+                        self.error_present_fences.push(f);
+                    }
+                }
+            }
+        }
+        let outcome = {
+            let Some(s) = self.swapchain.as_mut() else {
+                return Ok(morf_hal_core::PresentOutcome::Shown);
+            };
+            apply_queue_present_result(s, &self.device_loss, res)
+        };
+        if let Err(r) = res {
+            self.shared.note_vk_error(r);
+        }
+        if outcome.is_err() {
+            self.propagate_shared_device_loss();
+        }
+        self.reap_retired_swapchains(false);
+        outcome
     }
 
     /// Copies `image` (resting in `COLOR_ATTACHMENT_OPTIMAL`) back as `bpp`-byte texels, row-major.
@@ -6800,48 +7194,42 @@ impl morf_hal_core::GpuDevice for VulkanDevice {
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         self.detach_surface();
-        // Drain any remaining offscreen in-flight fences with a bounded timeout before taking
-        // `self.device`. If a fence timed out without driver-confirmed `VK_ERROR_DEVICE_LOST`,
-        // deliberately leak this retired Vulkan generation (device, instance, swapchain/surface,
-        // and `libvulkan`) so in-use GPU objects are never destroyed (`VUID-05149`) and no
-        // background thread can outlive native display teardown or plugin `.so` unload.
+        // Drain ONLY this session's in-flight submissions and retired swapchains (never
+        // `vkDeviceWaitIdle`, which would stall other editors sharing `SharedVulkan`).
         if !self.device_loss.is_lost() {
             let _ = self.finish();
         }
         if self.device_loss.should_leak_on_teardown() {
             eprintln!(
                 "[morf-hal-vulkan] fence timed out without driver-confirmed DEVICE_LOST; \
-                 retaining retired Vulkan generation to avoid destroying in-flight GPU resources"
+                 retaining retired Vulkan session resources to avoid destroying in-flight GPU work"
             );
-            core::mem::forget(self._entry.take());
+            self.shared.mark_timed_out_teardown();
+            return;
+        }
+        let all_retired_drained = self.reap_retired_swapchains(true);
+        if !all_retired_drained
+            || !self.retired_swapchains.is_empty()
+            || self.device_loss.should_leak_on_teardown()
+        {
+            self.shared.mark_timed_out_teardown();
             return;
         }
         if let Some(d) = self.device.take() {
-            let pipes = [
-                self.glyph_bake_pipe,
-                self.stroke_cov_pipe,
-                self.post_pipes[0],
-                self.post_pipes[1],
-                self.post_pipes[2],
-            ]
-            .into_iter()
-            .chain(self.post.present_pipes.iter().map(|&(_, p)| p))
-            .chain(
-                self.quad_pipes
-                    .iter()
-                    .chain(&self.stroke_pipes)
-                    .map(|&(_, _, p)| p),
-            )
-            .chain(self.blended_pipes.iter().map(|s| s.1))
-            .chain(self.effect_shaders.iter().map(|s| s.1));
-            if !self.device_loss.is_lost() {
-                self.save_pipeline_cache(&d, true);
-                // SAFETY: every handle below was created on `d`, is destroyed exactly once, and the device is idle.
-                unsafe {
-                    let _ = self
-                        .device_loss
-                        .check_vk_result("vkDeviceWaitIdle", d.device_wait_idle());
+            if !self.error_present_fences.is_empty() {
+                let mut err_fences = core::mem::take(&mut self.error_present_fences);
+                self.poll_error_present_fences(&d, &mut err_fences);
+                if !err_fences.is_empty() {
+                    if self.wait_queue_idle_for_fallback_teardown(&d) {
+                        self.destroy_error_present_fences(&d, &mut err_fences);
+                    } else {
+                        self.shared.mark_timed_out_teardown();
+                        return;
+                    }
                 }
+            }
+            if !self.device_loss.is_lost() {
+                self.shared.save_pipeline_cache(false);
             }
             if let Some(mut comp) = self.compute.take() {
                 comp.destroy(self, &d);
@@ -6850,40 +7238,10 @@ impl Drop for VulkanDevice {
             if let Some(mut s3d) = self.scene3d.take() {
                 s3d.destroy(self, &d);
             }
-            // SAFETY: every handle below was created on `d`, is destroyed exactly once, and the device is idle (or driver confirmed lost).
+            // SAFETY: `pool_desc` belongs exclusively to this session and all session fences are idle.
             unsafe {
-                for p in pipes {
-                    if !p.is_null() {
-                        d.destroy_pipeline(p, None);
-                    }
-                }
-                if !self.pipeline_cache.is_null() {
-                    d.destroy_pipeline_cache(self.pipeline_cache, None);
-                }
-                for l in [self.layout, self.post_pipe_layout] {
-                    if !l.is_null() {
-                        d.destroy_pipeline_layout(l, None);
-                    }
-                }
-                for m in self
-                    .modules
-                    .into_iter()
-                    .chain(self.shader_modules.iter().map(|s| s.1))
-                {
-                    if !m.is_null() {
-                        d.destroy_shader_module(m, None);
-                    }
-                }
                 if !self.pool_desc.is_null() {
                     d.destroy_descriptor_pool(self.pool_desc, None);
-                }
-                for l in [self.set_layout, self.post_set_layout] {
-                    if !l.is_null() {
-                        d.destroy_descriptor_set_layout(l, None);
-                    }
-                }
-                if !self.sampler.is_null() {
-                    d.destroy_sampler(self.sampler, None);
                 }
             }
             let mut fx_pools = core::mem::take(&mut self.fx_pools);
@@ -6916,10 +7274,6 @@ impl Drop for VulkanDevice {
                 self.destroy_image(&d, img);
             }
             self.rp_cache.borrow_mut().destroy_all(&d);
-            for m in core::mem::take(&mut self.recycled.spare) {
-                // SAFETY: spare blocks back no image (in-use pooled images freed theirs above); each is freed once.
-                unsafe { d.free_memory(m, None) };
-            }
             self.destroy_staging(&d);
             for (_, buf) in core::mem::take(&mut self.retired_buffers) {
                 self.destroy_buffer(&d, buf);
@@ -6929,11 +7283,15 @@ impl Drop for VulkanDevice {
             }
             let recs = core::mem::take(&mut self.records_buf);
             self.destroy_buffer(&d, recs);
-            // SAFETY: as above; destroying the pool frees its command buffers.
+            // SAFETY: all session-owned fences, query pools, and command pools are idle and
+            // destroyed once; shared handles (`VkDevice`, `VkInstance`, `VkPipelineCache`,
+            // pipelines, layouts, sampler, and allocator slabs) are owned by `Arc<SharedVulkan>`
+            // and drop automatically when the last session closes.
             unsafe {
                 for fence in [self.fence]
                     .into_iter()
                     .chain(self.slots.iter().map(|s| s.fence))
+                    .chain(core::mem::take(&mut self.free_present_fences))
                 {
                     if !fence.is_null() {
                         d.destroy_fence(fence, None);
@@ -6945,13 +7303,8 @@ impl Drop for VulkanDevice {
                 if !self.pool.is_null() {
                     d.destroy_command_pool(self.pool, None);
                 }
-                // SAFETY: the device has no live children left; the instance outlives it and is destroyed last.
-                d.destroy_device(None);
             }
         }
-        // SAFETY: the instance was created by `self._entry` and all its children are gone.
-        // `_entry` drops right after `Drop::drop` returns, unloading `libvulkan.so.1` last.
-        unsafe { self.instance.destroy_instance(None) };
     }
 }
 
@@ -8141,7 +8494,13 @@ mod composite_alpha_tests {
         };
         let modes = [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX];
 
-        let primary = choose_swapchain_config(&caps, &modes, false);
+        let primary = choose_swapchain_config(
+            &caps,
+            &modes,
+            SwapchainSurfaceKind::X11,
+            SwapchainPixelRetention::PartialPresent,
+            false,
+        );
         assert_eq!(
             primary.present_mode.as_raw(),
             vk::PresentModeKHR::MAILBOX.as_raw()
@@ -8154,7 +8513,13 @@ mod composite_alpha_tests {
         assert!(primary.copy_dst());
         assert!(!primary.clipped);
 
-        let conservative = choose_swapchain_config(&caps, &modes, true);
+        let conservative = choose_swapchain_config(
+            &caps,
+            &modes,
+            SwapchainSurfaceKind::X11,
+            SwapchainPixelRetention::PartialPresent,
+            true,
+        );
         assert_eq!(
             conservative.present_mode.as_raw(),
             vk::PresentModeKHR::FIFO.as_raw()
@@ -8181,7 +8546,13 @@ mod composite_alpha_tests {
             supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT,
             ..Default::default()
         };
-        let fifo_only = choose_swapchain_config(&bounded_caps, &[vk::PresentModeKHR::FIFO], false);
+        let fifo_only = choose_swapchain_config(
+            &bounded_caps,
+            &[vk::PresentModeKHR::FIFO],
+            SwapchainSurfaceKind::X11,
+            SwapchainPixelRetention::PartialPresent,
+            false,
+        );
         assert_eq!(
             fifo_only.present_mode.as_raw(),
             vk::PresentModeKHR::FIFO.as_raw()
@@ -8194,7 +8565,7 @@ mod composite_alpha_tests {
         assert!(!fifo_only.copy_dst());
         assert!(!fifo_only.clipped);
 
-        // Unbounded max_image_count (0) allows min_image_count + 1 in primary mode.
+        // Unbounded max_image_count (0) allows min_image_count + 1 in primary mode on X11.
         let unbounded_caps = vk::SurfaceCapabilitiesKHR {
             min_image_count: 3,
             max_image_count: 0,
@@ -8202,7 +8573,13 @@ mod composite_alpha_tests {
                 | vk::ImageUsageFlags::TRANSFER_DST,
             ..Default::default()
         };
-        let unbounded_primary = choose_swapchain_config(&unbounded_caps, &modes, false);
+        let unbounded_primary = choose_swapchain_config(
+            &unbounded_caps,
+            &modes,
+            SwapchainSurfaceKind::X11,
+            SwapchainPixelRetention::PartialPresent,
+            false,
+        );
         assert_eq!(unbounded_primary.min_image_count, 4);
         assert!(unbounded_primary.copy_dst());
         assert!(!unbounded_primary.clipped);
@@ -8226,7 +8603,13 @@ mod composite_alpha_tests {
         );
 
         // Live primary swapchain (copy_dst == true, clean) selects matching channel order.
-        let primary_cfg = choose_swapchain_config(&caps, &modes, false);
+        let primary_cfg = choose_swapchain_config(
+            &caps,
+            &modes,
+            SwapchainSurfaceKind::X11,
+            SwapchainPixelRetention::PartialPresent,
+            false,
+        );
         let live_bgra = SwapchainLdrState::from_swapchain_flags(
             true,
             false,
@@ -8299,7 +8682,13 @@ mod composite_alpha_tests {
 
         // Reactive conservative downgrade (copy_dst: true -> false) disables both resolve_ldr_format
         // and swapchain_compatible_with_ldr(ldr=true), while keeping non-LDR (record_post) valid.
-        let conservative_cfg = choose_swapchain_config(&caps, &modes, true);
+        let conservative_cfg = choose_swapchain_config(
+            &caps,
+            &modes,
+            SwapchainSurfaceKind::X11,
+            SwapchainPixelRetention::PartialPresent,
+            true,
+        );
         let downgraded = SwapchainLdrState {
             copy_dst: conservative_cfg.copy_dst(),
             ..live_bgra
@@ -9351,6 +9740,7 @@ mod composite_alpha_tests {
 
     #[test]
     fn gpu_device_trait_reports_sticky_device_loss_latch() {
+        let _scope = shared::TestSingletonScope::isolated();
         let Ok(mut dev) = VulkanDevice::new(&AdapterFilter::default()) else {
             assert!(
                 std::env::var_os("MORF_REQUIRE_GPU").is_none(),
@@ -10055,18 +10445,19 @@ mod composite_alpha_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let cache_path = dir.join("vk-pipeline.cache");
-        let d = dev.dev().expect("live device").clone();
-        dev.pipeline_cache_path = Some(cache_path.clone());
-        dev.mark_pipeline_cache_dirty();
-        dev.save_pipeline_cache(&d, false);
+        let mut tracker = morf_hal_core::cache::CacheSaveTracker::new();
+        tracker.mark_dirty();
+        dev.shared
+            .save_pipeline_cache_to(&cache_path, &mut tracker, false);
         let original = std::fs::read(&cache_path).expect("pipeline cache written");
         assert!(!original.is_empty());
 
         let mut mutated = original.clone();
         mutated[0] ^= 0x5A;
         std::fs::write(&cache_path, &mutated).expect("seed same-length mutated cache");
-        dev.mark_pipeline_cache_dirty();
-        dev.save_pipeline_cache(&d, false);
+        tracker.mark_dirty();
+        dev.shared
+            .save_pipeline_cache_to(&cache_path, &mut tracker, false);
         let overwritten = std::fs::read(&cache_path).expect("read overwritten cache");
         assert_ne!(
             overwritten, mutated,
@@ -10081,10 +10472,10 @@ mod composite_alpha_tests {
 
         let blocker = dir.join("regular-file-blocker");
         std::fs::write(&blocker, b"not-a-dir").expect("create blocker file");
-        dev.pipeline_cache_path = Some(blocker.join("vk-pipeline.cache"));
-        dev.mark_pipeline_cache_dirty();
-        dev.save_pipeline_cache(&d, false);
-        let tracker = dev.pipeline_cache_tracker.get();
+        let blocked_path = blocker.join("vk-pipeline.cache");
+        tracker.mark_dirty();
+        dev.shared
+            .save_pipeline_cache_to(&blocked_path, &mut tracker, false);
         assert_eq!(
             tracker.pending_generation(),
             None,
@@ -10094,7 +10485,6 @@ mod composite_alpha_tests {
             tracker.pending_generation_force().is_some(),
             "failed save must stay pending for shutdown force flush"
         );
-        dev.pipeline_cache_path = None;
         let _ = std::fs::remove_dir_all(&dir);
 
         // 4. Default GpuDevice::is_fatal_error enforces latched is_device_lost() on non-Vulkan errors.
@@ -10454,8 +10844,16 @@ mod composite_alpha_tests {
             "non-null swapchain with null acquire semaphores must not acquire"
         );
         sc.acquire = [vk::Semaphore::from_raw(10), vk::Semaphore::from_raw(11)];
+        assert!(
+            !sc.is_ready_for_acquire(),
+            "non-null swapchain with null acquire fences must not acquire"
+        );
+        sc.acquire_fences = [vk::Fence::from_raw(20), vk::Fence::from_raw(21)];
         assert!(sc.is_ready_for_acquire());
         sc.acquire[1] = vk::Semaphore::null();
+        assert!(!sc.is_ready_for_acquire());
+        sc.acquire[1] = vk::Semaphore::from_raw(11);
+        sc.acquire_fences[1] = vk::Fence::null();
         assert!(!sc.is_ready_for_acquire());
 
         // VK2: Fence timeout (VK_TIMEOUT) retires the device for rendering while remaining distinct
@@ -10552,5 +10950,1161 @@ mod composite_alpha_tests {
         let mut published = DeviceLossGate::default().guard_images(|| panic!("published image"));
         published.rollback = None;
         drop(published);
+    }
+
+    #[test]
+    fn choose_swapchain_config_wayland_fifo_x11_mailbox_and_clipped_contract() {
+        let caps = vk::SurfaceCapabilitiesKHR {
+            min_image_count: 2,
+            max_image_count: 8,
+            supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_DST,
+            ..Default::default()
+        };
+        let modes = [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX];
+
+        // Wayland prefers FIFO with caps.min_image_count even when MAILBOX and extra images exist.
+        let wl = choose_swapchain_config(
+            &caps,
+            &modes,
+            SwapchainSurfaceKind::Wayland,
+            SwapchainPixelRetention::PartialPresent,
+            false,
+        );
+        assert_eq!(wl.present_mode.as_raw(), vk::PresentModeKHR::FIFO.as_raw());
+        assert_eq!(wl.min_image_count, 2);
+        assert!(wl.copy_dst());
+        assert!(!wl.clipped);
+
+        // X11 prefers MAILBOX and requests min_image_count + 1 to avoid FIFO XEmbed stalls.
+        let x11 = choose_swapchain_config(
+            &caps,
+            &modes,
+            SwapchainSurfaceKind::X11,
+            SwapchainPixelRetention::PartialPresent,
+            false,
+        );
+        assert_eq!(
+            x11.present_mode.as_raw(),
+            vk::PresentModeKHR::MAILBOX.as_raw()
+        );
+        assert_eq!(x11.min_image_count, 3);
+        assert!(x11.copy_dst());
+        assert!(!x11.clipped);
+
+        // FullFrame retention enables clipped = true (both primary and conservative);
+        // PartialPresent keeps clipped = false so untouched swapchain pixels survive.
+        let wl_full = choose_swapchain_config(
+            &caps,
+            &modes,
+            SwapchainSurfaceKind::Wayland,
+            SwapchainPixelRetention::FullFrame,
+            false,
+        );
+        assert!(wl_full.clipped);
+        assert_eq!(
+            wl_full.present_mode.as_raw(),
+            vk::PresentModeKHR::FIFO.as_raw()
+        );
+        let x11_full_cons = choose_swapchain_config(
+            &caps,
+            &modes,
+            SwapchainSurfaceKind::X11,
+            SwapchainPixelRetention::FullFrame,
+            true,
+        );
+        assert!(x11_full_cons.clipped);
+        assert!(!x11_full_cons.copy_dst());
+
+        // Surface source classification routes Wayland vs X11 accurately.
+        assert_eq!(
+            VulkanSurfaceSource::Native(NativeSurface::Wayland {
+                display: 1,
+                surface: 2
+            })
+            .surface_kind(),
+            SwapchainSurfaceKind::Wayland
+        );
+        assert_eq!(
+            VulkanSurfaceSource::Native(NativeSurface::Xlib {
+                display: 1,
+                window: 2
+            })
+            .surface_kind(),
+            SwapchainSurfaceKind::X11
+        );
+        assert_eq!(
+            VulkanSurfaceSource::Xcb {
+                connection: 1,
+                window: 2
+            }
+            .surface_kind(),
+            SwapchainSurfaceKind::X11
+        );
+    }
+
+    #[test]
+    fn detect_uma_zero_copy_mem_type_handles_igpu_cpu_rebar_and_small_bar() {
+        let make_props = |heap_bytes: u64, flags: vk::MemoryPropertyFlags| {
+            let mut props = vk::PhysicalDeviceMemoryProperties {
+                memory_heap_count: 1,
+                memory_type_count: 1,
+                ..Default::default()
+            };
+            props.memory_heaps[0] = vk::MemoryHeap {
+                size: heap_bytes,
+                flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+            };
+            props.memory_types[0] = vk::MemoryType {
+                property_flags: flags,
+                heap_index: 0,
+            };
+            props
+        };
+        let uma_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+
+        // Integrated GPU & CPU/llvmpipe qualify even on 256 MiB heaps.
+        let small = make_props(256 * 1024 * 1024, uma_flags);
+        assert_eq!(
+            shared::detect_uma_zero_copy_mem_type(vk::PhysicalDeviceType::INTEGRATED_GPU, &small),
+            Some(0)
+        );
+        assert_eq!(
+            shared::detect_uma_zero_copy_mem_type(vk::PhysicalDeviceType::CPU, &small),
+            Some(0)
+        );
+
+        // Discrete GPU with classic 256 MiB non-ReBAR BAR is rejected so we don't exhaust BAR.
+        assert_eq!(
+            shared::detect_uma_zero_copy_mem_type(vk::PhysicalDeviceType::DISCRETE_GPU, &small),
+            None
+        );
+
+        // Discrete GPU with ReBAR (>= 512 MiB, e.g. 8 GiB) qualifies for zero-copy ring.
+        let rebar = make_props(8 * 1024 * 1024 * 1024, uma_flags);
+        assert_eq!(
+            shared::detect_uma_zero_copy_mem_type(vk::PhysicalDeviceType::DISCRETE_GPU, &rebar),
+            Some(0)
+        );
+
+        // Device-local-only memory (no HOST_VISIBLE) never qualifies.
+        let vram_only = make_props(
+            8 * 1024 * 1024 * 1024,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        );
+        assert_eq!(
+            shared::detect_uma_zero_copy_mem_type(
+                vk::PhysicalDeviceType::INTEGRATED_GPU,
+                &vram_only
+            ),
+            None
+        );
+    }
+
+    fn render_colored_quads_frame(
+        dev: &mut VulkanDevice,
+        viewport: [u32; 2],
+        clear: [f32; 4],
+    ) -> Result<morf_hal_core::DispatchStats, FfiError> {
+        let prims = [
+            morf_gpu::GpuPrimitive {
+                rect_px: [8.0, 8.0, 48.0, 40.0],
+                kind_flags_radius: (6 << 8) << 16,
+                style_id: 0,
+                clip_id: 0,
+                payload: 0.0,
+            },
+            morf_gpu::GpuPrimitive {
+                rect_px: [32.0, 24.0, 56.0, 36.0],
+                kind_flags_radius: (4 << 8) << 16,
+                style_id: 1,
+                clip_id: 0,
+                payload: 0.0,
+            },
+        ];
+        let styles = [
+            morf_gpu::GpuStyle {
+                fill_linear: [0.85, 0.25, 0.15, 1.0],
+                border_linear: [0.0; 4],
+                specular_linear: [0.0; 4],
+            },
+            morf_gpu::GpuStyle {
+                fill_linear: [0.15, 0.65, 0.90, 0.75],
+                border_linear: [0.0; 4],
+                specular_linear: [0.0; 4],
+            },
+        ];
+        // SAFETY: `GpuPrimitive` and `GpuStyle` are `#[repr(C)]` plain-data structs with no padding traps.
+        let prim_bytes: &[u8] = unsafe {
+            core::slice::from_raw_parts(prims.as_ptr().cast::<u8>(), core::mem::size_of_val(&prims))
+        };
+        // SAFETY: as above.
+        let style_bytes: &[u8] = unsafe {
+            core::slice::from_raw_parts(
+                styles.as_ptr().cast::<u8>(),
+                core::mem::size_of_val(&styles),
+            )
+        };
+        let style_off = prim_bytes.len().next_multiple_of(256);
+        let ring_bytes = style_off + style_bytes.len();
+        let slot_idx = (dev.frames as usize) % FRAMES_IN_FLIGHT;
+        let ring_dst = GpuDevice::ring_slot_mut(dev, ring_bytes, slot_idx, 0)?;
+        ring_dst[..prim_bytes.len()].copy_from_slice(prim_bytes);
+        ring_dst[style_off..style_off + style_bytes.len()].copy_from_slice(style_bytes);
+
+        let prim_slice = crate::RingSlice {
+            slot_index: slot_idx,
+            epoch: 1,
+            offset_bytes: 0,
+            len_bytes: prim_bytes.len(),
+            element_count: prims.len(),
+        };
+        let style_slice = crate::RingSlice {
+            slot_index: slot_idx,
+            epoch: 1,
+            offset_bytes: style_off,
+            len_bytes: style_bytes.len(),
+            element_count: styles.len(),
+        };
+        let mut enc = crate::CommandEncoder::with_capacity(16);
+        let stream = enc
+            .encode_damaged_frame(
+                dev.frames + 1,
+                viewport,
+                &crate::FrameDamage::Full,
+                prim_slice,
+                style_slice,
+                prims.len() as u32,
+            )
+            .expect("encode colored quads frame");
+        let exec = FrameExecDesc {
+            glyph_bake: None,
+            frame_spec: 0,
+            damage_tiles: &[],
+            stream: &stream,
+            ssbo: [(0, prim_bytes.len()), (style_off, style_bytes.len())],
+            record_copies: &[],
+            atlas: &[],
+            clear_color: Some(clear),
+            viewport,
+            hdr_peak: 1.0,
+            damage: None,
+            shaders: &[],
+            fx: &crate::GpuFrameEffects::EMPTY,
+        };
+        GpuDevice::execute_frame(dev, &exec)
+    }
+
+    #[test]
+    fn shared_vulkan_four_editors_share_device_suballocate_drop_and_recover_on_device_loss() {
+        let _scope = shared::TestSingletonScope::isolated();
+        let mut editors = Vec::with_capacity(4);
+        for _ in 0..4 {
+            match VulkanDevice::new(&AdapterFilter::default()) {
+                Ok(d) => editors.push(d),
+                Err(e) => {
+                    assert!(
+                        !crate::gpu_required(),
+                        "MORF_REQUIRE_GPU set but VulkanDevice::new failed: {e:?}"
+                    );
+                    // silent-skip-ok: no Vulkan 1.1+ hardware adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+                    return;
+                }
+            }
+        }
+        assert!(shared::SharedVulkan::singleton_is_alive_for_current_scope());
+        let expected_handles = editors[0].shared_handles_raw();
+        assert_ne!(expected_handles.0, 0, "VkInstance handle must be non-null");
+        assert_ne!(expected_handles.1, 0, "VkDevice handle must be non-null");
+        assert_ne!(
+            expected_handles.2, 0,
+            "VkPipelineCache handle must be non-null"
+        );
+        for (i, ed) in editors.iter().enumerate() {
+            assert_eq!(
+                ed.shared_handles_raw(),
+                expected_handles,
+                "editor {i} must share the single VkInstance, VkDevice, and VkPipelineCache"
+            );
+        }
+
+        // Render distinct viewports across all 4 editors so targets, post outputs, rings, and
+        // records buffers allocate through the shared BlockAllocator.
+        let viewports = [[128, 96], [192, 128], [256, 160], [320, 192]];
+        for (ed, vp) in editors.iter_mut().zip(viewports) {
+            render_colored_quads_frame(ed, vp, [0.05, 0.08, 0.12, 1.0])
+                .expect("render shared editor frame");
+            ed.finish().expect("finish shared editor frame");
+        }
+        let stats = editors[0].allocator_stats();
+        assert!(
+            stats.active_vk_blocks > 0,
+            "shared BlockAllocator must hold active VkDeviceMemory slabs"
+        );
+        assert!(
+            stats.active_suballocations > stats.active_vk_blocks * 2,
+            "4 editors must pack many logical suballocations into a handful of VkDeviceMemory blocks: {stats:?}"
+        );
+
+        // Exercise suballocator reuse across target resizes + oversized dedicated pass-through.
+        let allocs_before_resize = editors[0].allocator_stats().total_vk_allocations;
+        for vp in [[384, 224], [256, 160], [448, 256]] {
+            render_colored_quads_frame(&mut editors[0], vp, [0.05, 0.08, 0.12, 1.0])
+                .expect("resize render");
+            editors[0].finish().expect("finish resize");
+        }
+        let after_resize = editors[0].allocator_stats();
+        assert_eq!(
+            after_resize.total_vk_allocations, allocs_before_resize,
+            "target resizes within slab capacity must reuse existing VkDeviceMemory blocks with zero new vkAllocateMemory calls: {after_resize:?}"
+        );
+        let d = editors[0].dev().expect("live device").clone();
+        let big_buf = editors[0]
+            .create_device_buffer(
+                &d,
+                20 * 1024 * 1024, // > 32 MiB / 2 -> dedicated pass-through
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )
+            .expect("oversized dedicated buffer");
+        let after_big = editors[0].allocator_stats();
+        assert!(
+            after_big.dedicated_allocations >= 1,
+            "oversized buffer (> block_size / 2) must route through dedicated pass-through: {after_big:?}"
+        );
+        assert_eq!(
+            after_big.active_vk_blocks,
+            after_resize.active_vk_blocks + 1,
+            "dedicated oversized allocation must add 1 VkDeviceMemory block"
+        );
+        editors[0].destroy_buffer(&d, big_buf);
+        let after_free = editors[0].allocator_stats();
+        assert_eq!(
+            after_free.active_vk_blocks, after_resize.active_vk_blocks,
+            "destroying oversized dedicated buffer must immediately free its VkDeviceMemory block"
+        );
+        eprintln!(
+            "[proof:shared-vulkan-4-editors] active_vk_blocks={} active_suballocations={} dedicated={} total_vk_allocs={} allocated_bytes={} reserved_bytes={}",
+            stats.active_vk_blocks,
+            stats.active_suballocations,
+            after_big.dedicated_allocations,
+            after_free.total_vk_allocations,
+            stats.allocated_bytes,
+            stats.reserved_bytes
+        );
+
+        // Drop all 4 editors: the Weak-cached SharedVulkan singleton must drop cleanly!
+        drop(editors);
+        assert!(
+            !shared::SharedVulkan::singleton_is_alive_for_current_scope(),
+            "closing the last VulkanDevice must drop SharedVulkan cleanly with zero leaked handles"
+        );
+
+        // Error-path `note_vk_error`: non-loss errors preserve the singleton; `ERROR_DEVICE_LOST`
+        // invalidates it so the next `VulkanDevice::new` creates a fresh `VkDevice`.
+        let dev_a = VulkanDevice::new(&AdapterFilter::default()).expect("reopen after clean drop");
+        let handles_a = dev_a.shared_handles_raw();
+        dev_a
+            .shared
+            .note_vk_error(vk::Result::ERROR_OUT_OF_DATE_KHR);
+        assert!(
+            !dev_a.shared.is_lost(),
+            "recoverable WSI error must not poison SharedVulkan"
+        );
+        let dev_a2 = VulkanDevice::new(&AdapterFilter::default()).expect("reuse healthy singleton");
+        assert_eq!(
+            dev_a2.shared_handles_raw(),
+            handles_a,
+            "non-loss error must preserve cached SharedVulkan singleton"
+        );
+        drop(dev_a2);
+
+        dev_a.shared.note_vk_error(vk::Result::ERROR_DEVICE_LOST);
+        assert!(
+            dev_a.shared.is_lost(),
+            "note_vk_error(ERROR_DEVICE_LOST) must mark SharedVulkan lost"
+        );
+        let mut dev_b =
+            VulkanDevice::new(&AdapterFilter::default()).expect("fresh device after loss");
+        let handles_b = dev_b.shared_handles_raw();
+        assert_ne!(
+            handles_b.1, handles_a.1,
+            "note_vk_error(ERROR_DEVICE_LOST) must invalidate SharedVulkan so new sessions build a fresh VkDevice"
+        );
+        render_colored_quads_frame(&mut dev_b, [128, 96], [0.1, 0.2, 0.3, 1.0])
+            .expect("fresh post-loss device renders cleanly");
+        dev_b.finish().expect("finish post-loss frame");
+        drop(dev_a);
+        drop(dev_b);
+        assert!(
+            !shared::SharedVulkan::singleton_is_alive_for_current_scope(),
+            "post-recovery teardown must drop SharedVulkan cleanly"
+        );
+    }
+
+    #[test]
+    fn shared_vulkan_multithreaded_two_editors_concurrent_render_and_submit() {
+        let _scope = shared::TestSingletonScope::isolated();
+        let probe = match VulkanDevice::new(&AdapterFilter::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                assert!(
+                    !crate::gpu_required(),
+                    "MORF_REQUIRE_GPU set but VulkanDevice::new failed: {e:?}"
+                );
+                // silent-skip-ok: no Vulkan 1.1+ hardware adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+                return;
+            }
+        };
+        let expected_handles = probe.shared_handles_raw();
+        let scope_tag = shared::TestSingletonScope::current_tag();
+        // Run 2 editors on separate OS threads simultaneously submitting to the shared `VkQueue`
+        // (exercising `SharedVulkan::lock_queue()` + shared `BlockAllocator` + `SharedPipelines`).
+        let results: Vec<(u64, usize)> = std::thread::scope(|s| {
+            let mut joins = Vec::with_capacity(2);
+            for tid in 0..2u32 {
+                joins.push(s.spawn(move || {
+                    let _tscope = shared::TestSingletonScope::attach(scope_tag);
+                    let mut ed =
+                        VulkanDevice::new(&AdapterFilter::default()).expect("thread editor");
+                    let handles = ed.shared_handles_raw();
+                    assert_eq!(
+                        handles, expected_handles,
+                        "thread {tid} must share the exact same SharedVulkan instance/device/cache"
+                    );
+                    ed.set_present_config(Some(PresentConfig::default()));
+                    let vp = if tid == 0 { [160, 120] } else { [192, 128] };
+                    let clear = if tid == 0 {
+                        [0.06, 0.08, 0.12, 1.0]
+                    } else {
+                        [0.12, 0.06, 0.08, 1.0]
+                    };
+                    for _ in 0..12 {
+                        render_colored_quads_frame(&mut ed, vp, clear)
+                            .expect("concurrent thread render");
+                    }
+                    ed.finish().expect("finish concurrent thread frames");
+                    let px = ed.read_present_rgba8().expect("readback concurrent thread");
+                    let (chunks, _) = px.as_chunks::<4>();
+                    let first = chunks[0];
+                    assert!(
+                        chunks.iter().any(|&p| p != first),
+                        "thread {tid} must render non-uniform drawn pixels"
+                    );
+                    (handles.1, px.len() / 4)
+                }));
+            }
+            joins
+                .into_iter()
+                .map(|j| j.join().expect("render thread panicked"))
+                .collect()
+        });
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, expected_handles.1);
+        assert_eq!(results[1].0, expected_handles.1);
+        drop(probe);
+        assert!(
+            !shared::SharedVulkan::singleton_is_alive_for_current_scope(),
+            "multithreaded editors must drop SharedVulkan cleanly when all threads exit"
+        );
+        eprintln!(
+            "[proof:multithreaded-2-editors] shared_vk_device=0x{:x} threads=2 frames_per_thread=12 pixels=({},{})",
+            expected_handles.1, results[0].1, results[1].1
+        );
+    }
+
+    #[test]
+    fn shared_custom_shader_cache_is_content_addressed_across_editors() {
+        let _scope = shared::TestSingletonScope::isolated();
+        let dev = match VulkanDevice::new(&AdapterFilter::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                assert!(
+                    !crate::gpu_required(),
+                    "MORF_REQUIRE_GPU set but VulkanDevice::new failed: {e:?}"
+                );
+                // silent-skip-ok: no Vulkan 1.1+ hardware adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+                return;
+            }
+        };
+        let make_frag = |r: &str, g: &str| {
+            let src = format!(
+                "\
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main \"main\" %out_color
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %out_color Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v4 = OpTypeVector %f32 4
+%ptr_out = OpTypePointer Output %v4
+%out_color = OpVariable %ptr_out Output
+%c_r = OpConstant %f32 {r}
+%c_g = OpConstant %f32 {g}
+%c_b = OpConstant %f32 0.25
+%c_a = OpConstant %f32 1.0
+%color = OpConstantComposite %v4 %c_r %c_g %c_b %c_a
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpStore %out_color %color
+OpReturn
+OpFunctionEnd
+"
+            );
+            super::assembly::assemble_spirv(&src).expect("assemble valid fragment SPIR-V")
+        };
+        let spv_red = make_frag("1.0", "0.0");
+        let spv_green = make_frag("0.0", "1.0");
+        assert_ne!(spv_red, spv_green);
+
+        // Two distinct SPIR-V payloads sharing the EXACT SAME caller numeric ID (42) MUST compile
+        // to distinct pipelines (never collide across editors sharing `SharedVulkan`).
+        let mut out_a = Vec::new();
+        let mut out_b = Vec::new();
+        let mut out_dedup = Vec::new();
+        dev.shared
+            .effect_pipes(
+                &[GpuShader {
+                    id: 42,
+                    spirv: &spv_red,
+                    hlsl: "",
+                    msl: "",
+                }],
+                &mut out_a,
+            )
+            .expect("compile red effect shader id=42");
+        dev.shared
+            .effect_pipes(
+                &[GpuShader {
+                    id: 42,
+                    spirv: &spv_green,
+                    hlsl: "",
+                    msl: "",
+                }],
+                &mut out_b,
+            )
+            .expect("compile green effect shader id=42");
+        assert_ne!(
+            out_a[0], out_b[0],
+            "distinct SPIR-V payloads reusing numeric shader id=42 must never collide"
+        );
+        // Same SPIR-V payload under a DIFFERENT numeric ID (99) deduplicates cleanly.
+        dev.shared
+            .effect_pipes(
+                &[GpuShader {
+                    id: 99,
+                    spirv: &spv_red,
+                    hlsl: "",
+                    msl: "",
+                }],
+                &mut out_dedup,
+            )
+            .expect("deduplicate red effect shader id=99");
+        assert_eq!(
+            out_a[0], out_dedup[0],
+            "identical SPIR-V payload under different numeric ID should share compiled pipeline"
+        );
+
+        // Same invariant on custom fill shaders (`blend_pipe`).
+        let fill_red = dev
+            .shared
+            .blend_pipe(
+                Some((42, &spv_red)),
+                TARGET_FORMAT,
+                crate::BlendMode::SrcOver,
+                false,
+                false,
+                false,
+            )
+            .expect("compile red fill shader id=42");
+        let fill_green = dev
+            .shared
+            .blend_pipe(
+                Some((42, &spv_green)),
+                TARGET_FORMAT,
+                crate::BlendMode::SrcOver,
+                false,
+                false,
+                false,
+            )
+            .expect("compile green fill shader id=42");
+        let fill_red_dedup = dev
+            .shared
+            .blend_pipe(
+                Some((99, &spv_red)),
+                TARGET_FORMAT,
+                crate::BlendMode::SrcOver,
+                false,
+                false,
+                false,
+            )
+            .expect("deduplicate red fill shader id=99");
+        assert_ne!(
+            fill_red, fill_green,
+            "distinct fill SPIR-V payloads reusing id=42 must produce distinct pipelines"
+        );
+        assert_eq!(
+            fill_red, fill_red_dedup,
+            "identical fill SPIR-V payload under id=99 should reuse compiled pipeline"
+        );
+        eprintln!(
+            "[proof:content-addressed-shaders] effect_distinct=true fill_distinct=true dedup=true"
+        );
+    }
+
+    #[test]
+    fn zero_copy_uma_rebar_ring_matches_discrete_staging_pixels() {
+        let mut dev_zc = match VulkanDevice::new(&AdapterFilter::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                assert!(
+                    !crate::gpu_required(),
+                    "MORF_REQUIRE_GPU set but VulkanDevice::new failed: {e:?}"
+                );
+                // silent-skip-ok: no Vulkan 1.1+ hardware adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+                return;
+            }
+        };
+        let mut dev_staged = VulkanDevice::new(&AdapterFilter::default()).expect("second session");
+
+        // Force discrete staging + vkCmdCopyBuffer mirror on `dev_staged`.
+        {
+            let d = dev_staged.dev().expect("live device").clone();
+            dev_staged.destroy_staging(&d);
+            dev_staged.force_staging_ring = true;
+            dev_staged
+                .ensure_staging(4096, 4096)
+                .expect("allocate forced discrete staging ring");
+        }
+        assert!(
+            !dev_staged.is_zero_copy_ring(),
+            "force_staging_ring must disable zero-copy ring"
+        );
+        assert_ne!(
+            dev_staged.staging.buffer, dev_staged.device_ring.buffer,
+            "discrete staging path must maintain distinct staging and device_ring buffers"
+        );
+
+        let vp = [128, 96];
+        let clear = [0.08, 0.12, 0.18, 1.0];
+        dev_zc.set_present_config(Some(PresentConfig::default()));
+        dev_staged.set_present_config(Some(PresentConfig::default()));
+        render_colored_quads_frame(&mut dev_zc, vp, clear).expect("render zero-copy frame");
+        render_colored_quads_frame(&mut dev_staged, vp, clear).expect("render discrete frame");
+
+        if matches!(
+            dev_zc.adapter.device_type,
+            DeviceType::IntegratedGpu | DeviceType::Cpu
+        ) {
+            assert!(
+                dev_zc.shared.uma_zero_copy_mem_type.is_some(),
+                "IntegratedGpu/Cpu adapter ({}) must detect a zero-copy UMA memory type",
+                dev_zc.adapter.name
+            );
+        }
+        let expected_zero_copy = dev_zc.shared.uma_zero_copy_mem_type.is_some();
+        assert_eq!(
+            dev_zc.is_zero_copy_ring(),
+            expected_zero_copy,
+            "zero-copy ring activation must match detected UMA/ReBAR/CPU memory type"
+        );
+        if expected_zero_copy {
+            assert!(
+                dev_zc.is_zero_copy_ring(),
+                "UMA/ReBAR/CPU adapter must activate zero-copy ring"
+            );
+            assert_eq!(
+                dev_zc.staging.buffer, dev_zc.device_ring.buffer,
+                "zero-copy ring must alias staging.buffer directly as device_ring"
+            );
+            assert_eq!(
+                dev_zc.ring_copy_count(),
+                0,
+                "zero-copy ring must issue zero vkCmdCopyBuffer ring-mirror copies"
+            );
+        } else {
+            assert!(
+                dev_zc.ring_copy_count() > 0,
+                "non-ReBAR discrete adapter must use staged ring copies"
+            );
+        }
+        assert!(
+            dev_staged.ring_copy_count() > 0,
+            "discrete staging path must record vkCmdCopyBuffer ring-mirror copies"
+        );
+
+        let px_zc = dev_zc.read_present_rgba8().expect("read zero-copy rgba8");
+        let px_staged = dev_staged
+            .read_present_rgba8()
+            .expect("read discrete rgba8");
+        assert_eq!(
+            px_zc, px_staged,
+            "zero-copy UMA/ReBAR ring must produce byte-identical RGBA8 pixels to discrete staging"
+        );
+        let lin_zc = dev_zc.read_target_linear().expect("read zero-copy linear");
+        let lin_staged = dev_staged
+            .read_target_linear()
+            .expect("read discrete linear");
+        assert_eq!(
+            lin_zc, lin_staged,
+            "zero-copy UMA/ReBAR ring must produce identical linear target pixels to discrete staging"
+        );
+        // Confirm the quads actually drew non-uniform pixels (not a blank frame).
+        let (chunks, _) = px_zc.as_chunks::<4>();
+        let first_px = chunks[0];
+        assert!(
+            chunks.iter().any(|&p| p != first_px),
+            "test frame must contain drawn quad pixels distinct from clear color"
+        );
+        eprintln!(
+            "[proof:zero-copy-ring] uma_zero_copy={} zc_copies={} staged_copies={} pixels_matched={}",
+            dev_zc.is_zero_copy_ring(),
+            dev_zc.ring_copy_count(),
+            dev_staged.ring_copy_count(),
+            px_zc.len() / 4
+        );
+    }
+
+    struct TestX11Window {
+        lib: *mut c_void,
+        display: *mut c_void,
+        window: u64,
+        resize_fn: unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> core::ffi::c_int,
+        sync_fn: unsafe extern "C" fn(*mut c_void, core::ffi::c_int) -> core::ffi::c_int,
+        destroy_fn: unsafe extern "C" fn(*mut c_void, u64) -> core::ffi::c_int,
+        close_fn: unsafe extern "C" fn(*mut c_void) -> core::ffi::c_int,
+    }
+
+    impl TestX11Window {
+        fn open(width: u32, height: u32) -> Option<Self> {
+            // SAFETY: dynamically loads system libX11.so.6 for real X11 swapchain testing under Xvfb/X11.
+            let lib = unsafe { dlopen(c"libX11.so.6".as_ptr(), DLOPEN_RTLD_NOW_LOCAL) };
+            if lib.is_null() {
+                return None;
+            }
+            macro_rules! load_sym {
+                ($name:expr, $ty:ty) => {{
+                    // SAFETY: `lib` is a live dlopen handle; constant C symbol name.
+                    let sym = unsafe { dlsym(lib, $name.as_ptr()) };
+                    if sym.is_null() {
+                        // SAFETY: releasing `lib` on lookup failure.
+                        unsafe { dlclose(lib) };
+                        return None;
+                    }
+                    // SAFETY: POSIX dlsym symbol cast to exact Xlib C ABI signature.
+                    unsafe { core::mem::transmute::<*mut c_void, $ty>(sym) }
+                }};
+            }
+            let open_display = load_sym!(
+                c"XOpenDisplay",
+                unsafe extern "C" fn(*const c_char) -> *mut c_void
+            );
+            let default_root = load_sym!(
+                c"XDefaultRootWindow",
+                unsafe extern "C" fn(*mut c_void) -> u64
+            );
+            let create_simple = load_sym!(
+                c"XCreateSimpleWindow",
+                unsafe extern "C" fn(
+                    *mut c_void,
+                    u64,
+                    core::ffi::c_int,
+                    core::ffi::c_int,
+                    u32,
+                    u32,
+                    u32,
+                    u64,
+                    u64,
+                ) -> u64
+            );
+            let map_window = load_sym!(
+                c"XMapWindow",
+                unsafe extern "C" fn(*mut c_void, u64) -> core::ffi::c_int
+            );
+            let change_attrs = load_sym!(
+                c"XChangeWindowAttributes",
+                unsafe extern "C" fn(
+                    *mut c_void,
+                    u64,
+                    core::ffi::c_ulong,
+                    *const c_void,
+                ) -> core::ffi::c_int
+            );
+            let resize_fn = load_sym!(
+                c"XResizeWindow",
+                unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> core::ffi::c_int
+            );
+            let sync_fn = load_sym!(
+                c"XSync",
+                unsafe extern "C" fn(*mut c_void, core::ffi::c_int) -> core::ffi::c_int
+            );
+            let destroy_fn = load_sym!(
+                c"XDestroyWindow",
+                unsafe extern "C" fn(*mut c_void, u64) -> core::ffi::c_int
+            );
+            let close_fn = load_sym!(
+                c"XCloseDisplay",
+                unsafe extern "C" fn(*mut c_void) -> core::ffi::c_int
+            );
+
+            // SAFETY: `XOpenDisplay(NULL)` opens `$DISPLAY` or returns null if headless.
+            let display = unsafe { open_display(ptr::null()) };
+            if display.is_null() {
+                // SAFETY: `lib` is live and unused.
+                unsafe { dlclose(lib) };
+                return None;
+            }
+            // SAFETY: `display` is live; creates an override-redirect test window so tiling WMs do
+            // not override `XResizeWindow` geometry during rapid swapchain resize tests.
+            let window = unsafe {
+                let root = default_root(display);
+                let win = create_simple(display, root, 0, 0, width, height, 0, 0, 0);
+                if win == 0 {
+                    close_fn(display);
+                    dlclose(lib);
+                    return None;
+                }
+                #[repr(C)]
+                struct XSetWindowAttributesPartial {
+                    _pad0: [u64; 11],
+                    override_redirect: core::ffi::c_int,
+                    _pad1: [u64; 4],
+                }
+                const CW_OVERRIDE_REDIRECT: core::ffi::c_ulong = 1 << 9;
+                let attrs = XSetWindowAttributesPartial {
+                    _pad0: [0; 11],
+                    override_redirect: 1,
+                    _pad1: [0; 4],
+                };
+                change_attrs(
+                    display,
+                    win,
+                    CW_OVERRIDE_REDIRECT,
+                    (&raw const attrs).cast::<c_void>(),
+                );
+                map_window(display, win);
+                sync_fn(display, 0);
+                win
+            };
+            Some(Self {
+                lib,
+                display,
+                window,
+                resize_fn,
+                sync_fn,
+                destroy_fn,
+                close_fn,
+            })
+        }
+
+        fn native_surface(&self) -> NativeSurface {
+            NativeSurface::Xlib {
+                display: self.display.expose_provenance(),
+                window: self.window,
+            }
+        }
+
+        fn resize(&self, width: u32, height: u32) {
+            // SAFETY: live X11 display and window; `XSync` ensures X server processes resize.
+            unsafe {
+                (self.resize_fn)(self.display, self.window, width, height);
+                (self.sync_fn)(self.display, 0);
+            }
+        }
+    }
+
+    impl Drop for TestX11Window {
+        fn drop(&mut self) {
+            // SAFETY: destroys X11 window, closes display, and releases `libX11.so.6` once.
+            unsafe {
+                (self.destroy_fn)(self.display, self.window);
+                (self.sync_fn)(self.display, 0);
+                (self.close_fn)(self.display);
+                dlclose(self.lib);
+            }
+        }
+    }
+
+    #[test]
+    fn swapchain_rapid_ten_resizes_zero_device_wait_idle_maint1_and_fallback() {
+        // anti-slop:allow-silent-return headless CI without X11/Xvfb cannot open a real Xlib swapchain window.
+        let Some(win) = TestX11Window::open(200, 150) else {
+            return;
+        };
+        let mut dev = match VulkanDevice::new(&AdapterFilter::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                assert!(
+                    !crate::gpu_required(),
+                    "MORF_REQUIRE_GPU set but VulkanDevice::new failed: {e:?}"
+                );
+                // silent-skip-ok: no Vulkan 1.1+ hardware adapter on this host.
+                return;
+            }
+        };
+        if let Err(e) = dev.attach_surface(win.native_surface(), 200, 150) {
+            // Some headless ICDs lack X11 WSI presentation support; skip cleanly unless GPU required.
+            assert!(
+                !crate::gpu_required(),
+                "MORF_REQUIRE_GPU set but attach_surface failed: {e:?}"
+            );
+            return;
+        }
+
+        let hw_maint1 = dev.supports_swapchain_maintenance1();
+        if hw_maint1 {
+            // Under swapchain_maintenance1, deferred memory allocation creates VkImageViews lazily
+            // on first acquire, so all views MUST be null immediately after build_swapchain.
+            let s = dev.swapchain.as_ref().expect("attached swapchain");
+            assert!(
+                s.deferred_alloc,
+                "maintenance1 swapchain must enable DEFERRED_MEMORY_ALLOCATION_EXT"
+            );
+            assert!(
+                s.images.iter().all(|(_, view, _)| view.is_null()),
+                "deferred swapchain must not create VkImageViews before first acquire"
+            );
+        }
+
+        // Initial render + verify acquired image got its lazy VkImageView.
+        render_colored_quads_frame(&mut dev, [200, 150], [0.1, 0.15, 0.2, 1.0])
+            .expect("initial swapchain present");
+        assert!(
+            dev.swapchain
+                .as_ref()
+                .is_some_and(|s| s.images.iter().any(|(_, view, _)| !view.is_null())),
+            "first acquire must lazily populate VkImageView"
+        );
+
+        // If maintenance1 is active, prove AcquiredImageGuard releases an acquired image via
+        // vkReleaseSwapchainImages{EXT,KHR} cleanly without marking the swapchain dirty!
+        if hw_maint1 {
+            let before_releases = dev.acquire_released_count.load(AtomicOrdering::Acquire);
+            let before_rebuilds = dev.swapchain_status().expect("status").rebuilds;
+            {
+                let outcome = dev
+                    .begin_present([200, 150], 0, false, true, false)
+                    .expect("begin_present for release test");
+                match outcome {
+                    BeginPresentOutcome::Ready(_, Some(_armed_guard)) => {
+                        // Drop armed guard without submitting -> triggers vkReleaseSwapchainImages!
+                    }
+                    _ => panic!("expected acquired swapchain image with armed guard"),
+                }
+            }
+            let after_releases = dev.acquire_released_count.load(AtomicOrdering::Acquire);
+            assert_eq!(
+                after_releases,
+                before_releases + 1,
+                "dropping armed AcquiredImageGuard under maintenance1 must invoke vkReleaseSwapchainImages"
+            );
+            dev.reconcile_aborted_acquire();
+            assert!(
+                dev.swapchain.as_ref().is_some_and(|s| !s.dirty),
+                "reconcile_aborted_acquire after vkReleaseSwapchainImages must NOT dirty swapchain"
+            );
+            render_colored_quads_frame(&mut dev, [200, 150], [0.1, 0.2, 0.1, 1.0])
+                .expect("present cleanly after vkReleaseSwapchainImages");
+            assert_eq!(
+                dev.swapchain_status().expect("status").rebuilds,
+                before_rebuilds,
+                "post-acquire release under maintenance1 must avoid unnecessary swapchain rebuild"
+            );
+        }
+
+        // Pass A: 10 rapid resizes with maintenance1 (if supported by host ICD).
+        let rebuilds_start_a = dev.swapchain_status().expect("status").rebuilds;
+        for step in 0..10u32 {
+            let w = 220 + step * 24;
+            let h = 160 + step * 16;
+            win.resize(w, h);
+            render_colored_quads_frame(&mut dev, [w, h], [0.12, 0.1, 0.18, 1.0])
+                .expect("rapid resize frame (pass A)");
+        }
+        // Settle presents so retired swapchain present fences signal & reap non-blockingly.
+        for _ in 0..4 {
+            render_colored_quads_frame(&mut dev, [436, 304], [0.12, 0.1, 0.18, 1.0])
+                .expect("settle frame (pass A)");
+        }
+        dev.finish().expect("finish pass A");
+        dev.reap_retired_swapchains(false);
+        let rebuilds_a = dev.swapchain_status().expect("status").rebuilds - rebuilds_start_a;
+        assert!(
+            rebuilds_a >= 10,
+            "Pass A must execute >= 10 swapchain rebuilds (got {rebuilds_a})"
+        );
+        assert_eq!(
+            dev.device_wait_idle_count(),
+            0,
+            "Pass A rapid resizes must invoke ZERO vkDeviceWaitIdle calls"
+        );
+        let retired_after_a = dev.retired_swapchain_count();
+        assert_eq!(
+            retired_after_a, 0,
+            "Pass A retired swapchains must reap cleanly with zero leaks (remaining: {retired_after_a})"
+        );
+
+        // Pass B: Force fallback path (maintenance1 disabled) and run 10 rapid resizes.
+        dev.force_disable_maintenance1 = true;
+        assert!(!dev.supports_swapchain_maintenance1());
+        // First present once in fallback mode so the live generation has `gen_presents > 0`,
+        // then resize once and directly assert `retired_swapchain_count() >= 1` BEFORE
+        // `FRAMES_IN_FLIGHT + 1` subsequent presents complete (proving monotonic `total_presents`
+        // prevents premature `u64::MAX` reaping).
+        render_colored_quads_frame(&mut dev, [420, 300], [0.18, 0.12, 0.1, 1.0])
+            .expect("seed fallback generation present");
+        win.resize(404, 290);
+        if let Some(s) = dev.swapchain.as_mut() {
+            s.requested = [404, 290];
+            s.dirty = true;
+        }
+        dev.rebuild_swapchain().expect("direct fallback rebuild");
+        assert!(
+            dev.retired_swapchain_count() >= 1,
+            "fallback rebuild after present must retain retired swapchain (never reap via u64::MAX); got {}",
+            dev.retired_swapchain_count()
+        );
+        // Fewer than FRAMES_IN_FLIGHT + 1 presents must STILL retain the retired fallback swapchain.
+        for _ in 0..FRAMES_IN_FLIGHT {
+            render_colored_quads_frame(&mut dev, [404, 290], [0.18, 0.12, 0.1, 1.0])
+                .expect("pre-threshold fallback present");
+        }
+        dev.finish().expect("finish pre-threshold fallback frames");
+        dev.reap_retired_swapchains(false);
+        assert!(
+            dev.retired_swapchain_count() >= 1,
+            "fallback retired swapchain must NOT reap before FRAMES_IN_FLIGHT + 1 presents complete"
+        );
+        // The (FRAMES_IN_FLIGHT + 1)-th present crosses the threshold and reaps it cleanly.
+        render_colored_quads_frame(&mut dev, [404, 290], [0.18, 0.12, 0.1, 1.0])
+            .expect("threshold-crossing fallback present");
+        dev.finish().expect("finish threshold fallback frame");
+        dev.reap_retired_swapchains(false);
+        assert_eq!(
+            dev.retired_swapchain_count(),
+            0,
+            "fallback retired swapchain must reap once FRAMES_IN_FLIGHT + 1 presents complete"
+        );
+
+        let rebuilds_start_b = dev.swapchain_status().expect("status").rebuilds;
+        for step in 0..10u32 {
+            let w = 420 - step * 20;
+            let h = 300 - step * 14;
+            win.resize(w, h);
+            render_colored_quads_frame(&mut dev, [w, h], [0.18, 0.12, 0.1, 1.0])
+                .expect("rapid resize frame (pass B fallback)");
+        }
+        // Exceed FRAMES_IN_FLIGHT + 1 presents on the latest swapchain to reap all fallback generations.
+        for _ in 0..(FRAMES_IN_FLIGHT + 2) {
+            render_colored_quads_frame(&mut dev, [240, 174], [0.18, 0.12, 0.1, 1.0])
+                .expect("settle frame (pass B fallback)");
+        }
+        dev.finish().expect("finish pass B");
+        dev.reap_retired_swapchains(false);
+        let rebuilds_b = dev.swapchain_status().expect("status").rebuilds - rebuilds_start_b;
+        assert!(
+            rebuilds_b >= 10,
+            "Pass B fallback must execute >= 10 swapchain rebuilds (got {rebuilds_b})"
+        );
+        assert_eq!(
+            dev.device_wait_idle_count(),
+            0,
+            "Pass B fallback rapid resizes must invoke ZERO vkDeviceWaitIdle calls"
+        );
+        assert_eq!(
+            dev.retired_swapchain_count(),
+            0,
+            "Pass B fallback retired swapchains must reap cleanly after FRAMES_IN_FLIGHT + 1 presents"
+        );
+
+        dev.detach_surface();
+        assert_eq!(
+            dev.device_wait_idle_count(),
+            0,
+            "detach_surface must invoke ZERO vkDeviceWaitIdle calls"
+        );
+        assert_eq!(dev.retired_swapchain_count(), 0);
+        eprintln!(
+            "[proof:swapchain-10x-resize] hw_maint1={hw_maint1} rebuilds_maint1={rebuilds_a} rebuilds_fallback={rebuilds_b} wait_idle_calls=0 retired_remaining=0"
+        );
+    }
+
+    #[test]
+    fn fallback_first_frame_error_present_and_surface_destroy_guards() {
+        // J04: A first-frame failed fallback present (`presented_without_maint1 = true`,
+        // `gen_presents = 0`) MUST still require deferred present-count retirement AND blocking
+        // `vkQueueWaitIdle` sync on teardown.
+        let (retire_after, needs_sync) =
+            VulkanDevice::retired_swapchain_policy(false, true, 0, false, 10);
+        assert_eq!(
+            retire_after,
+            Some(10 + FRAMES_IN_FLIGHT as u64 + 1),
+            "first-frame failed fallback present must not reap immediately"
+        );
+        assert!(
+            needs_sync,
+            "first-frame failed fallback present must require blocking queue_wait_idle sync"
+        );
+
+        // Unused fallback swapchain (`presented_without_maint1 = false`, `gen_presents = 0`)
+        // with no error present fences can reap immediately without queue sync.
+        let (unused_after, unused_sync) =
+            VulkanDevice::retired_swapchain_policy(false, false, 0, false, 10);
+        assert_eq!(unused_after, Some(10));
+        assert!(!unused_sync);
+
+        // J05: Any unsignaled error present fence under `maint1` requires fallback queue sync
+        // on blocking teardown (and `reap_retired_swapchains` retains the entire generation until
+        // all `error_present_fences` signal or blocking `vkQueueWaitIdle` succeeds).
+        let (err_after, err_sync) =
+            VulkanDevice::retired_swapchain_policy(true, false, 1, true, 10);
+        assert_eq!(err_after, Some(10 + FRAMES_IN_FLIGHT as u64 + 1));
+        assert!(err_sync);
+
+        // R2-02: `VkSurfaceKHR` MUST NEVER be destroyed while any retired or active swapchain remains.
+        assert!(VulkanDevice::can_destroy_surface(0, false));
+        assert!(!VulkanDevice::can_destroy_surface(1, false));
+        assert!(!VulkanDevice::can_destroy_surface(0, true));
+        assert!(!VulkanDevice::can_destroy_surface(2, true));
+
+        // Live-GPU J05 proof: a `RetiredSwapchain` with an unsignaled `error_present_fence` MUST
+        // stay retained under non-blocking `reap_retired_swapchains(false)` even when
+        // `total_presents` exceeds its threshold, and reaps cleanly on blocking teardown sync.
+        let _scope = shared::TestSingletonScope::isolated();
+        if let Ok(mut dev) = VulkanDevice::new(&AdapterFilter::default())
+            && dev.sc.is_some()
+        {
+            let d = dev.dev().expect("live device").clone();
+            let unsignaled_fence = dev
+                .create_fence(&d)
+                .expect("unsignaled error present fence");
+            dev.total_presents = 100;
+            dev.retired_swapchains.push(RetiredSwapchain {
+                handle: vk::SwapchainKHR::null(),
+                images: Vec::new(),
+                acquire: [vk::Semaphore::null(); FRAMES_IN_FLIGHT],
+                acquire_fences: [vk::Fence::null(); FRAMES_IN_FLIGHT],
+                acquire_fence_in_use: [false; FRAMES_IN_FLIGHT],
+                pending_aborted_acquires: Vec::new(),
+                present_fences: Vec::new(),
+                error_present_fences: vec![unsignaled_fence],
+                last_submit_frame: 0,
+                retire_after_presents: Some(1),
+                needs_fallback_queue_sync: true,
+            });
+            assert!(
+                !dev.reap_retired_swapchains(false),
+                "non-blocking reap must retain retired swapchain while error_present_fences is unsignaled"
+            );
+            assert_eq!(dev.retired_swapchain_count(), 1);
+            assert!(
+                dev.reap_retired_swapchains(true),
+                "blocking teardown queue_wait_idle sync must reap retired swapchain cleanly"
+            );
+            assert_eq!(dev.retired_swapchain_count(), 0);
+        }
     }
 }
