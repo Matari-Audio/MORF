@@ -3,8 +3,8 @@
 use std::f32::consts::PI;
 
 use morf_geometry::{
-    CanvasCache, ColorStop, Draw, Gradient, Join, Paint, Path, PathCmd, Point, Rect, StrokeStyle,
-    SvgDocument, expand_stroke, parse_svg_color, parse_svg_path_data,
+    CanvasCache, ColorStop, Draw, Gradient, Paint, Path, PathCmd, Point, Rect, StrokeStyle,
+    SvgDocument, parse_svg_color, parse_svg_path_data,
 };
 
 fn pt_to_seg_dist(p: Point, a: Point, b: Point) -> f32 {
@@ -57,63 +57,10 @@ fn cubic_bezier_flattening_accuracy() {
 }
 
 #[test]
-fn dashed_stroke_joins_caps_gradients_and_canvas_cache() {
+fn gradients_and_canvas_cache() {
     let mut path = Path::new();
     path.move_to(Point::new(0.0, 0.0))
         .line_to(Point::new(100.0, 0.0));
-    assert_eq!(
-        expand_stroke(
-            &path,
-            &StrokeStyle {
-                width: 4.0,
-                dash: vec![10.0, 10.0],
-                ..StrokeStyle::default()
-            },
-            0.25
-        )
-        .len(),
-        5
-    );
-
-    let mut corner = Path::new();
-    corner
-        .move_to(Point::new(0.0, 0.0))
-        .line_to(Point::new(10.0, 0.0))
-        .line_to(Point::new(10.0, 10.0));
-    let miter = expand_stroke(
-        &corner,
-        &StrokeStyle {
-            width: 4.0,
-            join: Join::Miter,
-            ..Default::default()
-        },
-        0.1,
-    );
-    let bevel = expand_stroke(
-        &corner,
-        &StrokeStyle {
-            width: 4.0,
-            join: Join::Bevel,
-            ..Default::default()
-        },
-        0.1,
-    );
-    let round = expand_stroke(
-        &corner,
-        &StrokeStyle {
-            width: 4.0,
-            join: Join::Round,
-            ..Default::default()
-        },
-        0.1,
-    );
-    assert!(
-        miter[0]
-            .outer
-            .iter()
-            .any(|p| (p.x - 12.0).abs() < 1e-3 && (p.y + 2.0).abs() < 1e-3)
-            && round[0].outer.len() > bevel[0].outer.len()
-    );
 
     let stops = vec![
         ColorStop {
@@ -269,25 +216,6 @@ fn rounded_rect_radii_squircle_and_hidpi_transform() {
         )
     );
 
-    let (sq, circ) = (
-        Path::squircle_rect(rect, 16.0, 4.0),
-        Path::squircle_rect(rect, 16.0, 2.0),
-    );
-    let sq_bounds = sq.bounds();
-    let max_corner_dist = |p: &Path| {
-        p.flatten(0.25)[0]
-            .0
-            .iter()
-            .map(|q| (*q - Point::new(94.0, 36.0)).length())
-            .fold(0.0f32, f32::max)
-    };
-    assert!(
-        (sq_bounds.x - 10.0).abs() < 1e-3
-            && (sq_bounds.w - 100.0).abs() < 1e-3
-            && sq.cmds.len() > 40
-            && max_corner_dist(&sq) >= max_corner_dist(&circ)
-    );
-
     let draw = Draw::Stroke {
         path: rr,
         paint: Paint::Gradient(Gradient::Radial {
@@ -422,54 +350,6 @@ fn non_finite_inputs_guarded_in_vector_transforms_paths_and_strokes() {
                 h: 10.0
             },
             [2.0; 4]
-        )
-        .is_empty()
-    );
-    assert!(
-        Path::squircle_rect(
-            Rect {
-                x: 0.0,
-                y: f32::NAN,
-                w: 10.0,
-                h: 10.0
-            },
-            4.0,
-            4.0
-        )
-        .is_empty()
-    );
-    assert!(
-        Path::squircle_rect(
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 10.0,
-                h: -5.0
-            },
-            4.0,
-            4.0
-        )
-        .is_empty()
-    );
-    assert!(
-        expand_stroke(
-            &rr,
-            &StrokeStyle {
-                width: f32::NAN,
-                ..Default::default()
-            },
-            0.25
-        )
-        .is_empty()
-    );
-    assert!(
-        expand_stroke(
-            &rr,
-            &StrokeStyle {
-                width: f32::INFINITY,
-                ..Default::default()
-            },
-            0.25
         )
         .is_empty()
     );
@@ -772,8 +652,12 @@ fn box_gradients_resolve_in_rect_and_rotate_oracle() {
         other => panic!("expected Linear, got {other:?}"),
     }
     // BoxRadial center + radius relative to max(w, h).
-    let gr = Gradient::box_radial(Point::new(0.25, 0.5), 0.6, stops)
-        .resolve_in_rect(10.0, 20.0, 100.0, 50.0);
+    let gr = Gradient::BoxRadial {
+        center: Point::new(0.25, 0.5),
+        radius: 0.6,
+        stops: stops.into(),
+    }
+    .resolve_in_rect(10.0, 20.0, 100.0, 50.0);
     match gr {
         Gradient::Radial { center, radius, .. } => {
             assert!((center.x - 35.0).abs() < 1e-4 && (center.y - 45.0).abs() < 1e-4);

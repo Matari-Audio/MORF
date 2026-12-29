@@ -2,7 +2,7 @@
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-use crate::{Point, Polygon, Rect, Vec2};
+use crate::{Point, Rect, Vec2};
 
 const KAPPA: f32 = 0.552_284_8;
 const MAX_FLATTEN_DEPTH: u8 = 16;
@@ -16,20 +16,6 @@ fn sub(a: Point, b: Point) -> Vec2 {
     Vec2 {
         x: a.x - b.x,
         y: a.y - b.y,
-    }
-}
-#[inline]
-fn add(p: Point, v: Vec2) -> Point {
-    Point {
-        x: p.x + v.x,
-        y: p.y + v.y,
-    }
-}
-#[inline]
-fn scale(v: Vec2, s: f32) -> Vec2 {
-    Vec2 {
-        x: v.x * s,
-        y: v.y * s,
     }
 }
 #[inline]
@@ -56,26 +42,6 @@ fn push_unique(out: &mut Vec<Point>, p: Point) {
     if out.last().is_none_or(|&q| dist_sq(p, q) > 1e-12) {
         out.push(p);
     }
-}
-
-fn poly_area(pts: &[Point]) -> f32 {
-    if pts.len() < 3 {
-        return 0.0;
-    }
-    let mut area = 0.0;
-    for i in 0..pts.len() {
-        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-        area += a.x * b.y - b.x * a.y;
-    }
-    0.5 * area
-}
-
-fn arc_steps(sweep: f32, radius: f32, tol: f32) -> usize {
-    if radius <= tol {
-        return 1;
-    }
-    let max_angle = (2.0 * (1.0 - tol / radius).clamp(-1.0, 1.0).acos()).max(0.05);
-    (sweep.abs() / max_angle).ceil().max(1.0) as usize
 }
 
 /// Atomic vector path commands.
@@ -469,63 +435,6 @@ impl Path {
             self.cubic_to(pt(x0, y0 + tl - k), pt(x0 + tl - k, y0), pt(x0 + tl, y0));
         }
         self.close()
-    }
-
-    /// Builds a superellipse-cornered (squircle) rectangle path (`n` clamped to `2.0..=8.0`, default `4.0`).
-    pub fn squircle_rect(rect: Rect, radius: f32, n: f32) -> Self {
-        let mut p = Self::new();
-        if !rect.x.is_finite()
-            || !rect.y.is_finite()
-            || !rect.w.is_finite()
-            || !rect.h.is_finite()
-            || rect.w <= 0.0
-            || rect.h <= 0.0
-        {
-            return p;
-        }
-        let r = if radius.is_finite() {
-            radius.clamp(0.0, (rect.w.min(rect.h) * 0.5).max(0.0))
-        } else {
-            0.0
-        };
-        if r <= 1e-6 {
-            p.rect(rect);
-            return p;
-        }
-        let (exp, x0, y0, x1, y1) = (
-            2.0 / if n.is_finite() {
-                n.clamp(2.0, 8.0)
-            } else {
-                4.0
-            },
-            rect.x,
-            rect.y,
-            rect.x + rect.w,
-            rect.y + rect.h,
-        );
-        const STEPS: usize = 12;
-        let corner = |p: &mut Self, f: fn(f32, f32, f32, f32, f32) -> Point, cx: f32, cy: f32| {
-            for i in 1..=STEPS {
-                let u = FRAC_PI_2 * (i as f32 / STEPS as f32);
-                p.line_to(f(
-                    cx,
-                    cy,
-                    r,
-                    u.cos().abs().powf(exp) * r,
-                    u.sin().abs().powf(exp) * r,
-                ));
-            }
-        };
-        p.move_to(pt(x0 + r, y0)).line_to(pt(x1 - r, y0));
-        corner(&mut p, |x, y, _, a, b| pt(x + b, y - a), x1 - r, y0 + r);
-        p.line_to(pt(x1, y1 - r));
-        corner(&mut p, |x, y, _, a, b| pt(x + a, y + b), x1 - r, y1 - r);
-        p.line_to(pt(x0 + r, y1));
-        corner(&mut p, |x, y, _, a, b| pt(x - b, y + a), x0 + r, y1 - r);
-        p.line_to(pt(x0, y0 + r));
-        corner(&mut p, |x, y, _, a, b| pt(x - a, y - b), x0 + r, y0 + r);
-        p.close();
-        p
     }
 
     pub fn circle(&mut self, center: Point, radius: f32) -> &mut Self {
@@ -1007,246 +916,6 @@ pub fn dash_polyline(pts: &[Point], closed: bool, dash: &[f32], offset: f32) -> 
     out
 }
 
-pub fn expand_stroke(path: &Path, style: &StrokeStyle, tolerance: f32) -> Vec<Polygon> {
-    if !style.width.is_finite() || style.width <= 0.0 {
-        return Vec::new();
-    }
-    let (tol, has_dash, mut polys) = (
-        tolerance.max(1e-4),
-        style.dash.iter().any(|&d| d > 1e-6),
-        Vec::new(),
-    );
-    for (pts, closed) in path.flatten(tol) {
-        if has_dash {
-            for dash_pts in dash_polyline(&pts, closed, &style.dash, style.dash_offset) {
-                if let Some(poly) = expand_polyline(&dash_pts, false, style, tol) {
-                    polys.push(poly);
-                }
-            }
-        } else if let Some(poly) = expand_polyline(&pts, closed, style, tol) {
-            polys.push(poly);
-        }
-    }
-    polys
-}
-
-fn expand_polyline(raw: &[Point], closed: bool, style: &StrokeStyle, tol: f32) -> Option<Polygon> {
-    let mut pts = Vec::with_capacity(raw.len());
-    for &p in raw {
-        push_unique(&mut pts, p);
-    }
-    if closed
-        && pts.len() > 1
-        && pts
-            .last()
-            .is_some_and(|&last| dist_sq(pts[0], last) <= 1e-12)
-    {
-        pts.pop();
-    }
-    if pts.len() < 2 || (closed && pts.len() < 3) {
-        return None;
-    }
-
-    let (half, seg_count) = (
-        style.width * 0.5,
-        if closed { pts.len() } else { pts.len() - 1 },
-    );
-    let segs: Vec<(Vec2, Vec2)> = (0..seg_count)
-        .map(|i| {
-            let t = sub(pts[(i + 1) % pts.len()], pts[i]).normalize();
-            (t, t.perp())
-        })
-        .collect();
-
-    if closed {
-        let (mut left, mut right) = (
-            Vec::with_capacity(seg_count * 2),
-            Vec::with_capacity(seg_count * 2),
-        );
-        for i in 0..seg_count {
-            let ((_, n0), (t1, n1)) = (segs[(i + seg_count - 1) % seg_count], segs[i]);
-            push_join(&mut left, pts[i], t1, (n0, n1), half, style, tol);
-            push_join(
-                &mut right,
-                pts[i],
-                t1,
-                (scale(n0, -1.0), scale(n1, -1.0)),
-                half,
-                style,
-                tol,
-            );
-        }
-        right.reverse();
-        let (outer, inner) = if poly_area(&left).abs() >= poly_area(&right).abs() {
-            (left, right)
-        } else {
-            (right, left)
-        };
-        return Some(Polygon {
-            outer,
-            holes: if inner.len() >= 3 {
-                vec![inner]
-            } else {
-                Vec::new()
-            },
-        });
-    }
-
-    let mut outer = Vec::with_capacity(pts.len() * 4);
-    for i in 1..pts.len() - 1 {
-        push_join(
-            &mut outer,
-            pts[i],
-            segs[i].0,
-            (segs[i - 1].1, segs[i].1),
-            half,
-            style,
-            tol,
-        );
-    }
-    let (t_end, n_end) = segs[seg_count - 1];
-    push_cap(
-        &mut outer,
-        pts[pts.len() - 1],
-        t_end,
-        n_end,
-        half,
-        style.cap,
-        tol,
-    );
-    for i in (1..pts.len() - 1).rev() {
-        let ((t_prev, n_prev), (_, n_cur)) = (segs[i - 1], segs[i]);
-        push_join(
-            &mut outer,
-            pts[i],
-            scale(t_prev, -1.0),
-            (scale(n_cur, -1.0), scale(n_prev, -1.0)),
-            half,
-            style,
-            tol,
-        );
-    }
-    let (t_start, n_start) = segs[0];
-    push_cap(
-        &mut outer,
-        pts[0],
-        scale(t_start, -1.0),
-        scale(n_start, -1.0),
-        half,
-        style.cap,
-        tol,
-    );
-    if outer.len() > 1
-        && outer
-            .last()
-            .is_some_and(|&last| dist_sq(outer[0], last) <= 1e-12)
-    {
-        outer.pop();
-    }
-    Some(Polygon {
-        outer,
-        holes: Vec::new(),
-    })
-}
-
-fn push_join(
-    out: &mut Vec<Point>,
-    p: Point,
-    t1: Vec2,
-    (n0, n1): (Vec2, Vec2),
-    half: f32,
-    style: &StrokeStyle,
-    tol: f32,
-) {
-    let (a, b) = (add(p, scale(n0, half)), add(p, scale(n1, half)));
-    if n0.dot(t1) >= -1e-6 {
-        push_unique(out, a);
-        push_unique(out, b);
-        return;
-    }
-    match style.join {
-        Join::Bevel => {
-            push_unique(out, a);
-            push_unique(out, b);
-        }
-        Join::Miter => {
-            let denom = 1.0 + n0.dot(n1);
-            if denom > 1e-6 && (2.0 / denom).sqrt() <= style.miter_limit {
-                push_unique(
-                    out,
-                    add(
-                        p,
-                        scale(
-                            Vec2 {
-                                x: n0.x + n1.x,
-                                y: n0.y + n1.y,
-                            },
-                            half / denom,
-                        ),
-                    ),
-                );
-            } else {
-                push_unique(out, a);
-                push_unique(out, b);
-            }
-        }
-        Join::Round => {
-            let a0 = n0.y.atan2(n0.x);
-            let mut da = (n1.y.atan2(n1.x) - a0).rem_euclid(TAU);
-            if da > PI {
-                da -= TAU;
-            }
-            let steps = arc_steps(da, half, tol);
-            for i in 0..=steps {
-                let ang = a0 + da * (i as f32 / steps as f32);
-                push_unique(out, pt(p.x + half * ang.cos(), p.y + half * ang.sin()));
-            }
-        }
-    }
-}
-
-fn push_cap(
-    out: &mut Vec<Point>,
-    p: Point,
-    dir: Vec2,
-    n_from: Vec2,
-    half: f32,
-    cap: Cap,
-    tol: f32,
-) {
-    let (p_from, p_to) = (add(p, scale(n_from, half)), add(p, scale(n_from, -half)));
-    match cap {
-        Cap::Butt => {
-            push_unique(out, p_from);
-            push_unique(out, p_to);
-        }
-        Cap::Square => {
-            let ext = scale(dir, half);
-            push_unique(out, add(p_from, ext));
-            push_unique(out, add(p_to, ext));
-        }
-        Cap::Round => {
-            let steps = arc_steps(PI, half, tol).max(2);
-            for i in 0..=steps {
-                let (s, c) = (PI * (i as f32 / steps as f32)).sin_cos();
-                push_unique(
-                    out,
-                    add(
-                        p,
-                        scale(
-                            Vec2 {
-                                x: n_from.x * c + dir.x * s,
-                                y: n_from.y * c + dir.y * s,
-                            },
-                            half,
-                        ),
-                    ),
-                );
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ColorStop {
     pub offset: f32,
@@ -1517,14 +1186,6 @@ impl Gradient {
     pub fn box_linear(angle_deg: f32, stops: impl Into<ColorStops>) -> Self {
         Self::BoxLinear {
             angle_deg,
-            stops: stops.into(),
-        }
-    }
-    #[inline]
-    pub fn box_radial(center: Point, radius: f32, stops: impl Into<ColorStops>) -> Self {
-        Self::BoxRadial {
-            center,
-            radius,
             stops: stops.into(),
         }
     }
