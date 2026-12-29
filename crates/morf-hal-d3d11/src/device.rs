@@ -17,13 +17,16 @@ use morf_hal_core::ffi::{
     dispatch_stream, f16_to_f32, grow_stroke_scratch_extent,
 };
 use morf_hal_core::{AdapterFilter, BlendMode, CommandStream};
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT, S_OK};
+use windows::Win32::Foundation::{
+    CloseHandle, DXGI_STATUS_OCCLUDED, E_INVALIDARG, HANDLE, HWND, RECT, S_OK, WAIT_ABANDONED,
+    WAIT_FAILED, WAIT_IO_COMPLETION, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BOX, D3D11_CPU_ACCESS_READ,
     D3D11_MAP_READ, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Buffer,
-    ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11UnorderedAccessView,
+    ID3D11Device, ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11RenderTargetView,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -39,9 +42,11 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
     DXGI_PRESENT_DO_NOT_WAIT, DXGI_PRESENT_PARAMETERS, DXGI_PRESENT_TEST, DXGI_RGBA,
     DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain, IDXGISwapChain1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGISwapChain, IDXGISwapChain1, IDXGISwapChain2,
 };
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GWL_STYLE, GetAncestor, GetWindowLongW, IsIconic, WS_CHILD,
 };
@@ -63,19 +68,67 @@ const NONE_RTV_1: [Option<ID3D11RenderTargetView>; 1] = [None];
 const NONE_SRVS_4: [Option<ID3D11ShaderResourceView>; 4] = [const { None }; 4];
 const NONE_SRVS_9: [Option<ID3D11ShaderResourceView>; 9] = [const { None }; 9];
 
-type CreatedSwapchain = (
-    SwapchainMode,
-    IDXGISwapChain,
-    Option<IDXGISwapChain1>,
-    u32,
-    Option<IDCompositionTarget>,
-    Option<IDCompositionVisual>,
-);
+// Pin pure-Rust policy constants in `cache.rs` to exact Win32 SDK values at compile time.
+const _: () = {
+    assert!(
+        DXGI_SWAP_CHAIN_FLAG_WAITABLE_OBJECT_BITS
+            == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32
+    );
+    assert!(WAIT_OBJECT_0_RAW == WAIT_OBJECT_0.0);
+    assert!(WAIT_ABANDONED_RAW == WAIT_ABANDONED.0);
+    assert!(WAIT_IO_COMPLETION_RAW == WAIT_IO_COMPLETION.0);
+    assert!(WAIT_TIMEOUT_RAW == WAIT_TIMEOUT.0);
+    assert!(WAIT_FAILED_RAW == WAIT_FAILED.0);
+};
 
-/// Active DXGI swapchain + optional DirectComposition visual tree.
+/// Owned Win32 `HANDLE` from `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
 ///
-/// Backbuffer RTV/texture and DComp handles are declared before the swapchain so implicit drop
-/// order releases them before `IDXGISwapChain`.
+/// Closed automatically via `CloseHandle` on drop so swapchain teardown, resize fallback,
+/// or error unwinds can never leak kernel handles.
+#[derive(Debug)]
+struct WaitableLatencyHandle(HANDLE);
+
+// SAFETY: Waitable swapchain kernel handles returned by `GetFrameLatencyWaitableObject` are
+// process-wide Win32 handles safe to transfer across threads for `WaitForSingleObjectEx` / `CloseHandle`.
+unsafe impl Send for WaitableLatencyHandle {}
+
+impl WaitableLatencyHandle {
+    fn from_raw(handle: HANDLE) -> Option<Self> {
+        (!handle.is_invalid()).then_some(Self(handle))
+    }
+
+    fn probe_nonblocking(&self) -> WaitableProbeResult {
+        // SAFETY: `self.0` is an owned live handle; 0 ms timeout guarantees zero blocking.
+        let wait = unsafe { WaitForSingleObjectEx(self.0, 0, true) };
+        classify_waitable_event(wait.0)
+    }
+}
+
+impl Drop for WaitableLatencyHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is a live kernel handle owned exclusively by this guard.
+            let _ = unsafe { CloseHandle(self.0) };
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+struct CreatedSwapchain {
+    mode: SwapchainMode,
+    swapchain: IDXGISwapChain,
+    swapchain1: Option<IDXGISwapChain1>,
+    buffer_count: u32,
+    created_with_waitable: bool,
+    waitable_handle: Option<WaitableLatencyHandle>,
+    dcomp_target: Option<IDCompositionTarget>,
+    dcomp_visual: Option<IDCompositionVisual>,
+}
+
+/// Active DXGI swapchain + optional DirectComposition visual tree + waitable latency gate.
+///
+/// Backbuffer RTV/texture, DComp handles, and waitable handle are declared before the swapchain
+/// so implicit drop order releases them cleanly before `IDXGISwapChain`.
 #[derive(Debug)]
 struct D3d11Swapchain {
     hwnd: usize,
@@ -84,15 +137,36 @@ struct D3d11Swapchain {
     transparent: bool,
     mode: SwapchainMode,
     buffer_count: u32,
+    created_with_waitable: bool,
     rtv: Option<ID3D11RenderTargetView>,
     backbuf: Option<ID3D11Texture2D>,
     dcomp_visual: Option<IDCompositionVisual>,
     dcomp_target: Option<IDCompositionTarget>,
+    waitable_handle: Option<WaitableLatencyHandle>,
+    waitable_gate: WaitableLatencyGate,
     swapchain1: Option<IDXGISwapChain1>,
     swapchain: IDXGISwapChain,
     extent: [u32; 2],
     first_present: bool,
     present_idx: usize,
+}
+
+impl Drop for D3d11Swapchain {
+    fn drop(&mut self) {
+        self.rtv = None;
+        self.backbuf = None;
+        if let Some(v) = self.dcomp_visual.as_ref() {
+            // SAFETY: clear swapchain visual content before dropping COM handles.
+            let _ = unsafe { v.SetContent(None) };
+        }
+        if let Some(t) = self.dcomp_target.as_ref() {
+            // SAFETY: detach root visual from target before dropping COM handles.
+            let _ = unsafe { t.SetRoot(None) };
+        }
+        self.dcomp_visual = None;
+        self.dcomp_target = None;
+        self.waitable_handle = None;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -301,6 +375,22 @@ impl D3d11Device {
     #[must_use]
     pub fn has_pending_compute(&self) -> bool {
         !self.compute.pending.is_empty()
+    }
+
+    /// Non-blocking preflight check: returns `true` iff the attached waitable swapchain's latency
+    /// queue is still full (`WAIT_TIMEOUT`) and encoding a presenting frame would stall or drop.
+    #[must_use]
+    pub fn ring_slot_is_busy(&self, _slot: usize) -> bool {
+        if self.reattach.is_some() || self.present.occluded {
+            return false;
+        }
+        let Some(sc) = self.swapchain.as_ref() else {
+            return false;
+        };
+        let Some(handle) = sc.waitable_handle.as_ref() else {
+            return false;
+        };
+        sc.waitable_gate.poll_ready(|| handle.probe_nonblocking()) == WaitableGateStatus::Busy
     }
     #[must_use]
     pub const fn last_gpu_ns(&self) -> Option<u64> {
@@ -605,7 +695,16 @@ impl D3d11Device {
         // Create swapchain strictly outside `SharedD3d11::state` so DXGI window/HWND calls
         // (`CreateSwapChainForHwnd` / `MakeWindowAssociation`) never deadlock sibling instances.
         let (created, dcomp) = self.create_swapchain(hwnd, is_child, width, height, transparent)?;
-        let (mode, swapchain, swapchain1, buffer_count, dcomp_target, dcomp_visual) = created;
+        let CreatedSwapchain {
+            mode,
+            swapchain,
+            swapchain1,
+            buffer_count,
+            created_with_waitable,
+            waitable_handle,
+            dcomp_target,
+            dcomp_visual,
+        } = created;
         let (backbuf, rtv) = match self.acquire_swapchain_rtv(&swapchain) {
             Ok(pair) => pair,
             Err(e) => {
@@ -622,10 +721,13 @@ impl D3d11Device {
             transparent: actual_transparent,
             mode,
             buffer_count,
+            created_with_waitable,
             rtv: Some(rtv),
             backbuf: Some(backbuf),
             dcomp_visual,
             dcomp_target,
+            waitable_handle,
+            waitable_gate: WaitableLatencyGate::new(),
             swapchain1,
             swapchain,
             extent: [width, height],
@@ -692,7 +794,15 @@ impl D3d11Device {
         height: u32,
         transparent: bool,
     ) -> Result<(CreatedSwapchain, Option<IDCompositionDevice>), FfiError> {
-        let ladder = swapchain_fallback_ladder(is_child, transparent, self.gdi_policy);
+        let env_override = std::env::var("MORF_D3D11_SWAPCHAIN_MODE")
+            .ok()
+            .and_then(|v| parse_swapchain_mode_override(Some(&v)));
+        let ladder = swapchain_fallback_ladder_with_override(
+            is_child,
+            transparent,
+            self.gdi_policy,
+            env_override,
+        );
         let mut last_err = None;
         for (step, &mode) in ladder.iter().enumerate() {
             let attempt = match mode {
@@ -731,6 +841,33 @@ impl D3d11Device {
         Err(last_err.unwrap_or(FfiError::Backend("D3D11 swapchain creation failed")))
     }
 
+    fn setup_waitable_latency(
+        sc1: &IDXGISwapChain1,
+        created_with_waitable: bool,
+    ) -> Option<WaitableLatencyHandle> {
+        if !created_with_waitable {
+            return None;
+        }
+        let sc2: IDXGISwapChain2 = match sc1.cast() {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "[morf-hal-d3d11] IDXGISwapChain2 unavailable for waitable swapchain ({err})"
+                );
+                return None;
+            }
+        };
+        // SAFETY: `sc2` was created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`.
+        if let Err(err) = unsafe { sc2.SetMaximumFrameLatency(WAITABLE_MAX_FRAME_LATENCY) } {
+            eprintln!(
+                "[morf-hal-d3d11] SetMaximumFrameLatency({WAITABLE_MAX_FRAME_LATENCY}) failed ({err})"
+            );
+        }
+        // SAFETY: `sc2` is a live waitable swapchain; returns an owned Win32 HANDLE closed on Drop.
+        let raw = unsafe { sc2.GetFrameLatencyWaitableObject() };
+        WaitableLatencyHandle::from_raw(raw)
+    }
+
     fn create_composition_swapchain(
         &self,
         hwnd: usize,
@@ -745,12 +882,11 @@ impl D3d11Device {
             let mut st = self.shared.lock_state()?;
             st.ensure_dcomp_device(self.shared.device())?
         };
-        let alpha_mode = if transparent {
-            DXGI_ALPHA_MODE_PREMULTIPLIED
-        } else {
-            DXGI_ALPHA_MODE_IGNORE
+        let alpha_mode = match composition_alpha_mode(transparent) {
+            CompositionAlphaMode::Premultiplied => DXGI_ALPHA_MODE_PREMULTIPLIED,
+            CompositionAlphaMode::Ignore => DXGI_ALPHA_MODE_IGNORE,
         };
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
+        let mut desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -764,12 +900,26 @@ impl D3d11Device {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: alpha_mode,
-            Flags: 0,
+            Flags: swapchain_creation_flags(SwapchainMode::Composition),
         };
+        let mut created_with_waitable = desc.Flags != 0;
         // SAFETY: `factory2` and `device` are live COM interfaces.
-        let sc1 =
-            unsafe { factory2.CreateSwapChainForComposition(self.shared.device(), &desc, None) }
-                .map_err(|e| hr_err("CreateSwapChainForComposition", e))?;
+        let sc1 = match unsafe {
+            factory2.CreateSwapChainForComposition(self.shared.device(), &desc, None)
+        } {
+            Ok(sc1) => sc1,
+            Err(err)
+                if created_with_waitable
+                    && (err.code() == DXGI_ERROR_INVALID_CALL || err.code() == E_INVALIDARG) =>
+            {
+                desc.Flags = 0;
+                created_with_waitable = false;
+                // SAFETY: retry without waitable flag on DXGI 1.2 runtimes lacking DXGI 1.3.
+                unsafe { factory2.CreateSwapChainForComposition(self.shared.device(), &desc, None) }
+                    .map_err(|e| hr_err("CreateSwapChainForComposition", e))?
+            }
+            Err(e) => return Err(hr_err("CreateSwapChainForComposition", e)),
+        };
         let mut target: Option<IDCompositionTarget> = None;
         let mut visual: Option<IDCompositionVisual> = None;
         let bind_res = (|| -> Result<(), FfiError> {
@@ -777,7 +927,8 @@ impl D3d11Device {
             let t = unsafe { dcomp_dev.CreateTargetForHwnd(HWND(hwnd as *mut c_void), true) }
                 .map_err(|e| hr_err("IDCompositionDevice::CreateTargetForHwnd", e))?;
             // Assign immediately so any later failure (`CreateVisual`/`SetContent`/`SetRoot`/`Commit`)
-            // still runs `release_dcomp_objects` (`SetRoot(None)` + `Commit()`) before fallback.
+            // still runs `release_dcomp_objects` (`SetContent(None)` + `SetRoot(None)` + `Commit()`)
+            // before fallback.
             let t_ref = target.insert(t);
             // SAFETY: `dcomp_dev` is live.
             let v = unsafe { dcomp_dev.CreateVisual() }
@@ -797,9 +948,19 @@ impl D3d11Device {
             Self::release_dcomp_objects(Some(&dcomp_dev), target, visual);
             return Err(e);
         }
+        let waitable_handle = Self::setup_waitable_latency(&sc1, created_with_waitable);
         let sc: IDXGISwapChain = sc1.clone().into();
         Ok((
-            (SwapchainMode::Composition, sc, Some(sc1), 2, target, visual),
+            CreatedSwapchain {
+                mode: SwapchainMode::Composition,
+                swapchain: sc,
+                swapchain1: Some(sc1),
+                buffer_count: 2,
+                created_with_waitable,
+                waitable_handle,
+                dcomp_target: target,
+                dcomp_visual: visual,
+            },
             Some(dcomp_dev),
         ))
     }
@@ -825,7 +986,7 @@ impl D3d11Device {
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
-                Flags: 0,
+                Flags: swapchain_creation_flags(SwapchainMode::BitBltDiscard),
             };
             // SAFETY: `CreateSwapChainForHwnd` (`DXGI_SWAP_EFFECT_DISCARD`, 1 buffer) on live `factory2`.
             if let Ok(sc1) = unsafe {
@@ -839,7 +1000,16 @@ impl D3d11Device {
             } {
                 self.disable_alt_enter(hwnd);
                 let sc: IDXGISwapChain = sc1.clone().into();
-                return Ok((SwapchainMode::BitBltDiscard, sc, Some(sc1), 1, None, None));
+                return Ok(CreatedSwapchain {
+                    mode: SwapchainMode::BitBltDiscard,
+                    swapchain: sc,
+                    swapchain1: Some(sc1),
+                    buffer_count: 1,
+                    created_with_waitable: false,
+                    waitable_handle: None,
+                    dcomp_target: None,
+                    dcomp_visual: None,
+                });
             }
         }
         let legacy = DXGI_SWAP_CHAIN_DESC {
@@ -877,7 +1047,16 @@ impl D3d11Device {
         ))?;
         self.disable_alt_enter(hwnd);
         let sc1: Option<IDXGISwapChain1> = sc.cast().ok();
-        Ok((SwapchainMode::BitBltDiscard, sc, sc1, 1, None, None))
+        Ok(CreatedSwapchain {
+            mode: SwapchainMode::BitBltDiscard,
+            swapchain: sc,
+            swapchain1: sc1,
+            buffer_count: 1,
+            created_with_waitable: false,
+            waitable_handle: None,
+            dcomp_target: None,
+            dcomp_visual: None,
+        })
     }
 
     fn create_flip_sequential_swapchain(
@@ -890,7 +1069,7 @@ impl D3d11Device {
             .shared
             .factory2()
             .ok_or(FfiError::Backend("FlipSequential requires IDXGIFactory2"))?;
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
+        let mut desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -905,10 +1084,11 @@ impl D3d11Device {
             Scaling: DXGI_SCALING_NONE,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
-            Flags: 0,
+            Flags: swapchain_creation_flags(SwapchainMode::FlipSequential),
         };
+        let mut created_with_waitable = desc.Flags != 0;
         // SAFETY: `CreateSwapChainForHwnd` (`FLIP_SEQUENTIAL`, zero `ALLOW_TEARING`) on live `factory2`.
-        let sc1 = unsafe {
+        let sc1 = match unsafe {
             factory2.CreateSwapChainForHwnd(
                 self.shared.device(),
                 HWND(hwnd as *mut c_void),
@@ -916,14 +1096,44 @@ impl D3d11Device {
                 None,
                 None,
             )
-        }
-        .map_err(|e| hr_err("CreateSwapChainForHwnd(FlipSequential)", e))?;
+        } {
+            Ok(sc1) => sc1,
+            Err(err)
+                if created_with_waitable
+                    && (err.code() == DXGI_ERROR_INVALID_CALL || err.code() == E_INVALIDARG) =>
+            {
+                desc.Flags = 0;
+                created_with_waitable = false;
+                // SAFETY: retry without waitable flag on DXGI 1.2 runtimes lacking DXGI 1.3.
+                unsafe {
+                    factory2.CreateSwapChainForHwnd(
+                        self.shared.device(),
+                        HWND(hwnd as *mut c_void),
+                        &desc,
+                        None,
+                        None,
+                    )
+                }
+                .map_err(|e| hr_err("CreateSwapChainForHwnd(FlipSequential)", e))?
+            }
+            Err(e) => return Err(hr_err("CreateSwapChainForHwnd(FlipSequential)", e)),
+        };
         self.disable_alt_enter(hwnd);
         if let Some(clear) = self.last_clear_color {
             Self::apply_flip_background_color(&sc1, clear);
         }
+        let waitable_handle = Self::setup_waitable_latency(&sc1, created_with_waitable);
         let sc: IDXGISwapChain = sc1.clone().into();
-        Ok((SwapchainMode::FlipSequential, sc, Some(sc1), 2, None, None))
+        Ok(CreatedSwapchain {
+            mode: SwapchainMode::FlipSequential,
+            swapchain: sc,
+            swapchain1: Some(sc1),
+            buffer_count: 2,
+            created_with_waitable,
+            waitable_handle,
+            dcomp_target: None,
+            dcomp_visual: None,
+        })
     }
 
     fn apply_flip_background_color(sc1: &IDXGISwapChain1, linear: [f32; 4]) {
@@ -963,6 +1173,10 @@ impl D3d11Device {
         target: Option<IDCompositionTarget>,
         visual: Option<IDCompositionVisual>,
     ) {
+        if let Some(v) = visual.as_ref() {
+            // SAFETY: detach swapchain content from the visual before detaching root and committing.
+            let _ = unsafe { v.SetContent(None) };
+        }
         if let Some(t) = target.as_ref() {
             // SAFETY: clear DirectComposition root and commit before releasing COM handles.
             unsafe {
@@ -1330,14 +1544,19 @@ impl D3d11Device {
                     unsafe { dc.Flush() };
                     st.dcomp_dev.clone()
                 };
+                let resize_flags = DXGI_SWAP_CHAIN_FLAG(
+                    swapchain_resize_flags(sc.created_with_waitable).cast_signed(),
+                );
                 // SAFETY: all backbuffer refs were released and flushed above; `SharedState` is unlocked.
+                // `resize_flags` preserves `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` iff
+                // the swapchain was created with it (DXGI returns `DXGI_ERROR_INVALID_CALL` otherwise).
                 let resize_res = unsafe {
                     sc.swapchain.ResizeBuffers(
                         sc.buffer_count,
                         viewport[0],
                         viewport[1],
                         DXGI_FORMAT_R8G8B8A8_UNORM,
-                        DXGI_SWAP_CHAIN_FLAG(0),
+                        resize_flags,
                     )
                 };
                 if let Err(err) = resize_res {
@@ -1491,22 +1710,14 @@ impl D3d11Device {
             PresentFlagPolicy::DoNotWait => DXGI_PRESENT_DO_NOT_WAIT,
             PresentFlagPolicy::Normal => DXGI_PRESENT(0),
         };
-        let mut code = call_present(sc, flags);
-        let mut outcome = self.present.on_present_result(
+        let code = call_present(sc, flags);
+        let outcome = self.present.on_present_result(
             Self::classify_hr(code),
             used_do_not_wait,
             &mut sc.first_present,
             &mut sc.present_idx,
         );
-        if outcome == DxgiPresentAction::RetryWithoutDoNotWait {
-            code = call_present(sc, DXGI_PRESENT(0));
-            outcome = self.present.on_present_result(
-                Self::classify_hr(code),
-                false,
-                &mut sc.first_present,
-                &mut sc.present_idx,
-            );
-        }
+        sc.waitable_gate.on_present_outcome(outcome);
         match outcome {
             DxgiPresentAction::Shown => Ok(()),
             DxgiPresentAction::Skipped { invalidate_ages } => {
@@ -1515,7 +1726,13 @@ impl D3d11Device {
                 }
                 Ok(())
             }
-            DxgiPresentAction::RetryWithoutDoNotWait | DxgiPresentAction::Error => {
+            DxgiPresentAction::DeferredRetryWithoutDoNotWait => {
+                // Never run an inline blocking `Present(0)` retry on the same turn: invalidate
+                // ages and let the editor retry cleanly on the next refresh tick.
+                self.ages.invalidate();
+                Ok(())
+            }
+            DxgiPresentAction::Error => {
                 self.ages.invalidate();
                 self.check_hr("IDXGISwapChain::Present", code)
             }
@@ -1561,7 +1778,11 @@ impl D3d11Device {
                 skip_swapchain_present = true;
             } else if self.present.occlusion_probe_action() == OcclusionProbeAction::ProbeTest {
                 // SAFETY: `DXGI_PRESENT_TEST` probes occlusion before locking `SharedState` or rendering.
-                let code = unsafe { sc.swapchain.Present(0, DXGI_PRESENT_TEST) };
+                let code = morf_hal_core::with_hal_stage(
+                    self.stage_hook.0.as_deref(),
+                    morf_hal_core::HalWatchdogStage::Present,
+                    || unsafe { sc.swapchain.Present(0, DXGI_PRESENT_TEST) },
+                );
                 match self.present.on_occlusion_probe(Self::classify_hr(code)) {
                     OcclusionProbeOutcome::Recovered => {}
                     OcclusionProbeOutcome::StillOccluded => {
@@ -1577,6 +1798,28 @@ impl D3d11Device {
         }
         let config = self.target_state().config;
         let changed = morf_hal_core::frame::changed(damage);
+        if !skip_swapchain_present
+            && config.is_some()
+            && changed
+            && let Some(sc) = self.swapchain.as_ref()
+            && let Some(handle) = sc.waitable_handle.as_ref()
+            && sc.waitable_gate.poll_ready(|| handle.probe_nonblocking())
+                == WaitableGateStatus::Busy
+        {
+            self.present.on_waitable_busy();
+            let has_persistent_uploads = !atlas.is_empty()
+                || !record_copies.is_empty()
+                || glyph_bake.is_some()
+                || self.has_pending_compute();
+            if !has_persistent_uploads {
+                let present_outcome = self.ages.commit_outcome(self.present.last_outcome());
+                return Ok(DispatchStats {
+                    present_outcome,
+                    ..DispatchStats::default()
+                });
+            }
+            skip_swapchain_present = true;
+        }
         if let Some(c) = clear_color {
             let changed_clear = self.last_clear_color != Some(c);
             self.last_clear_color = Some(c);
@@ -1686,24 +1929,6 @@ impl D3d11Device {
             }
         }
 
-        if !plan.clear_tiles.is_empty() {
-            // D3D11.0 has no ClearView. A bounded zero source also works on the FL11_0 fallback.
-            static ZERO: [u8; 256 * 256 * 8] = [0; 256 * 256 * 8];
-            for [x, y, w, h] in morf_hal_core::frame::clear_blocks(plan.clear_tiles, viewport) {
-                let bx = D3D11_BOX {
-                    left: x,
-                    top: y,
-                    front: 0,
-                    right: x + w,
-                    bottom: y + h,
-                    back: 1,
-                };
-                // SAFETY: transparent targets are RGBA16F and each clipped block fits ZERO.
-                unsafe {
-                    dc.UpdateSubresource(&tgt.tex, 0, Some(&bx), ZERO.as_ptr().cast(), 256 * 8, 0);
-                }
-            }
-        }
         let dummy = st.dummy_srv()?.clone();
         let rasterizer = st.rasterizer()?.clone();
         let sampler = st.sampler()?.clone();
@@ -1731,6 +1956,19 @@ impl D3d11Device {
             self.atlas_srv(AtlasTextureId::IMAGES, &dummy),
             self.atlas_srv(AtlasTextureId::SHADER_DATA, &dummy),
         );
+        if !plan.clear_tiles.is_empty() {
+            self.clear_transparent_target_tiles(
+                &mut st,
+                dev,
+                &dc,
+                &tgt.rtv,
+                viewport,
+                plan.clear_tiles,
+                &dummy,
+                &styles_srv,
+                &cr,
+            )?;
+        }
         let bd = self
             .blur
             .1
@@ -1944,6 +2182,77 @@ impl D3d11Device {
         self.shared.drain_debug_messages()?;
         stats.present_outcome = self.ages.commit_outcome(self.present.last_outcome());
         Ok(stats)
+    }
+
+    /// Clears transparent partial-damage tiles strictly on the GPU with zero CPU->PCIe uploads:
+    /// full-viewport clears use `ClearRenderTargetView`; sub-rect clears use
+    /// `ID3D11DeviceContext1::ClearView` when supported by the runtime/WDDM driver, falling back
+    /// to a GPU-side scissor-clipped `PostPS` clear pass on D3D11.0 / WDDM 1.1 drivers.
+    #[allow(clippy::too_many_arguments)]
+    fn clear_transparent_target_tiles(
+        &self,
+        st: &mut SharedState,
+        dev: &ID3D11Device,
+        dc: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        viewport: [u32; 2],
+        tiles: &[[u32; 4]],
+        dummy: &ID3D11ShaderResourceView,
+        styles_srv: &ID3D11ShaderResourceView,
+        ramp_srv: &ID3D11ShaderResourceView,
+    ) -> Result<(), FfiError> {
+        match classify_clear_tiles(tiles, viewport) {
+            ClearTargetAction::Skip => Ok(()),
+            ClearTargetAction::FullTarget => {
+                // SAFETY: `rtv` is a live target RTV; GPU fast-clear avoids any CPU upload.
+                unsafe { dc.ClearRenderTargetView(rtv, &[0.0; 4]) };
+                Ok(())
+            }
+            ClearTargetAction::SubRects(_) => {
+                if self.shared.supports_clear_view
+                    && let Ok(dc1) = dc.cast::<ID3D11DeviceContext1>()
+                {
+                    let mut chunk = [RECT::default(); 16];
+                    let mut len = 0usize;
+                    for r in clamped_clear_rects(tiles, viewport) {
+                        chunk[len] = RECT {
+                            left: r.left,
+                            top: r.top,
+                            right: r.right,
+                            bottom: r.bottom,
+                        };
+                        len += 1;
+                        if len == chunk.len() {
+                            // SAFETY: `dc1` and `rtv` are live, `supports_clear_view` verified
+                            // `D3D11_FEATURE_DATA_D3D11_OPTIONS::ClearView`, and all rects are
+                            // clamped strictly within `viewport <= target_cap`.
+                            unsafe { dc1.ClearView(rtv, &[0.0; 4], Some(&chunk[..len])) };
+                            len = 0;
+                        }
+                    }
+                    if len > 0 {
+                        // SAFETY: same invariants as full-chunk `ClearView` above.
+                        unsafe { dc1.ClearView(rtv, &[0.0; 4], Some(&chunk[..len])) };
+                    }
+                    return Ok(());
+                }
+                let pp = st.post_pipes(dev)?;
+                self.post_draw_rects(
+                    st,
+                    rtv,
+                    viewport,
+                    tiles,
+                    &pp[0],
+                    [
+                        Some(dummy.clone()),
+                        Some(dummy.clone()),
+                        Some(styles_srv.clone()),
+                        Some(ramp_srv.clone()),
+                    ],
+                    GPU_SCISSOR_CLEAR_PUSH,
+                )
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2232,6 +2541,10 @@ impl morf_hal_core::GpuDevice for D3d11Device {
         _atlas_bytes: usize,
     ) -> Result<&mut [u8], FfiError> {
         Self::ring_slot_mut(self, len, slot)
+    }
+
+    fn ring_slot_is_busy(&self, slot: usize) -> bool {
+        Self::ring_slot_is_busy(self, slot)
     }
 
     fn execute_frame(

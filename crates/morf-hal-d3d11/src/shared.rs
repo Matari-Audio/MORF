@@ -39,14 +39,15 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BUFFEREX_SRV, D3D11_BUFFEREX_SRV_FLAG_RAW, D3D11_COLOR_WRITE_ENABLE_ALL,
     D3D11_COLOR_WRITE_ENABLE_ALPHA, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_CREATE_DEVICE_FLAG,
-    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MESSAGE,
-    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
-    D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
-    D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_RLDO_DETAIL, D3D11_RLDO_IGNORE_INTERNAL,
-    D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_RTV,
-    D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-    D3D11_UAV_DIMENSION_BUFFER, D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
+    D3D11_CULL_NONE, D3D11_FEATURE_D3D11_OPTIONS, D3D11_FEATURE_DATA_D3D11_OPTIONS,
+    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MESSAGE, D3D11_RASTERIZER_DESC,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0,
+    D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
+    D3D11_RLDO_DETAIL, D3D11_RLDO_IGNORE_INTERNAL, D3D11_RTV_DIMENSION_TEXTURE2D,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_BUFFER,
+    D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
     D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
     ID3D11BlendState, ID3D11Buffer, ID3D11ComputeShader, ID3D11Debug, ID3D11Device,
     ID3D11DeviceContext, ID3D11InfoQueue, ID3D11PixelShader, ID3D11RasterizerState,
@@ -1003,6 +1004,7 @@ pub(crate) struct SharedD3d11 {
     factory2: Option<IDXGIFactory2>,
     factory1: Option<IDXGIFactory1>,
     pub validate_strict: bool,
+    pub supports_clear_view: bool,
     pub tier_label: &'static str,
     pub adapter_name: String,
     pub adapter_telemetry: D3d11AdapterTelemetry,
@@ -1155,6 +1157,7 @@ impl SharedD3d11 {
         }
     }
 
+    #[cfg(feature = "scene3d")]
     pub(crate) fn load_d3dcompiler(&self) -> Result<Arc<D3dCompiler>, FfiError> {
         let mut st = self.lock_state()?;
         st.load_d3dcompiler()
@@ -1707,6 +1710,17 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
         }
         let debug: Option<ID3D11Debug> = want_debug.then(|| device.cast().ok()).flatten();
         let info_queue: Option<ID3D11InfoQueue> = want_debug.then(|| device.cast().ok()).flatten();
+        let mut d3d11_opts = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
+        // SAFETY: `device` is a live `ID3D11Device` and `d3d11_opts` matches `D3D11_FEATURE_D3D11_OPTIONS`.
+        let supports_clear_view = unsafe {
+            device.CheckFeatureSupport(
+                D3D11_FEATURE_D3D11_OPTIONS,
+                core::ptr::from_mut(&mut d3d11_opts).cast(),
+                size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS>() as u32,
+            )
+        }
+        .is_ok()
+            && d3d11_opts.ClearView.as_bool();
         let state = Self::init_shared_state(&device, dc)?;
         Ok(Self {
             cache_io_lock: Mutex::new(()),
@@ -1717,6 +1731,7 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
             factory2,
             factory1: Some(factory1),
             validate_strict,
+            supports_clear_view,
             tier_label,
             adapter_name,
             adapter_telemetry,

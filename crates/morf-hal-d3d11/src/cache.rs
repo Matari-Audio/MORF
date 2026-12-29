@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use morf_hal_core::cache::{
     CacheSaveTracker, FNV1A_64_OFFSET_BASIS, fnv1a_mix, fnv1a_mix_lf, write_cache_atomic_if_changed,
@@ -202,61 +203,339 @@ pub fn format_umd_driver_version(umd_ver: i64) -> String {
     )
 }
 
-/// Controls whether swapchain selection must preserve GDI (`StretchDIBits`) compatibility on the
-/// target HWND after `D3d11Device::detach_surface`.
+/// Controls whether swapchain fallback after DirectComposition may attempt direct HWND
+/// `FlipSequential` before falling back to `BitBltDiscard`.
 ///
-/// Per Microsoft's DXGI flip-model documentation, creating a `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`
-/// swapchain on an HWND permanently switches that HWND's DWM redirection surface out of GDI mode
-/// even after the swapchain is destroyed. Windows that may later detach from D3D11 and fall back
-/// to CPU `StretchDIBits` rendering must use [`Self::PreserveGdi`].
+/// DirectComposition (`SwapchainMode::Composition`) is always preferred first for both embedded
+/// `WS_CHILD` and top-level HWNDs because it uses a visual target attached to the HWND rather
+/// than switching the HWND's GDI redirection surface directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GdiFallbackPolicy {
-    /// Skip `FlipSequential` so the HWND remains compatible with GDI `StretchDIBits` CPU fallback.
+    /// Skip direct HWND `FlipSequential` if `Composition` fails, falling back straight to
+    /// `BitBltDiscard` to keep the HWND's GDI redirection surface intact.
     PreserveGdi,
-    /// Permit `FlipSequential` on opaque top-level HWNDs (or as an intermediate fallback from
-    /// `Composition`) when the caller will not fall back to GDI `StretchDIBits` on the same HWND.
+    /// Full flip-model cascade (`Composition -> FlipSequential -> BitBltDiscard`).
     AllowFlipModel,
 }
 
-/// Default [`GdiFallbackPolicy`] for a D3D11 device: preserves GDI CPU fallback compatibility
-/// unless the caller explicitly requires GPU-only execution (`require_gpu = true`).
+/// Default [`GdiFallbackPolicy`] for a D3D11 device: uses the full DirectComposition and
+/// Flip-Model cascade (`Composition -> FlipSequential -> BitBltDiscard`).
 #[inline]
 #[must_use]
-pub const fn default_gdi_fallback_policy(require_gpu: bool) -> GdiFallbackPolicy {
-    if require_gpu {
-        GdiFallbackPolicy::AllowFlipModel
+pub const fn default_gdi_fallback_policy(_require_gpu: bool) -> GdiFallbackPolicy {
+    GdiFallbackPolicy::AllowFlipModel
+}
+
+/// DirectComposition swapchain alpha mode policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompositionAlphaMode {
+    /// Opaque window (`DXGI_ALPHA_MODE_IGNORE`).
+    Ignore,
+    /// Per-pixel transparent window (`DXGI_ALPHA_MODE_PREMULTIPLIED`).
+    Premultiplied,
+}
+
+/// Selects the DirectComposition `DXGI_ALPHA_MODE` for `transparent`: opaque HWNDs (including
+/// embedded `WS_CHILD` editors) use [`CompositionAlphaMode::Ignore`], while transparent HWNDs use
+/// [`CompositionAlphaMode::Premultiplied`].
+#[inline]
+#[must_use]
+pub const fn composition_alpha_mode(transparent: bool) -> CompositionAlphaMode {
+    if transparent {
+        CompositionAlphaMode::Premultiplied
     } else {
-        GdiFallbackPolicy::PreserveGdi
+        CompositionAlphaMode::Ignore
+    }
+}
+
+/// Parses an explicit diagnostic/testing swapchain override (`MORF_D3D11_SWAPCHAIN_MODE`).
+#[must_use]
+pub fn parse_swapchain_mode_override(raw: Option<&str>) -> Option<SwapchainMode> {
+    let val = raw?.trim();
+    if val.is_empty() {
+        return None;
+    }
+    if val.eq_ignore_ascii_case("composition") || val.eq_ignore_ascii_case("dcomp") {
+        Some(SwapchainMode::Composition)
+    } else if val.eq_ignore_ascii_case("flip")
+        || val.eq_ignore_ascii_case("flip_sequential")
+        || val.eq_ignore_ascii_case("flipsequential")
+        || val.eq_ignore_ascii_case("flip-sequential")
+    {
+        Some(SwapchainMode::FlipSequential)
+    } else if val.eq_ignore_ascii_case("bitblt")
+        || val.eq_ignore_ascii_case("bitblt_discard")
+        || val.eq_ignore_ascii_case("bitbltdiscard")
+        || val.eq_ignore_ascii_case("bitblt-discard")
+        || val.eq_ignore_ascii_case("blt")
+    {
+        Some(SwapchainMode::BitBltDiscard)
+    } else {
+        None
     }
 }
 
 /// Returns the ordered D3D11 swapchain mode fallback ladder for an HWND.
 ///
-/// - Transparent windows always attempt `Composition` first; if DirectComposition fails (e.g.
-///   `dcomp.dll` absent, RDP, Windows Server, or cross-process HWND), they fall back to opaque
-///   presentation (`FlipSequential -> BitBltDiscard` under [`GdiFallbackPolicy::AllowFlipModel`]
-///   on top-level HWNDs, or `BitBltDiscard` directly for `WS_CHILD` / [`GdiFallbackPolicy::PreserveGdi`]).
-/// - Opaque `WS_CHILD` windows always use `BitBltDiscard`.
-/// - Opaque top-level/popup windows use `BitBltDiscard` under [`GdiFallbackPolicy::PreserveGdi`]
-///   or `FlipSequential -> BitBltDiscard` under [`GdiFallbackPolicy::AllowFlipModel`].
+/// Both embedded `WS_CHILD` and top-level HWNDs (opaque and transparent) default to
+/// `Composition -> FlipSequential -> BitBltDiscard` under [`GdiFallbackPolicy::AllowFlipModel`],
+/// or `Composition -> BitBltDiscard` when [`GdiFallbackPolicy::PreserveGdi`] is explicitly set.
 #[must_use]
 pub const fn swapchain_fallback_ladder(
-    is_child: bool,
-    transparent: bool,
+    _is_child: bool,
+    _transparent: bool,
     gdi_policy: GdiFallbackPolicy,
 ) -> &'static [SwapchainMode] {
-    match (is_child, transparent, gdi_policy) {
-        (false, true, GdiFallbackPolicy::AllowFlipModel) => &[
+    match gdi_policy {
+        GdiFallbackPolicy::AllowFlipModel => &[
             SwapchainMode::Composition,
             SwapchainMode::FlipSequential,
             SwapchainMode::BitBltDiscard,
         ],
-        (_, true, _) => &[SwapchainMode::Composition, SwapchainMode::BitBltDiscard],
-        (false, false, GdiFallbackPolicy::AllowFlipModel) => {
+        GdiFallbackPolicy::PreserveGdi => {
+            &[SwapchainMode::Composition, SwapchainMode::BitBltDiscard]
+        }
+    }
+}
+
+/// Resolves the swapchain fallback ladder while honoring an optional diagnostic override
+/// (e.g. from `MORF_D3D11_SWAPCHAIN_MODE`).
+#[must_use]
+pub const fn swapchain_fallback_ladder_with_override(
+    is_child: bool,
+    transparent: bool,
+    gdi_policy: GdiFallbackPolicy,
+    override_mode: Option<SwapchainMode>,
+) -> &'static [SwapchainMode] {
+    match override_mode {
+        Some(SwapchainMode::Composition) => &[
+            SwapchainMode::Composition,
+            SwapchainMode::FlipSequential,
+            SwapchainMode::BitBltDiscard,
+        ],
+        Some(SwapchainMode::FlipSequential) => {
             &[SwapchainMode::FlipSequential, SwapchainMode::BitBltDiscard]
         }
-        (_, false, _) => &[SwapchainMode::BitBltDiscard],
+        Some(SwapchainMode::BitBltDiscard) => &[SwapchainMode::BitBltDiscard],
+        None => swapchain_fallback_ladder(is_child, transparent, gdi_policy),
     }
+}
+
+/// Raw `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` bit (`0x40`).
+pub const DXGI_SWAP_CHAIN_FLAG_WAITABLE_OBJECT_BITS: u32 = 0x40;
+
+/// Per-swapchain maximum frame latency requested via `IDXGISwapChain2::SetMaximumFrameLatency`.
+pub const WAITABLE_MAX_FRAME_LATENCY: u32 = 1;
+
+/// Raw Win32 `WAIT_OBJECT_0` (`0x0000_0000`) return code from `WaitForSingleObjectEx`.
+pub const WAIT_OBJECT_0_RAW: u32 = 0x0000_0000;
+/// Raw Win32 `WAIT_ABANDONED` (`0x0000_0080`) return code from `WaitForSingleObjectEx`.
+pub const WAIT_ABANDONED_RAW: u32 = 0x0000_0080;
+/// Raw Win32 `WAIT_IO_COMPLETION` (`0x0000_00C0`) return code from `WaitForSingleObjectEx`.
+pub const WAIT_IO_COMPLETION_RAW: u32 = 0x0000_00C0;
+/// Raw Win32 `WAIT_TIMEOUT` (`0x0000_0102`) return code from `WaitForSingleObjectEx`.
+pub const WAIT_TIMEOUT_RAW: u32 = 0x0000_0102;
+/// Raw Win32 `WAIT_FAILED` (`0xFFFF_FFFF`) return code from `WaitForSingleObjectEx`.
+pub const WAIT_FAILED_RAW: u32 = 0xFFFF_FFFF;
+
+/// Returns the `DXGI_SWAP_CHAIN_FLAG` bitmask used when creating a swapchain in `mode`.
+///
+/// Flip-model swapchains (`Composition`, `FlipSequential`) enable
+/// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` so each open editor owns an isolated
+/// per-swapchain latency queue instead of contending on the shared device's 3-frame queue.
+/// `BitBltDiscard` does not support the waitable flag and uses `0`.
+#[inline]
+#[must_use]
+pub const fn swapchain_creation_flags(mode: SwapchainMode) -> u32 {
+    if mode.supports_waitable_latency() {
+        DXGI_SWAP_CHAIN_FLAG_WAITABLE_OBJECT_BITS
+    } else {
+        0
+    }
+}
+
+/// Returns the `DXGI_SWAP_CHAIN_FLAG` bitmask that MUST be preserved in every
+/// `IDXGISwapChain::ResizeBuffers` call.
+///
+/// DXGI requires `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` to match the swapchain's
+/// creation flags across `ResizeBuffers` (dropping or adding it returns `DXGI_ERROR_INVALID_CALL`).
+#[inline]
+#[must_use]
+pub const fn swapchain_resize_flags(created_with_waitable: bool) -> u32 {
+    if created_with_waitable {
+        DXGI_SWAP_CHAIN_FLAG_WAITABLE_OBJECT_BITS
+    } else {
+        0
+    }
+}
+
+/// Classification of a 0 ms `WaitForSingleObjectEx(handle, 0, TRUE)` poll result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitableProbeResult {
+    /// `WAIT_OBJECT_0`: waitable semaphore decremented; back buffer slot is ready.
+    Signaled,
+    /// `WAIT_TIMEOUT` or `WAIT_IO_COMPLETION`: previous frame is still queued; skip work.
+    Timeout,
+    /// `WAIT_ABANDONED` or `WAIT_FAILED`: unexpected handle error; fail open without hanging.
+    Failed,
+}
+
+/// Classifies a raw Win32 `WaitForSingleObjectEx` return code into [`WaitableProbeResult`].
+#[inline]
+#[must_use]
+pub const fn classify_waitable_event(raw: u32) -> WaitableProbeResult {
+    match raw {
+        WAIT_OBJECT_0_RAW => WaitableProbeResult::Signaled,
+        WAIT_TIMEOUT_RAW | WAIT_IO_COMPLETION_RAW => WaitableProbeResult::Timeout,
+        _ => WaitableProbeResult::Failed,
+    }
+}
+
+/// Decision returned by [`WaitableLatencyGate::poll_ready`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitableGateStatus {
+    /// Swapchain is ready to encode and present without blocking.
+    Ready,
+    /// Swapchain latency queue is still busy (`WAIT_TIMEOUT`); skip GPU work and return `Busy`.
+    Busy,
+}
+
+/// Single-token semaphore gate tracking DXGI's `GetFrameLatencyWaitableObject()` readiness.
+///
+/// DXGI's waitable object is a kernel semaphore whose count is decremented when
+/// `WaitForSingleObjectEx` returns `WAIT_OBJECT_0` and incremented when a presented frame retires.
+/// Caching `token_acquired` guarantees that calling both preflight (`ring_slot_is_busy`) and
+/// `execute_inner`, or aborting before `Present`, never double-waits the semaphore into deadlock.
+#[derive(Debug, Default)]
+pub struct WaitableLatencyGate {
+    token_acquired: AtomicBool,
+}
+
+impl WaitableLatencyGate {
+    /// Creates a gate for a newly created waitable swapchain whose initial semaphore is signaled.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            token_acquired: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns whether a signaled semaphore token has already been acquired for the next present.
+    #[inline]
+    #[must_use]
+    pub fn has_acquired_token(&self) -> bool {
+        self.token_acquired.load(Ordering::Acquire)
+    }
+
+    /// Non-blocking readiness check. Calls `probe` only when no token is currently held.
+    #[inline]
+    pub fn poll_ready(&self, probe: impl FnOnce() -> WaitableProbeResult) -> WaitableGateStatus {
+        if self.token_acquired.load(Ordering::Acquire) {
+            return WaitableGateStatus::Ready;
+        }
+        match probe() {
+            WaitableProbeResult::Signaled => {
+                self.token_acquired.store(true, Ordering::Release);
+                WaitableGateStatus::Ready
+            }
+            WaitableProbeResult::Timeout => WaitableGateStatus::Busy,
+            WaitableProbeResult::Failed => WaitableGateStatus::Ready,
+        }
+    }
+
+    /// Updates token ownership after an `IDXGISwapChain::Present` / `Present1` attempt.
+    ///
+    /// - `Shown`: frame was queued into DXGI and will re-signal the semaphore on completion -> release.
+    /// - `Skipped` (`DXGI_ERROR_WAS_STILL_DRAWING` / `DXGI_STATUS_OCCLUDED`),
+    ///   `DeferredRetryWithoutDoNotWait`, or `Error`: DXGI rejected/skipped the present and queued
+    ///   nothing, so it is not guaranteed to signal the semaphore again -> retain any acquired token
+    ///   so the next retry proceeds without double-waiting `WaitForSingleObjectEx` into a stall.
+    #[inline]
+    pub fn on_present_outcome(&self, action: DxgiPresentAction) {
+        if matches!(action, DxgiPresentAction::Shown) {
+            self.token_acquired.store(false, Ordering::Release);
+        }
+    }
+
+    /// Resets acquired-token state when a brand-new swapchain handle replaces the old one.
+    #[inline]
+    pub fn reset(&self) {
+        self.token_acquired.store(false, Ordering::Release);
+    }
+}
+
+/// GPU-side clear strategy for transparent partial-damage tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearTargetAction {
+    /// No non-empty tile intersects the viewport.
+    Skip,
+    /// At least one clamped tile covers the entire viewport; use `ClearRenderTargetView`.
+    FullTarget,
+    /// One or more sub-viewport rectangles need clearing (`ClearView` or GPU scissor clear).
+    SubRects(usize),
+}
+
+/// Push constants for `PostPS` mode 4 (`fetch_zero` out-of-bounds guaranteed `(0, 0, 0, 0)`) used
+/// as the GPU-side scissor-clipped clear fallback when `ID3D11DeviceContext1::ClearView` is absent.
+pub const GPU_SCISSOR_CLEAR_PUSH: [f32; 8] = [1.0, 1.0, 4.0, 0.0, 2.0, 2.0, 0.0, 0.0];
+
+/// Classifies transparent damage `tiles` against `vp` to pick between skipping, fast full-target
+/// `ClearRenderTargetView`, or sub-rectangle GPU clearing (`ClearView` / scissor clear).
+#[must_use]
+pub fn classify_clear_tiles(tiles: &[[u32; 4]], vp: [u32; 2]) -> ClearTargetAction {
+    if vp[0] == 0 || vp[1] == 0 || tiles.is_empty() {
+        return ClearTargetAction::Skip;
+    }
+    let mut count = 0usize;
+    for &[x, y, rw, rh] in tiles {
+        let (w, h) = (
+            rw.min(vp[0].saturating_sub(x)),
+            rh.min(vp[1].saturating_sub(y)),
+        );
+        if w == 0 || h == 0 {
+            continue;
+        }
+        if x == 0 && y == 0 && w >= vp[0] && h >= vp[1] {
+            return ClearTargetAction::FullTarget;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        ClearTargetAction::Skip
+    } else {
+        ClearTargetAction::SubRects(count)
+    }
+}
+
+/// Yields non-empty viewport-clamped [`D3d11Rect`]s for GPU-side sub-rect clears (`ClearView`).
+pub fn clamped_clear_rects(
+    tiles: &[[u32; 4]],
+    vp: [u32; 2],
+) -> impl Iterator<Item = D3d11Rect> + '_ {
+    tiles.iter().filter_map(move |&[x, y, rw, rh]| {
+        let (w, h) = (
+            rw.min(vp[0].saturating_sub(x)),
+            rh.min(vp[1].saturating_sub(y)),
+        );
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (Ok(left), Ok(top), Ok(right), Ok(bottom)) = (
+            i32::try_from(x),
+            i32::try_from(y),
+            i32::try_from(x.saturating_add(w)),
+            i32::try_from(y.saturating_add(h)),
+        ) else {
+            return None;
+        };
+        Some(D3d11Rect {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    })
 }
 
 /// Effective surface transparency after swapchain creation: only `SwapchainMode::Composition`
@@ -473,6 +752,12 @@ impl SwapchainMode {
 
     #[inline]
     #[must_use]
+    pub const fn supports_waitable_latency(self) -> bool {
+        matches!(self, Self::Composition | Self::FlipSequential)
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Composition => "Composition",
@@ -672,8 +957,9 @@ pub enum DxgiPresentAction {
     /// non-fatal `Ok(())`, `first_present` and `present_idx` preserved.
     Skipped { invalidate_ages: bool },
     /// `DXGI_ERROR_INVALID_CALL` while `DO_NOT_WAIT` was used: `do_not_wait_supported` is now
-    /// latched `false`; retry once with `DXGI_PRESENT(0)`.
-    RetryWithoutDoNotWait,
+    /// latched `false` and ages must be invalidated. Do NOT run an inline blocking `Present(0)`
+    /// retry on the same turn; let the caller retry on the next refresh tick with `Normal` flags.
+    DeferredRetryWithoutDoNotWait,
     /// Non-recoverable error HRESULT to pass to `check_hr`.
     Error,
 }
@@ -749,6 +1035,13 @@ impl PresentState {
     #[inline]
     pub const fn on_minimized_skip(&mut self) {
         self.last_outcome = PresentOutcome::Hidden;
+    }
+
+    /// Records that a frame skipped GPU encoding/presentation because the per-swapchain waitable
+    /// frame-latency object reported `WAIT_TIMEOUT`.
+    #[inline]
+    pub const fn on_waitable_busy(&mut self) {
+        self.last_outcome = PresentOutcome::Busy;
     }
 
     /// Records an offscreen/headless present (no attached swapchain).
@@ -844,7 +1137,7 @@ impl PresentState {
             PresentHr::InvalidCall if used_do_not_wait => {
                 self.do_not_wait_supported = false;
                 self.last_outcome = PresentOutcome::Retry;
-                DxgiPresentAction::RetryWithoutDoNotWait
+                DxgiPresentAction::DeferredRetryWithoutDoNotWait
             }
             PresentHr::InvalidCall | PresentHr::Other(_) => {
                 self.last_outcome = PresentOutcome::Retry;
@@ -1233,29 +1526,32 @@ mod tests {
 
     #[test]
     fn swapchain_mode_labels_and_primary_selection_match_fallback_ladder() {
-        assert_eq!(
-            swapchain_fallback_ladder(true, false, GdiFallbackPolicy::PreserveGdi)[0],
-            SwapchainMode::BitBltDiscard
-        );
-        assert_eq!(
-            swapchain_fallback_ladder(false, true, GdiFallbackPolicy::PreserveGdi)[0],
-            SwapchainMode::Composition
-        );
-        assert_eq!(
-            swapchain_fallback_ladder(true, true, GdiFallbackPolicy::PreserveGdi)[0],
-            SwapchainMode::Composition
-        );
-        assert_eq!(
-            swapchain_fallback_ladder(false, false, GdiFallbackPolicy::AllowFlipModel)[0],
-            SwapchainMode::FlipSequential
-        );
-        assert_eq!(
-            swapchain_fallback_ladder(false, false, GdiFallbackPolicy::PreserveGdi)[0],
-            SwapchainMode::BitBltDiscard
-        );
+        for is_child in [false, true] {
+            for transparent in [false, true] {
+                assert_eq!(
+                    swapchain_fallback_ladder(
+                        is_child,
+                        transparent,
+                        GdiFallbackPolicy::AllowFlipModel
+                    )[0],
+                    SwapchainMode::Composition
+                );
+                assert_eq!(
+                    swapchain_fallback_ladder(
+                        is_child,
+                        transparent,
+                        GdiFallbackPolicy::PreserveGdi
+                    )[0],
+                    SwapchainMode::Composition
+                );
+            }
+        }
         assert_eq!(SwapchainMode::BitBltDiscard.as_str(), "BitBltDiscard");
         assert_eq!(SwapchainMode::Composition.as_str(), "Composition");
         assert_eq!(SwapchainMode::FlipSequential.as_str(), "FlipSequential");
+        assert!(SwapchainMode::Composition.supports_waitable_latency());
+        assert!(SwapchainMode::FlipSequential.supports_waitable_latency());
+        assert!(!SwapchainMode::BitBltDiscard.supports_waitable_latency());
     }
 
     #[test]
@@ -1749,7 +2045,7 @@ mod tests {
     }
 
     #[test]
-    fn present_state_invalid_call_latches_do_not_wait_and_retries_once() {
+    fn present_state_invalid_call_latches_do_not_wait_without_inline_blocking_retry() {
         let mut st = PresentState::new();
         let mut first_present = true;
         let mut present_idx = 0usize;
@@ -1757,17 +2053,19 @@ mod tests {
         let invalid_call = classify_present_hr(0x887A_0001_u32 as i32);
         assert_eq!(invalid_call, PresentHr::InvalidCall);
 
-        // First attempt with `DO_NOT_WAIT` latches `do_not_wait_supported = false` and asks for one retry.
+        // First attempt with `DO_NOT_WAIT` latches `do_not_wait_supported = false` and defers
+        // retry to the next refresh tick (NO inline same-turn blocking `Present(0)`).
         assert_eq!(
             st.on_present_result(invalid_call, true, &mut first_present, &mut present_idx),
-            DxgiPresentAction::RetryWithoutDoNotWait
+            DxgiPresentAction::DeferredRetryWithoutDoNotWait
         );
         assert!(!st.do_not_wait_supported);
+        assert_eq!(st.last_outcome(), PresentOutcome::Retry);
         assert_eq!(st.present_flags(true), PresentFlagPolicy::Normal);
         assert!(first_present);
         assert_eq!(present_idx, 0);
 
-        // Retry with `DXGI_PRESENT(0)` succeeding updates counters and marks shown.
+        // Next tick with `DXGI_PRESENT(0)` succeeding updates counters and marks shown.
         assert_eq!(
             st.on_present_result(PresentHr::Ok, false, &mut first_present, &mut present_idx),
             DxgiPresentAction::Shown
@@ -1852,54 +2150,337 @@ mod tests {
     }
 
     #[test]
-    fn swapchain_fallback_ladder_covers_dcomp_and_gdi_compat_policies() {
+    fn swapchain_fallback_ladder_defaults_to_composition_cascade_and_honors_override() {
         assert_eq!(
             default_gdi_fallback_policy(false),
-            GdiFallbackPolicy::PreserveGdi
+            GdiFallbackPolicy::AllowFlipModel
         );
         assert_eq!(
             default_gdi_fallback_policy(true),
             GdiFallbackPolicy::AllowFlipModel
         );
-        // Transparent top-level with AllowFlipModel: Composition -> FlipSequential -> BitBltDiscard.
+        let full_cascade = &[
+            SwapchainMode::Composition,
+            SwapchainMode::FlipSequential,
+            SwapchainMode::BitBltDiscard,
+        ];
+        // Opaque WS_CHILD, transparent WS_CHILD, opaque top-level, and transparent top-level all
+        // default to Composition -> FlipSequential -> BitBltDiscard.
         assert_eq!(
-            swapchain_fallback_ladder(false, true, GdiFallbackPolicy::AllowFlipModel),
-            &[
-                SwapchainMode::Composition,
-                SwapchainMode::FlipSequential,
-                SwapchainMode::BitBltDiscard,
-            ]
+            swapchain_fallback_ladder(true, false, default_gdi_fallback_policy(false)),
+            full_cascade
         );
-        // Transparent top-level with PreserveGdi: Composition -> BitBltDiscard (skips FlipSequential).
+        assert_eq!(
+            swapchain_fallback_ladder(true, true, default_gdi_fallback_policy(false)),
+            full_cascade
+        );
+        assert_eq!(
+            swapchain_fallback_ladder(false, false, default_gdi_fallback_policy(false)),
+            full_cascade
+        );
+        assert_eq!(
+            swapchain_fallback_ladder(false, true, default_gdi_fallback_policy(false)),
+            full_cascade
+        );
+        // Explicit PreserveGdi still prefers Composition first and skips direct HWND FlipSequential.
+        assert_eq!(
+            swapchain_fallback_ladder(true, false, GdiFallbackPolicy::PreserveGdi),
+            &[SwapchainMode::Composition, SwapchainMode::BitBltDiscard]
+        );
         assert_eq!(
             swapchain_fallback_ladder(false, true, GdiFallbackPolicy::PreserveGdi),
             &[SwapchainMode::Composition, SwapchainMode::BitBltDiscard]
         );
-        // Transparent WS_CHILD: Composition -> BitBltDiscard regardless of GDI policy.
+        // Alpha mode: opaque child/top-level use IGNORE; transparent uses PREMULTIPLIED.
+        assert_eq!(composition_alpha_mode(false), CompositionAlphaMode::Ignore);
         assert_eq!(
-            swapchain_fallback_ladder(true, true, GdiFallbackPolicy::AllowFlipModel),
-            &[SwapchainMode::Composition, SwapchainMode::BitBltDiscard]
-        );
-        // Opaque top-level with PreserveGdi uses BitBltDiscard so GDI StretchDIBits keeps working.
-        assert_eq!(
-            swapchain_fallback_ladder(false, false, GdiFallbackPolicy::PreserveGdi),
-            &[SwapchainMode::BitBltDiscard]
-        );
-        // Opaque top-level with AllowFlipModel uses FlipSequential -> BitBltDiscard.
-        assert_eq!(
-            swapchain_fallback_ladder(false, false, GdiFallbackPolicy::AllowFlipModel),
-            &[SwapchainMode::FlipSequential, SwapchainMode::BitBltDiscard]
-        );
-        // Opaque WS_CHILD always uses BitBltDiscard.
-        assert_eq!(
-            swapchain_fallback_ladder(true, false, GdiFallbackPolicy::AllowFlipModel),
-            &[SwapchainMode::BitBltDiscard]
+            composition_alpha_mode(true),
+            CompositionAlphaMode::Premultiplied
         );
         // Transparency is only effective when Composition succeeded.
         assert!(effective_transparent(true, SwapchainMode::Composition));
         assert!(!effective_transparent(true, SwapchainMode::FlipSequential));
         assert!(!effective_transparent(true, SwapchainMode::BitBltDiscard));
         assert!(!effective_transparent(false, SwapchainMode::Composition));
+
+        // Diagnostic env overrides (`MORF_D3D11_SWAPCHAIN_MODE`).
+        assert_eq!(parse_swapchain_mode_override(None), None);
+        assert_eq!(parse_swapchain_mode_override(Some("")), None);
+        assert_eq!(parse_swapchain_mode_override(Some("  ")), None);
+        assert_eq!(parse_swapchain_mode_override(Some("unknown")), None);
+        assert_eq!(
+            parse_swapchain_mode_override(Some("composition")),
+            Some(SwapchainMode::Composition)
+        );
+        assert_eq!(
+            parse_swapchain_mode_override(Some(" DCOMP ")),
+            Some(SwapchainMode::Composition)
+        );
+        assert_eq!(
+            parse_swapchain_mode_override(Some("flip_sequential")),
+            Some(SwapchainMode::FlipSequential)
+        );
+        assert_eq!(
+            parse_swapchain_mode_override(Some("Flip")),
+            Some(SwapchainMode::FlipSequential)
+        );
+        assert_eq!(
+            parse_swapchain_mode_override(Some("bitblt")),
+            Some(SwapchainMode::BitBltDiscard)
+        );
+        assert_eq!(
+            parse_swapchain_mode_override(Some("BitBltDiscard")),
+            Some(SwapchainMode::BitBltDiscard)
+        );
+        assert_eq!(
+            swapchain_fallback_ladder_with_override(
+                true,
+                false,
+                GdiFallbackPolicy::AllowFlipModel,
+                parse_swapchain_mode_override(Some("bitblt")),
+            ),
+            &[SwapchainMode::BitBltDiscard]
+        );
+        assert_eq!(
+            swapchain_fallback_ladder_with_override(
+                true,
+                false,
+                GdiFallbackPolicy::AllowFlipModel,
+                parse_swapchain_mode_override(Some("flip")),
+            ),
+            &[SwapchainMode::FlipSequential, SwapchainMode::BitBltDiscard]
+        );
+        assert_eq!(
+            swapchain_fallback_ladder_with_override(
+                true,
+                false,
+                GdiFallbackPolicy::PreserveGdi,
+                parse_swapchain_mode_override(Some("composition")),
+            ),
+            full_cascade
+        );
+        assert_eq!(
+            swapchain_fallback_ladder_with_override(
+                true,
+                false,
+                GdiFallbackPolicy::AllowFlipModel,
+                None,
+            ),
+            full_cascade
+        );
+    }
+
+    #[test]
+    fn resize_buffers_preserves_waitable_flag_iff_created_with_it() {
+        assert_eq!(
+            swapchain_creation_flags(SwapchainMode::Composition),
+            DXGI_SWAP_CHAIN_FLAG_WAITABLE_OBJECT_BITS
+        );
+        assert_eq!(
+            swapchain_creation_flags(SwapchainMode::FlipSequential),
+            DXGI_SWAP_CHAIN_FLAG_WAITABLE_OBJECT_BITS
+        );
+        assert_eq!(swapchain_creation_flags(SwapchainMode::BitBltDiscard), 0);
+        assert_eq!(WAITABLE_MAX_FRAME_LATENCY, 1);
+
+        // Waitable swapchains MUST pass the exact waitable flag to ResizeBuffers; non-waitable
+        // swapchains (BitBltDiscard or DXGI 1.2 fallback) MUST pass 0.
+        assert_eq!(
+            swapchain_resize_flags(true),
+            DXGI_SWAP_CHAIN_FLAG_WAITABLE_OBJECT_BITS
+        );
+        assert_eq!(swapchain_resize_flags(false), 0);
+    }
+
+    #[test]
+    fn waitable_latency_gate_handles_ready_busy_token_conservation_and_lifecycle() {
+        assert_eq!(
+            classify_waitable_event(WAIT_OBJECT_0_RAW),
+            WaitableProbeResult::Signaled
+        );
+        assert_eq!(
+            classify_waitable_event(WAIT_TIMEOUT_RAW),
+            WaitableProbeResult::Timeout
+        );
+        assert_eq!(
+            classify_waitable_event(WAIT_IO_COMPLETION_RAW),
+            WaitableProbeResult::Timeout
+        );
+        assert_eq!(
+            classify_waitable_event(WAIT_ABANDONED_RAW),
+            WaitableProbeResult::Failed
+        );
+        assert_eq!(
+            classify_waitable_event(WAIT_FAILED_RAW),
+            WaitableProbeResult::Failed
+        );
+
+        let gate = WaitableLatencyGate::new();
+        assert!(!gate.has_acquired_token());
+
+        // Timeout reports Busy without acquiring a token; PresentState records Busy (no false Shown).
+        let mut st = PresentState::new();
+        let mut probes = 0usize;
+        assert_eq!(
+            gate.poll_ready(|| {
+                probes += 1;
+                WaitableProbeResult::Timeout
+            }),
+            WaitableGateStatus::Busy
+        );
+        assert_eq!(probes, 1);
+        assert!(!gate.has_acquired_token());
+        st.on_waitable_busy();
+        assert_eq!(st.last_outcome(), PresentOutcome::Busy);
+
+        // Signaled acquires the single token; a second poll in the same tick (preflight + execute)
+        // returns Ready WITHOUT probing the kernel semaphore twice.
+        assert_eq!(
+            gate.poll_ready(|| {
+                probes += 1;
+                WaitableProbeResult::Signaled
+            }),
+            WaitableGateStatus::Ready
+        );
+        assert_eq!(probes, 2);
+        assert!(gate.has_acquired_token());
+        assert_eq!(
+            gate.poll_ready(|| {
+                probes += 1;
+                WaitableProbeResult::Timeout
+            }),
+            WaitableGateStatus::Ready
+        );
+        assert_eq!(probes, 2, "must not double-wait an already acquired token");
+
+        // Occluded or DeferredRetryWithoutDoNotWait did NOT queue a frame -> retain token so
+        // restore/retry does not deadlock waiting for a signal that will never arrive.
+        gate.on_present_outcome(DxgiPresentAction::Skipped {
+            invalidate_ages: true,
+        });
+        assert!(gate.has_acquired_token());
+        gate.on_present_outcome(DxgiPresentAction::DeferredRetryWithoutDoNotWait);
+        assert!(gate.has_acquired_token());
+
+        // Shown queues a frame -> releases token so next tick polls the semaphore again.
+        gate.on_present_outcome(DxgiPresentAction::Shown);
+        assert!(!gate.has_acquired_token());
+
+        // Next tick while frame is still in flight returns Busy.
+        assert_eq!(
+            gate.poll_ready(|| {
+                probes += 1;
+                WaitableProbeResult::Timeout
+            }),
+            WaitableGateStatus::Busy
+        );
+        assert_eq!(probes, 3);
+
+        // DXGI_ERROR_WAS_STILL_DRAWING rejected the present and queued nothing -> MUST retain the
+        // acquired token so the next retry proceeds without calling WaitForSingleObjectEx again,
+        // and only a subsequent successful Shown present consumes/clears the token.
+        assert_eq!(
+            gate.poll_ready(|| {
+                probes += 1;
+                WaitableProbeResult::Signaled
+            }),
+            WaitableGateStatus::Ready
+        );
+        assert_eq!(probes, 4);
+        assert!(gate.has_acquired_token());
+        let (mut first_present, mut present_idx) = (false, 1usize);
+        let was_still_drawing_action = st.on_present_result(
+            PresentHr::WasStillDrawing,
+            true,
+            &mut first_present,
+            &mut present_idx,
+        );
+        assert_eq!(
+            was_still_drawing_action,
+            DxgiPresentAction::Skipped {
+                invalidate_ages: true
+            }
+        );
+        assert_eq!(st.last_outcome(), PresentOutcome::Busy);
+        gate.on_present_outcome(was_still_drawing_action);
+        assert!(
+            gate.has_acquired_token(),
+            "WAS_STILL_DRAWING queued nothing and must retain the acquired token"
+        );
+        // Next retry proceeds immediately without re-probing WaitForSingleObjectEx.
+        assert_eq!(
+            gate.poll_ready(|| {
+                probes += 1;
+                WaitableProbeResult::Timeout
+            }),
+            WaitableGateStatus::Ready
+        );
+        assert_eq!(probes, 4);
+        // Once the retry actually queues a frame (Shown), the token is consumed cleanly.
+        let shown_action =
+            st.on_present_result(PresentHr::Ok, true, &mut first_present, &mut present_idx);
+        assert_eq!(shown_action, DxgiPresentAction::Shown);
+        gate.on_present_outcome(shown_action);
+        assert!(!gate.has_acquired_token());
+
+        // Unexpected handle failure fails open without hanging and without latching token_acquired.
+        assert_eq!(
+            gate.poll_ready(|| WaitableProbeResult::Failed),
+            WaitableGateStatus::Ready
+        );
+        assert!(!gate.has_acquired_token());
+
+        // Reset clears token state on swapchain recreation.
+        assert_eq!(
+            gate.poll_ready(|| WaitableProbeResult::Signaled),
+            WaitableGateStatus::Ready
+        );
+        assert!(gate.has_acquired_token());
+        gate.reset();
+        assert!(!gate.has_acquired_token());
+    }
+
+    #[test]
+    fn transparent_clear_tile_classification_and_clamping() {
+        assert_eq!(
+            classify_clear_tiles(&[], [800, 600]),
+            ClearTargetAction::Skip
+        );
+        assert_eq!(
+            classify_clear_tiles(&[[10, 10, 0, 20], [900, 700, 50, 50]], [800, 600]),
+            ClearTargetAction::Skip
+        );
+        assert_eq!(
+            classify_clear_tiles(&[[0, 0, 800, 600]], [800, 600]),
+            ClearTargetAction::FullTarget
+        );
+        assert_eq!(
+            classify_clear_tiles(&[[10, 10, 20, 20], [0, 0, 1000, 800]], [800, 600]),
+            ClearTargetAction::FullTarget
+        );
+        let tiles = [[16, 24, 64, 32], [780, 590, 100, 50], [900, 10, 40, 40]];
+        assert_eq!(
+            classify_clear_tiles(&tiles, [800, 600]),
+            ClearTargetAction::SubRects(2)
+        );
+        let rects: Vec<_> = clamped_clear_rects(&tiles, [800, 600]).collect();
+        assert_eq!(
+            rects,
+            vec![
+                D3d11Rect {
+                    left: 16,
+                    top: 24,
+                    right: 80,
+                    bottom: 56,
+                },
+                D3d11Rect {
+                    left: 780,
+                    top: 590,
+                    right: 800,
+                    bottom: 600,
+                },
+            ]
+        );
     }
 
     #[test]
