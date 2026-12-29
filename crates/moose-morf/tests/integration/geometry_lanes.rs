@@ -147,12 +147,12 @@ fn static_unkeyed_promotes_on_frame_3_and_keyed_promotes_immediately() {
     );
 }
 
-/// Regression (Blocker 4): A real `morf::Ui` + `geometry_lane(...)` scene must NOT emit a per-lane
+/// Regression (Blocker 4): A real `morf::Ui` + unkeyed `canvas(...)` scene must NOT emit a
 /// `KeyedSpan` that bypasses `PROMOTE_AFTER_FRAMES = 3`:
-/// - Across 200 animated meter/needle frames, `record_arena().tail()` stays `0` (inline ring only).
-/// - Once the lane holds steady for 3 identical frames, it automatically promotes to `RecordArena`.
+/// - Across 200 animated frames, `record_arena().tail()` stays `0` (inline ring only).
+/// - Once the draw holds steady for 3 identical frames, it automatically promotes to `RecordArena`.
 #[test]
-fn real_ui_geometry_lane_stays_inline_while_animating_and_promotes_when_static() {
+fn real_ui_unkeyed_canvas_stays_inline_while_animating_and_promotes_when_static() {
     use morf::prelude::*;
     use morf::raw::*;
 
@@ -161,20 +161,27 @@ fn real_ui_geometry_lane_stays_inline_while_animating_and_promotes_when_static()
     let mut enc = GpuSceneEncoder::new();
     enc.set_persistent_records(true);
 
-    // Frame 0: mount a real geometry_lane(needle) inside a Ui tree.
-    ui.set_lane_needle(
-        "dial",
-        0.1,
-        -2.3,
-        4.6,
-        2.5,
-        Color::from_rgb8(120, 205, 255),
-        0.15,
-        0.85,
-    );
+    let needle_draw = |norm: f32| {
+        let ang = -2.3 + 4.6 * norm;
+        let mut p = Path::new();
+        p.move_to(Point::new(60.0 + ang.sin() * 9.0, 60.0 - ang.cos() * 9.0));
+        p.line_to(Point::new(60.0 + ang.sin() * 51.0, 60.0 - ang.cos() * 51.0));
+        vec![Draw::stroke(
+            p,
+            Paint::Solid(Color::from_rgb8(120, 205, 255).to_linear_rgba().to_array()),
+            StrokeStyle {
+                width: 2.5,
+                cap: Cap::Round,
+                join: Join::Round,
+                ..StrokeStyle::default()
+            },
+        )]
+    };
+
+    // Frame 0: mount an unkeyed canvas inside a real Ui tree.
     ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
     ui.end_frame(
-        col([geometry_lane("dial").size(120.0, 120.0)])
+        col([canvas(needle_draw(0.1)).size(120.0, 120.0)])
             .pad(16.0)
             .size(240.0, 160.0),
     );
@@ -183,29 +190,24 @@ fn real_ui_geometry_lane_stays_inline_while_animating_and_promotes_when_static()
     assert_eq!(
         enc.record_arena().tail(),
         0,
-        "animated geometry_lane must NOT emit a KeyedSpan that immediately allocates RecordArena"
+        "animated unkeyed canvas must NOT emit a KeyedSpan that immediately allocates RecordArena"
     );
 
-    // 200 consecutive zero-rebuild animated frames: RecordArena tail stays strictly 0!
+    // 200 consecutive animated frames: RecordArena tail stays strictly 0!
     for f in 1..=200usize {
         let norm = (f as f32 * 0.0049).fract();
-        ui.set_lane_needle(
-            "dial",
-            norm,
-            -2.3,
-            4.6,
-            2.5,
-            Color::from_rgb8(120, 205, 255),
-            0.15,
-            0.85,
+        ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
+        ui.end_frame(
+            col([canvas(needle_draw(norm)).size(120.0, 120.0)])
+                .pad(16.0)
+                .size(240.0, 160.0),
         );
-        assert_eq!(ui.flush_geometry_lanes(), 1);
         enc.encode(ui.scene(), 1.0, [240, 160], None);
         enc.records_sent();
         assert_eq!(
             enc.record_arena().tail(),
             0,
-            "frame {f}: animated geometry_lane must stay in the inline style ring"
+            "frame {f}: animated unkeyed canvas must stay in the inline style ring"
         );
     }
 
@@ -219,7 +221,7 @@ fn real_ui_geometry_lane_stays_inline_while_animating_and_promotes_when_static()
     enc.encode(ui.scene(), 1.0, [240, 160], None);
     assert!(
         enc.record_arena().tail() > 0,
-        "3rd identical static frame of geometry_lane must promote to RecordArena"
+        "3rd identical static frame of unkeyed canvas must promote to RecordArena"
     );
 }
 

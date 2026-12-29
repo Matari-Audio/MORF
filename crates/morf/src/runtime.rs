@@ -15,7 +15,6 @@ use crate::dsl::{
     Len, Radius, Role, SpacingToken, TextAlign, block, body, col, f32_bits, measure_text_with_face,
     stack,
 };
-use crate::geometry_lane::{LaneBinding, LaneId, LaneStore, LaneValue};
 use crate::layout_el::{
     LayoutScratch, env_text_key, layout_slots, memo_has_scroll_key, text_size_for,
 };
@@ -387,7 +386,6 @@ pub struct Ui {
     plane_ctx: PlaneContext,
     slots: SlotTree,
     layout_scratch: LayoutScratch,
-    lanes: LaneStore,
     rects: FastMap<Id, Rect>,
     surface_flags: FastMap<Id, u8>,
     disabled_ids: Vec<Id>,
@@ -885,7 +883,6 @@ impl Ui {
             plane_ctx: PlaneContext::default(),
             slots: SlotTree::default(),
             layout_scratch: LayoutScratch::default(),
-            lanes: LaneStore::default(),
             viewport: Size::new(960.0, 600.0),
             viewport_state: crate::ViewportState::default(),
             min_size: Size::new(0.0, 0.0),
@@ -1248,7 +1245,6 @@ impl Ui {
         let root_slot = {
             let rec_env = ReconcileEnv {
                 memos: &ui.memos,
-                lanes: &ui.lanes,
                 rects: &ui.rects,
                 scroll_offsets: &ui.scroll_offsets,
                 hovered_scrollbar: ui.hovered_scrollbar,
@@ -2056,7 +2052,6 @@ impl Ui {
         self.last_scene.commands.insert(0, PaintCmd::PushClip(rect));
         self.last_scene.commands.push(PaintCmd::PopClip);
         self.slots.shift_root_cmds(1);
-        self.lanes.shift_all(1);
         for k in &mut self.last_scene.keyed {
             k.start += 1;
         }
@@ -2084,173 +2079,6 @@ impl Ui {
     #[must_use]
     pub fn slot_id_of(&self, id: impl Into<Id>) -> Option<SlotId> {
         self.slots.slot_id_of(id.into())
-    }
-
-    /// Updates a typed Geometry Lane without marking layout or tree structure dirty.
-    ///
-    /// Call [`Self::flush_geometry_lanes`] (or let [`crate::host::Driver::advance`] run its
-    /// zero-rebuild fast path) to patch the lane's emitted draws directly in place.
-    #[inline]
-    pub fn set_lane(&mut self, id: impl Into<LaneId>, value: LaneValue) {
-        self.lanes.set(id.into(), value);
-    }
-
-    /// Convenience setter for a level-meter geometry lane.
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub fn set_lane_meter(
-        &mut self,
-        id: impl Into<LaneId>,
-        level: f32,
-        peak: f32,
-        vertical: bool,
-        fill: Color,
-        peak_color: Color,
-        track: Color,
-        radius: f32,
-    ) {
-        self.set_lane(
-            id,
-            LaneValue::meter(level, peak, vertical, fill, peak_color, track, radius),
-        );
-    }
-
-    /// Convenience setter for a playhead cursor geometry lane.
-    #[inline]
-    pub fn set_lane_playhead(
-        &mut self,
-        id: impl Into<LaneId>,
-        norm: f32,
-        width: f32,
-        color: Color,
-        vertical: bool,
-    ) {
-        self.set_lane(id, LaneValue::playhead(norm, width, color, vertical));
-    }
-
-    /// Convenience setter for a rotary needle geometry lane.
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub fn set_lane_needle(
-        &mut self,
-        id: impl Into<LaneId>,
-        norm: f32,
-        start_angle: f32,
-        sweep_angle: f32,
-        thickness: f32,
-        color: Color,
-        inner_ratio: f32,
-        outer_ratio: f32,
-    ) {
-        self.set_lane(
-            id,
-            LaneValue::needle(
-                norm,
-                start_angle,
-                sweep_angle,
-                thickness,
-                color,
-                inner_ratio,
-                outer_ratio,
-            ),
-        );
-    }
-
-    /// Convenience setter for an oscilloscope trace geometry lane.
-    #[inline]
-    pub fn set_lane_scope(
-        &mut self,
-        id: impl Into<LaneId>,
-        samples: impl Into<Arc<[f32]>>,
-        thickness: f32,
-        color: Color,
-        baseline: Option<Color>,
-    ) {
-        self.set_lane(id, LaneValue::scope(samples, thickness, color, baseline));
-    }
-
-    /// Convenience setter for a drag-ghost geometry lane.
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub fn set_lane_ghost(
-        &mut self,
-        id: impl Into<LaneId>,
-        offset: [f32; 2],
-        size: [f32; 2],
-        fill: Color,
-        stroke: Option<(Color, f32)>,
-        radius: f32,
-        visible: bool,
-    ) {
-        self.set_lane(
-            id,
-            LaneValue::ghost(offset, size, fill, stroke, radius, visible),
-        );
-    }
-
-    /// Convenience setter for arbitrary local-space vector draws in a geometry lane.
-    #[inline]
-    pub fn set_lane_draws(&mut self, id: impl Into<LaneId>, draws: impl Into<Arc<[Draw]>>) {
-        self.set_lane(id, LaneValue::draws(draws));
-    }
-
-    /// Registers `initial` if `id` is not yet set and returns a [`crate::dsl::geometry_lane`] element.
-    #[inline]
-    pub fn lane(&mut self, id: impl Into<LaneId>, initial: LaneValue) -> El {
-        let lid = id.into();
-        self.lanes.ensure_initial(lid, initial);
-        crate::dsl::geometry_lane(lid)
-    }
-
-    /// Removes a geometry lane's stored value and binding.
-    #[inline]
-    pub fn remove_lane(&mut self, id: impl Into<LaneId>) {
-        self.lanes.remove(id.into());
-    }
-
-    /// Whether any active geometry lane has an unpatched update waiting.
-    #[inline]
-    #[must_use]
-    pub fn has_dirty_lanes(&self) -> bool {
-        self.lanes.has_dirty()
-    }
-
-    /// Patches ONLY dirty active geometry lanes directly into [`Self::scene`] with zero tree rebuilds
-    /// and zero layout passes. Returns the number of patched lane bindings.
-    #[inline]
-    pub fn flush_geometry_lanes(&mut self) -> usize {
-        self.lanes.flush_into_scene(&mut self.last_scene)
-    }
-
-    /// Returns the retained laid-out [`Rect`] for geometry lane `id`, if emitted.
-    #[inline]
-    #[must_use]
-    pub fn lane_rect(&self, id: impl Into<LaneId>) -> Option<Rect> {
-        self.lanes.rect(id.into())
-    }
-
-    /// Total zero-rebuild geometry lane patches applied over this `Ui`'s lifetime.
-    #[inline]
-    #[must_use]
-    pub const fn lane_patches(&self) -> u64 {
-        self.lanes.patches_applied()
-    }
-
-    /// Advances only the UI clock (used by [`crate::host::Driver`] on zero-rebuild geometry-lane frames).
-    #[inline]
-    pub(crate) fn tick_clock_only(&mut self, dt: f64) {
-        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        self.clock_s += dt;
-        self.last_dt = dt as f32;
-        self.edits.clear();
-        self.clicked_ids.clear();
-        self.double_clicked_ids.clear();
-        self.triple_clicked_ids.clear();
-        self.drag_deltas_px.clear();
-        self.dismissed_dialogs.clear();
-        self.frame_clipboard_out = None;
-        self.frame_clipboard_request = false;
-        self.frame_file_drag_out = None;
     }
 
     /// Reuses `build`'s subtree, layout key and emitted commands/hits across frames while `key` is unchanged.
@@ -3466,7 +3294,6 @@ impl Ui {
             let root_slot = {
                 let rec_env = ReconcileEnv {
                     memos: &self.memos,
-                    lanes: &self.lanes,
                     rects: &self.rects,
                     scroll_offsets: &self.scroll_offsets,
                     hovered_scrollbar: self.hovered_scrollbar,
@@ -3526,7 +3353,6 @@ impl Ui {
         let layer_pool = std::mem::take(&mut self.scratch_overlay_pool);
 
         self.keyed.begin_frame();
-        self.lanes.begin_emit();
         crate::dsl::keyed_fns_frame();
 
         let mut ctx = EmitCtx {
@@ -3621,16 +3447,6 @@ impl Ui {
         }
 
         let base_cmd_len = curr.cmds.len();
-        for &b in &curr.lanes {
-            self.lanes.record_binding(b);
-        }
-        if !overlay.lanes.is_empty() {
-            for mut b in overlay.lanes.drain(..) {
-                b.is_overlay = true;
-                self.lanes.record_binding(b);
-            }
-            self.lanes.shift_overlays(base_cmd_len);
-        }
         self.last_scene.keyed.clear();
         for ms in &curr.memo_spans {
             self.last_scene.keyed.push(crate::KeyedSpan {
@@ -3762,7 +3578,6 @@ impl Ui {
                 None => (self.focused, self.focus_visible) = (None, false),
             }
         }
-        self.lanes.clear_dirty_after_emit();
         self.slots.evict_budgeted();
         self.memos.end_frame();
         self.clipboard_write_result = None;
@@ -4262,7 +4077,6 @@ impl Ui {
                         | ElKind::Col
                         | ElKind::Grid(_)
                         | ElKind::Canvas(_)
-                        | ElKind::GeometryLane(_)
                 );
             if !el.pass_through && interactive {
                 pushed_hit_idx = push_hit(
@@ -4938,27 +4752,6 @@ impl Ui {
                         }
                     }
                 }
-                ElKind::GeometryLane(lane_id) => {
-                    let lane_id = *lane_id;
-                    let cmd_idx = ctx.cmds(is_overlay).len() as u32;
-                    let (draws, local_bounds, _drawing) = self.lanes.resolve_draws(lane_id, rect);
-                    inner_ink.add_shifted(local_bounds, rect.x, rect.y);
-                    ctx.cmds(is_overlay).push(PaintCmd::Draws {
-                        draws,
-                        offset: [rect.x, rect.y],
-                    });
-                    let binding = LaneBinding {
-                        lane_id,
-                        cmd_idx,
-                        rect,
-                        is_overlay,
-                    };
-                    if is_overlay {
-                        ctx.push_overlay_lane(binding);
-                    } else {
-                        ctx.curr.lanes.push(binding);
-                    }
-                }
                 _ => {}
             }
         }
@@ -5628,7 +5421,6 @@ fn step_focus_order(order: &[Id], focused: Option<Id>, reverse: bool) -> Option<
 struct OverlayLayer {
     cmds: Vec<PaintCmd>,
     hits: Vec<HitEntry>,
-    lanes: Vec<LaneBinding>,
     keyed: Vec<MemoKeyedSpan>,
 }
 impl OverlayLayer {
@@ -5636,25 +5428,17 @@ impl OverlayLayer {
     fn clear(&mut self) {
         self.cmds.clear();
         self.hits.clear();
-        self.lanes.clear();
         self.keyed.clear();
     }
     #[inline]
     fn is_empty(&self) -> bool {
-        self.cmds.is_empty()
-            && self.hits.is_empty()
-            && self.lanes.is_empty()
-            && self.keyed.is_empty()
+        self.cmds.is_empty() && self.hits.is_empty() && self.keyed.is_empty()
     }
     fn append_from(&mut self, child: &mut Self) {
         if child.is_empty() {
             return;
         }
         let base = self.cmds.len() as u32;
-        for mut b in child.lanes.drain(..) {
-            b.cmd_idx = b.cmd_idx.saturating_add(base);
-            self.lanes.push(b);
-        }
         for mut ms in child.keyed.drain(..) {
             ms.start = ms.start.saturating_add(base);
             self.keyed.push(ms);
@@ -5728,10 +5512,6 @@ impl EmitCtx {
         } else {
             &mut self.curr.hits
         }
-    }
-    #[inline]
-    fn push_overlay_lane(&mut self, binding: LaneBinding) {
-        self.active_overlay_mut().lanes.push(binding);
     }
     #[inline]
     fn push_overlay_keyed(&mut self, span: MemoKeyedSpan) {
@@ -6615,8 +6395,7 @@ mod hit_targets_tests {
 #[cfg(test)]
 mod nested_overlay_tests {
     use super::*;
-    use crate::dsl::{A11y, CanvasKey, Len, Pin, block, canvas_keyed, col, geometry_lane, stack};
-    use crate::geometry_lane::{LaneId, LaneValue};
+    use crate::dsl::{A11y, CanvasKey, Len, Pin, block, canvas_keyed, col, stack};
 
     fn btn(w: f32, h: f32, id: &str) -> El {
         block(w, h).control(A11y::new(id, "button")).id(id)
@@ -6965,30 +6744,17 @@ mod nested_overlay_tests {
     }
 
     #[test]
-    fn nested_overlay_geometry_lane_and_keyed_canvas_indices_align_after_flush() {
+    fn nested_overlay_keyed_canvas_indices_align() {
         let mut ui = Ui::default();
         let vp = Size::new(400.0, 300.0);
-        let outer_lane_id = LaneId::of("outer.lane");
-        let nested_lane_id = LaneId::of("nested.lane");
-        ui.set_lane(
-            outer_lane_id,
-            LaneValue::playhead(0.15, 2.0, Color::from_rgba8(120, 255, 40, 255), true),
-        );
-        ui.set_lane(
-            nested_lane_id,
-            LaneValue::playhead(0.25, 2.0, Color::from_rgba8(255, 80, 0, 255), true),
-        );
 
         let build = || {
-            let nested = col([
-                geometry_lane(nested_lane_id).size(80.0, 20.0),
-                canvas_keyed(CanvasKey::new(42).finish(), |_r| Vec::new()).size(60.0, 20.0),
-            ])
-            .overlay_at(100.0, 100.0);
+            let nested =
+                col([canvas_keyed(CanvasKey::new(42).finish(), |_r| Vec::new()).size(60.0, 20.0)])
+                    .overlay_at(100.0, 100.0);
 
             let outer = col([
                 block(60.0, 20.0).fill(Color::from_rgba8(50, 50, 50, 255)),
-                geometry_lane(outer_lane_id).size(80.0, 20.0),
                 canvas_keyed(CanvasKey::new(41).finish(), |_r| Vec::new()).size(60.0, 20.0),
                 nested,
                 block(60.0, 20.0).fill(Color::from_rgba8(90, 90, 90, 255)),
@@ -7005,22 +6771,6 @@ mod nested_overlay_tests {
         let _ = ui
             .frame(build(), Some(vp), Input::default(), 0.016)
             .unwrap();
-
-        // Update BOTH depth-1 and depth-2 lanes in-place without rebuilding tree:
-        // flush_geometry_lanes must patch both PaintCmd::Draws slots without double-shifting.
-        ui.set_lane(
-            outer_lane_id,
-            LaneValue::playhead(0.65, 2.0, Color::from_rgba8(255, 220, 0, 255), true),
-        );
-        ui.set_lane(
-            nested_lane_id,
-            LaneValue::playhead(0.75, 2.0, Color::from_rgba8(0, 200, 255, 255), true),
-        );
-        assert_eq!(
-            ui.flush_geometry_lanes(),
-            2,
-            "both depth-1 and depth-2 overlay lanes must patch in place at their exact flushed command indices"
-        );
 
         // Verify both depth-1 and depth-2 keyed canvas spans point to in-bounds PaintCmd::Draws
         // in exact stacking order: outer_keyed < later_outer_sibling < nested_keyed.

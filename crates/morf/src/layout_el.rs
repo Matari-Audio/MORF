@@ -119,7 +119,6 @@ pub(crate) fn el_own_layout_key_parts(
             .u64(u64::from(i.width()) << 32 | u64::from(i.height())),
         ElKind::Canvas(_) => non_text.u64(11),
         ElKind::Memo(u, id) => non_text.u64(12).u64(*u).u64(*id),
-        ElKind::GeometryLane(_) => non_text.u64(13),
     };
     for v in [*gap, pad[0], pad[1], pad[2], pad[3], *grow, *shrink] {
         non_text = non_text.f32_norm(v);
@@ -308,10 +307,7 @@ pub(crate) fn el_own_layout_key_parts(
         || pad_y > 0.0
         || (!scroll_y && gap_pos && matches!(kind, ElKind::Col) && el.children.len() > 1)
         || matches!(kind, ElKind::Text(_) | ElKind::Icon(_))
-        || (matches!(
-            kind,
-            ElKind::Canvas(_) | ElKind::Image(_) | ElKind::GeometryLane(_)
-        ) && matches!(height, Len::Px(_)));
+        || (matches!(kind, ElKind::Canvas(_) | ElKind::Image(_)) && matches!(height, Len::Px(_)));
 
     let non_text_hash = non_text.finish();
     let full_hash = match text_str {
@@ -831,11 +827,7 @@ fn measure_slot(
             }
             acc
         }
-        ElKind::Block
-        | ElKind::Spacer
-        | ElKind::Canvas(_)
-        | ElKind::GeometryLane(_)
-        | ElKind::Memo(_, _) => {
+        ElKind::Block | ElKind::Spacer | ElKind::Canvas(_) | ElKind::Memo(_, _) => {
             let (scroll_x, scroll_y) = el.resolved_scroll_axes();
             let ca = Size::new(
                 if scroll_x {
@@ -1070,7 +1062,7 @@ fn content_floor_h(el: &El, default_font: Option<&Font>, theme: &Theme, memos: &
             }
             sh + gap * n.saturating_sub(1) as f32
         }
-        ElKind::Canvas(_) | ElKind::Image(_) | ElKind::GeometryLane(_) => {
+        ElKind::Canvas(_) | ElKind::Image(_) => {
             if let Len::Px(v) = el.height {
                 return sanitize(v);
             } else {
@@ -1172,12 +1164,7 @@ fn compute_floor_slot(slots: &mut SlotTree, el: &El, slot_id: SlotId, memos: &Me
                 th + gap * n.div_ceil(cols).saturating_sub(1) as f32,
             )
         }
-        ElKind::Stack
-        | ElKind::Block
-        | ElKind::Canvas(_)
-        | ElKind::GeometryLane(_)
-        | ElKind::Spacer
-        | ElKind::Memo(_, _) => {
+        ElKind::Stack | ElKind::Block | ElKind::Canvas(_) | ElKind::Spacer | ElKind::Memo(_, _) => {
             let mut acc = Size::new(0.0, 0.0);
             for (raw_i, c) in el.children.iter().enumerate() {
                 let c = memos.resolve(c);
@@ -2528,7 +2515,6 @@ fn layout_positioned_overlay(
 mod tests {
     use super::*;
     use crate::dsl::{block, col, grid, row};
-    use crate::geometry_lane::LaneStore;
     use crate::slot_tree::ReconcileEnv;
 
     fn dump_slot_tree(slots: &SlotTree, id: SlotId, out: &mut String) {
@@ -2571,12 +2557,10 @@ mod tests {
         rects: &FastMap<Id, Rect>,
     ) -> ((Size, Size), String, bool) {
         let memos = MemoStore::default();
-        let lanes = LaneStore::default();
         let et = env_text_key(default_font, theme);
         slots.begin_frame_stats();
         let env = ReconcileEnv {
             memos: &memos,
-            lanes: &lanes,
             rects,
             scroll_offsets,
             hovered_scrollbar: None,

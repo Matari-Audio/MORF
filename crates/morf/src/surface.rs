@@ -10,8 +10,8 @@ use crate::dsl::{A11yRole, El, TextStr};
 use crate::renderer::intersect_core;
 use crate::slot_tree::{
     SF_CLIP, SF_DISABLED, SF_FOCUSABLE, SF_IN_OVERLAY, SF_OVERLAY_ROOT, SF_SURFACE, Slot, SlotId,
-    SlotTree, TAG_BLOCK, TAG_CANVAS, TAG_COL, TAG_FITS, TAG_GEOMETRY_LANE, TAG_GRID, TAG_ICON,
-    TAG_IMAGE, TAG_ROW, TAG_SPACER, TAG_STACK, TAG_TEXT, el_kind_tag,
+    SlotTree, TAG_BLOCK, TAG_CANVAS, TAG_COL, TAG_FITS, TAG_GRID, TAG_ICON, TAG_IMAGE, TAG_ROW,
+    TAG_SPACER, TAG_STACK, TAG_TEXT, el_kind_tag,
 };
 
 /// One resolved surface or container node in the live retained UI hierarchy, returned in
@@ -215,7 +215,7 @@ const fn surface_kind(kind_tag: u8, interactive: bool, has_surface: bool) -> &'s
         TAG_TEXT => "text",
         TAG_ICON => "icon",
         TAG_IMAGE => "image",
-        TAG_CANVAS | TAG_GEOMETRY_LANE => "canvas",
+        TAG_CANVAS => "canvas",
         TAG_SPACER => "spacer",
         _ if interactive => "control",
         TAG_STACK => "stack",

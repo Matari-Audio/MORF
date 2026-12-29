@@ -19,7 +19,6 @@ use crate::dsl::{
     A11y, BorderRamp, CanvasContent, CanvasKey, El, ElKind, ElRare, FastMap, Fill, Font, Id,
     Outline, Radius, Style, StyleExtra, f32_bits,
 };
-use crate::geometry_lane::{LaneBinding, LaneStore};
 use crate::layout_el::{el_own_layout_key_parts, text_intrinsic_key};
 use crate::renderer::{GroupSpan, PaintCmd};
 use crate::runtime::{Axis, HitEntry, Ink, MemoStore, ScrollBounds};
@@ -102,7 +101,6 @@ pub(crate) const TAG_ICON: u8 = 9;
 pub(crate) const TAG_IMAGE: u8 = 10;
 pub(crate) const TAG_CANVAS: u8 = 11;
 pub(crate) const TAG_MEMO: u8 = 12;
-pub(crate) const TAG_GEOMETRY_LANE: u8 = 13;
 
 #[inline]
 pub(crate) fn el_kind_tag(kind: &ElKind) -> u8 {
@@ -119,7 +117,6 @@ pub(crate) fn el_kind_tag(kind: &ElKind) -> u8 {
         ElKind::Image(_) => TAG_IMAGE,
         ElKind::Canvas(_) => TAG_CANVAS,
         ElKind::Memo(_, _) => TAG_MEMO,
-        ElKind::GeometryLane(_) => TAG_GEOMETRY_LANE,
     }
 }
 
@@ -331,7 +328,7 @@ pub(crate) struct MemoKeyedSpan {
     pub drawing: u64,
 }
 
-const EMIT_STREAM_COUNT: usize = 12;
+const EMIT_STREAM_COUNT: usize = 11;
 const STREAM_CMDS: usize = 0;
 const STREAM_HITS: usize = 1;
 const STREAM_RECTS: usize = 2;
@@ -341,9 +338,8 @@ const STREAM_FOCUS: usize = 5;
 const STREAM_TEXT_INPUTS: usize = 6;
 const STREAM_SCROLL_BOUNDS: usize = 7;
 const STREAM_GROUPS: usize = 8;
-const STREAM_LANES: usize = 9;
-const STREAM_MEMO_SPANS: usize = 10;
-const STREAM_ACCESS: usize = 11;
+const STREAM_MEMO_SPANS: usize = 9;
+const STREAM_ACCESS: usize = 10;
 
 /// Contiguous slice ranges inside [`EmitBuffers`] owned by one retained [`Slot`].
 #[derive(Debug, Clone, Default)]
@@ -434,7 +430,6 @@ pub(crate) struct EmitBuffers {
     pub text_inputs: Vec<(Id, bool)>,
     pub scroll_bounds: Vec<(Id, ScrollBounds)>,
     pub groups: Vec<GroupSpan>,
-    pub lanes: Vec<LaneBinding>,
     pub memo_spans: Vec<MemoKeyedSpan>,
     pub access: Vec<(Id, A11y)>,
 }
@@ -450,7 +445,6 @@ impl EmitBuffers {
         self.text_inputs.clear();
         self.scroll_bounds.clear();
         self.groups.clear();
-        self.lanes.clear();
         self.memo_spans.clear();
         self.access.clear();
     }
@@ -467,7 +461,6 @@ impl EmitBuffers {
             self.text_inputs.len() as u32,
             self.scroll_bounds.len() as u32,
             self.groups.len() as u32,
-            self.lanes.len() as u32,
             self.memo_spans.len() as u32,
             self.access.len() as u32,
         ]
@@ -488,8 +481,8 @@ impl EmitBuffers {
         }
     }
 
-    /// Splices all 12 emitted streams for a clean retained slot from `prev` into `self`,
-    /// relocating command indices in `groups`, `lanes`, and `memo_spans`.
+    /// Splices all 11 emitted streams for a clean retained slot from `prev` into `self`,
+    /// relocating command indices in `groups` and `memo_spans`.
     pub(crate) fn splice_from(
         &mut self,
         prev: &mut Self,
@@ -525,11 +518,6 @@ impl EmitBuffers {
             let mut g = *g;
             g.start = (g.start as i64 + cmd_delta).max(0) as usize;
             self.groups.push(g);
-        }
-        for l in &prev.lanes[rng(STREAM_LANES)] {
-            let mut l = *l;
-            l.cmd_idx = (i64::from(l.cmd_idx) + cmd_delta).max(0) as u32;
-            self.lanes.push(l);
         }
         if !inside_memo {
             if is_memo {
@@ -680,7 +668,6 @@ struct SlotEntry {
 /// Environment passed into [`SlotTree::reconcile`].
 pub(crate) struct ReconcileEnv<'a> {
     pub memos: &'a MemoStore,
-    pub lanes: &'a LaneStore,
     pub rects: &'a FastMap<Id, Rect>,
     pub scroll_offsets: &'a FastMap<Id, Vec2>,
     pub hovered_scrollbar: Option<(Id, Axis)>,
@@ -926,9 +913,6 @@ impl SlotTree {
     /// Shifts the root emit command span by `by` (O(1) adjustment for `clip_scene_to`).
     pub(crate) fn shift_root_cmds(&mut self, by: usize) {
         let delta = by as i64;
-        for l in &mut self.prev_emit.lanes {
-            l.cmd_idx = (i64::from(l.cmd_idx) + delta).max(0) as u32;
-        }
         for ms in &mut self.prev_emit.memo_spans {
             ms.start = (i64::from(ms.start) + delta).max(0) as u32;
         }
@@ -1254,8 +1238,7 @@ impl SlotTree {
             || always_dirty_paint
             || always_dirty_hit
             || has_live_shader
-            || cross_memo
-            || matches!(el.kind, ElKind::GeometryLane(_));
+            || cross_memo;
 
         for (i, child_el) in el.children.iter().enumerate() {
             let cid = self.slot(slot_id).children[i];
@@ -1449,9 +1432,6 @@ fn hash_el_paint_own(el: &El, env: &ReconcileEnv<'_>) -> (u64, bool, bool) {
         }
         ElKind::Memo(u, id) => {
             k = k.u64(12).u64(*u).u64(*id);
-        }
-        ElKind::GeometryLane(lane_id) => {
-            k = k.u64(13).u64(lane_id.raw()).u64(env.lanes.rev(*lane_id));
         }
     }
 

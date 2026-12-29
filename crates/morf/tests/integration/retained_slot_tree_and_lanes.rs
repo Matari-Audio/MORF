@@ -1,18 +1,18 @@
 //! Differential equivalence and work-reduction/damage oracles for Wave 4:
 //! Retained `Slot` Tree (`SlotId`, `DirtyFlags`, relayout boundaries, flat emit splicing,
-//! budgeted eviction) and Typed Geometry Lanes (zero-rebuild 60–144 Hz live overlays).
+//! and budgeted eviction).
 
 use morf::raw::Focus as _;
 use std::sync::Arc;
 
 use morf::geometry::Point;
-use morf::geometry::vector::{Cap, ColorStop, Draw, Join, Paint, Path, StrokeStyle};
+use morf::geometry::vector::{ColorStop, Draw, Paint, Path};
 use morf::host::{Driver, View};
 use morf::prelude::*;
 use morf::raw::*;
 use morf::{
-    Button, Image, ImageFormat, ImageStyle, Input, Key, KeyPress, LaneId, LaneValue, Mods, Pixmap,
-    PointerInput, Size, SoftwareRenderer, Ui, ValueToneMap,
+    Button, Image, ImageFormat, ImageStyle, Input, Key, KeyPress, Mods, Pixmap, PointerInput, Size,
+    SoftwareRenderer, Ui, ValueToneMap,
 };
 
 struct Rng(u64);
@@ -125,24 +125,6 @@ impl Default for TreeState {
 }
 
 fn build_varied_tree(ui: &mut Ui, st: &TreeState) -> El {
-    ui.set_lane_meter(
-        "diff_meter",
-        st.meter_level,
-        (st.meter_level + 0.1).min(1.0),
-        true,
-        Color::from_rgb8(60, 220, 120),
-        Color::from_rgb8(240, 240, 240),
-        Color::from_rgb8(28, 32, 38),
-        3.0,
-    );
-    ui.set_lane_playhead(
-        "diff_playhead",
-        st.playhead_norm,
-        2.0,
-        Color::from_rgb8(255, 190, 60),
-        true,
-    );
-
     // 1. Dynamic reorderable/insertable list inside a scrollable clipped container.
     let mut list_items: Vec<El> = st
         .item_order
@@ -232,7 +214,7 @@ fn build_varied_tree(ui: &mut Ui, st: &TreeState) -> El {
         .radius(6.0)
         .id("grid_box");
 
-    // 3. Labels with `.reserve(...)`, `Fits`, weld/union_weld, opacity, and geometry lanes.
+    // 3. Labels with `.reserve(...)`, `Fits`, weld/union_weld, opacity, and keyed dynamic canvases.
     let readout_row = row([
         text(st.leaf_labels[0].as_str())
             .reserve("-88.8 dB")
@@ -276,14 +258,40 @@ fn build_varied_tree(ui: &mut Ui, st: &TreeState) -> El {
         badge_row = badge_row.opacity(0.65);
     }
 
+    let meter_lvl = st.meter_level;
+    let playhead_norm = st.playhead_norm;
     let lane_stack = stack([
         block(120.0, 64.0)
             .fill(Color::from_rgb8(18, 20, 26))
             .radius(6.0),
-        geometry_lane("diff_meter").size(16.0, 56.0).nudge(8.0, 4.0),
-        geometry_lane("diff_playhead")
-            .size(84.0, 56.0)
-            .nudge(30.0, 4.0),
+        canvas_keyed(
+            CanvasKey::new(0x00D1_FF01).f32(meter_lvl).finish(),
+            move |r| {
+                let mut p = Path::new();
+                let bh = r.h * meter_lvl.clamp(0.0, 1.0);
+                p.rect(morf::geometry::Rect::new(0.0, r.h - bh, r.w, bh));
+                vec![Draw::fill(
+                    p,
+                    Paint::Solid(Color::from_rgb8(60, 220, 120).to_linear_rgba().to_array()),
+                )]
+            },
+        )
+        .size(16.0, 56.0)
+        .nudge(8.0, 4.0),
+        canvas_keyed(
+            CanvasKey::new(0x00D1_FF02).f32(playhead_norm).finish(),
+            move |r| {
+                let mut p = Path::new();
+                let x = (r.w * playhead_norm.clamp(0.0, 1.0)).clamp(0.0, (r.w - 2.0).max(0.0));
+                p.rect(morf::geometry::Rect::new(x, 0.0, 2.0, r.h));
+                vec![Draw::fill(
+                    p,
+                    Paint::Solid(Color::from_rgb8(255, 190, 60).to_linear_rgba().to_array()),
+                )]
+            },
+        )
+        .size(84.0, 56.0)
+        .nudge(30.0, 4.0),
     ])
     .size(120.0, 64.0)
     .clip()
@@ -363,7 +371,7 @@ fn build_varied_tree(ui: &mut Ui, st: &TreeState) -> El {
 
 /// Mandatory Differential Oracle: across 120 varied UI trees & mutations (flex, grid, stack, fits,
 /// wrap, clip, scroll, rotation, weld, opacity, blur, overlays, pin_to, insertions/removals/reorders,
-/// hover/focus/clicks, memo, and geometry lanes), assert the Retained `Slot` Tree produces
+/// hover/focus/clicks, memo, and keyed dynamic canvases), assert the Retained `Slot` Tree produces
 /// identical layout rects, identical hit-test results, and 0-bit identical RGBA8 pixels to a
 /// fresh full-rebuild pass.
 #[test]
@@ -667,187 +675,6 @@ fn single_leaf_color_and_reserved_label_update_touches_only_one_slot_with_zero_l
     assert_pixels_bit_exact(&px, &fresh_px2, "reserved label edit");
 }
 
-/// Zero-rebuild Geometry Lanes oracle: 2,000 frames of 60–144 Hz meter, playhead, needle, scope,
-/// and drag ghost updates through `Driver` run 0 `View::build` calls, 0 layout passes, maintain
-/// strictly flat slot memory, and match fresh full-rebuild RGBA8 pixels bit-for-bit.
-#[test]
-fn geometry_lanes_2000_frames_zero_rebuilds_zero_layout_flat_memory_and_bit_exact_pixels() {
-    struct LiveMeterView {
-        builds: usize,
-    }
-    impl View for LiveMeterView {
-        fn build(&mut self, _ui: &mut Ui) -> El {
-            self.builds += 1;
-            let static_panels = row((0..6usize).map(|p| {
-                col((0..5usize).map(move |r| {
-                    block(48.0, 14.0)
-                        .fill(Color::oklch(0.30 + 0.04 * r as f32, 0.08, p as f32 * 55.0))
-                        .radius(3.0)
-                }))
-                .gap(4.0)
-                .pad(4.0)
-                .fill(Color::from_rgb8(22, 24, 30))
-                .radius(5.0)
-            }))
-            .gap(6.0);
-
-            let live_strip = row([
-                geometry_lane("meter_l").size(20.0, 140.0),
-                geometry_lane("playhead").size(160.0, 140.0),
-                geometry_lane("needle").size(80.0, 80.0),
-                geometry_lane("scope").size(180.0, 80.0),
-            ])
-            .gap(10.0)
-            .pad(8.0)
-            .fill(Color::from_rgb8(20, 22, 28))
-            .radius(6.0);
-
-            stack([
-                col([static_panels, live_strip])
-                    .gap(10.0)
-                    .pad(10.0)
-                    .size(520.0, 320.0)
-                    .fill(Color::from_rgb8(14, 16, 20)),
-                geometry_lane("drag_ghost")
-                    .size(520.0, 320.0)
-                    .overlay()
-                    .pass_through(),
-            ])
-            .size(520.0, 320.0)
-        }
-    }
-
-    let (w, h) = (520u32, 320u32);
-    let mut driver = Driver::new(
-        LiveMeterView { builds: 0 },
-        Ui::new(Look::StudioDark),
-        Size::new(w as f32, h as f32),
-        1.0,
-    );
-    let mut ren = SoftwareRenderer::new(w, h);
-    let mut px = Pixmap::new(w, h);
-
-    let apply_lanes = |ui: &mut Ui, frame: usize| {
-        let t = frame as f32 * 0.037;
-        let lvl = t.sin() * 0.44 + 0.5;
-        let peak = (lvl + 0.06).min(1.0);
-        let play = ((frame % 240) as f32) / 239.0;
-        let samples: Arc<[f32]> = Arc::from(
-            (0..32)
-                .map(|i| ((t * 2.0 + i as f32 * 0.28).sin()) * 0.85)
-                .collect::<Vec<_>>(),
-        );
-        ui.set_lane_meter(
-            "meter_l",
-            lvl,
-            peak,
-            true,
-            Color::from_rgb8(70, 225, 130),
-            Color::from_rgb8(255, 240, 120),
-            Color::from_rgb8(28, 32, 40),
-            3.0,
-        );
-        ui.set_lane_playhead("playhead", play, 2.0, Color::from_rgb8(255, 165, 50), true);
-        ui.set_lane_needle(
-            "needle",
-            lvl,
-            -2.35,
-            4.7,
-            2.5,
-            Color::from_rgb8(120, 205, 255),
-            0.2,
-            0.85,
-        );
-        ui.set_lane_scope(
-            "scope",
-            samples,
-            1.5,
-            Color::from_rgb8(110, 240, 200),
-            Some(Color::from_rgba8(255, 255, 255, 40)),
-        );
-        ui.set_lane_ghost(
-            "drag_ghost",
-            [40.0 + (frame % 180) as f32, 30.0 + (frame % 90) as f32],
-            [48.0, 24.0],
-            Color::from_rgba8(110, 180, 255, 90),
-            Some((Color::from_rgb8(160, 210, 255), 1.5)),
-            5.0,
-            frame % 2 == 0,
-        );
-    };
-
-    // Frame 0: initial build + layout.
-    apply_lanes(driver.ui_mut(), 0);
-    let f0 = driver.advance(1.0 / 120.0).expect("initial frame");
-    ren.render_scene_scaled(f0.scene, 1.0, &mut px);
-    assert_eq!(driver.view().builds, 1);
-    let base_layout_passes = driver.ui().layout_passes();
-    let base_live_slots = driver.ui().live_slots();
-    let base_arena_len = driver.ui().slot_stats().arena_len;
-
-    // 2,000 consecutive 120 FPS geometry-lane updates!
-    for f in 1..=2000usize {
-        apply_lanes(driver.ui_mut(), f);
-        assert!(
-            driver.wants_frame(),
-            "frame {f}: Driver::wants_frame must be true when lanes are dirty"
-        );
-        let frame = driver
-            .advance(1.0 / 120.0)
-            .expect("geometry lane update must produce a frame");
-
-        // Verify bit-exact RGBA8 pixel parity against a brand-new full rebuild at checkpoints!
-        if matches!(f, 1 | 2 | 17 | 250 | 999 | 2000) {
-            ren.render_scene_scaled(frame.scene, 1.0, &mut px);
-            let mut fresh = Driver::new(
-                LiveMeterView { builds: 0 },
-                Ui::new(Look::StudioDark),
-                Size::new(w as f32, h as f32),
-                1.0,
-            );
-            apply_lanes(fresh.ui_mut(), f);
-            let ff = fresh.advance(1.0 / 120.0).expect("fresh frame");
-            let mut fresh_ren = SoftwareRenderer::new(w, h);
-            let mut fresh_px = Pixmap::new(w, h);
-            fresh_ren.render_scene_scaled(ff.scene, 1.0, &mut fresh_px);
-            assert_pixels_bit_exact(&px, &fresh_px, &format!("geometry lane frame {f}"));
-        } else {
-            let _ = frame;
-        }
-
-        // Verify zero rebuilds, zero layouts, and strictly flat slot memory every frame!
-        assert_eq!(
-            driver.view().builds,
-            1,
-            "frame {f}: geometry-lane update must NEVER call View::build"
-        );
-        assert_eq!(
-            driver.ui().layout_passes(),
-            base_layout_passes,
-            "frame {f}: geometry-lane update must NEVER run layout"
-        );
-        assert_eq!(
-            driver.ui().live_slots(),
-            base_live_slots,
-            "frame {f}: live_slots must remain strictly flat"
-        );
-        assert_eq!(
-            driver.ui().slot_stats().arena_len,
-            base_arena_len,
-            "frame {f}: slot arena must remain strictly flat"
-        );
-    }
-
-    assert_eq!(
-        driver.ui().lane_patches(),
-        2000 * 5,
-        "all 5 lanes must have been patched cleanly across 2,000 frames"
-    );
-    // Once flushed with no new lane updates, Driver returns to 0-Hz idle.
-    assert!(!driver.wants_frame());
-    assert!(driver.advance(1.0 / 120.0).is_none());
-}
-
 /// Flat-memory stability oracle across 2,000 frames of continuous dynamic node insertion/removal.
 #[test]
 fn slot_tree_flat_memory_across_2000_frames_of_dynamic_churn() {
@@ -882,74 +709,6 @@ fn slot_tree_flat_memory_across_2000_frames_of_dynamic_churn() {
         final_stats.live_slots <= 30,
         "live_slots must match active tree size, got {final_stats:?}"
     );
-}
-
-/// Custom geometry lane (`LaneValue::custom` & `LaneValue::draws`) inside a clipped container
-/// matches fresh rebuild bit-for-bit.
-#[test]
-fn custom_geometry_lane_inside_clip_matches_fresh_rebuild() {
-    let (w, h) = (240u32, 160u32);
-    let vp = Size::new(w as f32, h as f32);
-    let mut ui = Ui::new(Look::StudioDark);
-    let mut ren = SoftwareRenderer::new(w, h);
-    let mut px = Pixmap::new(w, h);
-
-    let lane_id = LaneId::of("custom_arc");
-    let make_val = |phase: f32| {
-        LaneValue::custom(move |r| {
-            let mut p = Path::new();
-            p.arc(
-                Point::new(r.w * 0.5, r.h * 0.5),
-                r.w.min(r.h) * 0.42,
-                -2.0,
-                4.0 * phase,
-            );
-            vec![Draw::stroke(
-                p,
-                Paint::Solid([0.95, 0.55, 0.15, 1.0]),
-                StrokeStyle {
-                    width: 3.0,
-                    cap: Cap::Round,
-                    join: Join::Round,
-                    ..StrokeStyle::default()
-                },
-            )]
-        })
-    };
-
-    ui.set_lane(lane_id, make_val(0.3));
-    ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
-    ui.end_frame(
-        col([geometry_lane(lane_id).size(100.0, 100.0)])
-            .pad(12.0)
-            .size(124.0, 124.0)
-            .clip()
-            .fill(Color::from_rgb8(20, 22, 28)),
-    );
-    ren.render_scene_scaled(ui.scene(), 1.0, &mut px);
-    assert!(ui.lane_rect(lane_id).is_some());
-
-    // Patch custom lane with 0 rebuild & 0 layout.
-    let passes = ui.layout_passes();
-    ui.set_lane(lane_id, make_val(0.85));
-    assert_eq!(ui.flush_geometry_lanes(), 1);
-    assert_eq!(ui.layout_passes(), passes);
-    ren.render_scene_scaled(ui.scene(), 1.0, &mut px);
-
-    let mut fresh_ui = Ui::new(Look::StudioDark);
-    fresh_ui.set_lane(lane_id, make_val(0.85));
-    fresh_ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
-    fresh_ui.end_frame(
-        col([geometry_lane(lane_id).size(100.0, 100.0)])
-            .pad(12.0)
-            .size(124.0, 124.0)
-            .clip()
-            .fill(Color::from_rgb8(20, 22, 28)),
-    );
-    let mut fresh_ren = SoftwareRenderer::new(w, h);
-    let mut fresh_px = Pixmap::new(w, h);
-    fresh_ren.render_scene_scaled(fresh_ui.scene(), 1.0, &mut fresh_px);
-    assert_pixels_bit_exact(&px, &fresh_px, "custom geometry lane inside clip");
 }
 
 /// Idempotent `set_default_font` and `fallback_font` must not bust retained slot splicing or memo replay.
@@ -1006,7 +765,7 @@ fn memo_with_fewer_than_four_children_preserves_child_group_ranges_on_splice() {
     let mut ren = SoftwareRenderer::new(w, h);
     let mut px = Pixmap::new(w, h);
 
-    let build = |ui: &mut Ui, accent: Color, rev: u64| {
+    let build = |ui: &mut Ui, accent: Color, rev: u64, lvl: f32| {
         // Memo has only 2 direct children (< 4), where child 0 is a 5-child row (emits a GroupSpan)
         // and child 1 is a mutable color badge so memo rebuilds while child 0 splices cleanly!
         let memo_panel = ui.memo(1001, rev, |ui| {
@@ -1022,7 +781,17 @@ fn memo_with_fewer_than_four_children_preserves_child_group_ranges_on_splice() {
             let badge = block(44.0, 24.0).fill(accent).radius(4.0).id("memo_badge");
             col([static_group, badge]).gap(8.0).pad(8.0)
         });
-        row([memo_panel, geometry_lane("side_meter").size(24.0, 120.0)])
+        let side_meter = canvas_keyed(CanvasKey::new(0x51DE).f32(lvl).finish(), move |r| {
+            let mut p = Path::new();
+            let bh = r.h * lvl.clamp(0.0, 1.0);
+            p.rect(morf::geometry::Rect::new(0.0, r.h - bh, r.w, bh));
+            vec![Draw::fill(
+                p,
+                Paint::Solid(Color::from_rgb8(70, 225, 130).to_linear_rgba().to_array()),
+            )]
+        })
+        .size(24.0, 120.0);
+        row([memo_panel, side_meter])
             .gap(12.0)
             .pad(8.0)
             .size(w as f32, h as f32)
@@ -1034,18 +803,8 @@ fn memo_with_fewer_than_four_children_preserves_child_group_ranges_on_splice() {
         (1, Color::from_rgb8(80, 210, 130), 0.75),
         (2, Color::from_rgb8(90, 150, 240), 0.55),
     ] {
-        ui.set_lane_meter(
-            "side_meter",
-            lvl,
-            (lvl + 0.1).min(1.0),
-            true,
-            Color::from_rgb8(70, 225, 130),
-            Color::from_rgb8(255, 240, 120),
-            Color::from_rgb8(28, 32, 40),
-            2.0,
-        );
         ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
-        let el = build(&mut ui, color, rev);
+        let el = build(&mut ui, color, rev, lvl);
         ui.end_frame(el);
         ren.render_scene_scaled(ui.scene(), 1.0, &mut px);
 
@@ -1058,228 +817,14 @@ fn memo_with_fewer_than_four_children_preserves_child_group_ranges_on_splice() {
             );
         }
         let mut fresh_ui = Ui::new(Look::StudioDark);
-        fresh_ui.set_lane_meter(
-            "side_meter",
-            lvl,
-            (lvl + 0.1).min(1.0),
-            true,
-            Color::from_rgb8(70, 225, 130),
-            Color::from_rgb8(255, 240, 120),
-            Color::from_rgb8(28, 32, 40),
-            2.0,
-        );
         fresh_ui.begin_frame(Input::default(), vp, 1.0 / 60.0);
-        let fresh_el = build(&mut fresh_ui, color, rev);
+        let fresh_el = build(&mut fresh_ui, color, rev, lvl);
         fresh_ui.end_frame(fresh_el);
         let mut fresh_ren = SoftwareRenderer::new(w, h);
         let mut fresh_px = Pixmap::new(w, h);
         fresh_ren.render_scene_scaled(fresh_ui.scene(), 1.0, &mut fresh_px);
         assert_pixels_bit_exact(&px, &fresh_px, &format!("compact memo splice rev {rev}"));
     }
-}
-
-/// Regression (Blocker 5): Hostile NaN/Inf inputs in `local_rect`, `Needle`, and `Ghost` must produce
-/// zero non-finite coordinates and never panic.
-#[test]
-fn geometry_lane_to_draws_guards_nan_and_infinity() {
-    let meter = LaneValue::meter(
-        f32::NAN,
-        f32::INFINITY,
-        true,
-        Color::from_rgb8(70, 220, 130),
-        Color::from_rgb8(255, 240, 120),
-        Color::from_rgb8(28, 32, 40),
-        f32::NAN,
-    );
-    for bad_rect in [
-        Rect {
-            x: 0.0,
-            y: 0.0,
-            w: f32::NAN,
-            h: 40.0,
-        },
-        Rect {
-            x: 0.0,
-            y: 0.0,
-            w: f32::INFINITY,
-            h: 40.0,
-        },
-        Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 40.0,
-            h: f32::NEG_INFINITY,
-        },
-    ] {
-        assert!(
-            meter.to_draws(bad_rect).is_empty(),
-            "non-finite local_rect {bad_rect:?} must produce empty draws"
-        );
-    }
-
-    let ok_rect = Rect {
-        x: 0.0,
-        y: 0.0,
-        w: 64.0,
-        h: 64.0,
-    };
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let bad_needles = [
-            LaneValue::needle(
-                0.5,
-                bad,
-                4.0,
-                2.0,
-                Color::from_rgb8(255, 255, 255),
-                0.2,
-                0.8,
-            ),
-            LaneValue::needle(
-                0.5,
-                -2.0,
-                bad,
-                2.0,
-                Color::from_rgb8(255, 255, 255),
-                0.2,
-                0.8,
-            ),
-            LaneValue::needle(
-                0.5,
-                -2.0,
-                4.0,
-                2.0,
-                Color::from_rgb8(255, 255, 255),
-                bad,
-                0.8,
-            ),
-            LaneValue::needle(
-                0.5,
-                -2.0,
-                4.0,
-                2.0,
-                Color::from_rgb8(255, 255, 255),
-                0.2,
-                bad,
-            ),
-        ];
-        for n in bad_needles {
-            assert!(
-                n.to_draws(ok_rect).is_empty(),
-                "non-finite Needle parameter must produce empty draws"
-            );
-        }
-        let bad_ghosts = [
-            LaneValue::ghost(
-                [bad, 10.0],
-                [20.0, 20.0],
-                Color::from_rgb8(255, 255, 255),
-                None,
-                4.0,
-                true,
-            ),
-            LaneValue::ghost(
-                [10.0, bad],
-                [20.0, 20.0],
-                Color::from_rgb8(255, 255, 255),
-                None,
-                4.0,
-                true,
-            ),
-            LaneValue::ghost(
-                [10.0, 10.0],
-                [bad, 20.0],
-                Color::from_rgb8(255, 255, 255),
-                None,
-                4.0,
-                true,
-            ),
-            LaneValue::ghost(
-                [10.0, 10.0],
-                [20.0, bad],
-                Color::from_rgb8(255, 255, 255),
-                None,
-                4.0,
-                true,
-            ),
-        ];
-        for g in bad_ghosts {
-            assert!(
-                g.to_draws(ok_rect).is_empty(),
-                "non-finite Ghost parameter must produce empty draws"
-            );
-        }
-    }
-}
-
-/// Regression (Blocker 6): Setting a dirty value on an UNMOUNTED geometry lane must NOT wake `Driver`
-/// out of 0-Hz idle (neither when idle nor during pure-hover skip), and when that lane is later
-/// mounted it renders the latest value immediately.
-#[test]
-fn unmounted_dirty_lane_does_not_wake_driver() {
-    struct MountedOneLaneView {
-        show_extra: bool,
-        builds: usize,
-    }
-    impl View for MountedOneLaneView {
-        fn build(&mut self, _ui: &mut Ui) -> El {
-            self.builds += 1;
-            let mut kids = vec![geometry_lane("mounted_lane").size(40.0, 80.0)];
-            if self.show_extra {
-                kids.push(geometry_lane("unmounted_lane").size(40.0, 80.0));
-            }
-            row(kids).gap(8.0).size(160.0, 100.0)
-        }
-        fn still(&self, _ui: &Ui) -> bool {
-            true
-        }
-    }
-
-    let mut driver = Driver::new(
-        MountedOneLaneView {
-            show_extra: false,
-            builds: 0,
-        },
-        Ui::new(Look::StudioDark),
-        Size::new(160.0, 100.0),
-        1.0,
-    );
-    assert!(driver.advance(1.0 / 60.0).is_some());
-    assert_eq!(driver.view().builds, 1);
-    assert!(!driver.wants_frame());
-
-    // Mutate an UNMOUNTED lane while another lane is mounted -> Driver MUST stay 0-Hz idle!
-    driver.set_lane(
-        "unmounted_lane",
-        LaneValue::playhead(0.5, 2.0, Color::from_rgb8(255, 160, 40), true),
-    );
-    assert!(
-        !driver.wants_frame(),
-        "unmounted dirty lane must NOT make Driver::wants_frame() return true"
-    );
-    assert!(
-        driver.advance(1.0 / 60.0).is_none(),
-        "unmounted dirty lane must NOT wake Driver::advance()"
-    );
-    // Pure hover move while unmounted lane is dirty must also stay idle.
-    let mut hover = Input::default();
-    hover.pointer.pos = Some(Vec2::new(10.0, 10.0));
-    driver.push_input(hover);
-    assert!(
-        driver.advance(1.0 / 60.0).is_none(),
-        "pure hover with only an unmounted dirty lane must not produce a frame"
-    );
-    assert_eq!(driver.ui().lane_patches(), 0);
-    assert_eq!(driver.view().builds, 1);
-
-    // Mutating the MOUNTED lane DOES wake Driver and applies 1 patch with 0 rebuilds.
-    driver.set_lane(
-        "mounted_lane",
-        LaneValue::playhead(0.75, 2.0, Color::from_rgb8(90, 220, 160), true),
-    );
-    assert!(driver.wants_frame());
-    assert!(driver.advance(1.0 / 60.0).is_some());
-    assert_eq!(driver.ui().lane_patches(), 1);
-    assert_eq!(driver.view().builds, 1);
 }
 
 /// Regression (Hardening 2 & 3):
@@ -1876,145 +1421,6 @@ fn gesture_excursion_and_trail_classify_out_and_back_as_drag_not_click() {
     assert!(
         !ui.clicked("pad"),
         "releasing back at press_pos after trail excursion must not classify as click"
-    );
-}
-
-#[test]
-fn lane_only_ticks_do_not_postpone_tooltip_deadline_and_clear_clipboard() {
-    struct TipLaneView {
-        emit_clip: bool,
-    }
-    impl View for TipLaneView {
-        fn build(&mut self, ui: &mut Ui) -> El {
-            if self.emit_clip {
-                ui.set_clipboard("one-shot-copy");
-                ui.request_clipboard();
-                self.emit_clip = false;
-            }
-            row([
-                block(80.0, 40.0).id("tip_target").tip("Gain trim"),
-                geometry_lane("meter").size(40.0, 40.0),
-            ])
-            .size(200.0, 80.0)
-        }
-    }
-
-    let mut driver = Driver::new(
-        TipLaneView { emit_clip: true },
-        Ui::new(Look::StudioDark),
-        Size::new(200.0, 80.0),
-        1.0,
-    );
-
-    // Frame 0: initial build emits one-shot clipboard output + request.
-    {
-        let fr = driver.advance(0.016).expect("initial frame");
-        assert_eq!(fr.clipboard.as_deref(), Some("one-shot-copy"));
-        assert!(fr.request_clipboard);
-    }
-
-    // Hover the tooltip target: tooltip is pending and repaint_after must be armed.
-    let mut hover = Input::default();
-    hover.pointer.pos = Some(Vec2::new(20.0, 20.0));
-    driver.push_input(hover);
-    {
-        let fr = driver.advance(0.016).expect("hover frame");
-        assert!(fr.tip.is_none(), "tooltip should not appear immediately");
-        assert!(
-            fr.repaint_after.is_some(),
-            "pending tooltip deadline must arm Frame::repaint_after"
-        );
-    }
-
-    // Drive continuous 60 Hz lane-only ticks for > 600ms; tooltip MUST still fire on deadline,
-    // and transient clipboard outputs must stay cleared on lane-only ticks.
-    let mut saw_tip = false;
-    for i in 0..45 {
-        driver.set_lane(
-            "meter",
-            LaneValue::playhead(
-                (i as f32 * 0.02) % 1.0,
-                2.0,
-                Color::from_rgb8(80, 220, 120),
-                true,
-            ),
-        );
-        if let Some(fr) = driver.advance(0.016) {
-            assert!(
-                fr.clipboard.is_none(),
-                "lane-only tick leaked stale clipboard"
-            );
-            assert!(
-                !fr.request_clipboard,
-                "lane-only tick leaked stale request_clipboard"
-            );
-            if let Some((txt, _)) = &fr.tip {
-                assert_eq!(txt, "Gain trim");
-                saw_tip = true;
-                break;
-            }
-        }
-    }
-    assert!(
-        saw_tip,
-        "continuous lane-only ticks postponed tooltip indefinitely"
-    );
-}
-
-#[test]
-fn geometry_lane_remove_and_recreate_monotonic_revision() {
-    let (w, h) = (120u32, 60u32);
-    let size = Size::new(w as f32, h as f32);
-    let mut ui = Ui::new(Look::StudioDark);
-    let mut ren = SoftwareRenderer::new(w, h);
-    let mut px1 = Pixmap::new(w, h);
-    let mut px2 = Pixmap::new(w, h);
-
-    let mut rect_path = Path::new();
-    rect_path.rect(morf::geometry::Rect::new(0.0, 0.0, 60.0, 40.0));
-    ui.set_lane(
-        "dyn_lane",
-        LaneValue::Draws(Arc::from([Draw::Fill {
-            path: rect_path.clone(),
-            paint: Paint::Solid([1.0, 0.0, 0.0, 1.0]),
-            rule: morf::geometry::vector::FillRule::NonZero,
-        }])),
-    );
-    let f1 = ui
-        .frame(
-            geometry_lane("dyn_lane").size(60.0, 40.0),
-            Some(size),
-            Input::default(),
-            0.016,
-        )
-        .expect("f1");
-    ren.render_scene_scaled(f1.scene, 1.0, &mut px1);
-
-    // Remove and recreate the same LaneId with a new color.
-    // A per-lane revision resetting to 1 would collide with the cached slot revision.
-    ui.remove_lane("dyn_lane");
-    ui.set_lane(
-        "dyn_lane",
-        LaneValue::Draws(Arc::from([Draw::Fill {
-            path: rect_path,
-            paint: Paint::Solid([0.0, 1.0, 0.0, 1.0]),
-            rule: morf::geometry::vector::FillRule::NonZero,
-        }])),
-    );
-    let f2 = ui
-        .frame(
-            geometry_lane("dyn_lane").size(60.0, 40.0),
-            Some(size),
-            Input::default(),
-            0.016,
-        )
-        .expect("f2");
-    ren.render_scene_scaled(f2.scene, 1.0, &mut px2);
-
-    assert_ne!(
-        px1.data(),
-        px2.data(),
-        "removing and recreating a geometry lane must produce a monotonic revision and repaint"
     );
 }
 
