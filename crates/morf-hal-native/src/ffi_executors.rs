@@ -1096,6 +1096,18 @@ impl GpuPresenter {
         self.needs_full_frame_effects(frame, &crate::GpuFrameEffects::EMPTY)
     }
 
+    /// Whether submitting `damage` with `hdr_peak` and `effects` would switch between the 8-bit
+    /// direct and RGBA16F HDR render targets (requiring [`FrameDamage::Full`]).
+    #[must_use]
+    pub fn switches_target(&self, hdr_peak: f32, effects: bool, damage: &FrameDamage) -> bool {
+        #[cfg(native_gpu)]
+        if let Some(dev) = self.gpu_device() {
+            return dev.switches_target(hdr_peak, effects, damage_bounds(damage));
+        }
+        let _ = (hdr_peak, effects, damage);
+        false
+    }
+
     #[must_use]
     pub fn needs_full_frame_effects(
         &self,
@@ -1103,15 +1115,14 @@ impl GpuPresenter {
         fx: &crate::GpuFrameEffects<'_>,
     ) -> bool {
         #[cfg(native_gpu)]
-        if let Some(dev) = self.gpu_device() {
-            return dev.switches_target(
-                hdr_peak(frame),
-                frame_has_effects(frame, fx),
-                damage_bounds(&frame.damage),
-            );
+        {
+            self.switches_target(hdr_peak(frame), frame_has_effects(frame, fx), &frame.damage)
         }
-        let _ = (frame, fx);
-        false
+        #[cfg(not(native_gpu))]
+        {
+            let _ = (frame, fx);
+            false
+        }
     }
 
     #[must_use]

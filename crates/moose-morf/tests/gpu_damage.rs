@@ -863,7 +863,12 @@ fn backdrop_blur_toggle_under_partial_damage_never_falls_back() {
     for step in 0..35u32 {
         ed.driver_mut().view_mut().pulse = 0.2 + 0.02 * (step as f32);
         ed.driver_mut().view_mut().dirty = true;
+        let enc_before = ed.gpu_scene_encode_count();
         ed.tick(1.0 / 60.0).expect("blur OFF partial frame");
+        assert!(
+            ed.gpu_scene_encode_count() - enc_before <= 1,
+            "step {step}: blur OFF + HDR_HOLD transition must execute <= 1 scene encode"
+        );
         assert_eq!(
             ed.fallback_counts().submit_failed,
             0,
@@ -911,7 +916,12 @@ fn backdrop_blur_toggle_under_partial_damage_never_falls_back() {
     for step in 0..35u32 {
         ed.driver_mut().view_mut().pulse = 0.25 + 0.015 * (step as f32);
         ed.driver_mut().view_mut().dirty = true;
+        let enc_before = ed.gpu_scene_encode_count();
         ed.tick(1.0 / 60.0).expect("layer OFF partial frame");
+        assert!(
+            ed.gpu_scene_encode_count() - enc_before <= 1,
+            "step {step}: PushLayer OFF + HDR_HOLD transition must execute <= 1 scene encode"
+        );
     }
     assert!(
         ed.gpu_presenter_mut()
@@ -924,4 +934,773 @@ fn backdrop_blur_toggle_under_partial_damage_never_falls_back() {
     assert_eq!(fb.submit_failed, 0, "fallbacks={fb:?}");
     assert_eq!(fb.not_dispatched, 0, "fallbacks={fb:?}");
     assert!(fb.encode.iter().all(|&n| n == 0), "fallbacks={fb:?}");
+}
+
+#[test]
+fn single_damage_plan_max_one_encode_across_partial_compute_resize_expose_and_reveal() {
+    use moose_morf::{
+        ComputeBinding, ComputeBindingDesc, ComputeBindingKind, ComputeDispatch, ComputeOp,
+        ComputePipelineDesc, ComputePipelineId, GpuComputeHandle,
+    };
+    use morf::geometry::{Image, ImageFilter, ImageFormat, ImageStyle, Rect};
+    use morf::raw::canvas;
+    use std::time::{Duration, Instant};
+
+    const W: u32 = 192;
+    const H: u32 = 128;
+    const FILL_PIPE: ComputePipelineId = ComputePipelineId(902);
+    const FILL_SPVASM: &str = r#"OpCapability Shader
+%1 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %2 "main" %gl_GlobalInvocationID
+OpExecutionMode %2 LocalSize 16 16 1
+OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+OpDecorate %_struct_4 Block
+OpMemberDecorate %_struct_4 0 Offset 0
+OpMemberDecorate %_struct_4 1 Offset 4
+OpMemberDecorate %_struct_4 2 Offset 8
+OpMemberDecorate %_struct_4 3 Offset 12
+OpMemberDecorate %_struct_4 4 Offset 16
+OpMemberDecorate %_struct_4 5 Offset 20
+OpMemberDecorate %_struct_4 6 Offset 24
+OpMemberDecorate %_struct_4 7 Offset 28
+OpDecorate %5 NonReadable
+OpDecorate %5 Binding 0
+OpDecorate %5 DescriptorSet 0
+OpDecorate %gl_WorkGroupSize BuiltIn WorkgroupSize
+%void = OpTypeVoid
+%8 = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_GlobalInvocationID = OpVariable %_ptr_Input_v3uint Input
+%uint_0 = OpConstant %uint 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+%uint_1 = OpConstant %uint 1
+%bool = OpTypeBool
+%float = OpTypeFloat 32
+%_struct_4 = OpTypeStruct %uint %uint %uint %uint %float %float %float %float
+%_ptr_PushConstant__struct_4 = OpTypePointer PushConstant %_struct_4
+%18 = OpVariable %_ptr_PushConstant__struct_4 PushConstant
+%int = OpTypeInt 32 1
+%int_2 = OpConstant %int 2
+%_ptr_PushConstant_uint = OpTypePointer PushConstant %uint
+%int_3 = OpConstant %int 3
+%23 = OpTypeImage %float 2D 0 0 0 2 Rgba8
+%_ptr_UniformConstant_23 = OpTypePointer UniformConstant %23
+%5 = OpVariable %_ptr_UniformConstant_23 UniformConstant
+%int_0 = OpConstant %int 0
+%int_1 = OpConstant %int 1
+%v2int = OpTypeVector %int 2
+%int_4 = OpConstant %int 4
+%_ptr_PushConstant_float = OpTypePointer PushConstant %float
+%int_5 = OpConstant %int 5
+%int_6 = OpConstant %int 6
+%int_7 = OpConstant %int 7
+%v4float = OpTypeVector %float 4
+%uint_16 = OpConstant %uint 16
+%gl_WorkGroupSize = OpConstantComposite %v3uint %uint_16 %uint_16 %uint_1
+%2 = OpFunction %void None %8
+%35 = OpLabel
+OpSelectionMerge %36 None
+OpSwitch %uint_0 %37
+%37 = OpLabel
+%38 = OpAccessChain %_ptr_Input_uint %gl_GlobalInvocationID %uint_0
+%39 = OpLoad %uint %38
+%40 = OpAccessChain %_ptr_Input_uint %gl_GlobalInvocationID %uint_1
+%41 = OpLoad %uint %40
+%42 = OpAccessChain %_ptr_PushConstant_uint %18 %int_2
+%43 = OpLoad %uint %42
+%44 = OpUGreaterThanEqual %bool %39 %43
+%45 = OpLogicalNot %bool %44
+OpSelectionMerge %46 None
+OpBranchConditional %45 %47 %46
+%47 = OpLabel
+%48 = OpAccessChain %_ptr_PushConstant_uint %18 %int_3
+%49 = OpLoad %uint %48
+%50 = OpUGreaterThanEqual %bool %41 %49
+OpBranch %46
+%46 = OpLabel
+%51 = OpPhi %bool %44 %37 %50 %47
+OpSelectionMerge %52 None
+OpBranchConditional %51 %53 %52
+%53 = OpLabel
+OpBranch %36
+%52 = OpLabel
+%54 = OpLoad %23 %5
+%55 = OpAccessChain %_ptr_PushConstant_uint %18 %int_0
+%56 = OpLoad %uint %55
+%57 = OpIAdd %uint %56 %39
+%58 = OpBitcast %int %57
+%59 = OpAccessChain %_ptr_PushConstant_uint %18 %int_1
+%60 = OpLoad %uint %59
+%61 = OpIAdd %uint %60 %41
+%62 = OpBitcast %int %61
+%63 = OpCompositeConstruct %v2int %58 %62
+%64 = OpAccessChain %_ptr_PushConstant_float %18 %int_4
+%65 = OpLoad %float %64
+%66 = OpAccessChain %_ptr_PushConstant_float %18 %int_5
+%67 = OpLoad %float %66
+%68 = OpAccessChain %_ptr_PushConstant_float %18 %int_6
+%69 = OpLoad %float %68
+%70 = OpAccessChain %_ptr_PushConstant_float %18 %int_7
+%71 = OpLoad %float %70
+%72 = OpCompositeConstruct %v4float %65 %67 %69 %71
+OpImageWrite %54 %63 %72
+OpBranch %36
+%36 = OpLabel
+OpReturn
+OpFunctionEnd
+"#;
+
+    struct MixedView {
+        image: Image,
+        pulse: f32,
+        blur_on: bool,
+        dirty: bool,
+    }
+    impl View for MixedView {
+        fn changed(&mut self) -> bool {
+            std::mem::take(&mut self.dirty)
+        }
+        fn build(&mut self, _ui: &mut Ui) -> morf::El {
+            let mut layers = vec![col([row([
+                block(48.0, 48.0).fill(Color::oklch(0.3 + self.pulse * 0.3, 0.14, 210.0)),
+                canvas(vec![Draw::image_styled(
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 64.0,
+                        h: 48.0,
+                    },
+                    self.image.clone(),
+                    ImageStyle::default().with_filter(ImageFilter::Linear),
+                )])
+                .size(64.0, 48.0),
+                block(48.0, 48.0).fill(Color::oklch(0.6 - self.pulse * 0.2, 0.14, 30.0)),
+            ])
+            .gap(8.0)
+            .pad(8.0)])];
+            if self.blur_on {
+                layers.push(
+                    block(170.0, 32.0)
+                        .fill(Color::oklcha(0.25, 0.04, 250.0, 0.5))
+                        .backdrop_blur(4.0),
+                );
+            }
+            stack(layers)
+                .w(W as f32)
+                .h(H as f32)
+                .fill(Color::oklch(0.12, 0.01, 260.0))
+        }
+    }
+
+    let image = Image::gpu_surface(64, 48, ImageFormat::Rgba8);
+    let mut ed = Box::new(
+        MorfEditor::open(
+            ParentWindow::Headless,
+            W,
+            H,
+            1.0,
+            "SingleDamagePlanVk",
+            MixedView {
+                image: image.clone(),
+                pulse: 0.1,
+                blur_on: false,
+                dirty: true,
+            },
+        )
+        .expect("open"),
+    );
+    if ed.gpu_backend() != GpuActiveBackend::Vulkan {
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set but backend is {:?}",
+            ed.gpu_backend()
+        );
+        return;
+    }
+    ed.set_present_config(Some(PresentConfig::default()));
+    let compute: GpuComputeHandle = ed.compute_handle();
+    let words = morf_hal_native::assemble_spirv(FILL_SPVASM).expect("assemble fill");
+    compute.queue_compute_op(ComputeOp::RegisterPipeline(
+        ComputePipelineDesc::from_spirv_words(
+            FILL_PIPE,
+            &words,
+            "main",
+            32,
+            vec![ComputeBindingDesc {
+                binding: 0,
+                kind: ComputeBindingKind::StorageImage,
+            }],
+        ),
+    ));
+
+    let queue_subrect = |compute: &GpuComputeHandle, img: &Image, rgba: [f32; 4]| {
+        compute.queue_image_dispatch_dirty(
+            img.texels().id(),
+            [64, 48],
+            Some([8, 8, 24, 16]),
+            move |slot| {
+                let mut push = Vec::with_capacity(32);
+                push.extend_from_slice(&slot.origin[0].to_le_bytes());
+                push.extend_from_slice(&slot.origin[1].to_le_bytes());
+                push.extend_from_slice(&slot.size[0].to_le_bytes());
+                push.extend_from_slice(&slot.size[1].to_le_bytes());
+                for c in rgba {
+                    push.extend_from_slice(&c.to_le_bytes());
+                }
+                Ok(ComputeDispatch {
+                    pipeline: FILL_PIPE,
+                    workgroups: [slot.size[0].div_ceil(16), slot.size[1].div_ceil(16), 1],
+                    push_constants: push,
+                    bindings: vec![ComputeBinding::StorageImage {
+                        binding: 0,
+                        atlas: slot.atlas,
+                    }],
+                })
+            },
+        );
+    };
+
+    let check_tick = |ed: &mut MorfEditor<MixedView>, label: &str| {
+        let before = ed.gpu_scene_encode_count();
+        assert!(ed.tick(1.0 / 60.0).expect(label), "{label}: expected draw");
+        let delta = ed.gpu_scene_encode_count() - before;
+        assert!(
+            delta <= 1,
+            "{label}: expected <= 1 scene encode per frame, got {delta}"
+        );
+    };
+
+    // 1. Initial full frame with compute slot allocation.
+    queue_subrect(&compute, &image, [0.2, 0.8, 0.4, 1.0]);
+    check_tick(&mut ed, "initial frame + compute");
+
+    // 2. Partial UI update only.
+    ed.driver_mut().view_mut().pulse = 0.5;
+    ed.driver_mut().view_mut().dirty = true;
+    check_tick(&mut ed, "partial UI update");
+
+    // 3. Compute dirty subrect update with partial UI update.
+    queue_subrect(&compute, &image, [0.9, 0.3, 0.2, 1.0]);
+    ed.driver_mut().view_mut().pulse = 0.8;
+    ed.driver_mut().view_mut().dirty = true;
+    check_tick(&mut ed, "compute dirty subrect + partial UI");
+
+    // 4. BackdropBlur ON -> multi-tile partial over blur -> BackdropBlur OFF.
+    ed.driver_mut().view_mut().blur_on = true;
+    ed.driver_mut().view_mut().dirty = true;
+    check_tick(&mut ed, "backdrop blur ON");
+
+    ed.driver_mut().view_mut().pulse = 0.2;
+    ed.driver_mut().view_mut().dirty = true;
+    check_tick(&mut ed, "multi-tile partial over backdrop blur");
+
+    ed.driver_mut().view_mut().blur_on = false;
+    ed.driver_mut().view_mut().dirty = true;
+    check_tick(&mut ed, "backdrop blur OFF");
+
+    // 5. Resize.
+    ed.resize(W + 32, H + 16, 1.0);
+    check_tick(&mut ed, "resize");
+
+    // 6. Hide -> reveal -> redraw.
+    ed.set_visible(false);
+    ed.set_visible(true);
+    ed.driver_mut().mark_dirty();
+    check_tick(&mut ed, "reveal redraw");
+
+    // 7. Strict 0-Hz idle preserved after settle.
+    assert!(
+        !ed.wants_frame(),
+        "settled Vulkan editor must not want frames"
+    );
+    assert!(
+        !ed.redraw_owed(),
+        "settled Vulkan editor must not owe redraws"
+    );
+    assert!(
+        ed.autonomous_wake_delay(Instant::now(), Duration::from_millis(16))
+            .is_none(),
+        "settled Vulkan editor must sleep at 0 Hz"
+    );
+    let settled_encodes = ed.gpu_scene_encode_count();
+    for _ in 0..4 {
+        assert!(!ed.tick(1.0 / 60.0).expect("idle tick"));
+    }
+    assert_eq!(ed.gpu_scene_encode_count(), settled_encodes);
+
+    let fb = ed.fallback_counts();
+    assert_eq!(fb.submit_failed, 0, "fallbacks={fb:?}");
+    assert_eq!(fb.not_dispatched, 0, "fallbacks={fb:?}");
+    assert!(fb.encode.iter().all(|&n| n == 0), "fallbacks={fb:?}");
+}
+
+#[test]
+fn offscreen_and_visible_shaders_preserve_partial_damage_and_pixel_parity() {
+    use morf::{ShaderDesc, ShaderFill, ShaderInput};
+
+    const W: u32 = 192;
+    const H: u32 = 128;
+    const FRAG_SPVASM: &str = "\
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main \"main\" %out_color
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %out_color Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v4 = OpTypeVector %f32 4
+%ptr_out = OpTypePointer Output %v4
+%out_color = OpVariable %ptr_out Output
+%c_r = OpConstant %f32 0.75
+%c_g = OpConstant %f32 0.30
+%c_b = OpConstant %f32 0.55
+%c_a = OpConstant %f32 1.0
+%color = OpConstantComposite %v4 %c_r %c_g %c_b %c_a
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpStore %out_color %color
+OpReturn
+OpFunctionEnd
+";
+    fn cpu_fill(_: &ShaderInput<'_>, _: &[f32]) -> [f32; 4] {
+        [0.75, 0.30, 0.55, 1.0]
+    }
+    let spv: &'static [u32] = Box::leak(
+        morf_hal_native::assemble_spirv(FRAG_SPVASM)
+            .expect("assemble fragment SPIR-V")
+            .into_boxed_slice(),
+    );
+    let fill: &'static ShaderFill<()> = Box::leak(Box::new(ShaderFill::new(ShaderDesc {
+        name: "gpu_damage_test_shader",
+        id: 0x0000_0000_DA4A_5EAD,
+        spirv: spv,
+        msl: "",
+        hlsl: "",
+        cpu: cpu_fill,
+        params: &[],
+        reads_time: false,
+        reads_pointer: false,
+        extended: false,
+        source_path: None,
+    })));
+
+    struct ShaderBesidePulse {
+        fill: &'static ShaderFill<()>,
+        shader_gap: f32,
+        pulse: f32,
+        dirty: bool,
+    }
+    impl View for ShaderBesidePulse {
+        fn changed(&mut self) -> bool {
+            std::mem::take(&mut self.dirty)
+        }
+        fn build(&mut self, _ui: &mut Ui) -> morf::El {
+            row([
+                block(40.0, 40.0).fill(Color::oklch(0.3 + self.pulse * 0.3, 0.14, 210.0)),
+                block(self.shader_gap, 1.0),
+                block(48.0, 48.0).shader(self.fill, ()),
+            ])
+            .pad(8.0)
+            .w(W as f32)
+            .h(H as f32)
+            .fill(Color::oklch(0.12, 0.01, 260.0))
+        }
+    }
+
+    let open = |shader_gap: f32, pulse: f32| -> Option<Box<MorfEditor<ShaderBesidePulse>>> {
+        let mut ed = Box::new(
+            MorfEditor::open(
+                ParentWindow::Headless,
+                W,
+                H,
+                1.0,
+                "ShaderPartialDamage",
+                ShaderBesidePulse {
+                    fill,
+                    shader_gap,
+                    pulse,
+                    dirty: true,
+                },
+            )
+            .expect("open"),
+        );
+        if ed.gpu_backend() != GpuActiveBackend::Vulkan {
+            assert!(
+                std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+                "MORF_REQUIRE_GPU set but backend is {:?}",
+                ed.gpu_backend()
+            );
+            return None;
+        }
+        ed.set_present_config(Some(PresentConfig::default()));
+        Some(ed)
+    };
+
+    // Part A (B1): Offscreen shader (x > W) beside an onscreen pulsing block must stay partial after frame 1.
+    // anti-slop:allow-silent-return GPU integration test skips only when MORF_REQUIRE_GPU is unset and no Vulkan adapter exists.
+    let Some(mut offscreen_ed) = open(W as f32 + 32.0, 0.1) else {
+        return;
+    };
+    assert!(offscreen_ed.tick(1.0 / 60.0).expect("offscreen frame 1"));
+    for step in 1..=3u32 {
+        offscreen_ed.driver_mut().view_mut().pulse = 0.2 + 0.15 * (step as f32);
+        offscreen_ed.driver_mut().view_mut().dirty = true;
+        let enc_before = offscreen_ed.gpu_scene_encode_count();
+        assert!(offscreen_ed.tick(1.0 / 60.0).expect("offscreen partial"));
+        assert!(
+            offscreen_ed.gpu_scene_encode_count() - enc_before <= 1,
+            "step {step}: offscreen shader partial update must execute <= 1 scene encode"
+        );
+        let receipt = offscreen_ed.last_gpu_receipt().expect("receipt");
+        assert!(
+            receipt.damage_px < u64::from(W * H),
+            "step {step}: offscreen shader must NOT pin partial frames to full damage (got {} vs {})",
+            receipt.damage_px,
+            W * H
+        );
+    }
+
+    // Part B (B1): Visible shader beside an onscreen pulsing block stays partial and matches a
+    // fresh full-frame reference bit-for-bit.
+    let mut visible_ed = open(64.0, 0.1).expect("vulkan visible");
+    assert!(visible_ed.tick(1.0 / 60.0).expect("visible frame 1"));
+    visible_ed.driver_mut().view_mut().pulse = 0.75;
+    visible_ed.driver_mut().view_mut().dirty = true;
+    let enc_before = visible_ed.gpu_scene_encode_count();
+    assert!(visible_ed.tick(1.0 / 60.0).expect("visible partial"));
+    assert!(
+        visible_ed.gpu_scene_encode_count() - enc_before <= 1,
+        "visible shader partial update must execute <= 1 scene encode"
+    );
+    let vis_receipt = visible_ed.last_gpu_receipt().expect("visible receipt");
+    assert!(
+        vis_receipt.damage_px < u64::from(W * H),
+        "visible shader beside disjoint pulsing block must keep partial damage (got {} vs {})",
+        vis_receipt.damage_px,
+        W * H
+    );
+    let got = visible_ed
+        .gpu_presenter_mut()
+        .vulkan_device_mut()
+        .expect("vk")
+        .read_present_rgba8()
+        .expect("read visible partial");
+    let mut ref_ed = open(64.0, 0.75).expect("vulkan ref");
+    assert!(ref_ed.tick(1.0 / 60.0).expect("ref full"));
+    let want = ref_ed
+        .gpu_presenter_mut()
+        .vulkan_device_mut()
+        .expect("vk")
+        .read_present_rgba8()
+        .expect("read visible ref");
+    assert_eq!(
+        got, want,
+        "partial update beside visible shader diverged from fresh full-frame reference"
+    );
+}
+
+#[test]
+fn columns_and_graph_fill_hdr_transition_under_partial_damage_uses_single_encode() {
+    use morf::geometry::Rect;
+    use morf::raw::canvas;
+
+    const W: u32 = 192;
+    const H: u32 = 128;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Columns,
+        GraphFill,
+    }
+    struct DataDrawView {
+        mode: Mode,
+        peak_color: [f32; 4],
+        dirty: bool,
+    }
+    impl View for DataDrawView {
+        fn changed(&mut self) -> bool {
+            std::mem::take(&mut self.dirty)
+        }
+        fn build(&mut self, _ui: &mut Ui) -> morf::El {
+            let draw = match self.mode {
+                Mode::Columns => Draw::Columns {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 64.0,
+                        h: 48.0,
+                    },
+                    spans: vec![[8.0, 40.0, 16.0, 32.0]; 16],
+                    peak: self.peak_color,
+                    rms: [0.2, 0.2, 0.2, 1.0],
+                },
+                Mode::GraphFill => Draw::GraphFill {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 64.0,
+                        h: 48.0,
+                    },
+                    values: vec![12.0, 18.0, 10.0, 20.0, 14.0, 22.0, 12.0, 16.0],
+                    baseline: 40.0,
+                    fill_pos: self.peak_color,
+                    fill_neg: [0.1, 0.1, 0.2, 1.0],
+                },
+            };
+            row([
+                canvas(vec![draw]).size(64.0, 48.0),
+                block(64.0, 48.0).fill(Color::oklch(0.2, 0.02, 240.0)),
+            ])
+            .gap(8.0)
+            .pad(8.0)
+            .w(W as f32)
+            .h(H as f32)
+            .fill(Color::oklch(0.1, 0.01, 260.0))
+        }
+    }
+
+    let cfg = PresentConfig {
+        bloom_intensity: 0.35,
+        bloom_threshold: 0.8,
+        direct: true,
+        ..PresentConfig::default()
+    };
+    for (label, mode) in [("Columns", Mode::Columns), ("GraphFill", Mode::GraphFill)] {
+        let mut ed = Box::new(
+            MorfEditor::open(
+                ParentWindow::Headless,
+                W,
+                H,
+                1.0,
+                "DataDrawHdrTransition",
+                DataDrawView {
+                    mode,
+                    peak_color: [0.3, 0.3, 0.3, 1.0],
+                    dirty: true,
+                },
+            )
+            .expect("open"),
+        );
+        if ed.gpu_backend() != GpuActiveBackend::Vulkan {
+            assert!(
+                std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+                "MORF_REQUIRE_GPU set but backend is {:?}",
+                ed.gpu_backend()
+            );
+            return;
+        }
+        ed.set_present_config(Some(cfg));
+        assert!(ed.tick(1.0 / 60.0).expect("initial LDR frame"));
+        assert!(
+            ed.gpu_presenter_mut()
+                .vulkan_device_mut()
+                .expect("vk")
+                .direct(),
+            "{label}: sub-threshold initial frame must stay direct LDR"
+        );
+
+        // Partial update crosses bloom_threshold into HDR -> must promote upfront in 1 encode.
+        let hdr_color = [1.5, 0.25, 0.25, 1.0];
+        ed.driver_mut().view_mut().peak_color = hdr_color;
+        ed.driver_mut().view_mut().dirty = true;
+        let enc_before = ed.gpu_scene_encode_count();
+        assert!(ed.tick(1.0 / 60.0).expect("HDR transition frame"));
+        assert_eq!(
+            ed.gpu_scene_encode_count() - enc_before,
+            1,
+            "{label}: partial LDR->HDR transition must plan Full upfront in exactly 1 scene encode"
+        );
+        assert!(
+            !ed.gpu_presenter_mut()
+                .vulkan_device_mut()
+                .expect("vk")
+                .direct(),
+            "{label}: HDR peak must switch Vulkan target to RGBA16F"
+        );
+        let got = ed
+            .gpu_presenter_mut()
+            .vulkan_device_mut()
+            .expect("vk")
+            .read_present_rgba8()
+            .expect("read transitioned");
+
+        let mut ref_ed = Box::new(
+            MorfEditor::open(
+                ParentWindow::Headless,
+                W,
+                H,
+                1.0,
+                "DataDrawHdrRef",
+                DataDrawView {
+                    mode,
+                    peak_color: hdr_color,
+                    dirty: true,
+                },
+            )
+            .expect("open ref"),
+        );
+        ref_ed.set_present_config(Some(cfg));
+        assert!(ref_ed.tick(1.0 / 60.0).expect("ref HDR frame"));
+        let want = ref_ed
+            .gpu_presenter_mut()
+            .vulkan_device_mut()
+            .expect("vk")
+            .read_present_rgba8()
+            .expect("read ref");
+        assert_eq!(
+            got, want,
+            "{label}: HDR transition output diverged from fresh reference"
+        );
+    }
+}
+
+#[test]
+fn custom_bloom_threshold_switches_target_upfront_in_single_encode() {
+    const W: u32 = 192;
+    const H: u32 = 128;
+
+    struct PeakBlockView {
+        linear_r: f32,
+        dirty: bool,
+    }
+    impl View for PeakBlockView {
+        fn changed(&mut self) -> bool {
+            std::mem::take(&mut self.dirty)
+        }
+        fn build(&mut self, _ui: &mut Ui) -> morf::El {
+            row([
+                block(48.0, 48.0).fill(Color::from_linear_rgba(morf::theme::LinearRgba {
+                    r: self.linear_r,
+                    g: 0.15,
+                    b: 0.15,
+                    a: 1.0,
+                })),
+                block(80.0, 48.0).fill(Color::from_linear_rgba(morf::theme::LinearRgba {
+                    r: 0.12,
+                    g: 0.14,
+                    b: 0.18,
+                    a: 1.0,
+                })),
+            ])
+            .gap(8.0)
+            .pad(8.0)
+            .w(W as f32)
+            .h(H as f32)
+            .fill(Color::from_linear_rgba(morf::theme::LinearRgba {
+                r: 0.05,
+                g: 0.05,
+                b: 0.07,
+                a: 1.0,
+            }))
+        }
+    }
+
+    // Custom sub-1.0 bloom threshold (0.75): linear 0.85 exceeds threshold even though <= 1.0.
+    let cfg = PresentConfig {
+        bloom_intensity: 0.4,
+        bloom_threshold: 0.75,
+        direct: true,
+        ..PresentConfig::default()
+    };
+    let open = |linear_r: f32| -> Option<Box<MorfEditor<PeakBlockView>>> {
+        let mut ed = Box::new(
+            MorfEditor::open(
+                ParentWindow::Headless,
+                W,
+                H,
+                1.0,
+                "CustomBloomThreshold",
+                PeakBlockView {
+                    linear_r,
+                    dirty: true,
+                },
+            )
+            .expect("open"),
+        );
+        if ed.gpu_backend() != GpuActiveBackend::Vulkan {
+            assert!(
+                std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+                "MORF_REQUIRE_GPU set but backend is {:?}",
+                ed.gpu_backend()
+            );
+            return None;
+        }
+        ed.set_present_config(Some(cfg));
+        Some(ed)
+    };
+
+    // anti-slop:allow-silent-return GPU integration test skips only when MORF_REQUIRE_GPU is unset and no Vulkan adapter exists.
+    let Some(mut ed) = open(0.40) else {
+        return;
+    };
+    assert!(ed.tick(1.0 / 60.0).expect("initial 0.40 frame"));
+    assert!(
+        ed.gpu_presenter_mut()
+            .vulkan_device_mut()
+            .expect("vk")
+            .direct(),
+        "0.40 peak below 0.75 bloom_threshold must use direct LDR target"
+    );
+
+    // Partial update still below custom 0.75 threshold stays partial + direct LDR in 1 encode.
+    ed.driver_mut().view_mut().linear_r = 0.55;
+    ed.driver_mut().view_mut().dirty = true;
+    let enc_before = ed.gpu_scene_encode_count();
+    assert!(ed.tick(1.0 / 60.0).expect("sub-threshold 0.55 partial"));
+    assert_eq!(ed.gpu_scene_encode_count() - enc_before, 1);
+    assert!(
+        ed.gpu_presenter_mut()
+            .vulkan_device_mut()
+            .expect("vk")
+            .direct(),
+        "0.55 peak below 0.75 bloom_threshold must remain direct LDR"
+    );
+    assert!(
+        ed.last_gpu_receipt().expect("receipt").damage_px < u64::from(W * H),
+        "sub-threshold partial frame must not escalate to full damage"
+    );
+
+    // Partial update to 0.85 (> 0.75 custom threshold, < 1.0) must be detected upfront via
+    // `GpuPresenter::switches_target` in exactly 1 scene encode (no HAL NeedsFullFrame retry).
+    ed.driver_mut().view_mut().linear_r = 0.85;
+    ed.driver_mut().view_mut().dirty = true;
+    let enc_before = ed.gpu_scene_encode_count();
+    assert!(
+        ed.tick(1.0 / 60.0)
+            .expect("above-threshold 0.85 transition")
+    );
+    assert_eq!(
+        ed.gpu_scene_encode_count() - enc_before,
+        1,
+        "crossing custom 0.75 bloom_threshold at 0.85 must plan Full upfront in 1 scene encode"
+    );
+    assert!(
+        !ed.gpu_presenter_mut()
+            .vulkan_device_mut()
+            .expect("vk")
+            .direct(),
+        "0.85 peak above 0.75 bloom_threshold must switch to RGBA16F HDR target"
+    );
+    let got = ed
+        .gpu_presenter_mut()
+        .vulkan_device_mut()
+        .expect("vk")
+        .read_present_rgba8()
+        .expect("read 0.85");
+    let mut ref_ed = open(0.85).expect("vk ref");
+    assert!(ref_ed.tick(1.0 / 60.0).expect("ref 0.85"));
+    let want = ref_ed
+        .gpu_presenter_mut()
+        .vulkan_device_mut()
+        .expect("vk")
+        .read_present_rgba8()
+        .expect("read ref 0.85");
+    assert_eq!(
+        got, want,
+        "custom bloom threshold transition diverged from fresh reference"
+    );
 }
