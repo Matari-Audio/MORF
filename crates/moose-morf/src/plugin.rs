@@ -2360,9 +2360,18 @@ struct ColdCommands {
 
 #[derive(Default)]
 struct MailboxSizeState {
-    live: u64,
-    pending: u64,
+    live: (u32, u32),
+    pending: PendingGeometry,
     host_gen: u64,
+}
+
+/// These values travel together under the existing size lock. A later
+/// logical-only resize or scale change supersedes any older pixel extent.
+#[derive(Default)]
+pub(crate) struct PendingGeometry {
+    pub(crate) logical: Option<(u32, u32)>,
+    pub(crate) pixels: Option<(u32, u32)>,
+    pub(crate) scale: Option<f64>,
 }
 
 struct PendingHostKey {
@@ -2429,7 +2438,6 @@ pub(crate) struct EditorMailbox {
     stop: AtomicBool,
     size_state: Mutex<MailboxSizeState>,
     editor_host_size_gen: AtomicU64,
-    pending_scale: AtomicU64,
     live_scale: AtomicU64,
     live_min_size: AtomicU64,
     live_min_rev: AtomicU32,
@@ -2481,9 +2489,8 @@ impl EditorMailbox {
             .map_or(0, EditorBoundsHandle::revision);
         Self {
             size_state: Mutex::new(MailboxSizeState {
-                live: pack_size(size.0, size.1),
-                pending: 0,
-                host_gen: 0,
+                live: size,
+                ..Default::default()
             }),
             live_min_rev: AtomicU32::new(init_rev),
             applied_bounds_rev: AtomicU32::new(init_rev),
@@ -2531,17 +2538,24 @@ impl EditorMailbox {
 
     /// Records a host `set_size()` request, atomically advancing `host_gen` so an in-flight
     /// editor frame or shutdown cannot overwrite it with a stale logical size.
-    pub(crate) fn set_host_size(&self, w: u32, h: u32) {
-        let packed = pack_size(w, h);
+    fn set_host_size(&self, size: (u32, u32), pixels: Option<(u32, u32)>) {
         let mut s = lock_unpoison(&self.size_state);
         s.host_gen = s.host_gen.wrapping_add(1);
-        s.live = packed;
-        s.pending = packed;
+        s.live = size;
+        s.pending.logical = Some(size);
+        s.pending.pixels = pixels;
+    }
+
+    fn set_host_scale(&self, scale: f64) {
+        let mut s = lock_unpoison(&self.size_state);
+        s.pending.scale = Some(scale);
+        s.pending.pixels = None;
     }
 
     /// Current live logical size (preferring any host `set_size()` that has not yet been applied).
     pub(crate) fn live_size(&self) -> Option<(u32, u32)> {
-        unpack_size(lock_unpoison(&self.size_state).live)
+        let (w, h) = lock_unpoison(&self.size_state).live;
+        (w != 0 && h != 0).then_some((w, h))
     }
 
     fn update_live_size_if_current(
@@ -2553,9 +2567,8 @@ impl EditorMailbox {
         if s.host_gen != observed_host_gen {
             return (false, false);
         }
-        let packed = pack_size(size.0, size.1);
-        let changed = s.live != packed;
-        s.live = packed;
+        let changed = s.live != size;
+        s.live = size;
         (true, changed)
     }
 
@@ -2572,7 +2585,7 @@ impl EditorMailbox {
         accepted
     }
 
-    fn take_pending_size(&self) -> (u64, u64) {
+    fn take_pending_size(&self) -> (PendingGeometry, u64) {
         let mut s = lock_unpoison(&self.size_state);
         let raw = std::mem::take(&mut s.pending);
         (raw, s.host_gen)
@@ -2616,17 +2629,12 @@ impl EditorMailbox {
                 ed.set_user_scale_override(bh.user_scale_override());
             }
         }
-        let (raw_size, host_gen) = self.take_pending_size();
+        let (geometry, host_gen) = self.take_pending_size();
         self.editor_host_size_gen.store(host_gen, Ordering::Release);
-        let raw_scale = self.pending_scale.swap(0, Ordering::AcqRel);
-        let new_scale = (raw_scale != 0)
-            .then(|| f64::from_bits(raw_scale))
-            .filter(|s| s.is_finite() && *s > 0.0);
-        if raw_size != 0 {
-            // From here on the host's size calls are the only source of truth for this window.
+        if geometry.logical.is_some() {
             ed.window_mut().set_host_sized();
         }
-        ed.apply_host_geometry(unpack_size(raw_size), new_scale);
+        ed.apply_host_geometry(geometry);
         if self.visibility_dirty.swap(false, Ordering::AcqRel) {
             let visible = self.host_visible.load(Ordering::Acquire);
             ed.set_visible(visible);
@@ -4572,6 +4580,30 @@ impl PluginEditor {
         self.active.as_ref().map(ActiveEditor::mailbox)
     }
 
+    fn commit_size(&mut self, width: u32, height: u32, pixels: Option<(u32, u32)>) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        // Commit-time host size: clamp to [min, max] without re-fitting aspect ratio so
+        // host-negotiated sizes (e.g. VST3 checkSizeConstraint 882x313) fill the frame exactly.
+        let min = self.min_size();
+        let max = self.max.map(|(mw, mh)| (mw.max(min.0), mh.max(min.1)));
+        let (w, h) = clamp_size_to_bounds((width, height), min, max, None);
+        self.size = (w, h);
+        if let Some(d) = &self.docking {
+            d.shared.note_host_logical_size((w, h));
+        }
+        if self.is_open()
+            && let Some(prefs) = &self.persisted_size
+        {
+            prefs.note_resized(self.fit_size((w, h)), Instant::now());
+        }
+        self.notify_mailbox(|mb| {
+            mb.set_host_size((w, h), pixels.filter(|_| (w, h) == (width, height)));
+        });
+        true
+    }
+
     fn notify_mailbox(&self, f: impl FnOnce(&EditorMailbox)) {
         match &self.active {
             Some(ActiveEditor::Threaded { mailbox, wake, .. }) => {
@@ -5262,27 +5294,18 @@ impl Editor for PluginEditor {
     }
 
     fn set_size(&mut self, width: u32, height: u32) -> bool {
-        if width == 0 || height == 0 {
+        self.commit_size(width, height, None)
+    }
+
+    fn set_view_size(&mut self, logical: (u32, u32), pixels: (u32, u32)) -> bool {
+        if pixels.0 == 0 || pixels.1 == 0 {
             return false;
         }
-        // Commit-time host size: clamp to [min, max] without re-fitting aspect ratio so
-        // host-negotiated sizes (e.g. VST3 checkSizeConstraint 882x313) fill the frame exactly.
-        let min = self.min_size();
-        let max = self.max.map(|(mw, mh)| (mw.max(min.0), mh.max(min.1)));
-        let (w, h) = clamp_size_to_bounds((width, height), min, max, None);
-        self.size = (w, h);
-        if let Some(d) = &self.docking {
-            d.shared.note_host_logical_size((w, h));
-        }
-        if self.is_open()
-            && let Some(prefs) = &self.persisted_size
-        {
-            prefs.note_resized(self.fit_size((w, h)), Instant::now());
-        }
-        self.notify_mailbox(|mb| {
-            mb.set_host_size(w, h);
-        });
-        true
+        self.commit_size(
+            logical.0,
+            logical.1,
+            (!cfg!(target_os = "macos")).then_some(pixels),
+        )
     }
 
     fn set_scale_factor(&mut self, factor: f64) {
@@ -5292,7 +5315,7 @@ impl Editor for PluginEditor {
         let clamped = factor.clamp(0.25, 8.0);
         self.scale = clamped;
         self.host_scale_override = Some(clamped);
-        self.notify_mailbox(|mb| mb.pending_scale.store(clamped.to_bits(), Ordering::Release));
+        self.notify_mailbox(|mb| mb.set_host_scale(clamped));
     }
 
     fn window_scale(&self) -> Option<f64> {
@@ -7476,10 +7499,10 @@ mod child_window_tests {
         let mb = EditorMailbox::new((800, 600));
         // Editor observes initial generation 0 with logical size 800x600.
         let (pending, observed_gen) = mb.take_pending_size();
-        assert_eq!((pending, observed_gen), (0, 0));
+        assert_eq!((pending.logical, observed_gen), (None, 0));
 
         // Host sends set_size(1280, 720) right before/during editor close.
-        mb.set_host_size(1280, 720);
+        mb.set_host_size((1280, 720), None);
         assert_eq!(mb.live_size(), Some((1280, 720)));
 
         // Stale editor shutdown tries to publish 800x600 with old observed_gen 0 -> must NOT overwrite.
@@ -7492,7 +7515,7 @@ mod child_window_tests {
 
         // Once the editor observes the new host generation, its own resize publishes cleanly.
         let (pending2, gen2) = mb.take_pending_size();
-        assert_eq!(unpack_size(pending2), Some((1280, 720)));
+        assert_eq!(pending2.logical, Some((1280, 720)));
         assert_eq!(gen2, 1);
         assert!(mb.publish_size_if_current((1024, 640), gen2));
         assert_eq!(mb.live_size(), Some((1024, 640)));
@@ -7768,8 +7791,8 @@ mod child_window_tests {
         let mb = EditorMailbox::new((320, 200));
 
         // Queue BOTH a new logical size and a new host scale before apply_to runs.
-        mb.set_host_size(640, 420);
-        mb.pending_scale.store(1.5f64.to_bits(), Ordering::Release);
+        mb.set_host_size((640, 420), None);
+        mb.set_host_scale(1.5);
         rescale_calls.store(0, Ordering::Release);
 
         mb.apply_to(&mut ed, &mut mgr);

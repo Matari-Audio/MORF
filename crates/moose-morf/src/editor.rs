@@ -6188,9 +6188,21 @@ impl<V: View> MorfEditor<V> {
             return;
         }
         let scale = clamp_scale(scale, self.scale);
+        self.resize_surface(
+            (width, height),
+            (physical_dim(width, scale), physical_dim(height, scale)),
+            scale,
+        );
+    }
+
+    fn resize_surface(
+        &mut self,
+        (width, height): (u32, u32),
+        (phys_w, phys_h): (u32, u32),
+        scale: f64,
+    ) {
         self.window.set_scale(scale);
         self.sync_window_min_size(scale);
-        let (phys_w, phys_h) = (physical_dim(width, scale), physical_dim(height, scale));
         self.window.resize(phys_w, phys_h);
         self.apply_resize(width, height, phys_w, phys_h, scale);
     }
@@ -6245,26 +6257,25 @@ impl<V: View> MorfEditor<V> {
         });
     }
 
-    /// Coalesces an optional host logical size and an optional host DPI scale override into ONE
-    /// `resize` call so simultaneous host `set_scale_factor` + `set_size` updates never emit an
-    /// intermediate resize at the old dimensions.
-    pub(crate) fn apply_host_geometry(&mut self, size: Option<(u32, u32)>, scale: Option<f64>) {
+    /// Size the native child and renderer from the same host decision.
+    pub(crate) fn apply_host_geometry(&mut self, geometry: crate::plugin::PendingGeometry) {
+        if geometry.logical.is_none() && geometry.scale.is_none() {
+            return;
+        }
         self.with_diag_session_mut(|this| {
-            let target_scale = if let Some(s) = scale {
-                let clamped = Some(s)
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| v.clamp(0.25, 8.0));
-                this.host_scale_override = clamped;
-                this.driver.set_host_scale_override(clamped);
-                this.window.set_host_scale_override(clamped);
-                clamped.unwrap_or(this.driver.viewport().os_dpi)
+            let scale = if let Some(scale) = geometry.scale {
+                this.host_scale_override = Some(scale);
+                this.driver.set_host_scale_override(Some(scale));
+                this.window.set_host_scale_override(Some(scale));
+                scale
             } else {
                 this.scale
             };
-            match size {
-                Some((w, h)) => this.resize(w, h, target_scale),
-                None if scale.is_some() => this.resize(this.width, this.height, target_scale),
-                None => {}
+            let logical = geometry.logical.unwrap_or_else(|| this.logical_size());
+            if let Some(pixels) = geometry.pixels {
+                this.resize_surface(logical, pixels, scale);
+            } else {
+                this.resize(logical.0, logical.1, scale);
             }
         });
     }
