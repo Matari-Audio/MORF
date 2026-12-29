@@ -7,16 +7,24 @@
 use std::collections::VecDeque;
 
 use morf::geometry::{Point, Rect};
-use morf::prelude::{Color, El, Len, block};
+use morf::prelude::{Color, El, Len, MotionPolicy, Ui, block};
 use morf::raw::{CanvasKey, ColorStop, Draw, Path, canvas_keyed};
 use morf::{ShaderData, ShaderFill};
 use morf_kit::paint::{solid, stroke};
 use morf_kit::{Tokens, Tone};
 
-use crate::trace::{Shape, Trace, View};
+use crate::trace::{BLANK, Shape, Trace, View};
 
 /// Traces that one scope can show.
 pub const TRACES: usize = 4;
+/// Maximum retained historical snapshots inside [`PhosphorPersistence`].
+const PHOSPHOR_RING_CAP: usize = 6;
+/// Trail slots available underneath the live trace within one [`SignalScope`] quad.
+const PHOSPHOR_MAX_TRAIL_LINES: usize = TRACES - 1;
+/// Peak amplitude floor below which a frame counts as silence and does not spawn a trail.
+const PHOSPHOR_SILENCE_EPS: f32 = 1e-4;
+/// Exponential phosphor decay steepness (reaches exact `0.0` at `age == decay_secs`).
+const PHOSPHOR_DECAY_K: f32 = 3.2;
 /// Widest row of the data grid. Longer traces fold.
 const FOLD: usize = 1024;
 /// Rows of the data grid for one trace.
@@ -200,6 +208,409 @@ impl<'a> Line<'a> {
     }
 }
 
+/// Configuration for multi-frame timestamped phosphor persistence on [`SignalScope`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhosphorConfig {
+    /// Seconds for a captured trace snapshot to decay to exact `0.0` (0-Hz settled state).
+    pub decay_secs: f32,
+    /// Peak opacity multiplier for decayed trail traces (`0.0..=1.0`).
+    pub intensity: f32,
+    /// Analytic emissive hot-core luminance lift on the live trace (`0.0..=1.0`).
+    pub core_boost: f32,
+    /// Motion policy (`Reduced` shortens & softens persistence; `Off` disables trails and wakeups).
+    pub motion: MotionPolicy,
+}
+
+impl Default for PhosphorConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PhosphorConfig {
+    /// Balanced analogue phosphor persistence: `0.35 s` finite decay, crisp live core lift.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            decay_secs: 0.35,
+            intensity: 0.72,
+            core_boost: 0.45,
+            motion: MotionPolicy::Full,
+        }
+    }
+
+    #[must_use]
+    pub const fn decay_secs(mut self, secs: f32) -> Self {
+        self.decay_secs = secs;
+        self
+    }
+
+    #[must_use]
+    pub const fn intensity(mut self, intensity: f32) -> Self {
+        self.intensity = intensity;
+        self
+    }
+
+    #[must_use]
+    pub const fn core_boost(mut self, boost: f32) -> Self {
+        self.core_boost = boost;
+        self
+    }
+
+    #[must_use]
+    pub const fn motion(mut self, policy: MotionPolicy) -> Self {
+        self.motion = policy;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PhosphorSlot {
+    trace: Trace,
+    age_secs: f32,
+    peak: f32,
+    active: bool,
+}
+
+/// Caller-owned bounded ring of timestamped trace snapshots for phosphor persistence.
+///
+/// Decays smoothly to exact `0.0` once silent past `decay_secs` and reports [`Self::is_settled`]
+/// so 0-Hz hosts stop waking once afterglow completes. Holds at most six reusable [`Trace`]
+/// buffers (zero hidden globals, zero steady-state allocations after warmup).
+#[derive(Debug, Clone)]
+pub struct PhosphorPersistence {
+    config: PhosphorConfig,
+    slots: Vec<PhosphorSlot>,
+}
+
+impl Default for PhosphorPersistence {
+    fn default() -> Self {
+        Self::new(PhosphorConfig::default())
+    }
+}
+
+impl PhosphorPersistence {
+    #[must_use]
+    pub fn new(config: PhosphorConfig) -> Self {
+        Self {
+            config,
+            slots: Vec::with_capacity(PHOSPHOR_RING_CAP),
+        }
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> PhosphorConfig {
+        self.config
+    }
+
+    pub fn set_config(&mut self, config: PhosphorConfig) {
+        self.config = config;
+        if !self.is_enabled() {
+            self.clear();
+        } else {
+            self.evict_expired();
+        }
+    }
+
+    pub fn set_motion_policy(&mut self, policy: MotionPolicy) {
+        let mut cfg = self.config;
+        cfg.motion = policy;
+        self.set_config(cfg);
+    }
+
+    /// Immediately clears all persisted trail snapshots and enters the settled 0-Hz state.
+    pub fn clear(&mut self) {
+        for slot in &mut self.slots {
+            slot.active = false;
+            slot.age_secs = 0.0;
+            slot.peak = 0.0;
+        }
+    }
+
+    /// Effective finite decay window in seconds after applying [`MotionPolicy`].
+    #[must_use]
+    pub fn effective_decay_secs(&self) -> f32 {
+        let base = if self.config.decay_secs.is_finite() {
+            self.config.decay_secs.max(0.0)
+        } else {
+            0.0
+        };
+        match self.config.motion {
+            MotionPolicy::Full => base,
+            MotionPolicy::Reduced => base * 0.45,
+            MotionPolicy::Off => 0.0,
+        }
+    }
+
+    /// Effective trail intensity multiplier after applying [`MotionPolicy`].
+    #[must_use]
+    pub fn effective_intensity(&self) -> f32 {
+        let base = if self.config.intensity.is_finite() {
+            self.config.intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        match self.config.motion {
+            MotionPolicy::Full => base,
+            MotionPolicy::Reduced => base * 0.55,
+            MotionPolicy::Off => 0.0,
+        }
+    }
+
+    /// Whether persistence can produce visible trails under the current config and motion policy.
+    #[must_use]
+    fn is_enabled(&self) -> bool {
+        self.config.motion != MotionPolicy::Off
+            && self.effective_decay_secs() > 0.0
+            && self.effective_intensity() > 0.0
+    }
+
+    /// Advances all retained phosphor trails by `dt_secs` without recording a new trace.
+    /// Snapshots reaching or exceeding [`Self::effective_decay_secs`] converge to exact `0.0`
+    /// and are deactivated.
+    pub fn tick(&mut self, dt_secs: f32) {
+        let dt = if dt_secs.is_finite() {
+            dt_secs.max(0.0)
+        } else {
+            0.0
+        };
+        if !self.is_enabled() {
+            self.clear();
+            return;
+        }
+        for slot in &mut self.slots {
+            if slot.active {
+                slot.age_secs += dt;
+            }
+        }
+        self.evict_expired();
+    }
+
+    /// Advances existing phosphor trails by `dt_secs` and captures `live` if it is well-formed
+    /// across all three lanes (`lo`, `hi`, `rms`), contains non-silent signal energy, and both
+    /// effective decay and effective intensity are positive under [`MotionPolicy`].
+    pub fn push(&mut self, live: &Trace, dt_secs: f32) {
+        self.tick(dt_secs);
+        if !self.is_enabled() || !trace_has_matching_lanes(live) {
+            return;
+        }
+        let eff_decay = self.effective_decay_secs();
+        let peak = trace_peak(live);
+        if peak <= PHOSPHOR_SILENCE_EPS {
+            return;
+        }
+
+        let min_gap = eff_decay / (PHOSPHOR_RING_CAP as f32 + 1.0);
+        let newest = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.active)
+            .min_by(|(_, a), (_, b)| a.age_secs.total_cmp(&b.age_secs));
+
+        let should_capture = match newest {
+            None => true,
+            Some((_, slot)) => slot.age_secs >= min_gap || peak > slot.peak * 1.15,
+        };
+        if !should_capture {
+            return;
+        }
+
+        let dst_idx = if let Some(idx) = self.slots.iter().position(|s| !s.active) {
+            idx
+        } else if self.slots.len() < PHOSPHOR_RING_CAP {
+            self.slots.push(PhosphorSlot::default());
+            self.slots.len() - 1
+        } else {
+            // Overwrite the oldest active snapshot.
+            self.slots
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.age_secs.total_cmp(&b.age_secs))
+                .map_or(0, |(idx, _)| idx)
+        };
+
+        let slot = &mut self.slots[dst_idx];
+        copy_trace_sanitized(live, &mut slot.trace);
+        slot.age_secs = 0.0;
+        slot.peak = peak;
+        slot.active = true;
+    }
+
+    /// Exact `true` once all phosphor trails have decayed to `0.0`, or when persistence is
+    /// disabled (`MotionPolicy::Off`, `decay_secs <= 0`, or non-finite / `<= 0` intensity).
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        !self.is_enabled() || !self.slots.iter().any(|s| s.active)
+    }
+
+    /// Number of currently active trail snapshots in the ring.
+    #[must_use]
+    pub fn active_trails(&self) -> usize {
+        if !self.is_enabled() {
+            return 0;
+        }
+        self.slots.iter().filter(|s| s.active).count()
+    }
+
+    /// Maximum remaining decay weight across all active snapshots (`0.0` when settled).
+    #[must_use]
+    pub fn max_trail_weight(&self) -> f32 {
+        if !self.is_enabled() {
+            return 0.0;
+        }
+        let eff_decay = self.effective_decay_secs();
+        self.slots
+            .iter()
+            .filter(|s| s.active)
+            .map(|s| phosphor_decay_weight(s.age_secs, eff_decay))
+            .fold(0.0_f32, f32::max)
+    }
+
+    /// Requests the next animation frame on `ui` ONLY while visible phosphor trails are actively
+    /// decaying. Performs zero wakeups once [`Self::is_settled`] is `true`.
+    pub fn sync_frame(&self, ui: &mut Ui) {
+        if self.is_enabled() && !self.is_settled() {
+            ui.request_frame();
+        }
+    }
+
+    /// Selects up to `PHOSPHOR_MAX_TRAIL_LINES` aged trail snapshots (ordered oldest to newest)
+    /// matching `expected_len` columns across all three lanes, using fixed stack storage (zero
+    /// heap allocations during active rendering).
+    fn render_trails(
+        &self,
+        expected_len: usize,
+    ) -> ([Option<(&Trace, f32)>; PHOSPHOR_MAX_TRAIL_LINES], usize) {
+        let mut selected: [Option<(&Trace, f32)>; PHOSPHOR_MAX_TRAIL_LINES] =
+            [None; PHOSPHOR_MAX_TRAIL_LINES];
+        if !self.is_enabled() {
+            return (selected, 0);
+        }
+        let eff_decay = self.effective_decay_secs();
+        let mut aged: [Option<(&Trace, f32, f32)>; PHOSPHOR_RING_CAP] = [None; PHOSPHOR_RING_CAP];
+        let mut count = 0usize;
+        for slot in &self.slots {
+            if count >= PHOSPHOR_RING_CAP {
+                break;
+            }
+            if !slot.active
+                || slot.age_secs <= 0.0
+                || slot.trace.lo.len() != expected_len
+                || slot.trace.hi.len() != expected_len
+                || slot.trace.rms.len() != expected_len
+            {
+                continue;
+            }
+            let w = phosphor_decay_weight(slot.age_secs, eff_decay);
+            if w > 0.0 {
+                aged[count] = Some((&slot.trace, slot.age_secs, w));
+                count += 1;
+            }
+        }
+        // Oldest first (largest age_secs -> drawn furthest back underneath the live core).
+        aged[..count].sort_unstable_by(|a, b| {
+            let age_a = a.map_or(0.0, |(_, age, _)| age);
+            let age_b = b.map_or(0.0, |(_, age, _)| age);
+            age_b.total_cmp(&age_a)
+        });
+        if count <= PHOSPHOR_MAX_TRAIL_LINES {
+            for i in 0..count {
+                if let Some((tr, _, w)) = aged[i] {
+                    selected[i] = Some((tr, w));
+                }
+            }
+            return (selected, count);
+        }
+        // Stratify evenly from oldest to newest so trails span the full decay window.
+        let picks = [0, count / 2, count - 1];
+        for (dst, src) in picks.into_iter().enumerate() {
+            if let Some((tr, _, w)) = aged[src] {
+                selected[dst] = Some((tr, w));
+            }
+        }
+        (selected, PHOSPHOR_MAX_TRAIL_LINES)
+    }
+
+    fn evict_expired(&mut self) {
+        let enabled = self.is_enabled();
+        let eff_decay = self.effective_decay_secs();
+        for slot in &mut self.slots {
+            if slot.active && (!enabled || slot.age_secs >= eff_decay) {
+                slot.active = false;
+                slot.age_secs = 0.0;
+                slot.peak = 0.0;
+            }
+        }
+    }
+}
+
+/// Smooth finite-support exponential phosphor decay: `1.0` at `age == 0`, exact `0.0` at
+/// `age >= decay_secs` (zero infinite asymptotic tail).
+#[must_use]
+fn phosphor_decay_weight(age_secs: f32, decay_secs: f32) -> f32 {
+    if !age_secs.is_finite()
+        || !decay_secs.is_finite()
+        || decay_secs <= 0.0
+        || age_secs >= decay_secs
+    {
+        return 0.0;
+    }
+    let t = (age_secs / decay_secs).clamp(0.0, 1.0);
+    let end = (-PHOSPHOR_DECAY_K).exp();
+    (((-PHOSPHOR_DECAY_K * t).exp() - end) / (1.0 - end)).clamp(0.0, 1.0)
+}
+
+#[must_use]
+fn trace_has_matching_lanes(trace: &Trace) -> bool {
+    let n = trace.lo.len();
+    n > 0 && trace.hi.len() == n && trace.rms.len() == n
+}
+
+/// Normalises one trace column across all three lanes: valid finite samples stay intact
+/// (clamping non-finite `rms` to `0.0`), while gaps or non-finite `lo`/`hi` map cleanly to
+/// the documented gap representation (`BLANK = [9.0, -9.0]`, `rms = 0.0`).
+#[inline]
+#[must_use]
+fn sanitize_column(lo: f32, hi: f32, rms: f32) -> (f32, f32, f32) {
+    if lo.is_finite() && hi.is_finite() && lo <= hi && lo.abs() < 8.0 && hi.abs() < 8.0 {
+        let clean_rms = if rms.is_finite() { rms.max(0.0) } else { 0.0 };
+        (lo, hi, clean_rms)
+    } else {
+        (BLANK[0], BLANK[1], 0.0)
+    }
+}
+
+fn trace_peak(trace: &Trace) -> f32 {
+    if !trace_has_matching_lanes(trace) {
+        return 0.0;
+    }
+    let mut peak = 0.0_f32;
+    for ((&lo, &hi), &rms) in trace.lo.iter().zip(&trace.hi).zip(&trace.rms) {
+        let (clo, chi, _) = sanitize_column(lo, hi, rms);
+        if clo <= chi && clo.abs() < 8.0 && chi.abs() < 8.0 {
+            peak = peak.max(clo.abs()).max(chi.abs());
+        }
+    }
+    peak
+}
+
+fn copy_trace_sanitized(src: &Trace, dst: &mut Trace) {
+    let n = src.lo.len().min(src.hi.len()).min(src.rms.len());
+    dst.lo.clear();
+    dst.hi.clear();
+    dst.rms.clear();
+    dst.lo.reserve(n.saturating_sub(dst.lo.capacity()));
+    dst.hi.reserve(n.saturating_sub(dst.hi.capacity()));
+    dst.rms.reserve(n.saturating_sub(dst.rms.capacity()));
+    for i in 0..n {
+        let (lo, hi, rms) = sanitize_column(src.lo[i], src.hi[i], src.rms[i]);
+        dst.lo.push(lo);
+        dst.hi.push(hi);
+        dst.rms.push(rms);
+    }
+}
+
 /// Traces of one [`View`] in one picture. See the module.
 #[derive(Debug, Clone)]
 pub struct SignalScope<'a> {
@@ -224,6 +635,9 @@ pub struct SignalScope<'a> {
     pub reach: f32,
     /// Time runs from the floor up, and plus is to the left.
     pub upright: bool,
+    /// Analytic emissive hot-core lift (`0.0..=1.0`) applied exclusively to the frontmost live
+    /// trace so peak readability stays razor-sharp over phosphor halo and trails.
+    pub core_boost: f32,
 }
 
 /// Cached shader uniform, grid data, and optional colour ramp for a [`SignalScope`].
@@ -267,6 +681,7 @@ impl<'a> SignalScope<'a> {
             gain: 1.0,
             reach: 0.9,
             upright: false,
+            core_boost: 0.0,
         }
     }
 
@@ -274,6 +689,70 @@ impl<'a> SignalScope<'a> {
     pub fn line(mut self, line: Line<'a>) -> Self {
         self.lines.push(line);
         self
+    }
+
+    /// Sets the analytic emissive hot-core luminance lift (`0.0..=1.0`) on the frontmost live
+    /// trace.
+    #[must_use]
+    pub const fn core_boost(mut self, boost: f32) -> Self {
+        self.core_boost = boost;
+        self
+    }
+
+    /// Populates decayed phosphor trail traces from `persistence` strictly underneath the
+    /// razor-sharp `live` trace, enabling an analytic emissive halo and hot-core lift.
+    /// Clears any incompatible [`Self::before_after`] comparison state.
+    #[must_use]
+    pub fn phosphor_lines(mut self, persistence: &'a PhosphorPersistence, live: Line<'a>) -> Self {
+        let cfg = persistence.config();
+        let eff_intensity = persistence.effective_intensity();
+        if self.look.glow == Glow::Off && cfg.motion != MotionPolicy::Off {
+            self.look.glow = Glow::Both;
+            self.look.glow_radius = if self.look.glow_radius.is_finite() {
+                self.look.glow_radius.clamp(4.0, 8.0)
+            } else {
+                6.0
+            };
+        }
+        self.core_boost = if cfg.core_boost.is_finite() {
+            cfg.core_boost.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // Phosphor trails replace all lines; clear incompatible `before_after` diff state.
+        self.change = None;
+        self.lines.clear();
+        if eff_intensity > 0.0 {
+            let expected_len = self.view.len();
+            let (trails, trail_count) = persistence.render_trails(expected_len);
+            for (trail_trace, weight) in trails.into_iter().take(trail_count).flatten() {
+                let alpha = (live.color.0.a * weight * eff_intensity * 0.65).clamp(0.0, 1.0);
+                if alpha <= 0.001 {
+                    continue;
+                }
+                let trail_width = (live.width * (1.0 + 0.35 * (1.0 - weight))).max(0.8);
+                self.lines.push(
+                    Line::new(trail_trace, live.color.with_alpha(alpha))
+                        .width(trail_width)
+                        .fill(0.0),
+                );
+            }
+        }
+        self.lines.push(live);
+        self
+    }
+
+    /// Attaches persisted phosphor trails underneath `live` and schedules a follow-up frame on
+    /// `ui` ONLY while trails are actively decaying (exact 0-Hz idle once settled).
+    #[must_use]
+    pub fn with_phosphor(
+        self,
+        ui: &mut Ui,
+        persistence: &'a PhosphorPersistence,
+        live: Line<'a>,
+    ) -> Self {
+        persistence.sync_frame(ui);
+        self.phosphor_lines(persistence, live)
     }
 
     /// Shows a sound `before` and `after`, with what was added and cut between them.
@@ -334,40 +813,58 @@ impl<'a> SignalScope<'a> {
     pub(crate) fn build_parts(&self) -> Option<SignalScopeParts> {
         let count = self.view.len();
         let lines = &self.lines[..self.lines.len().min(TRACES)];
-        if lines.is_empty() || lines.iter().any(|line| line.trace.lo.len() != count) {
+        if lines.is_empty()
+            || lines.iter().any(|line| {
+                line.trace.lo.len() != count
+                    || line.trace.hi.len() != count
+                    || line.trace.rms.len() != count
+            })
+        {
             return None;
         }
         // How far to each side the shader looks: a line two columns, the glow at most 23.
         let near = if self.look.glow != Glow::Off { 24 } else { 3 };
         let wide = count.next_multiple_of(128).min(FOLD);
         let folds = count.div_ceil(wide);
-        let mut data = vec![0.0; wide * folds * LANES * lines.len()];
+        let lane_stride = wide * folds;
+        let mut data = vec![0.0; lane_stride * LANES * lines.len()];
         let mut deque = VecDeque::with_capacity(2 * near + 2);
-        for (lanes, line) in data.chunks_exact_mut(wide * folds * LANES).zip(lines) {
-            let mut lanes = lanes.chunks_exact_mut(wide * folds);
-            let put = |lanes: &mut std::slice::ChunksExactMut<'_, f32>,
-                       values: &mut dyn Iterator<Item = f32>| {
-                if let Some(lane) = lanes.next() {
-                    lane.iter_mut().zip(values).for_each(|(to, x)| *to = x);
-                }
-            };
+        for (lanes, line) in data.chunks_exact_mut(lane_stride * LANES).zip(lines) {
+            let (lo_hi_lanes, rest) = lanes.split_at_mut(lane_stride * 2);
+            let (lo_lane, hi_lane) = lo_hi_lanes.split_at_mut(lane_stride);
+            let (around_lanes, tail_lanes) = rest.split_at_mut(lane_stride * 4);
+            let (rms_lane, tint_crowd) = tail_lanes.split_at_mut(lane_stride);
+            let (tint_lane, crowd_lane) = tint_crowd.split_at_mut(lane_stride);
+
             let Trace { lo, hi, rms, .. } = line.trace;
-            put(&mut lanes, &mut lo.iter().copied());
-            put(&mut lanes, &mut hi.iter().copied());
-            for ends in [lo, hi] {
-                if let Some(lane) = lanes.next() {
+            for i in 0..count {
+                let (clo, chi, crms) = sanitize_column(lo[i], hi[i], rms[i]);
+                lo_lane[i] = clo;
+                hi_lane[i] = chi;
+                rms_lane[i] = crms;
+            }
+            let clean_lo = &lo_lane[..count];
+            let clean_hi = &hi_lane[..count];
+            let mut around_chunks = around_lanes.chunks_exact_mut(lane_stride);
+            for ends in [clean_lo, clean_hi] {
+                if let Some(lane) = around_chunks.next() {
                     around_into(ends, near, false, lane, &mut deque);
                 }
-                if let Some(lane) = lanes.next() {
+                if let Some(lane) = around_chunks.next() {
                     around_into(ends, near, true, lane, &mut deque);
                 }
             }
-            put(&mut lanes, &mut rms.iter().copied());
             match line.tint {
-                Some(tint) => put(&mut lanes, &mut tint.iter().copied()),
-                None => put(&mut lanes, &mut std::iter::repeat(-1.0)),
+                Some(tint) => {
+                    for (dst, &x) in tint_lane.iter_mut().zip(tint) {
+                        *dst = if x.is_finite() { x } else { -1.0 };
+                    }
+                }
+                None => tint_lane[..count].fill(-1.0),
             }
-            put(&mut lanes, &mut crowding(hi));
+            for (dst, c) in crowd_lane.iter_mut().zip(crowding(clean_hi)) {
+                *dst = c;
+            }
         }
         let four = |of: fn(&Line<'_>) -> f32| -> [f32; 4] {
             std::array::from_fn(|i| lines.get(i).map_or(0.0, of))
@@ -433,7 +930,11 @@ impl<'a> SignalScope<'a> {
                 f32::from(u8::from(self.upright)),
                 f32::from(u8::from(sides.is_some())),
                 f32::from(u8::from(self.shape == Shape::Body)),
-                0.0,
+                if self.core_boost.is_finite() {
+                    self.core_boost.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
             ],
         };
         let size = [wide as u32, (folds * LANES * lines.len()) as u32];

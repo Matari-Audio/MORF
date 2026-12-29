@@ -16,7 +16,7 @@ struct Params {
     cut: vec4<f32>,
     kept: vec4<f32>,
     place: vec4<f32>,  // 1: the shapes stand on the floor; columns from sample to sample (0: no stems), the first one, width of a stem
-    turn: vec4<f32>,   // 1: time runs from the floor up, 1: fills are `added` above the centre and `cut` below it, 1: Body shape; unused
+    turn: vec4<f32>,   // 1: time runs from the floor up, 1: fills are `added` above the centre and cut below it, 1: Body shape, 0..=1: live trace emissive core lift
 }
 
 fn cell(i: f32, row: f32, g: vec4<f32>) -> f32 {
@@ -129,6 +129,7 @@ fn shade(in: Input, p: Params) -> vec4<f32> {
         var band = 0.0;
         var core = 0.0;
         var line = 0.0;
+        var hot_core = 0.0;
         var busy = 0.0;
         var glow = 0.0;
         var depth = 1.0;
@@ -202,6 +203,11 @@ fn shade(in: Input, p: Params) -> vec4<f32> {
                     }
                 }
                 line = min(clamp(hw + 0.5 - d, 0.0, 1.0), hw * 2.0);
+                let is_live = trace >= p.mode.x - 1.5;
+                if is_live && p.turn.w > 0.0 && hw > 0.0 {
+                    let core_hw = max(hw * 0.55, 0.45);
+                    hot_core = clamp(core_hw + 0.35 - d, 0.0, 1.0) * p.turn.w;
+                }
                 if d < limit {
                     busy = mix(cell(i, row + 8.0, g), cell(i + 1.0, row + 8.0, g), part);
                     let r = clamp((d - hw) / max(light_px, 1.0), 0.0, 1.0);
@@ -250,6 +256,10 @@ fn shade(in: Input, p: Params) -> vec4<f32> {
             out = over(paint(inner, core * p.body.z * fill), out);
             out = over(paint(ink, glow), out);
             out = over(paint(ink, line), out);
+            if hot_core > 0.0 {
+                let hot_col = vec4<f32>(mix(ink.rgb, vec3<f32>(1.0, 1.0, 1.0), 0.68), ink.w);
+                out = over(paint(hot_col, hot_core * line), out);
+            }
         }
     }
     return out;
