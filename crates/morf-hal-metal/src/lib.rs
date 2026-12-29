@@ -4,9 +4,24 @@
 #![cfg_attr(feature = "metal-ffi", allow(unsafe_code))]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
-pub const QUAD_MSL_SRC: &str = include_str!("../shaders/quad.metal");
-pub const POST_MSL_SRC: &str = include_str!("../shaders/post.metal");
-pub const STROKE_MSL_SRC: &str = include_str!("../shaders/stroke.metal");
+pub const QUAD_MSL_SRC: &str = concat!(
+    "#include <metal_stdlib>\nusing namespace metal;\n#define MORF_SHADER_MSL 1\n",
+    include_str!("../../morf-hal-core/shaders/morf_math.h"),
+    "\n",
+    include_str!("../shaders/quad.metal"),
+);
+pub const POST_MSL_SRC: &str = concat!(
+    "#include <metal_stdlib>\nusing namespace metal;\n#define MORF_SHADER_MSL 1\n",
+    include_str!("../../morf-hal-core/shaders/morf_math.h"),
+    "\n",
+    include_str!("../shaders/post.metal"),
+);
+pub const STROKE_MSL_SRC: &str = concat!(
+    "#include <metal_stdlib>\nusing namespace metal;\n#define MORF_SHADER_MSL 1\n",
+    include_str!("../../morf-hal-core/shaders/morf_math.h"),
+    "\n",
+    include_str!("../shaders/stroke.metal"),
+);
 
 pub mod drawable_request;
 pub mod shared;

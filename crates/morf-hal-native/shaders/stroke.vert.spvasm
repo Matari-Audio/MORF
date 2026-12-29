@@ -62,12 +62,23 @@ OpMemberDecorate %_struct_28 2 BuiltIn ClipDistance
 OpMemberDecorate %_struct_28 3 BuiltIn CullDistance
 %void = OpTypeVoid
 %30 = OpTypeFunction %void
-%bool = OpTypeBool
-%uint = OpTypeInt 32 0
 %float = OpTypeFloat 32
-%v4float = OpTypeVector %float 4
 %v2float = OpTypeVector %float 2
+%uint = OpTypeInt 32 0
+%bool = OpTypeBool
+%v4float = OpTypeVector %float 4
 %v3float = OpTypeVector %float 3
+%float_9_99999997en07 = OpConstant %float 9.99999997e-07
+%float_0 = OpConstant %float 0
+%39 = OpConstantComposite %v2float %float_0 %float_0
+%false = OpConstantFalse %bool
+%uint_1 = OpConstant %uint 1
+%uint_0 = OpConstant %uint 0
+%float_n9_99999997en07 = OpConstant %float -9.99999997e-07
+%float_1 = OpConstant %float 1
+%float_2 = OpConstant %float 2
+%true = OpConstantTrue %bool
+%float_9_99999996en13 = OpConstant %float 9.99999996e-13
 %_ptr_Function_v4float = OpTypePointer Function %v4float
 %_runtimearr_v4float = OpTypeRuntimeArray %v4float
 %_struct_18 = OpTypeStruct %_runtimearr_v4float
@@ -80,19 +91,8 @@ OpMemberDecorate %_struct_28 3 BuiltIn CullDistance
 %_struct_21 = OpTypeStruct %_runtimearr_v4float_0
 %_ptr_StorageBuffer__struct_21 = OpTypePointer StorageBuffer %_struct_21
 %22 = OpVariable %_ptr_StorageBuffer__struct_21 StorageBuffer
-%float_0 = OpConstant %float 0
-%uint_1 = OpConstant %uint 1
-%uint_0 = OpConstant %uint 0
 %float_0_5 = OpConstant %float 0.5
 %uint_2 = OpConstant %uint 2
-%float_9_99999997en07 = OpConstant %float 9.99999997e-07
-%49 = OpConstantComposite %v2float %float_0 %float_0
-%false = OpConstantFalse %bool
-%float_n9_99999997en07 = OpConstant %float -9.99999997e-07
-%float_1 = OpConstant %float 1
-%float_2 = OpConstant %float 2
-%true = OpConstantTrue %bool
-%float_9_99999996en13 = OpConstant %float 9.99999996e-13
 %56 = OpConstantComposite %v2float %float_1 %float_1
 %uint_3 = OpConstant %uint 3
 %_ptr_Input_int = OpTypePointer Input %int
@@ -489,7 +489,7 @@ OpBranch %348
 %352 = OpFDiv %v2float %345 %351
 OpBranch %348
 %348 = OpLabel
-%353 = OpPhi %v2float %352 %349 %49 %350
+%353 = OpPhi %v2float %352 %349 %39 %350
 %354 = OpIEqual %bool %230 %uint_2
 OpSelectionMerge %355 None
 OpBranchConditional %354 %356 %355
@@ -505,7 +505,7 @@ OpBranch %355
 %363 = OpVectorTimesScalar %v2float %353 %362
 OpBranch %343
 %343 = OpLabel
-%364 = OpPhi %v2float %49 %331 %363 %355
+%364 = OpPhi %v2float %39 %331 %363 %355
 %365 = OpPhi %v2float %327 %331 %359 %355
 OpSelectionMerge %366 None
 OpBranchConditional %338 %367 %366
@@ -531,7 +531,7 @@ OpBranch %377
 %381 = OpFDiv %v2float %374 %380
 OpBranch %377
 %377 = OpLabel
-%382 = OpPhi %v2float %381 %378 %49 %379
+%382 = OpPhi %v2float %381 %378 %39 %379
 %383 = OpIEqual %bool %230 %uint_2
 OpSelectionMerge %384 None
 OpBranchConditional %383 %385 %384
@@ -547,7 +547,7 @@ OpBranch %384
 %392 = OpVectorTimesScalar %v2float %382 %391
 OpBranch %372
 %372 = OpLabel
-%393 = OpPhi %v2float %49 %366 %392 %384
+%393 = OpPhi %v2float %39 %366 %392 %384
 %394 = OpPhi %v2float %328 %366 %388 %384
 %395 = OpINotEqual %bool %232 %uint_1
 %396 = OpLogicalAnd %bool %238 %395
@@ -566,7 +566,7 @@ OpBranch %402
 %406 = OpFDiv %v2float %399 %405
 OpBranch %402
 %402 = OpLabel
-%407 = OpPhi %v2float %406 %403 %49 %404
+%407 = OpPhi %v2float %406 %403 %39 %404
 %408 = OpFMul %float %222 %float_0_5
 %409 = OpExtInst %float %1 FMax %408 %float_0_5
 %410 = OpUGreaterThan %bool %134 %uint_0
@@ -667,7 +667,7 @@ OpBranch %472
 %476 = OpFDiv %v2float %469 %475
 OpBranch %472
 %472 = OpLabel
-%477 = OpPhi %v2float %476 %473 %49 %474
+%477 = OpPhi %v2float %476 %473 %39 %474
 %478 = OpFSub %v2float %328 %327
 %479 = OpExtInst %float %1 Length %478
 %480 = OpFOrdGreaterThan %bool %479 %float_9_99999997en07
@@ -680,7 +680,7 @@ OpBranch %481
 %485 = OpFDiv %v2float %478 %484
 OpBranch %481
 %481 = OpLabel
-%486 = OpPhi %v2float %485 %482 %49 %483
+%486 = OpPhi %v2float %485 %482 %39 %483
 %487 = OpCompositeExtract %float %477 1
 %488 = OpFNegate %float %487
 %489 = OpCompositeExtract %float %477 0
@@ -749,16 +749,16 @@ OpBranch %518
 %536 = OpFAdd %v2float %327 %535
 OpBranch %518
 %518 = OpLabel
-%537 = OpPhi %v2float %49 %519 %528 %524
-%538 = OpPhi %v2float %532 %519 %49 %524
-%539 = OpPhi %v2float %536 %519 %49 %524
-%540 = OpPhi %v2float %530 %519 %49 %524
+%537 = OpPhi %v2float %39 %519 %528 %524
+%538 = OpPhi %v2float %532 %519 %39 %524
+%539 = OpPhi %v2float %536 %519 %39 %524
+%540 = OpPhi %v2float %530 %519 %39 %524
 OpBranch %464
 %464 = OpLabel
-%541 = OpPhi %v2float %49 %468 %49 %502 %537 %518
-%542 = OpPhi %v2float %49 %468 %49 %502 %538 %518
-%543 = OpPhi %v2float %49 %468 %49 %502 %539 %518
-%544 = OpPhi %v2float %49 %468 %49 %502 %540 %518
+%541 = OpPhi %v2float %39 %468 %39 %502 %537 %518
+%542 = OpPhi %v2float %39 %468 %39 %502 %538 %518
+%543 = OpPhi %v2float %39 %468 %39 %502 %539 %518
+%544 = OpPhi %v2float %39 %468 %39 %502 %540 %518
 %545 = OpPhi %bool %false %468 %false %502 %517 %518
 %546 = OpLogicalNot %bool %545
 OpSelectionMerge %547 None
@@ -791,10 +791,10 @@ OpBranch %552
 %568 = OpPhi %v2float %364 %547 %567 %553
 OpBranch %412
 %412 = OpLabel
-%569 = OpPhi %v2float %49 %402 %542 %552
-%570 = OpPhi %v2float %49 %402 %544 %552
+%569 = OpPhi %v2float %39 %402 %542 %552
+%570 = OpPhi %v2float %39 %402 %544 %552
 %571 = OpPhi %v2float %364 %402 %568 %552
-%572 = OpPhi %v2float %49 %402 %543 %552
+%572 = OpPhi %v2float %39 %402 %543 %552
 %573 = OpPhi %bool %false %402 %545 %552
 OpSelectionMerge %574 None
 OpBranchConditional %338 %575 %574
@@ -892,7 +892,7 @@ OpBranch %635
 %639 = OpFDiv %v2float %632 %638
 OpBranch %635
 %635 = OpLabel
-%640 = OpPhi %v2float %639 %636 %49 %637
+%640 = OpPhi %v2float %639 %636 %39 %637
 %641 = OpFSub %v2float %626 %328
 %642 = OpExtInst %float %1 Length %641
 %643 = OpFOrdGreaterThan %bool %642 %float_9_99999997en07
@@ -905,7 +905,7 @@ OpBranch %644
 %648 = OpFDiv %v2float %641 %647
 OpBranch %644
 %644 = OpLabel
-%649 = OpPhi %v2float %648 %645 %49 %646
+%649 = OpPhi %v2float %648 %645 %39 %646
 %650 = OpCompositeExtract %float %640 1
 %651 = OpFNegate %float %650
 %652 = OpCompositeExtract %float %640 0
@@ -966,10 +966,10 @@ OpBranch %681
 %682 = OpLabel
 OpBranch %681
 %681 = OpLabel
-%692 = OpPhi %v2float %49 %682 %691 %687
+%692 = OpPhi %v2float %39 %682 %691 %687
 OpBranch %627
 %627 = OpLabel
-%693 = OpPhi %v2float %49 %631 %49 %665 %692 %681
+%693 = OpPhi %v2float %39 %631 %39 %665 %692 %681
 %694 = OpPhi %bool %false %631 %false %665 %680 %681
 %695 = OpLogicalNot %bool %694
 OpSelectionMerge %696 None
@@ -1005,11 +1005,11 @@ OpBranch %578
 %718 = OpPhi %v2float %393 %574 %717 %701
 OpBranch %397
 %397 = OpLabel
-%719 = OpPhi %v2float %49 %372 %569 %578
-%720 = OpPhi %v2float %49 %372 %570 %578
+%719 = OpPhi %v2float %39 %372 %569 %578
+%720 = OpPhi %v2float %39 %372 %570 %578
 %721 = OpPhi %v2float %393 %372 %718 %578
 %722 = OpPhi %v2float %364 %372 %571 %578
-%723 = OpPhi %v2float %49 %372 %572 %578
+%723 = OpPhi %v2float %39 %372 %572 %578
 %724 = OpPhi %bool %false %372 %573 %578
 %725 = OpLogicalAnd %bool %338 %341
 %726 = OpUGreaterThan %bool %226 %uint_1
@@ -1146,7 +1146,7 @@ OpBranch %819
 %823 = OpFDiv %v2float %816 %822
 OpBranch %819
 %819 = OpLabel
-%824 = OpPhi %v2float %823 %820 %49 %821
+%824 = OpPhi %v2float %823 %820 %39 %821
 %825 = OpDot %float %730 %824
 %826 = OpFMul %float %float_n9_99999975en05 %731
 %827 = OpFOrdLessThan %bool %825 %826
@@ -1342,7 +1342,7 @@ OpBranch %959
 %963 = OpFDiv %v2float %956 %962
 OpBranch %959
 %959 = OpLabel
-%964 = OpPhi %v2float %963 %960 %49 %961
+%964 = OpPhi %v2float %963 %960 %39 %961
 %965 = OpDot %float %730 %964
 %966 = OpFMul %float %float_9_99999975en05 %731
 %967 = OpFOrdGreaterThan %bool %965 %966
@@ -1721,7 +1721,7 @@ OpBranch %1238
 %1242 = OpFDiv %v2float %1235 %1241
 OpBranch %1238
 %1238 = OpLabel
-%1243 = OpPhi %v2float %1242 %1239 %49 %1240
+%1243 = OpPhi %v2float %1242 %1239 %39 %1240
 %1244 = OpVectorTimesScalar %v2float %1243 %1227
 %1245 = OpFAdd %v2float %1225 %1244
 OpBranch %1233
@@ -1751,7 +1751,7 @@ OpBranch %1258
 %1262 = OpFDiv %v2float %1255 %1261
 OpBranch %1258
 %1258 = OpLabel
-%1263 = OpPhi %v2float %1262 %1259 %49 %1260
+%1263 = OpPhi %v2float %1262 %1259 %39 %1260
 %1264 = OpVectorTimesScalar %v2float %1263 %1228
 %1265 = OpFAdd %v2float %1226 %1264
 OpBranch %1253
@@ -1878,7 +1878,7 @@ OpBranch %1349
 %1353 = OpFDiv %v2float %1346 %1352
 OpBranch %1349
 %1349 = OpLabel
-%1354 = OpPhi %v2float %1353 %1350 %49 %1351
+%1354 = OpPhi %v2float %1353 %1350 %39 %1351
 %1355 = OpFSub %v2float %1226 %1225
 %1356 = OpExtInst %float %1 Length %1355
 %1357 = OpFOrdGreaterThan %bool %1356 %float_9_99999997en07
@@ -1891,7 +1891,7 @@ OpBranch %1358
 %1362 = OpFDiv %v2float %1355 %1361
 OpBranch %1358
 %1358 = OpLabel
-%1363 = OpPhi %v2float %1362 %1359 %49 %1360
+%1363 = OpPhi %v2float %1362 %1359 %39 %1360
 %1364 = OpCompositeExtract %float %1354 1
 %1365 = OpFNegate %float %1364
 %1366 = OpCompositeExtract %float %1354 0
@@ -1943,10 +1943,10 @@ OpBranch %1394
 %1400 = OpFAdd %v2float %1225 %1399
 OpBranch %1394
 %1394 = OpLabel
-%1401 = OpPhi %v2float %1400 %1395 %49 %1396
+%1401 = OpPhi %v2float %1400 %1395 %39 %1396
 OpBranch %1341
 %1341 = OpLabel
-%1402 = OpPhi %v2float %49 %1345 %49 %1379 %1401 %1394
+%1402 = OpPhi %v2float %39 %1345 %39 %1379 %1401 %1394
 %1403 = OpPhi %bool %false %1345 %false %1379 %1393 %1394
 OpSelectionMerge %1404 None
 OpBranchConditional %1403 %1405 %1404

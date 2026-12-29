@@ -18,58 +18,7 @@ SamplerState samp : register(s0);
 
 struct VsOut { float4 pos : SV_POSITION; float2 local_px : TEXCOORD0; nointerpolation uint inst : TEXCOORD1; };
 
-static const float PI = 3.14159265358979f;
-static const float TAU = 6.28318530717959f;
 static const uint GLYPH_CURVE_WIDTH = 1024u;
-
-float gl_mod(float a, float b) { return a - b * floor(a / b); }
-float2 gl_mod2(float2 a, float2 b) { return a - b * floor(a / b); }
-float3 sel3(bool3 c, float3 t, float3 f) { return float3(c.x ? t.x : f.x, c.y ? t.y : f.y, c.z ? t.z : f.z); }
-float4 premul(float4 c) { float a = saturate(c.a); return float4(c.rgb * a, a); }
-float aa(float x) { float t = saturate(0.5f - x); return t * t * (3.0f - 2.0f * t); }
-float sd_box(float2 p, float2 hs, float r) { float2 q = abs(p) - (hs - float2(r, r)); return length(max(q, float2(0.0f, 0.0f))) + min(max(q.x, q.y), 0.0f) - r; }
-
-float sd_arc(float2 p, float start, float sweep, float ra, float rb, bool caps) {
-    float mid = start + sweep * 0.5f, c = cos(mid), s = sin(mid);
-    float2 pr = float2(p.x * s - p.y * c, p.x * c + p.y * s);
-    float ap = clamp(abs(sweep) * 0.5f, 1e-4f, PI);
-    float2 sc = float2(sin(ap), cos(ap));
-    float2 q = float2(abs(pr.x), pr.y);
-    if (sc.y * q.x > sc.x * q.y) {
-        if (caps) return length(q - sc * ra) - rb;
-        float2 d = q - sc * ra;
-        return length(float2(max(abs(dot(d, sc)) - rb, 0.0f), max(dot(d, float2(sc.y, -sc.x)), 0.0f)));
-    }
-    return abs(length(q) - ra) - rb;
-}
-
-float sd_wedge(float2 p, float start, float sweep, float r) {
-    float ap = clamp(abs(sweep) * 0.5f, 1e-4f, PI);
-    if (ap >= PI - 1e-4f) return length(p) - r;
-    float mid = start + sweep * 0.5f, c = cos(mid), s = sin(mid);
-    float2 pr = float2(p.x * s - p.y * c, p.x * c + p.y * s);
-    float2 sc = float2(sin(ap), cos(ap));
-    float2 q = float2(abs(pr.x), pr.y);
-    float l = length(q) - r;
-    float m = length(q - sc * clamp(dot(q, sc), 0.0f, r));
-    return max(l, m * (float)sign(sc.y * q.x - sc.x * q.y));
-}
-
-float erf_approx(float x) {
-    float a = abs(x), t = 1.0f + (0.278393f + (0.230389f + (0.000972f + 0.078108f * a) * a) * a) * a, t2 = t * t;
-    float s = (float)sign(x);
-    return s - s / (t2 * t2);
-}
-
-float edge_area(float4 e, float2 lo) {
-    float y0 = clamp(e.y, lo.y, lo.y + 1.0f), y1 = clamp(e.w, lo.y, lo.y + 1.0f), dy = y1 - y0;
-    if (dy == 0.0f) return 0.0f;
-    float k = (e.z - e.x) / (e.w - e.y);
-    float u0 = lo.x + 1.0f - (e.x + (y0 - e.y) * k), u1 = lo.x + 1.0f - (e.x + (y1 - e.y) * k);
-    float2 u = float2(u0, u1), g = lerp(lerp((float2)0.0f, 0.5f * u * u, step((float2)0.0f, u)), u - 0.5f, step((float2)1.0f, u));
-    float f = abs(u1 - u0) < 1e-5f ? saturate(0.5f * (u0 + u1)) : (g.y - g.x) / (u1 - u0);
-    return dy * f;
-}
 
 float4 gc(uint i) { return glyph_curves.Load(int3((int)(i % GLYPH_CURVE_WIDTH), (int)(i / GLYPH_CURVE_WIDTH), 0)); }
 
@@ -105,37 +54,6 @@ float glyph_coverage(uint g, float2 o, float sc, float2 lo) {
         a += edge_area(float4(o.x + prev.x, o.y - prev.y, d2), lo);
     }
     return min(abs(a), 1.0f);
-}
-
-float sd_capsule(float2 p, float2 a, float2 b, float ra, float rb) {
-    p -= a; b -= a;
-    float h = dot(b, b), d = ra - rb;
-    if (h <= d * d + 1e-9f) return min(length(p) - ra, length(p - b) - rb);
-    float2 q = float2(abs(p.x * b.y - p.y * b.x), dot(p, b)) / h, c = float2(sqrt(h - d * d), d);
-    float k = c.x * q.y - c.y * q.x;
-    if (k < 0.0f) return sqrt(h * dot(q, q)) - ra;
-    if (k > c.x) return sqrt(h * (dot(q, q) + 1.0f - 2.0f * q.y)) - rb;
-    return dot(c, q) - ra;
-}
-
-float sd_quad(float2 p, float4 v01, float4 v23) {
-    float2 v[4] = { v01.xy, v01.zw, v23.xy, v23.zw };
-    float d = 1e30f, s = 1.0f;
-    [unroll]
-    for (int i = 0; i < 4; i++) {
-        float2 vi = v[i], vj = v[(i + 3) % 4], e = vj - vi, w = p - vi;
-        float2 b = w - e * saturate(dot(w, e) / max(dot(e, e), 1e-12f));
-        d = min(d, dot(b, b));
-        bool3 c = bool3(p.y >= vi.y, p.y < vj.y, e.x * w.y > e.y * w.x);
-        if (all(c) || !any(c)) s = -s;
-    }
-    return s * sqrt(d);
-}
-
-float apply_spread(float t, uint spread) {
-    if (spread == 1u) return frac(t);
-    if (spread == 2u) { float m = gl_mod(t, 2.0f); return m > 1.0f ? 2.0f - m : m; }
-    return saturate(t);
 }
 
 float4 path_paint(uint s3, float2 p, inout bool gradient) {
@@ -182,65 +100,6 @@ float4 path_paint(uint s3, float2 p, inout bool gradient) {
     return color_ramp.SampleLevel(samp, float2((t * 255.0f + 0.5f) / 256.0f, (aux.y + 0.5f) / 256.0f), 0.0f);
 }
 
-float sd_box_ex(float2 p, float2 h, float4 radii, float n) {
-    float r = p.x >= 0.0f ? (p.y >= 0.0f ? radii.z : radii.y) : (p.y >= 0.0f ? radii.w : radii.x);
-    float2 q = abs(p) - (h - float2(r, r)), o = max(q, float2(0.0f, 0.0f));
-    float inner = min(max(q.x, q.y), 0.0f);
-    if (abs(n - 2.0f) <= 1e-4f) return length(o) + inner - r;
-    float lp = pow(pow(o.x, n) + pow(o.y, n), 1.0f / n);
-    if (lp <= 1e-6f) return inner - r;
-    return (lp - r) / max(length(float2(pow(o.x / lp, n - 1.0f), pow(o.y / lp, n - 1.0f))), 1e-4f);
-}
-
-float sd_box_r4(float2 p, float2 h, float4 radii) {
-    float r = p.x >= 0.0f ? (p.y >= 0.0f ? radii.z : radii.y) : (p.y >= 0.0f ? radii.w : radii.x);
-    return sd_box(p, h, r);
-}
-
-float shadow_erf_box(float2 p, float2 hs, float4 radii, float sigma) {
-    if (hs.x <= 0.0f || hs.y <= 0.0f) return 0.0f;
-    if (sigma <= 1e-4f) return aa(sd_box_r4(p, hs, radii));
-    float lo = max(-hs.y, p.y - 3.0f * sigma), hi = min(hs.y, p.y + 3.0f * sigma);
-    if (hi <= lo) return 0.0f;
-    float inv_sigma = 1.0f / sigma, inv_s = 0.70710678f * inv_sigma;
-    if (lo >= -(hs.y - max(radii.x, radii.y)) && hi <= hs.y - max(radii.w, radii.z)) {
-        float ex = 0.5f * (erf_approx((p.x + hs.x) * inv_s) - erf_approx((p.x - hs.x) * inv_s));
-        float ey = 0.5f * (erf_approx((p.y + hs.y) * inv_s) - erf_approx((p.y - hs.y) * inv_s));
-        return saturate(ex * ey);
-    }
-    static const float nodes[4] = { -0.86113631f, -0.33998104f, 0.33998104f, 0.86113631f };
-    static const float weights[4] = { 0.34785485f, 0.65214515f, 0.65214515f, 0.34785485f };
-    float mid = 0.5f * (lo + hi), span = 0.5f * (hi - lo), acc = 0.0f;
-    bool sym = radii.x == radii.y && radii.w == radii.z;
-    [unroll]
-    for (int i = 0; i < 4; i++) {
-        float y = mid + span * nodes[i], ay = abs(y);
-        float rl = y < 0.0f ? radii.x : radii.w;
-        float dyl = ay - (hs.y - rl);
-        float hxl = max(hs.x - (dyl > 0.0f ? rl - sqrt(max(rl * rl - dyl * dyl, 0.0f)) : 0.0f), 0.0f);
-        float hxr = hxl;
-        if (!sym) {
-            float rr = y < 0.0f ? radii.y : radii.z;
-            float dyr = ay - (hs.y - rr);
-            hxr = max(hs.x - (dyr > 0.0f ? rr - sqrt(max(rr * rr - dyr * dyr, 0.0f)) : 0.0f), 0.0f);
-        }
-        float ex = erf_approx((p.x + hxl) * inv_s) - erf_approx((p.x - hxr) * inv_s);
-        float u = (y - p.y) * inv_sigma;
-        acc += weights[i] * ex * exp(-0.5f * u * u);
-    }
-    return saturate(acc * (0.19947114f * inv_sigma * span));
-}
-
-float trapezoid_cov(float py, float y0, float y1) {
-    float top = py - 0.5f, bot = py + 0.5f, lo = min(y0, y1), hi = max(y0, y1);
-    if (hi <= top) return 1.0f;
-    if (lo >= bot) return 0.0f;
-    float dy = hi - lo;
-    if (dy < 1e-4f) return saturate(bot - 0.5f * (y0 + y1));
-    float t0 = saturate((top - lo) / dy), t1 = saturate((bot - lo) / dy);
-    return saturate(t0 + (t1 - t0) * saturate(bot - (lo + 0.5f * dy * (t0 + t1))));
-}
-
 float sample_graph_y(uint first_v, uint n, float x, float rx, float rw) {
     if (n <= 1u) return styles[first_v].x;
     float f = saturate((x - rx) / max(rw, 1e-4f)) * (float)(n - 1u);
@@ -250,12 +109,6 @@ float sample_graph_y(uint first_v, uint n, float x, float rx, float rw) {
     float a = l0 == 0u ? v0.x : l0 == 1u ? v0.y : l0 == 2u ? v0.z : v0.w;
     float b = l1 == 0u ? v1.x : l1 == 1u ? v1.y : l1 == 2u ? v1.z : v1.w;
     return lerp(a, b, f - (float)i0);
-}
-
-float smin_poly(float a, float b, float k) {
-    if (k <= 1e-4f) return min(a, b);
-    float h = max(k - abs(a - b), 0.0f) / k;
-    return min(a, b) - h * h * k * 0.25f;
 }
 
 float4 img_texel(float4 tx, float4 io, float2 ij, bool has_tm, float4 tm) {
@@ -271,13 +124,6 @@ float4 img_texel(float4 tx, float4 io, float2 ij, bool has_tm, float4 tm) {
         v = (v < tm.x || u <= 0.0f) ? 0.0f : pow(u, tm.w);
     }
     return color_ramp.SampleLevel(samp, float2((v * 255.0f + 0.5f) / 256.0f, (io.w + 0.5f) / 256.0f), 0.0f);
-}
-
-float slice_axis(float x, float dst_len, float src_len, float a, float b, float da, float db) {
-    if (x < da) return da > 0.0f ? x * (a / da) : 0.0f;
-    float mid_end = dst_len - db;
-    if (x > mid_end) return db > 0.0f ? (src_len - b) + (x - mid_end) * (b / db) : src_len;
-    return a + (x - da) * ((src_len - a - b) / max(mid_end - da, 1e-6f));
 }
 
 float clip_coverage(uint raw_id, float2 p) {

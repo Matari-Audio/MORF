@@ -8,8 +8,6 @@ SamplerState samp : register(s0);
 
 struct PostVsOut { float4 pos : SV_POSITION; };
 
-static const float TAU = 6.28318530718f;
-
 PostVsOut PostVS(uint v : SV_VertexID) {
     float2 xy = float2((float)((v << 1u) & 2u), (float)(v & 2u));
     PostVsOut o;
@@ -17,17 +15,7 @@ PostVsOut PostVS(uint v : SV_VertexID) {
     return o;
 }
 
-float gl_mod(float a_v, float b_v) { return a_v - b_v * floor(a_v / b_v); }
 float3 tap(float2 uv) { return src.SampleLevel(samp, uv, 0.0f).rgb; }
-float3 sel3(bool3 c, float3 t, float3 f) { return float3(c.x ? t.x : f.x, c.y ? t.y : f.y, c.z ? t.z : f.z); }
-
-int wrap_idx(int i, int n, bool mirror) {
-    if (n <= 1) return 0;
-    if (!mirror) return clamp(i, 0, n - 1);
-    int p = 2 * n;
-    int m = ((i % p) + p) % p;
-    return m >= n ? (p - 1 - m) : m;
-}
 
 float4 sample_bilerp(Texture2D<float4> tex, int2 sz, float2 uv, bool mirror) {
     float2 p = uv * float2((float)sz.x, (float)sz.y) - (float2)0.5f;
@@ -79,31 +67,6 @@ float mask_alpha(uint base, float2 p) {
     else { float2 d = p - g.xy; t = gl_mod(atan2(d.y, d.x) - g.z, TAU) / TAU; }
     return saturate(color_ramp.SampleLevel(samp, float2((t * 255.0f + 0.5f) / 256.0f, (auxv.y + 0.5f) / 256.0f), 0.0f).a);
 }
-
-float4 blend_premul(float4 s, float4 d, int mode) {
-    if (mode == 1) return s;
-    if (mode == 2) return s + d;
-    if (mode == 3) return float4(d.rgb - s.rgb, d.a);
-    if (mode == 4) return float4(s.rgb * d.rgb + d.rgb * (1.0f - s.a) + s.rgb * (1.0f - d.a), s.a * (1.0f - d.a) + d.a);
-    if (mode == 5) return float4(s.rgb + d.rgb * (1.0f - s.rgb), s.a + d.a * (1.0f - s.a));
-    if (mode == 6) return float4(d.rgb, s.a + d.a * (1.0f - s.a));
-    if (mode == 7) return float4(d.rgb, d.a - s.a);
-    if (mode == 8) return d * s.a;
-    float sa = saturate(s.a), da = saturate(d.a);
-    float inv_sa = 1.0f - sa, inv_da = 1.0f - da;
-    float3 cs = sa > 1e-6f ? saturate(s.rgb / sa) : (float3)0.0f;
-    float3 cd = da > 1e-6f ? saturate(d.rgb / da) : (float3)0.0f;
-    float3 bl = sel3(cd <= (float3)0.5f, 2.0f * cd * cs, (float3)1.0f - 2.0f * ((float3)1.0f - cd) * ((float3)1.0f - cs));
-    return float4(inv_da * s.rgb + inv_sa * d.rgb + sa * da * bl, sa + d.a * inv_sa);
-}
-
-float sd_box_ex(float2 p, float2 h, float4 radii) {
-    float r = p.x >= 0.0f ? (p.y >= 0.0f ? radii.z : radii.y) : (p.y >= 0.0f ? radii.w : radii.x);
-    float2 q = abs(p) - (h - float2(r, r));
-    return length(max(q, (float2)0.0f)) + min(max(q.x, q.y), 0.0f) - r;
-}
-
-float aa(float sd) { float t = saturate(0.5f - sd); return t * t * (3.0f - 2.0f * t); }
 
 float4 PostPS(PostVsOut input) : SV_TARGET {
     int mode = (int)(a.z + 0.5f);
@@ -208,7 +171,7 @@ float4 PostPS(PostVsOut input) : SV_TARGET {
         float4 radii = styles[base + 1u];
         float4 sh = styles[base + 2u];
         float4 tinted = tint + blurred * (1.0f - tint.a);
-        float cov = aa(sd_box_ex((input.pos.xy - a.xy) - sh.xy, sh.zw, radii));
+        float cov = aa(sd_box_r4((input.pos.xy - a.xy) - sh.xy, sh.zw, radii));
         return lerp(orig, tinted, cov);
     }
 }

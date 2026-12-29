@@ -35,6 +35,9 @@ pub fn hash_u64(vals: &[u64]) -> u64 {
         .fold(FNV1A_64_OFFSET_BASIS, |h, v| fnv1a_mix(h, &v.to_le_bytes()))
 }
 
+/// Deterministic FNV-1a fingerprint over the stitched built-in HLSL sources
+/// (`morf-hal-core/shaders/morf_math.h` + `quad.hlsl` / `post.hlsl` / `stroke.hlsl`), matching
+/// `tools/bake_dxbc.c`.
 #[must_use]
 pub const fn builtin_shader_fingerprint() -> u64 {
     let h = fnv1a_mix_lf(FNV1A_64_OFFSET_BASIS, QUAD_HLSL_SRC.as_bytes());

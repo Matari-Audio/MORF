@@ -1,4 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#define MORF_SHADER_GLSL 1
+#include "morf_math.h"
 // Post chain, layer effects, and backdrop effects over premultiplied linear RGBA16F targets.
 // Modes 0..3: frame-wide Dual-Kawase bloom + HDR present.
 // Modes 4..13: unified layer/backdrop effect chain (copy, 2x2 downsample, separable Gaussian / Visage 5-tap,
@@ -11,17 +14,7 @@ layout(set = 0, binding = 3) uniform sampler2D color_ramp;
 layout(push_constant) uniform Push { vec4 a; vec4 b; } pc;
 layout(location = 0) out vec4 o;
 
-const float TAU = 6.28318530718;
-
 vec3 tap(vec2 uv) { return textureLod(src, uv, 0.0).rgb; }
-
-int wrap_idx(int i, int n, bool mirror) {
-    if (n <= 1) return 0;
-    if (!mirror) return clamp(i, 0, n - 1);
-    int p = 2 * n;
-    int m = ((i % p) + p) % p;
-    return m >= n ? (p - 1 - m) : m;
-}
 
 vec4 sample_bilerp(sampler2D tex, ivec2 sz, vec2 uv, bool mirror) {
     vec2 p = uv * vec2(sz) - vec2(0.5);
@@ -73,32 +66,6 @@ float mask_alpha(uint base, vec2 p) {
     else { vec2 d = p - g.xy; t = mod(atan(d.y, d.x) - g.z, TAU) / TAU; }
     return clamp(textureLod(color_ramp, vec2((t * 255.0 + 0.5) / 256.0, (auxv.y + 0.5) / 256.0), 0.0).a, 0.0, 1.0);
 }
-
-vec4 blend_premul(vec4 s, vec4 d, int mode) {
-    if (mode == 1) return s;
-    if (mode == 2) return s + d;
-    if (mode == 3) return vec4(d.rgb - s.rgb, d.a);
-    if (mode == 4) return vec4(s.rgb * d.rgb + d.rgb * (1.0 - s.a) + s.rgb * (1.0 - d.a), s.a * (1.0 - d.a) + d.a);
-    if (mode == 5) return vec4(s.rgb + d.rgb * (1.0 - s.rgb), s.a + d.a * (1.0 - s.a));
-    if (mode == 6) return vec4(d.rgb, s.a + d.a * (1.0 - s.a));
-    if (mode == 7) return vec4(d.rgb, d.a - s.a);
-    if (mode == 8) return d * s.a;
-    // mode == 9: Overlay (separable)
-    float sa = clamp(s.a, 0.0, 1.0), da = clamp(d.a, 0.0, 1.0);
-    float inv_sa = 1.0 - sa, inv_da = 1.0 - da;
-    vec3 cs = sa > 1e-6 ? clamp(s.rgb / sa, vec3(0.0), vec3(1.0)) : vec3(0.0);
-    vec3 cd = da > 1e-6 ? clamp(d.rgb / da, vec3(0.0), vec3(1.0)) : vec3(0.0);
-    vec3 bl = mix(1.0 - 2.0 * (1.0 - cd) * (1.0 - cs), 2.0 * cd * cs, lessThanEqual(cd, vec3(0.5)));
-    return vec4(inv_da * s.rgb + inv_sa * d.rgb + sa * da * bl, sa + d.a * inv_sa);
-}
-
-float sd_box_ex(vec2 p, vec2 h, vec4 radii) {
-    float r = p.x >= 0.0 ? (p.y >= 0.0 ? radii.z : radii.y) : (p.y >= 0.0 ? radii.w : radii.x);
-    vec2 q = abs(p) - (h - vec2(r));
-    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-}
-
-float aa(float sd) { float t = clamp(0.5 - sd, 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
 
 void main() {
     int mode = int(pc.a.z + 0.5);
@@ -200,7 +167,7 @@ void main() {
         vec4 radii = styles[base + 1u];
         vec4 sh = styles[base + 2u];
         vec4 tinted = tint + blurred * (1.0 - tint.a);
-        float cov = aa(sd_box_ex((gl_FragCoord.xy - pc.a.xy) - sh.xy, sh.zw, radii));
+        float cov = aa(sd_box_r4((gl_FragCoord.xy - pc.a.xy) - sh.xy, sh.zw, radii));
         o = mix(orig, tinted, cov);
     }
 }

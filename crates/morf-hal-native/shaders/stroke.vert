@@ -1,4 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#define MORF_SHADER_GLSL 1
+#include "morf_math.h"
 // Vertex-extruded oriented segment quads with caps, bevels, and miter joins.
 // Inspired by zgui `marks_polyline.wgsl` (Apache-2.0, commits b1da38a and 4809ebd).
 //
@@ -41,39 +44,6 @@ vec3 load_pt(bool persist, vec2 shift, uint base, float width, uint k) {
     }
     vec4 v = rec_load(persist, base + 1u + k);
     return vec3(v.xy + shift, v.z);
-}
-
-vec2 safe_norm(vec2 v) {
-    float l = length(v);
-    return l > 1e-6 ? v / l : vec2(0.0);
-}
-
-// Evaluates join at p_cur between p_prev -> p_cur and p_cur -> p_next.
-// Returns miter tip in qt if has_miter, else bevel cut normal in cut (zero if straight/round).
-void eval_join(vec2 p_prev, vec2 p_cur, vec2 p_next, float h, uint join, float miter_limit,
-               out bool has_miter, out vec2 qa, out vec2 qt, out vec2 qb, out vec2 cut) {
-    has_miter = false;
-    qa = vec2(0.0); qt = vec2(0.0); qb = vec2(0.0); cut = vec2(0.0);
-    if (join == 1u) return; // Round
-    vec2 t0 = safe_norm(p_cur - p_prev);
-    vec2 t1 = safe_norm(p_next - p_cur);
-    vec2 n0 = vec2(-t0.y, t0.x);
-    vec2 n1 = vec2(-t1.y, t1.x);
-    float d = dot(n0, t1);
-    vec2 m0, m1;
-    if (d < -1e-6) { m0 = n0; m1 = n1; }
-    else if (d > 1e-6) { m0 = -n0; m1 = -n1; }
-    else return;
-    float denom = 1.0 + dot(m0, m1);
-    if (join == 0u && denom > 1e-6 && sqrt(2.0 / denom) <= miter_limit) {
-        has_miter = true;
-        qa = p_cur + m0 * h;
-        qb = p_cur + m1 * h;
-        qt = p_cur + (m0 + m1) * (h / denom);
-    } else {
-        vec2 bis = m0 + m1;
-        cut = dot(bis, bis) > 1e-12 ? normalize(bis) : t0;
-    }
 }
 
 // Exact padded AABB of segment `k` (including its caps and its start miter join, if any).

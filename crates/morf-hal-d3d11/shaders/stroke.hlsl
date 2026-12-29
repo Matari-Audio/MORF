@@ -30,33 +30,6 @@ struct StrokeOut {
     nointerpolation uint v_clip_id : TEXCOORD10;
 };
 
-static const float TAU = 6.28318530717959f;
-
-float gl_mod(float a, float b) { return a - b * floor(a / b); }
-float3 sel3(bool3 c, float3 t, float3 f) { return float3(c.x ? t.x : f.x, c.y ? t.y : f.y, c.z ? t.z : f.z); }
-float4 premul(float4 c) { float a = saturate(c.a); return float4(c.rgb * a, a); }
-float aa(float x) { float t = saturate(0.5f - x); return t * t * (3.0f - 2.0f * t); }
-
-float sd_box_ex(float2 p, float2 h, float4 radii, float n) {
-    float r = p.x >= 0.0f ? (p.y >= 0.0f ? radii.z : radii.y) : (p.y >= 0.0f ? radii.w : radii.x);
-    float2 q = abs(p) - (h - float2(r, r)), o = max(q, (float2)0.0f);
-    float inner = min(max(q.x, q.y), 0.0f);
-    if (abs(n - 2.0f) <= 1e-4f) return length(o) + inner - r;
-    float lp = pow(pow(o.x, n) + pow(o.y, n), 1.0f / n);
-    if (lp <= 1e-6f) return inner - r;
-    return (lp - r) / max(length(float2(pow(o.x / lp, n - 1.0f), pow(o.y / lp, n - 1.0f))), 1e-4f);
-}
-
-float edge_area(float4 e, float2 lo) {
-    float y0 = clamp(e.y, lo.y, lo.y + 1.0f), y1 = clamp(e.w, lo.y, lo.y + 1.0f), dy = y1 - y0;
-    if (dy == 0.0f) return 0.0f;
-    float k = (e.z - e.x) / (e.w - e.y);
-    float u0 = lo.x + 1.0f - (e.x + (y0 - e.y) * k), u1 = lo.x + 1.0f - (e.x + (y1 - e.y) * k);
-    float2 u = float2(u0, u1), g = lerp(lerp((float2)0.0f, 0.5f * u * u, step(0.0f, u)), u - 0.5f, step(1.0f, u));
-    float f = abs(u1 - u0) < 1e-5f ? saturate(0.5f * (u0 + u1)) : (g.y - g.x) / (u1 - u0);
-    return dy * f;
-}
-
 float clip_coverage(uint raw_id, float2 p) {
     uint cid = raw_id & 0x0fffffffu;
     if (cid == 0u) return 1.0f;
@@ -105,29 +78,6 @@ float3 load_pt(bool persist, float2 shift, uint base, float width, uint k) {
     }
     float4 v = rec_load(persist, base + 1u + k);
     return float3(v.xy + shift, v.z);
-}
-
-float2 safe_norm(float2 v) { float l = length(v); return l > 1e-6f ? v / l : (float2)0.0f; }
-float2 encode_cut(float2 n, float offset, float r) { return n * max(offset + max(r, 0.5f) + 1.0f, 1e-3f); }
-
-void eval_join(float2 p_prev, float2 p_cur, float2 p_next, float h, uint join, float miter_limit,
-               out bool has_miter, out float2 qa, out float2 qt, out float2 qb, out float2 cut) {
-    has_miter = false; qa = (float2)0.0f; qt = (float2)0.0f; qb = (float2)0.0f; cut = (float2)0.0f;
-    if (join == 1u) return;
-    float2 t0 = safe_norm(p_cur - p_prev), t1 = safe_norm(p_next - p_cur);
-    float2 n0 = float2(-t0.y, t0.x), n1 = float2(-t1.y, t1.x);
-    float d = dot(n0, t1);
-    float2 m0, m1;
-    if (d < -1e-6f) { m0 = n0; m1 = n1; }
-    else if (d > 1e-6f) { m0 = -n0; m1 = -n1; }
-    else return;
-    float denom = 1.0f + dot(m0, m1);
-    if (join == 0u && denom > 1e-6f && sqrt(2.0f / denom) <= miter_limit) {
-        has_miter = true; qa = p_cur + m0 * h; qb = p_cur + m1 * h; qt = p_cur + (m0 + m1) * (h / denom);
-    } else {
-        float2 bis = m0 + m1;
-        cut = dot(bis, bis) > 1e-12f ? normalize(bis) : t0;
-    }
 }
 
 float4 seg_aabb(bool persist, float2 shift, uint base, float width, float miter_limit, uint n_pts, uint segs, bool closed, uint cap, uint join, uint k) {
@@ -269,41 +219,6 @@ StrokeOut StrokeVS(uint v : SV_VertexID, uint inst : SV_InstanceID) {
     return o;
 }
 
-float sd_capsule(float2 p, float2 a, float2 b, float ra, float rb) {
-    p = p - a; b = b - a;
-    float h = dot(b, b), d = ra - rb;
-    if (h <= d * d + 1e-9f) return min(length(p) - ra, length(p - b) - rb);
-    float2 q = float2(abs(p.x * b.y - p.y * b.x), dot(p, b)) / h, c = float2(sqrt(h - d * d), d);
-    float k = c.x * q.y - c.y * q.x;
-    if (k < 0.0f) return sqrt(h * dot(q, q)) - ra;
-    if (k > c.x) return sqrt(h * (dot(q, q) + 1.0f - 2.0f * q.y)) - rb;
-    return dot(c, q) - ra;
-}
-
-float sd_quad(float2 p, float4 v01, float4 v23) {
-    float2 v[4] = { v01.xy, v01.zw, v23.xy, v23.zw };
-    float d = 1e30f, s = 1.0f;
-    [unroll]
-    for (int i = 0; i < 4; i++) {
-        float2 vi = v[i], vj = v[(i + 3) % 4], e = vj - vi, w = p - vi;
-        float2 b = w - e * saturate(dot(w, e) / max(dot(e, e), 1e-12f));
-        d = min(d, dot(b, b));
-        bool3 c = bool3(p.y >= vi.y, p.y < vj.y, e.x * w.y > e.y * w.x);
-        if (all(c) || !any(c)) s = -s;
-    }
-    return s * sqrt(d);
-}
-
-float cut_capsule_sd(float2 p, float2 a, float2 b, float ra_in, float rb_in, float2 cut_a, float2 cut_b) {
-    float ra = max(ra_in, 0.5f), rb = max(rb_in, 0.5f);
-    float sd = sd_capsule(p, a, b, ra, rb);
-    float l0 = length(cut_a);
-    if (l0 > 0.0f) sd = max(sd, dot(p - a, cut_a / l0) - (l0 - ra - 1.0f));
-    float l1 = length(cut_b);
-    if (l1 > 0.0f) sd = max(sd, dot(p - b, cut_b / l1) - (l1 - rb - 1.0f));
-    return sd;
-}
-
 float2 eval_seg(float2 p, uint base, uint flags, float2 shift, uint k) {
     bool persist = (flags & 64u) != 0u;
     float4 hd = rec_load(persist, base);
@@ -370,18 +285,6 @@ float2 eval_seg(float2 p, uint base, uint flags, float2 shift, uint k) {
     float sd = cut_capsule_sd(p, a, b, ra, rb, cut_a, cut_b);
     if (has_miter_a) sd = min(sd, sd_quad(p, float4(p0r.xy, qa), float4(qt, qb)));
     return float2(saturate(0.5f - sd) * weight, sd);
-}
-
-bool other_beats(float2 own, uint own_idx, float2 other, uint other_idx) {
-    if (other.x != own.x) return other.x > own.x;
-    if (other.y != own.y) return other.y < own.y;
-    return other_idx < own_idx;
-}
-
-float apply_spread(float t, uint spread) {
-    if (spread == 1u) return frac(t);
-    if (spread == 2u) { float m = gl_mod(t, 2.0f); return m > 1.0f ? 2.0f - m : m; }
-    return saturate(t);
 }
 
 float4 shade_paint(float4 v_paint, uint4 v_info, float2 p, float cov) {
