@@ -2638,7 +2638,6 @@ pub(crate) mod device {
         BlendedPipeCacheKey, ComputePipeCacheKey, EffectPipeCacheKey, QuadPipeKey,
         ShaderContentHash, SharedMetalRegistry, SharedPipelineStore, StrokePipeKey,
     };
-    use std::sync::LazyLock;
 
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject};
@@ -5451,8 +5450,7 @@ pub(crate) mod device {
         }
     }
 
-    static SHARED_METAL: LazyLock<SharedMetalRegistry<SharedMetal>> =
-        LazyLock::new(SharedMetalRegistry::new);
+    static SHARED_METAL: SharedMetalRegistry<SharedMetal> = SharedMetalRegistry::new();
 
     /// Full native Metal device owned by `GpuPresenter` on macOS.
     /// Shares the underlying per-`MTLDevice::registryID()` `MTLDevice`, `MTLCommandQueue`,
@@ -5552,7 +5550,7 @@ pub(crate) mod device {
                 &mut clear_lost,
             ) {
                 if clear_lost {
-                    SHARED_METAL.invalidate(shared.registry_id, &shared);
+                    SHARED_METAL.invalidate(&shared.registry_id, &shared);
                 }
                 return Err(e);
             }
@@ -5856,7 +5854,7 @@ pub(crate) mod device {
             let aux_lost = self.aux_device_lost.swap(false, Ordering::AcqRel);
             if aux_lost {
                 self.device_lost = true;
-                SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
             }
             let Some(async_err) = self.async_cb_error.take() else {
                 if aux_lost {
@@ -5896,7 +5894,7 @@ pub(crate) mod device {
             };
             if ffi_err.classify() == GpuErrorClass::DeviceLost {
                 self.device_lost = true;
-                SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
             }
             Err(ffi_err)
         }
@@ -5976,7 +5974,7 @@ pub(crate) mod device {
             );
             if lost {
                 self.device_lost = true;
-                SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
             }
             res
         }
@@ -6086,7 +6084,7 @@ pub(crate) mod device {
                 }
                 if class == GpuErrorClass::DeviceLost {
                     self.device_lost = true;
-                    SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                    SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
                 }
                 return Err(async_err.unwrap_or(err));
             }
@@ -6107,7 +6105,7 @@ pub(crate) mod device {
             let res = self.scene3d.wait_pending(&mut lost);
             if lost {
                 self.device_lost = true;
-                SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
             }
             res
         }
@@ -6376,7 +6374,7 @@ pub(crate) mod device {
             autoreleasepool(|_| {
                 let Some(cb) = self.shared.queue.commandBuffer() else {
                     self.device_lost = true;
-                    SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                    SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
                     return Err(FfiError::Backend("Metal commandBuffer failed"));
                 };
                 self.compute
@@ -6387,7 +6385,7 @@ pub(crate) mod device {
                     let (class, err) = handle_cb_error("compute command buffer failed", &cb);
                     if class == GpuErrorClass::DeviceLost {
                         self.device_lost = true;
-                        SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                        SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
                     }
                     return Err(err);
                 }
@@ -6449,7 +6447,7 @@ pub(crate) mod device {
                 );
                 if lost {
                     self.device_lost = true;
-                    SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                    SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
                 }
                 res
             })
@@ -7264,7 +7262,7 @@ pub(crate) mod device {
 
             let Some(cb) = self.shared.queue.commandBuffer() else {
                 self.device_lost = true;
-                SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
                 return Err(FfiError::Backend("Metal commandBuffer failed"));
             };
             if !self.compute.pending.is_empty() {
@@ -7900,7 +7898,7 @@ pub(crate) mod device {
                     let (class, err) = handle_cb_error("texture readback blit failed", &cb);
                     if class == GpuErrorClass::DeviceLost {
                         self.device_lost = true;
-                        SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                        SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
                     }
                     return Err(err);
                 }
@@ -8077,7 +8075,7 @@ pub(crate) mod device {
             );
             if lost {
                 self.device_lost = true;
-                SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
             }
             res
         }
@@ -8184,7 +8182,7 @@ pub(crate) mod device {
                     *t = None;
                 }
                 if self.device_lost {
-                    SHARED_METAL.invalidate(self.shared.registry_id, &self.shared);
+                    SHARED_METAL.invalidate(&self.shared.registry_id, &self.shared);
                 }
             });
         }
@@ -8235,10 +8233,10 @@ mod tests {
         let reg: SharedDeviceRegistry<DummyDev> = SharedDeviceRegistry::new();
         let inits = AtomicUsize::new(0);
         let a = reg
-            .acquire::<()>(|| Ok(DummyDev(inits.fetch_add(1, Ordering::SeqCst))))
+            .acquire::<()>((), || Ok(DummyDev(inits.fetch_add(1, Ordering::SeqCst))))
             .expect("a");
         let b = reg
-            .acquire::<()>(|| Ok(DummyDev(inits.fetch_add(1, Ordering::SeqCst))))
+            .acquire::<()>((), || Ok(DummyDev(inits.fetch_add(1, Ordering::SeqCst))))
             .expect("b");
         assert!(
             Arc::ptr_eq(&a, &b),
@@ -8246,13 +8244,13 @@ mod tests {
         );
         assert_eq!(a.0, 0);
         assert_eq!(inits.load(Ordering::SeqCst), 1);
-        assert_eq!(reg.live_count(), 2);
+        assert_eq!(reg.live_count(&()), 2);
 
         // Invalidation evicts the lost device for future editors without dropping while `b` still holds it.
-        reg.invalidate(&a);
-        assert_eq!(reg.live_count(), 0);
+        reg.invalidate(&(), &a);
+        assert_eq!(reg.live_count(&()), 0);
         let c = reg
-            .acquire::<()>(|| Ok(DummyDev(inits.fetch_add(1, Ordering::SeqCst))))
+            .acquire::<()>((), || Ok(DummyDev(inits.fetch_add(1, Ordering::SeqCst))))
             .expect("c");
         assert!(!Arc::ptr_eq(&a, &c));
         assert_eq!(c.0, 1);
@@ -8276,7 +8274,7 @@ mod tests {
             2,
             "replacement device must drop once its last holder closes"
         );
-        assert_eq!(reg.live_count(), 0);
+        assert_eq!(reg.live_count(&()), 0);
     }
 
     #[test]

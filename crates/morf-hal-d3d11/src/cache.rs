@@ -1325,66 +1325,6 @@ pub fn select_d3d11_probe_fingerprint(
     )
 }
 
-/// Process-local weak singleton slot that serializes cold-start creation and defers dropping any
-/// retired/unusable `Arc<T>` until after the slot mutex is released.
-///
-/// Holding the slot lock across `create()` prevents concurrent multi-instance startup from
-/// creating duplicate `ID3D11Device` instances and racing teardown, while deferring the drop of a
-/// retired device-lost `Arc<T>` guarantees `T::drop` (which acquires `DXGI_LIFECYCLE_LOCK`) can
-/// never invert lock order or deadlock against `acquire_or_create`.
-#[cfg_attr(
-    not(all(target_os = "windows", feature = "d3d11-ffi")),
-    allow(dead_code)
-)]
-pub(crate) struct SharedSingletonSlot<T, K> {
-    inner: std::sync::Mutex<Option<(K, std::sync::Weak<T>)>>,
-}
-
-#[cfg_attr(
-    not(all(target_os = "windows", feature = "d3d11-ffi")),
-    allow(dead_code)
-)]
-impl<T, K: PartialEq> SharedSingletonSlot<T, K> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            inner: std::sync::Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn acquire_or_create<E>(
-        &self,
-        key: K,
-        is_usable: impl Fn(&T) -> bool,
-        create: impl FnOnce() -> Result<T, E>,
-    ) -> Result<std::sync::Arc<T>, E> {
-        // Declared BEFORE locking `self.inner` so any unusable upgraded `Arc<T>` drops strictly
-        // AFTER `guard` is released (including on early error return from `create`).
-        let mut retired: Option<std::sync::Arc<T>> = None;
-        let result = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((slot_key, weak)) = guard.as_ref()
-                && *slot_key == key
-                && let Some(arc) = weak.upgrade()
-            {
-                if is_usable(&arc) {
-                    return Ok(arc);
-                }
-                retired = Some(arc);
-            }
-            match create() {
-                Ok(value) => {
-                    let created = std::sync::Arc::new(value);
-                    *guard = Some((key, std::sync::Arc::downgrade(&created)));
-                    Ok(created)
-                }
-                Err(err) => Err(err),
-            }
-        };
-        drop(retired);
-        result
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1765,13 +1705,17 @@ mod tests {
             }
         }
 
-        let slot = Arc::new(SharedSingletonSlot::<FakeDevice, (bool, u32)>::new());
+        let slot = Arc::new(morf_hal_core::SharedDeviceRegistry::<FakeDevice, (bool, u32)>::new());
         let slot_for_drop = Arc::downgrade(&slot);
         let assert_slot_unlocked: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(s) = slot_for_drop.upgrade() {
+                // Re-entering both read (`live_entry_count`) and write (`acquire_if`)
+                // paths proves neither the table lock nor the creation lock is held during Drop.
+                let _ = s.live_entry_count();
                 assert!(
-                    s.inner.try_lock().is_ok(),
-                    "SharedSingletonSlot mutex must NOT be held while dropping retired device"
+                    s.acquire_if((false, 999), |_| true, || Err::<FakeDevice, ()>(()))
+                        .is_err(),
+                    "SharedDeviceRegistry locks must NOT be held while dropping retired device"
                 );
             }
         });
@@ -1794,7 +1738,7 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 thread::spawn(move || {
                     barrier.wait();
-                    slot.acquire_or_create(
+                    slot.acquire_if(
                         (true, 1),
                         |d| !d.lost.load(Ordering::Acquire),
                         || -> Result<FakeDevice, ()> {
@@ -1840,7 +1784,7 @@ mod tests {
         devices[0].lost.store(true, Ordering::Release);
         let external_holder = Mutex::new(Some(devices));
         let dev2 = slot
-            .acquire_or_create(
+            .acquire_if(
                 (true, 1),
                 |d| {
                     // Release all external strong refs while the slot holds its upgraded `Arc`.
@@ -1877,9 +1821,10 @@ mod tests {
             "retired device #1 must have dropped right after slot unlock"
         );
 
-        // 3. Key change creates a distinct device without reusing dev2.
+        // 3. Key change (A -> B -> A) creates a distinct device for B without evicting live A,
+        //    so re-acquiring A reuses `dev2` with zero extra device creation.
         let dev3 = slot
-            .acquire_or_create(
+            .acquire_if(
                 (false, 1),
                 |d| !d.lost.load(Ordering::Acquire),
                 || -> Result<FakeDevice, ()> {
@@ -1897,6 +1842,16 @@ mod tests {
             )
             .expect("key change acquire");
         assert_eq!(dev3.id, 3);
+        let dev2_reused = slot
+            .acquire_if(
+                (true, 1),
+                |d| !d.lost.load(Ordering::Acquire),
+                || -> Result<FakeDevice, ()> { panic!("live key A must be reused after key B") },
+            )
+            .expect("reuse key A after key B");
+        assert!(Arc::ptr_eq(&dev2, &dev2_reused));
+        assert_eq!(create_count.load(Ordering::SeqCst), 3);
+        drop(dev2_reused);
         drop(dev2);
         drop(dev3);
         assert_eq!(drop_count.load(Ordering::SeqCst), 3);
