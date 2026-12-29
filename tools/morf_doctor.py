@@ -12,7 +12,7 @@ import tomllib
 
 BANNED_DEPS = frozenset({"wgpu", "winit"})
 NO_UNSAFE_CRATES = frozenset({
-    "morf-core", "morf-theme", "morf-geometry", "morf-weld", "morf-layout",
+    "morf-core", "morf-theme", "morf-geometry", "morf-layout",
     "morf-text", "morf-font", "morf-interact",
     "moose-morf", "morf", "mui", "morf-access", "morf-native-dialog",
 })

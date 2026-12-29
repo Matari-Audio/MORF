@@ -11,7 +11,6 @@ pub use morf_layout::motion;
 pub use morf_os as os;
 pub use morf_text as text;
 pub use morf_theme as theme;
-pub use morf_weld as weld;
 
 pub mod compute;
 pub(crate) mod draw_hash;

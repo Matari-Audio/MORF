@@ -2540,7 +2540,7 @@ fn sd_rounded_box_ex(px: f32, py: f32, hx: f32, hy: f32, radii: [f32; 4], squirc
     }
 }
 
-/// Polynomial smooth-minimum matching `morf-weld::smin_poly` and `weld_n.wgsl`.
+/// Polynomial smooth-minimum (quadratic smin) matching `morf_math.h::smin_poly`.
 #[inline]
 fn smin_poly(a: f32, b: f32, k: f32) -> f32 {
     if k <= 1e-4 {
