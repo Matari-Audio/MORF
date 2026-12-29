@@ -12,7 +12,7 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use morf_os::{
     DockEdge, DockOptions, NativeWindow, ParentWindow, RawSurfaceHandle, WindowOpenOptions,
@@ -224,9 +224,9 @@ fn assert_reserved_ewmh_dock(conn: &RustConnection, root: u32, has_wm: bool) {
 #[test]
 fn x11_dock_sets_ewmh_type_and_struts_and_updates_thickness_live() {
     // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
-    if !common::ensure_xvfb() {
+    let Some(_x11) = common::x11_session() else {
         return;
-    }
+    };
     let (conn, screen_num) = RustConnection::connect(None).expect("connect x11rb");
     let root = conn.setup().roots[screen_num].root;
     let atom_wm_check = intern(&conn, b"_NET_SUPPORTING_WM_CHECK");

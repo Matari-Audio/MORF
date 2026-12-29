@@ -6,6 +6,7 @@
 //! automatic invariants, and shrinking any failure down to a minimal reproducing step sequence.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -294,6 +295,9 @@ fn recording_context(
 
 struct Session {
     driver: Driver<DynView>,
+    /// The current frame's targets, found on first use. [`Session::execute`] clears it before it
+    /// drives the editor, the only place frames run after [`Session::open`].
+    targets: OnceCell<Vec<HitTarget>>,
     // Field declaration order is load-bearing: Rust drops struct fields in declaration order, so
     // `driver` (and its `DynView`) must drop before `_editor`. Keeping `_editor` alive here
     // ensures `PluginEditor::drop -> close -> on_close` fires at real session teardown after the
@@ -320,6 +324,7 @@ impl Session {
             settle(&mut driver);
             let s = Self {
                 driver,
+                targets: OnceCell::new(),
                 _editor: editor,
                 params: dyn_params,
                 param_ids,
@@ -332,8 +337,8 @@ impl Session {
         })
     }
 
-    fn hit_targets(&self) -> Vec<HitTarget> {
-        self.driver.ui().hit_targets()
+    fn hit_targets(&self) -> &[HitTarget] {
+        self.targets.get_or_init(|| self.driver.ui().hit_targets())
     }
 
     fn check_invariants(&self) -> Result<(), RawFailure> {
@@ -343,8 +348,8 @@ impl Session {
                 format!("stuck pointer capture on {:?}", target.as_str()),
             ));
         }
-        for t in self.driver.ui().hit_targets() {
-            check_hit_target_geometry(&t)?;
+        for t in self.hit_targets() {
+            check_hit_target_geometry(t)?;
         }
         for node in self.driver.ui().access_nodes() {
             if !rect_finite(node.rect) {
@@ -389,8 +394,7 @@ impl Session {
         let z = self.driver.zoom() as f32;
         let pos = match step.on {
             Some(id) => {
-                let targets = self.hit_targets();
-                let Some(t) = find_hit_target(&targets, id) else {
+                let Some(t) = find_hit_target(self.hit_targets(), id) else {
                     return Ok(false);
                 };
                 Some(Vec2::new(t.at.x * z, t.at.y * z))
@@ -398,6 +402,7 @@ impl Session {
             None => None,
         };
 
+        self.targets.take();
         run_guarded(|| {
             match step.act {
                 Act::Click(btn, mods) => {
@@ -532,7 +537,7 @@ where
     if let Err(raw) = crawler.probe_viewports(&path, &[]) {
         return Err(crawler.finish_failure(raw));
     }
-    let root_targets = crawler.session().hit_targets();
+    let root_targets = crawler.session().hit_targets().to_vec();
     crawler
         .known_ids
         .extend(root_targets.iter().map(|t| normalize_id(t.id)));
@@ -616,7 +621,7 @@ where
         surface_ids
             .iter()
             .copied()
-            .find_map(|id| find_hit_target(&live, id).map(|t| t.id))
+            .find_map(|id| find_hit_target(live, id).map(|t| t.id))
             .or_else(|| live.first().map(|t| t.id))
     }
 
@@ -655,13 +660,11 @@ where
     }
 
     fn ensure_target(&mut self, path: &[Step], id: Id) -> Result<Option<HitTarget>, RawFailure> {
-        let live = self.session().hit_targets();
-        if let Some(t) = find_hit_target(&live, id) {
+        if let Some(t) = find_hit_target(self.session().hit_targets(), id) {
             return Ok(Some(t));
         }
         self.rebuild_and_replay(path)?;
-        let live = self.session().hit_targets();
-        if let Some(t) = find_hit_target(&live, id) {
+        if let Some(t) = find_hit_target(self.session().hit_targets(), id) {
             return Ok(Some(t));
         }
         self.unreachable_targets += 1;
@@ -673,8 +676,7 @@ where
         if ui.focused(id) {
             return true;
         }
-        let live = ui.hit_targets();
-        find_hit_target(&live, id).is_some_and(|t| ui.focused(t.id))
+        find_hit_target(self.session().hit_targets(), id).is_some_and(|t| ui.focused(t.id))
     }
 
     fn step_and_discover(
@@ -693,7 +695,7 @@ where
         let candidate_ids: Vec<Id> = self
             .session()
             .hit_targets()
-            .into_iter()
+            .iter()
             .filter(|t| !self.known_ids.contains(&normalize_id(t.id)))
             .map(|t| t.id)
             .collect();
@@ -706,8 +708,9 @@ where
         let fresh: Vec<HitTarget> = self
             .session()
             .hit_targets()
-            .into_iter()
+            .iter()
             .filter(|t| !self.known_ids.contains(&normalize_id(t.id)))
+            .copied()
             .collect();
         self.known_ids
             .extend(fresh.iter().map(|t| normalize_id(t.id)));
@@ -1967,6 +1970,45 @@ mod tests {
             report.unreachable_targets, 0,
             "transient dirty-state targets must not pollute known_ids as unreachable"
         );
+    }
+
+    #[test]
+    fn session_targets_follow_every_step() {
+        struct Toggle(bool);
+        impl View for Toggle {
+            fn build(&mut self, ui: &mut Ui) -> El {
+                self.0 ^= ui.clicked("toggle");
+                let button = |id: &str| {
+                    block(100.0, 28.0)
+                        .control(A11y::new("Button", "button"))
+                        .id(id)
+                };
+                let mut items = vec![button("toggle")];
+                if self.0 {
+                    items.push(button("revealed"));
+                }
+                col(items).w(Len::Fill).h(Len::Fill)
+            }
+        }
+        let mut build = || {
+            let ed = PluginEditor::new("TOGGLE", (300, 200), (200, 140), |_| Toggle(false));
+            (ed, Arc::new(MiniParams::default()))
+        };
+        let mut session = Session::open(&mut build).expect("open session");
+        let click = Act::Click(Button::Primary, Mods::default());
+        for (step, revealed) in [
+            (Step::on(Id::of("toggle"), click), true),
+            (Step::global(Act::Resize(260, 160, 2.0)), true),
+            (Step::on(Id::of("toggle"), click), false),
+        ] {
+            assert!(session.execute(step, false).expect("step"));
+            assert_eq!(session.hit_targets(), session.driver.ui().hit_targets());
+            assert_eq!(
+                find_hit_target(session.hit_targets(), Id::of("revealed")).is_some(),
+                revealed,
+                "after {step}"
+            );
+        }
     }
 
     struct HangingView {

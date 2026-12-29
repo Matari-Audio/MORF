@@ -269,6 +269,48 @@ impl HitEntry {
         })
     }
 }
+
+/// One frame's hit entries, indexed for many probes. Answers exactly what [`Ui::hit_at`] and
+/// [`Ui::receiver`] answer, without walking every entry's full record per probe.
+struct HitIndex<'a> {
+    ui: &'a Ui,
+    /// Entries a probe can land on, topmost first, with the fields that reject most of them inline.
+    reachable: Vec<(Rect, u32, &'a HitEntry)>,
+    topmost: FastMap<Id, &'a HitEntry>,
+}
+
+impl<'a> HitIndex<'a> {
+    fn new(ui: &'a Ui) -> Self {
+        let reachable = ui
+            .hit_entries
+            .iter()
+            .rev()
+            .filter(|e| !e.disabled && (e.id.is_named() || e.scrollbar.is_some()))
+            .map(|e| (e.rect, e.overlay_order, e))
+            .collect();
+        // Later entries paint over earlier ones, so the last insert per id is the topmost.
+        let topmost = ui.hit_entries.iter().map(|e| (e.id, e)).collect();
+        Self {
+            ui,
+            reachable,
+            topmost,
+        }
+    }
+    fn hit_at(&self, p: Vec2) -> Option<&'a HitEntry> {
+        let min_order = self.ui.top_overlay_order(p, None);
+        self.reachable
+            .iter()
+            .find(|(rect, order, e)| {
+                *order >= min_order && rect_contains(*rect, p) && e.contains(p)
+            })
+            .map(|&(_, _, e)| e)
+    }
+    fn receiver(&self, hit: &'a HitEntry) -> &'a HitEntry {
+        self.ui
+            .receiver_by(hit, |id| self.topmost.get(&id).copied())
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LastClick {
     id: Id,
@@ -1096,6 +1138,14 @@ impl Ui {
     /// The entry that gets the pointer when `hit` is on top: `hit` itself, or its nearest
     /// listening parent. A name alone never takes a press from the control around it.
     fn receiver<'a>(&'a self, hit: &'a HitEntry) -> &'a HitEntry {
+        self.receiver_by(hit, |id| self.hit_entries.iter().rev().find(|e| e.id == id))
+    }
+    /// [`Self::receiver`] with the caller's lookup of the topmost entry named by an id.
+    fn receiver_by<'a>(
+        &self,
+        hit: &'a HitEntry,
+        topmost: impl Fn(Id) -> Option<&'a HitEntry>,
+    ) -> &'a HitEntry {
         let listening = self.listening.borrow();
         if hit.takes_input || hit.scrollbar.is_some() || listening.contains(&hit.id) {
             return hit;
@@ -1106,7 +1156,7 @@ impl Ui {
             let Some(parent) = self.ancestry.parent(at) else {
                 break;
             };
-            if let Some(e) = self.hit_entries.iter().rev().find(|e| e.id == parent)
+            if let Some(e) = topmost(parent)
                 && (e.takes_input || listening.contains(&parent))
             {
                 return e;
@@ -1834,7 +1884,7 @@ impl Ui {
     }
     /// Returns enabled interactive controls the pointer can reach right now, topmost first.
     ///
-    /// Probes the center and four inset points of each hit entry through `Self::hit_at` and
+    /// Probes the center and four inset points of each hit entry with the rules of `Self::hit_at` and
     /// `Self::receiver` so occlusion, clip paths, and overlays follow exact pointer-dispatch
     /// rules. Does not record layout reads or mutate runtime state.
     #[must_use]
@@ -1853,6 +1903,7 @@ impl Ui {
             ]
         }
 
+        let index = HitIndex::new(self);
         let mut out = Vec::new();
         let mut seen: std::collections::HashSet<Id, crate::dsl::FastBuildHasher> =
             std::collections::HashSet::default();
@@ -1868,7 +1919,7 @@ impl Ui {
             if let Some(sb) = e.scrollbar {
                 if sb.scroll_id.is_named() && !scrollbar_at.contains_key(&sb.scroll_id) {
                     for p in probe_points(e.rect) {
-                        if let Some(hit) = self.hit_at(p)
+                        if let Some(hit) = index.hit_at(p)
                             && hit.scrollbar.is_some_and(|h| h.scroll_id == sb.scroll_id)
                         {
                             scrollbar_at.insert(sb.scroll_id, p);
@@ -1892,10 +1943,10 @@ impl Ui {
             let mut direct_at = None;
             let mut scroll_descendant_at = None;
             for p in probe_points(e.rect) {
-                let Some(hit) = self.hit_at(p) else {
+                let Some(hit) = index.hit_at(p) else {
                     continue;
                 };
-                let recv = self.receiver(hit);
+                let recv = index.receiver(hit);
                 if recv.disabled {
                     continue;
                 }
@@ -6441,6 +6492,58 @@ mod hit_targets_tests {
             !fits.scrolls,
             "non-overflowing scroll container must report scrolls: false"
         );
+    }
+
+    #[test]
+    fn hit_index_answers_every_probe_like_pointer_dispatch() {
+        let mut ui = Ui::default();
+        let vp = Size::new(400.0, 300.0);
+        let _ = ui.clicked("card");
+        let el = stack([
+            col([
+                block(90.0, 30.0).id("card.label"),
+                btn(90.0, 30.0, "card.button"),
+                btn(90.0, 30.0, "card.off").disabled(),
+            ])
+            .id("card"),
+            // Two elements share a name: dispatch resolves it to the topmost one.
+            btn(60.0, 30.0, "twin").nudge(100.0, 0.0),
+            col([block(60.0, 30.0).id("twin.label")])
+                .id("twin")
+                .nudge(130.0, 10.0),
+            col([btn(80.0, 60.0, "row.0"), btn(80.0, 60.0, "row.1")])
+                .w(Len::Px(100.0))
+                .h(Len::Px(70.0))
+                .scroll_y()
+                .nudge(200.0, 0.0)
+                .id("list"),
+            btn(120.0, 80.0, "menu").overlay_at(60.0, 40.0),
+            block(40.0, 40.0).id("bare").nudge(300.0, 200.0),
+        ])
+        .full();
+        let _ = ui.frame(el, Some(vp), Input::default(), 0.016).unwrap();
+
+        let index = HitIndex::new(&ui);
+        let same = |a: Option<&HitEntry>, b: Option<&HitEntry>| match (a, b) {
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let (mut hits, mut redirected) = (0, 0);
+        for x in 0..80 {
+            for y in 0..60 {
+                let p = Vec2::new(x as f32 * 5.0 + 0.5, y as f32 * 5.0 + 0.5);
+                let (want, got) = (ui.hit_at(p), index.hit_at(p));
+                assert!(same(want, got), "hit at {p:?}: {want:?} vs {got:?}");
+                if let Some(hit) = want {
+                    let (want, got) = (ui.receiver(hit), index.receiver(hit));
+                    assert!(std::ptr::eq(want, got), "receiver at {p:?}");
+                    hits += 1;
+                    redirected += usize::from(want.id != hit.id);
+                }
+            }
+        }
+        assert!(hits > 0 && redirected > 0, "the scene must exercise both");
     }
 
     #[test]

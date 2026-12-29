@@ -17,7 +17,7 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 const F_SETFD: c_int = 2;
@@ -88,6 +88,18 @@ static XVFB_READY: OnceLock<bool> = OnceLock::new();
 /// absent from `PATH` (or live-display opt-out is set) and `DISPLAY` is unset.
 pub(crate) fn ensure_xvfb() -> bool {
     *XVFB_READY.get_or_init(init_private_xvfb)
+}
+
+/// Exclusive use of the test display, or `None` when no X11 display is available.
+///
+/// Suites sharing one process share one display, and focus, pointer grabs, root properties and
+/// selection owners are display-wide, so X11 tests hold this for their whole body.
+#[allow(dead_code)] // Suites with their own binary have the display to themselves.
+pub(crate) fn x11_session() -> Option<MutexGuard<'static, ()>> {
+    static DISPLAY_LOCK: Mutex<()> = Mutex::new(());
+    // A failed test must not fail the ones after it.
+    let guard = DISPLAY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    ensure_xvfb().then_some(guard)
 }
 
 fn init_private_xvfb() -> bool {
