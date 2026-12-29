@@ -1783,6 +1783,15 @@ const fn max1(v: u32) -> u32 {
 /// memory reuse across resizes is handled by [`allocator::BlockAllocator`] on [`shared::SharedVulkan`].
 struct MemoryPool;
 
+/// Per-slot descriptor pool and reusable descriptor sets for 2D draws sampling external
+/// atlases (e.g. `scene3d` resolved color targets or standalone compute textures) via
+/// `Split::ImageAtlas` / `GpuCommand::BindImageAtlas`.
+#[derive(Debug, Default)]
+struct ExtAtlasSetPool {
+    pool: vk::DescriptorPool,
+    sets: Vec<vk::DescriptorSet>,
+}
+
 /// Offscreen Vulkan 1.1+ session sharing a process-local `SharedVulkan` instance,
 /// logical device, serialized queue, pipeline cache, compiled pipelines, and block memory
 /// suballocator. All per-session resources are released on drop without calling `vkDeviceWaitIdle`.
@@ -1872,6 +1881,8 @@ pub struct VulkanDevice {
     blur: ([u32; 2], VulkanImage),
     /// Per-slot pooled RGBA16F layer/effect targets and resettable post descriptor pools.
     fx_pools: [fx::FxPool; FRAMES_IN_FLIGHT],
+    /// Per-slot lazily-allocated descriptor sets for 2D external-atlas image sampling.
+    ext_atlas_pools: [ExtAtlasSetPool; FRAMES_IN_FLIGHT],
     frame_pipes: morf_hal_core::device::FramePipelines<vk::Pipeline>,
     phys: vk::PhysicalDevice,
     family: u32,
@@ -2189,6 +2200,7 @@ impl VulkanDevice {
             config: None,
             blur: ([0; 2], VulkanImage::default()),
             fx_pools: core::array::from_fn(|_| fx::FxPool::default()),
+            ext_atlas_pools: core::array::from_fn(|_| ExtAtlasSetPool::default()),
             frame_pipes: Default::default(),
             phys: shared.phys,
             family: shared.family,
@@ -3484,12 +3496,36 @@ impl VulkanDevice {
     /// Only compute-designated atlases (`desc.storage == true`) add `VK_IMAGE_USAGE_STORAGE_BIT |
     /// VK_IMAGE_USAGE_TRANSFER_SRC_BIT`, preserving lossless GPU DCC/AFBC on regular UI atlases.
     pub fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
-        let extra = if desc.storage && desc.format.supports_storage_image() {
+        #[cfg(feature = "scene3d")]
+        if self
+            .scene3d
+            .as_ref()
+            .is_some_and(|s3d| s3d.owns_atlas_id(desc.id))
+        {
+            return Err(FfiError::Backend(
+                "atlas id is owned by a live scene3d target",
+            ));
+        }
+        let fmt = vk_format(desc.format);
+        let extra = if desc.storage {
+            if !desc.format.supports_storage_image() {
+                return Err(FfiError::AtlasFormatMismatch(desc.id));
+            }
+            // SAFETY: `self.shared.phys` is a valid physical device on `self.instance`.
+            let props = unsafe {
+                self.instance
+                    .get_physical_device_format_properties(self.shared.phys, fmt)
+            };
+            let required =
+                vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+            if !props.optimal_tiling_features.contains(required) {
+                return Err(FfiError::AtlasFormatMismatch(desc.id));
+            }
             vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::STORAGE
         } else {
             vk::ImageUsageFlags::empty()
         };
-        let img = self.cleared_image(desc.width, desc.height, vk_format(desc.format), extra)?;
+        let img = self.cleared_image(desc.width, desc.height, fmt, extra)?;
         if let Some((_, old)) =
             morf_hal_core::atlas::replace_slot(&mut self.atlases, (desc, img), |s| s.0.id)
         {
@@ -3607,6 +3643,17 @@ impl VulkanDevice {
         ssbo: [(usize, usize); 2],
         coverage: bool,
     ) -> Result<VulkanBindings, FfiError> {
+        self.update_descriptors_with_images(set, ssbo, coverage, AtlasTextureId::IMAGES)
+    }
+
+    /// Like [`Self::update_descriptors`], binding `images_atlas` into sampler slot 5.
+    fn update_descriptors_with_images(
+        &self,
+        set: vk::DescriptorSet,
+        ssbo: [(usize, usize); 2],
+        coverage: bool,
+        images_atlas: AtlasTextureId,
+    ) -> Result<VulkanBindings, FfiError> {
         let d = self.dev()?;
         let ring_end = |(o, l): (usize, usize)| {
             o.checked_add(l)
@@ -3659,7 +3706,7 @@ impl VulkanDevice {
             curves,
             ramp,
             scratch,
-            atlas(AtlasTextureId::IMAGES, self.dummies[1]),
+            atlas(images_atlas, self.dummies[1]),
             gview,
             atlas(AtlasTextureId::SHADER_DATA, self.dummies[0]),
         ]
@@ -3722,6 +3769,82 @@ impl VulkanDevice {
             layout: self.layout,
             set,
         })
+    }
+
+    /// Prepares one per-slot descriptor set per distinct external `AtlasTextureId` referenced by
+    /// `GpuCommand::BindImageAtlas` in `stream` (no-op when only `AtlasTextureId::IMAGES` is used).
+    fn prepare_ext_atlas_sets(
+        &mut self,
+        slot_idx: usize,
+        stream: &morf_hal_core::CommandStream<'_>,
+        ssbo: [(usize, usize); 2],
+    ) -> Result<Vec<(AtlasTextureId, vk::DescriptorSet)>, FfiError> {
+        let mut ids: Vec<AtlasTextureId> = Vec::new();
+        for cmd in stream.commands() {
+            if let morf_hal_core::GpuCommand::BindImageAtlas(id) = *cmd
+                && id != AtlasTextureId::IMAGES
+                && !ids.contains(&id)
+            {
+                if !self.atlases.iter().any(|(desc, _)| desc.id == id) {
+                    return Err(FfiError::UnknownAtlas(id));
+                }
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let d = self.dev()?.clone();
+        let need = ids.len();
+        if self.ext_atlas_pools[slot_idx].sets.len() < need {
+            if !self.ext_atlas_pools[slot_idx].pool.is_null() {
+                // SAFETY: caller already waited on slot `slot_idx`'s fence; no sets in this pool are in flight.
+                unsafe { d.destroy_descriptor_pool(self.ext_atlas_pools[slot_idx].pool, None) };
+                self.ext_atlas_pools[slot_idx].pool = vk::DescriptorPool::null();
+                self.ext_atlas_pools[slot_idx].sets.clear();
+            }
+            let cap = need.max(16).next_power_of_two() as u32;
+            let sizes = [
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(3 * cap),
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(6 * cap),
+            ];
+            let pci = vk::DescriptorPoolCreateInfo::default()
+                .max_sets(cap)
+                .pool_sizes(&sizes);
+            // SAFETY: `sizes` outlives the call on live `d`.
+            let pool = vk_res("vkCreateDescriptorPool(ext_atlas)", unsafe {
+                d.create_descriptor_pool(&pci, None)
+            })?;
+            let layouts = vec![self.set_layout; cap as usize];
+            let ai = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&layouts);
+            // SAFETY: `pool` was just sized for `cap` sets of `self.set_layout`.
+            match vk_res("vkAllocateDescriptorSets(ext_atlas)", unsafe {
+                d.allocate_descriptor_sets(&ai)
+            }) {
+                Ok(sets) => {
+                    self.ext_atlas_pools[slot_idx].pool = pool;
+                    self.ext_atlas_pools[slot_idx].sets = sets;
+                }
+                Err(e) => {
+                    // SAFETY: `pool` was just created and is unused.
+                    unsafe { d.destroy_descriptor_pool(pool, None) };
+                    return Err(e);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(need);
+        for (idx, id) in ids.into_iter().enumerate() {
+            let ext_set = self.ext_atlas_pools[slot_idx].sets[idx];
+            self.update_descriptors_with_images(ext_set, ssbo, false, id)?;
+            out.push((id, ext_set));
+        }
+        Ok(out)
     }
 
     /// The persistently mapped ring region, at least `len` bytes (grown asynchronously when outgrown).
@@ -3889,17 +4012,34 @@ impl VulkanDevice {
         if let Some(need) = blur_need {
             self.ensure_blur(need)?;
         }
-        if has_fx || !self.fx_pools[k].targets.is_empty() {
+        if has_fx || !self.fx_pools[k].targets.is_empty() || !self.fx_pools[k].retired.is_empty() {
             let d = self.dev()?.clone();
-            let stale = self.fx_pools[k].reset_frame(&d, has_fx)?;
+            let (stale, reset_res) = self.fx_pools[k].reset_frame(&d, has_fx);
             for img in stale {
                 self.destroy_image(&d, img);
+            }
+            if let Err(e) = reset_res {
+                if !self.fx_pools[k].desc_pool.is_null() {
+                    // SAFETY: caller waited on slot `k`'s fence; pool is idle and failed to reset.
+                    unsafe { d.destroy_descriptor_pool(self.fx_pools[k].desc_pool, None) };
+                    self.fx_pools[k].desc_pool = vk::DescriptorPool::null();
+                }
+                return Err(e);
             }
         }
 
         let has_clip = (frame_spec & 2) != 0;
         let mut ldr_retry = false;
-        let (ldr, stroke_direct, stroke_cov, pipelines, bindings, mut out, mut acquire_guard) = loop {
+        let (
+            ldr,
+            stroke_direct,
+            stroke_cov,
+            pipelines,
+            bindings,
+            ext_atlas_sets,
+            mut out,
+            mut acquire_guard,
+        ) = loop {
             let format = if ldr_retry {
                 TARGET_FORMAT
             } else {
@@ -3937,6 +4077,7 @@ impl VulkanDevice {
             )?;
             self.effect_pipes(fx_desc.effect_shaders, &mut scratch.effects)?;
             let bindings = self.update_descriptors(set, ssbo, false)?;
+            let ext_atlas_sets = self.prepare_ext_atlas_sets(k, stream, ssbo)?;
             if blur_need.is_some() || glyph_bake.is_some() {
                 self.update_descriptors(coverage_set, ssbo, true)?;
             }
@@ -3956,6 +4097,7 @@ impl VulkanDevice {
                     stroke_cov,
                     pipelines,
                     bindings,
+                    ext_atlas_sets,
                     None,
                     None,
                 );
@@ -3968,6 +4110,7 @@ impl VulkanDevice {
                         stroke_cov,
                         pipelines,
                         bindings,
+                        ext_atlas_sets,
                         Some(o),
                         g,
                     );
@@ -4226,6 +4369,9 @@ impl VulkanDevice {
                 };
                 exec.set_render_pass(rp_ctx, dev.target_format, dev.target_cap);
                 exec.coverage_set = coverage_set;
+                if !ext_atlas_sets.is_empty() {
+                    exec.set_ext_atlas_sets(&ext_atlas_sets);
+                }
                 if !clear_tiles.is_empty() {
                     exec.set_clear_tiles(clear_tiles);
                 }
@@ -4422,6 +4568,7 @@ impl VulkanDevice {
                 Ok(stats)
             },
         );
+        let retired_fx = core::mem::take(&mut fx_pool.retired);
         self.fx_pools[k] = fx_pool;
         match stats {
             Ok(_) => {
@@ -4444,6 +4591,9 @@ impl VulkanDevice {
                 }
                 self.ages.invalidate();
             }
+        }
+        for img in retired_fx {
+            self.retire(img);
         }
         if !self.fresh_target
             && let Some((_, old)) = self.grown_from.take()
@@ -4626,6 +4776,51 @@ impl VulkanDevice {
             self.shared.lock_allocator().reclaim_empty_blocks(&d);
         }
         self.ages.invalidate();
+    }
+
+    /// Immediately drops all idle cached FX render targets across every frame slot and reclaims
+    /// empty allocator blocks (no-op when all pools are already empty).
+    pub fn trim_fx_pools(&mut self) {
+        if self
+            .fx_pools
+            .iter()
+            .all(|p| p.targets.is_empty() && p.retired.is_empty())
+        {
+            return;
+        }
+        if self.finish().is_err() {
+            return;
+        }
+        let Ok(d) = self.dev().cloned() else {
+            return;
+        };
+        let mut freed_any = false;
+        for i in 0..self.fx_pools.len() {
+            let mut pool = core::mem::take(&mut self.fx_pools[i]);
+            let (stale, reset_res) = pool.trim_idle(&d);
+            if reset_res.is_err() && !pool.desc_pool.is_null() {
+                // SAFETY: `self.finish()` drained all GPU work; destroy the unresettable pool so
+                // it is cleanly recreated on the next FX frame rather than leaking or corrupting sets.
+                unsafe { d.destroy_descriptor_pool(pool.desc_pool, None) };
+                pool.desc_pool = vk::DescriptorPool::null();
+            }
+            self.fx_pools[i] = pool;
+            for img in stale {
+                self.destroy_image(&d, img);
+                freed_any = true;
+            }
+        }
+        if freed_any {
+            self.shared.lock_allocator().reclaim_empty_blocks(&d);
+        }
+    }
+
+    /// Resident RGBA16F bytes currently held across all per-slot FX target pools.
+    #[must_use]
+    pub fn fx_pool_resident_bytes(&self) -> u64 {
+        self.fx_pools.iter().fold(0u64, |acc, p| {
+            acc.saturating_add(p.targets.resident_bytes())
+        })
     }
 
     /// (Re)creates the offscreen output for `extent` (using 256 px size-class capacity when `!bloom` so
@@ -7238,10 +7433,17 @@ impl Drop for VulkanDevice {
             if let Some(mut s3d) = self.scene3d.take() {
                 s3d.destroy(self, &d);
             }
-            // SAFETY: `pool_desc` belongs exclusively to this session and all session fences are idle.
+            // SAFETY: `pool_desc` and `ext_atlas_pools` belong exclusively to this session and all session fences are idle.
             unsafe {
                 if !self.pool_desc.is_null() {
                     d.destroy_descriptor_pool(self.pool_desc, None);
+                }
+                for ext in &mut self.ext_atlas_pools {
+                    if !ext.pool.is_null() {
+                        d.destroy_descriptor_pool(ext.pool, None);
+                        ext.pool = vk::DescriptorPool::null();
+                    }
+                    ext.sets.clear();
                 }
             }
             let mut fx_pools = core::mem::take(&mut self.fx_pools);
@@ -7373,6 +7575,8 @@ pub struct VulkanFfiExecutor<'a> {
     active_pipe: vk::Pipeline,
     multiply_pass2: vk::Pipeline,
     set_bound: vk::DescriptorSet,
+    active_set: vk::DescriptorSet,
+    ext_atlas_sets: &'a [(AtlasTextureId, vk::DescriptorSet)],
     coverage_set: vk::DescriptorSet,
     /// Active target origin in root framebuffer pixels (`ZERO` on main target, layer rect origin inside a nested layer).
     origin: LayerOrigin,
@@ -7436,6 +7640,8 @@ impl<'a> VulkanFfiExecutor<'a> {
             active_pipe: vk::Pipeline::null(),
             multiply_pass2: vk::Pipeline::null(),
             set_bound: vk::DescriptorSet::null(),
+            active_set: bindings.set,
+            ext_atlas_sets: &[],
             coverage_set: bindings.set,
             origin: LayerOrigin::ZERO,
             scissor: vk::Rect2D::default(),
@@ -7445,6 +7651,10 @@ impl<'a> VulkanFfiExecutor<'a> {
             vfx: None,
             clear_tiles: &[],
         }
+    }
+
+    fn set_ext_atlas_sets(&mut self, sets: &'a [(AtlasTextureId, vk::DescriptorSet)]) {
+        self.ext_atlas_sets = sets;
     }
 
     fn set_render_pass(
@@ -7541,7 +7751,7 @@ impl<'a> VulkanFfiExecutor<'a> {
     }
 
     fn bind_raw<const N: usize>(&mut self, pipe: vk::Pipeline, push: [u32; N]) {
-        self.bind_with_set(pipe, self.bindings.set, push);
+        self.bind_with_set(pipe, self.active_set, push);
     }
 
     fn bind_with_set<const N: usize>(
@@ -8013,7 +8223,7 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
         if !self.bound {
             return Err(FfiError::NoPipelineBound);
         }
-        if self.cur_pipe != self.active_pipe {
+        if self.cur_pipe != self.active_pipe || self.set_bound != self.active_set {
             self.bind_quad(self.active_pipe);
         }
         if !self.multiply_pass2.is_null() {
@@ -8256,6 +8466,23 @@ impl FfiExecutor for VulkanFfiExecutor<'_> {
             .ok_or(FfiError::Backend("backdrop effect without VulkanFx"))?
             .backdrop_effect(cmd, bd, parent)?;
         self.reopen_parent_pass(parent)
+    }
+
+    fn bind_image_atlas(&mut self, atlas: AtlasTextureId) -> Result<(), FfiError> {
+        if !self.in_pass {
+            return Err(FfiError::CommandOutsideRenderPass("BindImageAtlas"));
+        }
+        if atlas == AtlasTextureId::IMAGES {
+            self.active_set = self.bindings.set;
+            return Ok(());
+        }
+        let set = self
+            .ext_atlas_sets
+            .iter()
+            .find_map(|&(id, set)| (id == atlas).then_some(set))
+            .ok_or(FfiError::UnknownAtlas(atlas))?;
+        self.active_set = set;
+        Ok(())
     }
 
     fn bind_shader(&mut self, slot: Option<u32>, blend: crate::BlendMode) -> Result<(), FfiError> {

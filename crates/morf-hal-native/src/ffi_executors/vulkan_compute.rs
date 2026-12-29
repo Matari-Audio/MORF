@@ -1281,11 +1281,13 @@ impl VulkanDevice {
         Ok(out)
     }
 
-    /// Reads back raw bytes of a registered storage-capable `Rgba8Unorm` atlas texture
-    /// (intended ONLY for differential oracle tests and diagnostics — production uses zero readback).
-    pub fn read_atlas_rgba8(&mut self, id: AtlasTextureId) -> Result<Vec<u8>, FfiError> {
+    fn read_atlas_raw(
+        &mut self,
+        id: AtlasTextureId,
+        expected: AtlasFormat,
+    ) -> Result<Vec<u8>, FfiError> {
         let (desc, img) = self.find_storage_atlas(id)?;
-        if desc.format != AtlasFormat::Rgba8Unorm || !desc.storage {
+        if desc.format != expected || (!desc.storage && !desc.id.is_valid_scene3d_target()) {
             return Err(FfiError::AtlasFormatMismatch(id));
         }
         self.finish()?;
@@ -1359,5 +1361,30 @@ impl VulkanDevice {
         })?;
         // SAFETY: `atlas_offset + len <= capacity` checked and fence + host barrier completed.
         Ok(unsafe { core::slice::from_raw_parts(st.ptr.add(st.atlas_offset), len) }.to_vec())
+    }
+
+    /// Reads back raw bytes of a registered storage-capable or `scene3d` `Rgba8Unorm` atlas texture
+    /// (intended ONLY for differential oracle tests and diagnostics — production uses zero readback).
+    pub fn read_atlas_rgba8(&mut self, id: AtlasTextureId) -> Result<Vec<u8>, FfiError> {
+        self.read_atlas_raw(id, AtlasFormat::Rgba8Unorm)
+    }
+
+    /// Reads back a registered storage-capable or `scene3d` `Rgba16Float` atlas texture decoded to
+    /// linear `f32` RGBA (intended ONLY for differential oracle tests and diagnostics).
+    pub fn read_atlas_rgba16f(&mut self, id: AtlasTextureId) -> Result<Vec<[f32; 4]>, FfiError> {
+        let raw = self.read_atlas_raw(id, AtlasFormat::Rgba16Float)?;
+        Ok(raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                [
+                    morf_hal_core::ffi::f16_to_f32(u16::from_le_bytes([c[0], c[1]])),
+                    morf_hal_core::ffi::f16_to_f32(u16::from_le_bytes([c[2], c[3]])),
+                    morf_hal_core::ffi::f16_to_f32(u16::from_le_bytes([c[4], c[5]])),
+                    morf_hal_core::ffi::f16_to_f32(u16::from_le_bytes([c[6], c[7]])),
+                ]
+            })
+            .collect())
     }
 }

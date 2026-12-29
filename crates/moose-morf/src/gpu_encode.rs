@@ -37,6 +37,101 @@ use morf_hal_native::{GpuBackdrop, GpuEffectOp, GpuFrameEffects, GpuLayer, Recor
 
 use crate::images::{DATA_TEXTURE_SIDE, DataSlots, ImageSlots};
 
+/// One screen-space consumer of an image placed in `AtlasTextureId::IMAGES` (either an ordinary
+/// `PaintCmd::Image` draw or a custom `PaintCmd::Shader` `.shader_image()`), used to project
+/// GPU compute dirty subrects onto exact affected screen tiles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageConsumerRect {
+    /// Clipped visible device-px screen rect `[x, y, w, h]`.
+    pub screen_rect: [u32; 4],
+    /// Unclipped device-px placement rect `[x, y, w, h]` when the consumer maps `[0..w] × [0..h]`
+    /// linearly across the full image, or `None` when UV mapping is non-trivial/unknown
+    /// (nine-slice, sub-rect crop, or custom `.shader_image()`), falling back conservatively to
+    /// full `screen_rect` invalidation.
+    pub map_rect: Option<[f32; 4]>,
+    /// Source image dimensions `[w, h]` in texels.
+    pub image_size: [u32; 2],
+}
+
+impl ImageConsumerRect {
+    /// Projects an optional texel-space `dirty_rect` (`[x, y, w, h]`, clamped to `target_size`;
+    /// `None` = conservative full target) into this consumer's visible device-px screen rect.
+    #[must_use]
+    pub fn project_dirty_rect(
+        &self,
+        dirty_rect: Option<[u32; 4]>,
+        target_size: [u32; 2],
+    ) -> Option<[u32; 4]> {
+        if self.screen_rect[2] == 0 || self.screen_rect[3] == 0 {
+            return None;
+        }
+        let Some([dx, dy, dw, dh]) = dirty_rect else {
+            return Some(self.screen_rect);
+        };
+        let [tw, th] = target_size;
+        if tw == 0 || th == 0 {
+            return Some(self.screen_rect);
+        }
+        let cx0 = dx.min(tw);
+        let cy0 = dy.min(th);
+        let cx1 = dx.saturating_add(dw).min(tw);
+        let cy1 = dy.saturating_add(dh).min(th);
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return None;
+        }
+        let Some([mx, my, mw, mh]) = self.map_rect else {
+            return Some(self.screen_rect);
+        };
+        if self.image_size != target_size
+            || mw <= 0.0
+            || mh <= 0.0
+            || !mx.is_finite()
+            || !my.is_finite()
+            || !mw.is_finite()
+            || !mh.is_finite()
+        {
+            return Some(self.screen_rect);
+        }
+        let exact_1to1 = (mw - tw as f32).abs() < 1e-3
+            && (mh - th as f32).abs() < 1e-3
+            && mx.fract() == 0.0
+            && my.fract() == 0.0;
+        let (pad_x, pad_y) = if exact_1to1 {
+            (0.0, 0.0)
+        } else {
+            // Bilinear sampling (`quad.frag`) taps `fc = uv - 0.5`, so a dirty texel affects
+            // screen coordinates up to half a source texel (`0.5 * scale`) past each edge.
+            let scale_x = mw / tw as f32;
+            let scale_y = mh / th as f32;
+            (
+                (0.5 * scale_x).ceil().max(1.0),
+                (0.5 * scale_y).ceil().max(1.0),
+            )
+        };
+        let u0 = cx0 as f32 / tw as f32;
+        let u1 = cx1 as f32 / tw as f32;
+        let v0 = cy0 as f32 / th as f32;
+        let v1 = cy1 as f32 / th as f32;
+        let sx0 = (mx + u0 * mw - pad_x).floor().max(0.0) as u32;
+        let sy0 = (my + v0 * mh - pad_y).floor().max(0.0) as u32;
+        let sx1 = (mx + u1 * mw + pad_x).ceil().max(0.0) as u32;
+        let sy1 = (my + v1 * mh + pad_y).ceil().max(0.0) as u32;
+        let rx0 = self.screen_rect[0];
+        let ry0 = self.screen_rect[1];
+        let rx1 = rx0.saturating_add(self.screen_rect[2]);
+        let ry1 = ry0.saturating_add(self.screen_rect[3]);
+        let ix0 = sx0.max(rx0);
+        let iy0 = sy0.max(ry0);
+        let ix1 = sx1.min(rx1);
+        let iy1 = sy1.min(ry1);
+        if ix1 > ix0 && iy1 > iy0 {
+            Some([ix0, iy0, ix1 - ix0, iy1 - iy0])
+        } else {
+            None
+        }
+    }
+}
+
 /// Why a frame could not be drawn by the GPU primitives alone (the CPU pixmap is presented instead).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fallback {
@@ -127,8 +222,12 @@ pub struct GpuSceneEncoder {
     persistent_records: bool,
     frame: u64,
     images: ImageSlots,
-    /// Last encoded device-px screen bounds per image ID (used for targeted tile damage on compute updates).
-    image_rects: Vec<(u64, [u32; 4])>,
+    /// Last encoded device-px screen consumers per image ID (ordinary `Image` draws and
+    /// `.shader_image()` shaders) used for exact compute dirty-subrect tile invalidation.
+    image_rects: Vec<(u64, ImageConsumerRect)>,
+    /// Set whenever `image_rects` reaches its 512-consumer cap; forces conservative full-frame
+    /// compute invalidation until a full (unculled) scene encode rebuilds complete consumer state.
+    image_rects_overflowed: bool,
     /// An image did not fit the image texture during this encode.
     images_full: bool,
     /// A single image could not fit even an empty atlas (retrying cannot help).
@@ -398,10 +497,11 @@ impl GpuSceneEncoder {
     #[must_use]
     pub fn image_screen_rect(&self, image_id: u64) -> Option<[u32; 4]> {
         let mut out: Option<[u32; 4]> = None;
-        for &(id, r) in &self.image_rects {
+        for &(id, consumer) in &self.image_rects {
             if id != image_id {
                 continue;
             }
+            let r = consumer.screen_rect;
             out = Some(match out {
                 None => r,
                 Some(b) => {
@@ -414,6 +514,59 @@ impl GpuSceneEncoder {
             });
         }
         out
+    }
+
+    /// Projects an optional texel-space `dirty_rect` (`[x, y, w, h]`, clamped to `image_size`;
+    /// `None` = conservative full target) onto every visible screen-space consumer of `image_id`
+    /// (both ordinary `Image` draws and `.shader_image()` shaders).
+    ///
+    /// Returns `None` when `image_id` has no known screen-space consumer (callers should escalate
+    /// conservatively to `FrameDamage::Full`), or `Some(rects)` containing every affected device-px
+    /// rect (which may be empty if the clamped subrect lies outside visible clip bounds).
+    #[must_use]
+    pub fn image_damage_rects(
+        &self,
+        image_id: u64,
+        image_size: [u32; 2],
+        dirty_rect: Option<[u32; 4]>,
+    ) -> Option<Vec<[u32; 4]>> {
+        if self.image_rects_overflowed {
+            return None;
+        }
+        let mut found = false;
+        let mut out = Vec::new();
+        for &(id, consumer) in &self.image_rects {
+            if id != image_id {
+                continue;
+            }
+            found = true;
+            if let Some(projected) = consumer.project_dirty_rect(dirty_rect, image_size)
+                && !out.contains(&projected)
+            {
+                out.push(projected);
+            }
+        }
+        found.then_some(out)
+    }
+
+    fn record_image_consumer(&mut self, img_id: u64, consumer: ImageConsumerRect) {
+        if consumer.screen_rect[2] == 0 || consumer.screen_rect[3] == 0 {
+            return;
+        }
+        if self.image_rects_overflowed {
+            return;
+        }
+        if !self
+            .image_rects
+            .iter()
+            .any(|&(id, existing)| id == img_id && existing == consumer)
+        {
+            if self.image_rects.len() >= 512 {
+                self.image_rects_overflowed = true;
+                return;
+            }
+            self.image_rects.push((img_id, consumer));
+        }
     }
     #[inline]
     #[must_use]
@@ -484,6 +637,7 @@ impl GpuSceneEncoder {
         self.images.reset();
         self.data.reset();
         self.image_rects.clear();
+        self.image_rects_overflowed = false;
         self.cached.clear();
         self.free_cached.clear();
         self.evict_cursor = 0;
@@ -672,6 +826,7 @@ impl GpuSceneEncoder {
         self.images.begin_pass();
         if self.cull_len == 0 {
             self.image_rects.clear();
+            self.image_rects_overflowed = false;
         }
         (
             self.fallback,
@@ -1031,6 +1186,21 @@ impl GpuSceneEncoder {
                                         if let Some(at) = self.images.place(&t) {
                                             img_rect =
                                                 [at[0] as f32, at[1] as f32, iw as f32, ih as f32];
+                                            let img_id = t.id();
+                                            let vis = intersect(sr, self.clip(vp));
+                                            let screen_r =
+                                                clamp_u32_rect(vis, [vp[2] as u32, vp[3] as u32]);
+                                            // Custom shaders may sample `img_rect` with arbitrary
+                                            // UVs, so register conservative full-element bounds
+                                            // (`map_rect: None`) in the unified consumer map.
+                                            self.record_image_consumer(
+                                                img_id,
+                                                ImageConsumerRect {
+                                                    screen_rect: screen_r,
+                                                    map_rect: None,
+                                                    image_size: [iw, ih],
+                                                },
+                                            );
                                         } else {
                                             self.images_full = true;
                                         }
@@ -1963,26 +2133,17 @@ impl GpuSceneEncoder {
         };
         let img_id = t.id();
         drop(t);
-        let screen_r = clamp_u32_rect(vis, [vp[2] as u32, vp[3] as u32]);
-        if screen_r[2] > 0 && screen_r[3] > 0 {
-            // Keep every placement of an image in the damage map. A partial
-            // encode adds placements without dropping earlier full-frame ones.
-            if self.cull_len == 0
-                && let Some(pos) = self.image_rects.iter().position(|&(id, _)| id == img_id)
-            {
-                self.image_rects.remove(pos);
-            }
-            if !self
-                .image_rects
-                .iter()
-                .any(|&(id, r)| id == img_id && r == screen_r)
-            {
-                if self.image_rects.len() >= 512 {
-                    self.image_rects.retain(|&(id, _)| id == img_id);
-                }
-                self.image_rects.push((img_id, screen_r));
-            }
-        }
+        let vis_clipped = intersect(vis, self.clip(vp));
+        let screen_r = clamp_u32_rect(vis_clipped, [vp[2] as u32, vp[3] as u32]);
+        let map_rect = (ss.nine_slice.is_none() && ox == 0 && oy == 0).then_some(img_r);
+        self.record_image_consumer(
+            img_id,
+            ImageConsumerRect {
+                screen_rect: screen_r,
+                map_rect,
+                image_size: [w, h],
+            },
+        );
         let row = if lut {
             self.bake_stops(image.ramp()) as f32
         } else {

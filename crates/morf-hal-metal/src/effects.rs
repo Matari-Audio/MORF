@@ -7,7 +7,8 @@
 use core::ptr::NonNull;
 
 use morf_hal_core::effects::{
-    EffectOps, GpuBackdrop, GpuFrameEffects, GpuLayer, ParentPass, TargetPool,
+    DEFAULT_FX_POOL_BUDGET_BYTES, EffectOps, GpuBackdrop, GpuFrameEffects, GpuLayer, ParentPass,
+    TargetPool,
 };
 use morf_hal_core::ffi::FfiError;
 use objc2::rc::{Retained, autoreleasepool};
@@ -22,10 +23,20 @@ use crate::device::{ActiveRenderEnc, make_tex};
 
 pub(crate) type MtlTex = Retained<ProtocolObject<dyn MTLTexture>>;
 
+const PER_SLOT_FX_BUDGET_BYTES: u64 = DEFAULT_FX_POOL_BUDGET_BYTES / crate::FRAMES_IN_FLIGHT as u64;
+
 /// Persistent pool of RGBA16F render targets owned by `MetalDevice`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct MetalFxPool {
     pub targets: TargetPool<MtlTex>,
+}
+
+impl Default for MetalFxPool {
+    fn default() -> Self {
+        Self {
+            targets: TargetPool::with_budget(PER_SLOT_FX_BUDGET_BYTES),
+        }
+    }
 }
 
 pub(crate) const FX_TARGET_IDLE_FRAMES: u64 = 120;
@@ -36,15 +47,24 @@ impl MetalFxPool {
             .reset_frame_and_evict(FX_TARGET_IDLE_FRAMES, drop);
     }
 
+    pub(crate) fn trim_idle(&mut self) -> usize {
+        self.targets.trim_idle(drop)
+    }
+
     pub(crate) fn acquire(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         w: u32,
         h: u32,
     ) -> Result<usize, FfiError> {
-        self.targets.acquire(w, h, None, "", |bw, bh, _| {
-            make_tex(device, bw, bh, MTLPixelFormat::RGBA16Float, true)
-        })
+        self.targets.acquire(
+            w,
+            h,
+            None,
+            "",
+            |bw, bh, _| make_tex(device, bw, bh, MTLPixelFormat::RGBA16Float, true),
+            drop,
+        )
     }
 
     pub(crate) fn destroy(&mut self) {
@@ -217,7 +237,7 @@ impl EffectOps for MetalOps<'_, '_> {
     }
 
     fn release(&mut self, idx: usize) {
-        self.fx.pool.targets.release(idx);
+        self.fx.pool.targets.release_with(idx, drop);
     }
 
     fn pass_into(

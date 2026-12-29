@@ -145,6 +145,11 @@ pub(crate) struct D3d11Scene3dState {
 }
 
 impl D3d11Scene3dState {
+    /// Returns whether any live `scene3d` target currently owns `id` as its resolved color atlas.
+    pub(crate) fn owns_atlas_id(&self, id: AtlasTextureId) -> bool {
+        self.targets.values().any(|t| t.color_atlas_id == id)
+    }
+
     /// Releases every owned 3D COM object prior to device teardown.
     pub(crate) fn destroy(&mut self) {
         self.targets.clear();
@@ -558,15 +563,6 @@ fn check_msaa4_supported(device: &ID3D11Device) -> bool {
 }
 
 impl D3d11Device {
-    fn remove_atlas_entry(&mut self, id: AtlasTextureId) {
-        if let Some(pos) = self.atlases.iter().position(|(_, _, d)| d.id == id) {
-            self.atlases.swap_remove(pos);
-        }
-        if let Some(pos) = self.atlas_uavs.iter().position(|(aid, _)| *aid == id) {
-            self.atlas_uavs.swap_remove(pos);
-        }
-    }
-
     fn remove_atlas_entry_if_matching(
         &mut self,
         id: AtlasTextureId,
@@ -698,6 +694,29 @@ impl Scene3dExecutor for D3d11Device {
     ) -> Result<AtlasTextureId, FfiError> {
         let cap = self.scene3d_capability();
         desc.validate_against(&cap)?;
+        if self
+            .scene3d
+            .targets
+            .iter()
+            .any(|(&tid, t)| tid != desc.id && t.color_atlas_id == desc.color_atlas_id)
+        {
+            return Err(FfiError::Backend(
+                "scene3d color_atlas_id is already owned by another live target",
+            ));
+        }
+        let own_existing = self
+            .scene3d
+            .targets
+            .get(&desc.id)
+            .filter(|t| t.color_atlas_id == desc.color_atlas_id)
+            .map(|t| (t.color_tex.as_raw(), t.color_srv.as_raw()));
+        if self.atlases.iter().any(|(tex, srv, d)| {
+            d.id == desc.color_atlas_id && own_existing != Some((tex.as_raw(), srv.as_raw()))
+        }) {
+            return Err(FfiError::Backend(
+                "scene3d color_atlas_id is already occupied by an existing atlas",
+            ));
+        }
 
         let dev = self.shared.device();
         let dxgi_fmt = color_format_dxgi(desc.color_format);
@@ -737,7 +756,7 @@ impl Scene3dExecutor for D3d11Device {
             (None, None)
         };
 
-        // Commit atomically after all GPU allocations succeed.
+        // Commit atomically after all GPU allocations succeed (non-owned atlases were already rejected).
         if let Some(prev) = self.scene3d.targets.remove(&desc.id) {
             self.remove_atlas_entry_if_matching(
                 prev.color_atlas_id,
@@ -745,7 +764,6 @@ impl Scene3dExecutor for D3d11Device {
                 &prev.color_srv,
             );
         }
-        self.remove_atlas_entry(desc.color_atlas_id);
 
         let atlas_desc = AtlasTextureDesc {
             id: desc.color_atlas_id,

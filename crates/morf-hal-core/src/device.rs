@@ -299,6 +299,14 @@ pub trait GpuDevice {
     /// Evicts transient caches/pools under OOM pressure.
     fn shrink_caches_for_oom(&mut self);
 
+    /// Immediately drops all idle cached off-screen FX targets (e.g. on hide/occluded or 0-Hz idle).
+    fn trim_fx_pools(&mut self) {}
+
+    /// Resident bytes currently held in off-screen FX target pools.
+    fn fx_pool_resident_bytes(&self) -> u64 {
+        0
+    }
+
     /// Configures (or disables with `None`) offscreen HDR present processing.
     fn set_present_config(&mut self, config: Option<PresentConfig>);
 
@@ -454,8 +462,13 @@ pub trait GpuDevice {
         size: usize,
     ) -> Result<Vec<u8>, FfiError>;
 
-    /// Reads back a registered `Rgba8Unorm` storage atlas texture (test/diagnostic only).
+    /// Reads back a registered `Rgba8Unorm` storage or `scene3d` atlas texture (test/diagnostic only).
     fn read_atlas_rgba8(&mut self, id: AtlasTextureId) -> Result<Vec<u8>, FfiError>;
+
+    /// Reads back a registered `Rgba16Float` storage or `scene3d` atlas texture decoded to linear `f32` RGBA (test/diagnostic only).
+    fn read_atlas_rgba16f(&mut self, _id: AtlasTextureId) -> Result<Vec<[f32; 4]>, FfiError> {
+        Err(FfiError::Backend("Rgba16Float atlas readback unsupported"))
+    }
 
     // ---- Optional zero-copy scene3d bridge ----
 
@@ -530,6 +543,8 @@ macro_rules! forward_device_methods {
             is_device_lost(&self) -> bool;
             invalidate_swapchain(&mut self);
             shrink_caches_for_oom(&mut self);
+            trim_fx_pools(&mut self);
+            fx_pool_resident_bytes(&self) -> u64;
             set_present_config(&mut self, config: Option<$crate::ffi::PresentConfig>);
             attach_surface_with_alpha(&mut self, surface: $crate::ffi::NativeSurface, width: u32, height: u32, transparent: bool) -> Result<(), $crate::ffi::FfiError>;
             set_surface_transparent(&mut self, transparent: bool) -> Result<(), $crate::ffi::FfiError>;
@@ -548,6 +563,7 @@ macro_rules! forward_device_methods {
             compute_buffer_bytes(&self) -> (usize, usize);
             read_compute_buffer(&mut self, id: $crate::compute::ComputeBufferId, offset: u64, size: usize) -> Result<Vec<u8>, $crate::ffi::FfiError>;
             read_atlas_rgba8(&mut self, id: $crate::atlas::AtlasTextureId) -> Result<Vec<u8>, $crate::ffi::FfiError>;
+            read_atlas_rgba16f(&mut self, id: $crate::atlas::AtlasTextureId) -> Result<Vec<[f32; 4]>, $crate::ffi::FfiError>;
         );
         #[cfg(feature = "scene3d")]
         fn as_scene3d(&self) -> &dyn $crate::scene3d::Scene3dExecutor {

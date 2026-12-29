@@ -763,3 +763,102 @@ fn xlib_swapchain_presents_resizes_and_detaches() {
     );
     x.close(win);
 }
+
+#[cfg(feature = "vulkan-ffi")]
+#[test]
+fn vulkan_fx_pool_trims_to_zero_immediately_without_waiting_120_frames() {
+    // anti-slop:allow-silent-return live() asserts when MORF_REQUIRE_GPU=1 is set
+    let Some(mut p) = live() else { return };
+    let styles = [GpuStyle {
+        fill_linear: [0.2, 0.6, 0.9, 1.0],
+        border_linear: [0.0; 4],
+        specular_linear: [0.0; 4],
+    }];
+    let ops = [GpuEffectOp::Blur { sigma: 4.0 }];
+    let splits = [
+        Split::PushLayer { prim: 0, layer: 0 },
+        Split::PopLayer { prim: 1, layer: 0 },
+    ];
+
+    let submit_blur = |p: &mut GpuPresenter, w: u32, h: u32| {
+        let prims = [GpuPrimitive {
+            rect_px: [0.0, 0.0, w as f32, h as f32],
+            kind_flags_radius: PrimitiveKind::Quad as u32,
+            style_id: 0,
+            clip_id: 0,
+            payload: 0.0,
+        }];
+        let layers = [GpuLayer {
+            rect: [0, 0, w, h],
+            opacity: 1.0,
+            blend: morf_hal_native::BlendMode::SrcOver,
+            tail_matrix_vec4: None,
+            mask_vec4: None,
+            effects_start: 0,
+            effects_len: 1,
+            clip: None,
+        }];
+        let fx = GpuFrameEffects {
+            effect_shaders: &[],
+            effect_ops: &ops,
+            layers: &layers,
+            layer_splits: &splits,
+            backdrops: &[],
+        };
+        let frame = GpuFrame {
+            damage: FrameDamage::Full,
+            prims: &prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport: [w, h],
+            clear_color: Some([0.0, 0.0, 0.0, 1.0]),
+            shaders: &[],
+        };
+        let receipt = p
+            .submit_frame_full(&frame, &[], &fx)
+            .expect("submit FX blur layer");
+        assert!(receipt.hardware_dispatched);
+    };
+
+    // Frame 1 populates frame slot 0's FX target pool.
+    submit_blur(&mut p, 256, 256);
+    let after_slot0 = p.fx_pool_resident_bytes();
+    assert!(
+        after_slot0 > 0,
+        "frame 1 blur layer must allocate pooled FX targets in slot 0"
+    );
+
+    // Frame 2 populates frame slot 1's FX target pool so BOTH slots hold resident targets.
+    submit_blur(&mut p, 256, 256);
+    let after_both_slots = p.fx_pool_resident_bytes();
+    assert!(
+        after_both_slots > after_slot0,
+        "frame 2 must populate the second FX pool slot (slot0={after_slot0}, both={after_both_slots})"
+    );
+
+    // Submit large distinct blur extents across BOTH frame slots so per-slot byte budgets
+    // (16 MiB/slot, 32 MiB/device) evict LRU idle targets instead of growing unboundedly.
+    for &(w, h) in &[
+        (1024, 1024),
+        (1024, 1024),
+        (1280, 768),
+        (1280, 768),
+        (768, 1280),
+        (768, 1280),
+    ] {
+        submit_blur(&mut p, w, h);
+    }
+    let budgeted = p.fx_pool_resident_bytes();
+    assert!(
+        budgeted > 0 && budgeted <= morf_hal_core::effects::DEFAULT_FX_POOL_BUDGET_BYTES,
+        "resident FX pool bytes across both slots must stay within 32 MiB budget (got {budgeted} B)"
+    );
+
+    // Explicit trim drops BOTH frame slots to 0 B immediately without waiting 120 frames.
+    p.trim_fx_pools();
+    assert_eq!(
+        p.fx_pool_resident_bytes(),
+        0,
+        "trim_fx_pools must drop all resident FX pool bytes across both slots to 0 immediately"
+    );
+}

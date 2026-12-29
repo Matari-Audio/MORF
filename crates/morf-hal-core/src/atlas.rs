@@ -22,6 +22,25 @@ impl AtlasTextureId {
     pub const SHADER_DATA: Self = Self(0x300);
     /// Default id of a standalone zero-readback GPU compute storage atlas texture.
     pub const COMPUTE_TARGET: Self = Self(0x400);
+    /// First atlas id reserved for offscreen `scene3d` render targets (`0x0500..=0xFFFF`).
+    pub const SCENE3D_BASE: Self = Self(0x500);
+
+    /// Returns `true` when `self` is one of the core 2D engine atlas slots owned by the UI
+    /// renderer (`GLYPH_CURVES`, `COLOR_RAMP`, `IMAGES`, `SHADER_DATA`).
+    #[must_use]
+    pub const fn is_reserved_core(self) -> bool {
+        matches!(
+            self,
+            Self::GLYPH_CURVES | Self::COLOR_RAMP | Self::IMAGES | Self::SHADER_DATA
+        )
+    }
+
+    /// Returns `true` when `self` lies in the external `scene3d` output range (`>= 0x0500`),
+    /// guaranteed disjoint from core 2D UI atlases and `COMPUTE_TARGET`.
+    #[must_use]
+    pub const fn is_valid_scene3d_target(self) -> bool {
+        self.0 >= Self::SCENE3D_BASE.0
+    }
 }
 
 /// Texel formats a native atlas texture can hold.
@@ -115,6 +134,17 @@ impl AtlasTextureDesc {
         Self {
             id,
             format: AtlasFormat::Rgba8Unorm,
+            width,
+            height,
+            storage: true,
+        }
+    }
+    /// RGBA16F storage-capable atlas texture for zero-readback HDR/fractional GPU compute writes.
+    #[must_use]
+    pub const fn storage_rgba16f(id: AtlasTextureId, width: u32, height: u32) -> Self {
+        Self {
+            id,
+            format: AtlasFormat::Rgba16Float,
             width,
             height,
             storage: true,

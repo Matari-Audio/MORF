@@ -32,6 +32,10 @@ impl D3d11FxPool {
             .reset_frame_and_evict(FX_TARGET_IDLE_FRAMES, drop);
     }
 
+    pub(crate) fn trim_idle(&mut self) -> usize {
+        self.targets.trim_idle(drop)
+    }
+
     pub(crate) fn acquire(
         &mut self,
         device: &ID3D11Device,
@@ -44,6 +48,7 @@ impl D3d11FxPool {
             Some(MAX_FX_TARGETS),
             "D3D11 fx render target pool exhausted",
             |bw, bh, _| create_tex_rtv_srv(device, bw, bh, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            drop,
         )
     }
 
@@ -233,7 +238,7 @@ impl EffectOps for D3d11Ops<'_, '_, '_> {
     }
 
     fn release(&mut self, idx: usize) {
-        self.fx.pool.targets.release(idx);
+        self.fx.pool.targets.release_with(idx, drop);
     }
 
     fn pass_into(

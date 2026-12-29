@@ -704,6 +704,7 @@ enum PendingComputeOp {
     ImageDispatch {
         image_id: u64,
         image_size: [u32; 2],
+        dirty_rect: Option<[u32; 4]>,
         build: ImageDispatchBuilder,
     },
 }
@@ -715,11 +716,13 @@ impl std::fmt::Debug for PendingComputeOp {
             Self::ImageDispatch {
                 image_id,
                 image_size,
+                dirty_rect,
                 ..
             } => f
                 .debug_struct("ImageDispatch")
                 .field("image_id", image_id)
                 .field("image_size", image_size)
+                .field("dirty_rect", dirty_rect)
                 .finish_non_exhaustive(),
         }
     }
@@ -734,6 +737,22 @@ impl PendingComputeOp {
                 image_size,
                 ..
             } => Some((*image_id, *image_size)),
+        }
+    }
+
+    const fn target_dirty(&self) -> Option<ComputeTargetDamage> {
+        match self {
+            Self::Direct(_) => None,
+            Self::ImageDispatch {
+                image_id,
+                image_size,
+                dirty_rect,
+                ..
+            } => Some(ComputeTargetDamage {
+                image_id: *image_id,
+                image_size: *image_size,
+                dirty_rect: *dirty_rect,
+            }),
         }
     }
 }
@@ -840,7 +859,7 @@ impl GpuComputeHandle {
     }
 
     /// Queues a zero-readback GPU compute dispatch targeting a [`morf::Image`]'s VRAM shelf slot inside
-    /// [`AtlasTextureId::IMAGES`].
+    /// [`AtlasTextureId::IMAGES`], conservatively invalidating the full image across all consumers.
     ///
     /// [`MorfEditor`] pins the image as GPU-managed, unions its screen rect into `FrameDamage`, resolves
     /// its dynamic shelf-atlas [`ImageAtlasSlot`] after encoding, and invokes `build` to produce the final
@@ -851,12 +870,26 @@ impl GpuComputeHandle {
         image_size: [u32; 2],
         build: impl FnOnce(ImageAtlasSlot) -> Result<ComputeDispatch, String> + 'static,
     ) {
+        self.queue_image_dispatch_dirty(image_id, image_size, None, build);
+    }
+
+    /// Queues a zero-readback GPU compute dispatch targeting a [`morf::Image`]'s VRAM shelf slot inside
+    /// [`AtlasTextureId::IMAGES`] with an optional texel-space `dirty_rect` (`[x, y, w, h]`, clamped
+    /// to `image_size`; `None` = conservative full target invalidation).
+    pub fn queue_image_dispatch_dirty(
+        &self,
+        image_id: u64,
+        image_size: [u32; 2],
+        dirty_rect: Option<[u32; 4]>,
+        build: impl FnOnce(ImageAtlasSlot) -> Result<ComputeDispatch, String> + 'static,
+    ) {
         self.0
             .borrow_mut()
             .pending
             .push(PendingComputeOp::ImageDispatch {
                 image_id,
                 image_size,
+                dirty_rect,
                 build: Box::new(build),
             });
     }
@@ -1339,6 +1372,8 @@ pub struct MorfEditor<V: View> {
     gpu_init_status: GpuInitStatus,
     /// A present config without a surface: the offscreen present image is the frame, as a swapchain image is.
     gpu_offscreen: bool,
+    /// Last configured HDR present settings (tracked to schedule redraws on CPU/SDR transitions too).
+    present_config: Option<PresentConfig>,
     /// GPU presentation state (active incremental, needs full frame, or CPU fallback with fingerprint/backoff gate).
     gpu_state: GpuState,
     #[cfg(test)]
@@ -2784,6 +2819,7 @@ impl<V: View> MorfEditor<V> {
                 },
                 gpu_init_status,
                 gpu_offscreen: false,
+                present_config: None,
                 gpu_state: if initial_device_retry {
                     let backoff = GpuState::next_backoff(0);
                     GpuState::CpuFallback {
@@ -4524,6 +4560,17 @@ impl<V: View> MorfEditor<V> {
             probe.record_frame_duration(frame_start.elapsed());
             return Ok(true);
         }
+        // When settled into idle (no pending redraw, no held pointer/capture, no active
+        // autonomous wake), drop any idle FX targets immediately instead of waiting 120 frames.
+        if drained
+            && native_buttons_clear
+            && !has_capture
+            && self
+                .autonomous_wake_delay(now, Duration::from_secs_f64(interval))
+                .is_none()
+        {
+            self.gpu.trim_fx_pools();
+        }
         Ok(false)
     }
 
@@ -5585,6 +5632,7 @@ impl<V: View> MorfEditor<V> {
         if !visible {
             self.explicitly_hidden = true;
             self.ui_health.reset_transient_state();
+            self.gpu.trim_fx_pools();
             if is_wayland && self.gpu_surface_attached {
                 self.detach_surface_inner("wayland_set_visible_false", false);
                 if !self.gpu_policy.is_cpu_locked() {
@@ -5920,6 +5968,9 @@ impl<V: View> MorfEditor<V> {
                 last_frame_at = None;
                 let now_idle = Instant::now();
                 let own_wake = self.autonomous_wake_delay(now_idle, period);
+                if own_wake.is_none() {
+                    self.gpu.trim_fx_pools();
+                }
                 let extra_wake = idle_wake_delay(self, ctx);
                 let wait_ms = match (own_wake, extra_wake) {
                     (Some(a), Some(b)) => Some(a.min(b)),
@@ -6551,6 +6602,7 @@ impl<V: View> MorfEditor<V> {
                 }
             }
             PresentRetryKind::UnseenBackoff => {
+                self.gpu.trim_fx_pools();
                 self.gpu_force_full = true;
                 self.unseen_retry = Some(Instant::now() + UNSEEN_RETRY);
                 self.busy_backoff = None;
@@ -6690,16 +6742,23 @@ impl<V: View> MorfEditor<V> {
         } else {
             FrameDamage::Full
         };
-        // Whenever any compute op writes to a displayed target image, ALWAYS union that image's
-        // screen rect into FrameDamage — even when `dmg_rects` was non-empty (e.g., moving playhead
-        // or scrollbar tiles) — so pixels outside the playhead never stay frozen on an older render.
+        // Whenever any compute op writes to a displayed target image, ALWAYS union the projected
+        // dirty subrect (or full consumer rect when `dirty_rect` is `None` or UV mapping is
+        // non-trivial, such as `.shader_image()`) into FrameDamage — even when `dmg_rects` was
+        // non-empty — so pixels outside partial UI damage never stay frozen on an older render.
         let damage = if has_target_compute {
-            union_compute_target_damage(
+            union_compute_dirty_damage(
                 &base_damage,
                 compute_ops
                     .iter()
-                    .filter_map(|p| p.target_image().map(|(id, _)| id)),
-                |image_id| self.gpu_encoder.image_screen_rect(image_id),
+                    .filter_map(PendingComputeOp::target_dirty),
+                |target| {
+                    self.gpu_encoder.image_damage_rects(
+                        target.image_id,
+                        target.image_size,
+                        target.dirty_rect,
+                    )
+                },
             )
         } else {
             base_damage
@@ -6818,6 +6877,7 @@ impl<V: View> MorfEditor<V> {
                 PendingComputeOp::ImageDispatch {
                     image_id,
                     image_size,
+                    dirty_rect: _,
                     build,
                 } => {
                     let Some(origin) = self.gpu_encoder.images().slot_origin(image_id, image_size)
@@ -7280,15 +7340,45 @@ impl<V: View> MorfEditor<V> {
     /// Sets the HDR present pass. Without a surface, a config makes the offscreen present image the frame: the
     /// CPU then only diffs for damage, exactly as with a swapchain (benchmarks, GPU screenshots).
     pub fn set_present_config(&mut self, config: Option<PresentConfig>) {
+        let key = |c: PresentConfig| {
+            (
+                c.bloom_intensity.to_bits(),
+                c.bloom_threshold.to_bits(),
+                c.exposure.to_bits(),
+                c.dither,
+                c.direct,
+            )
+        };
+        let has_hdr_effect = |c: PresentConfig| {
+            c.bloom_intensity > 0.0 || (c.exposure - 1.0).abs() > 1e-6 || !c.direct
+        };
+        let changed = self.present_config.map(key) != config.map(key);
+        let hdr_visual_changed = changed
+            && (self.present_config.is_some_and(has_hdr_effect)
+                || config.is_some_and(has_hdr_effect));
+        self.present_config = config;
         self.gpu_offscreen =
             config.is_some() && !self.gpu_surface_attached && !self.gpu_policy.is_cpu_locked();
-        // The offscreen image has never shown a frame of this scene: the next tick draws a full GPU frame, even
-        // when nothing in the scene changed.
-        if self.gpu_offscreen {
-            self.gpu_state = GpuState::NeedsFull;
-            self.gpu_force_full = true;
+        // Schedule a full redraw whenever offscreen present activates, a live GPU surface changes
+        // present settings, or visual HDR post-processing (bloom/exposure/tonemap) is toggled or
+        // modified — without spuriously waking 0-Hz idle editors on passthrough `PresentConfig::default()`.
+        if self.gpu_offscreen || hdr_visual_changed || (changed && self.gpu_surface_attached) {
+            if self.gpu_offscreen || self.gpu_target() {
+                self.gpu_state = GpuState::NeedsFull;
+                self.gpu_force_full = true;
+            }
             self.driver.mark_dirty();
+            if hdr_visual_changed {
+                self.pace.deferred_expose = true;
+            }
         }
+        self.renderer
+            .set_hdr_present(config.map(|c| morf::gpu::HdrPresentConfig {
+                bloom_intensity: c.bloom_intensity,
+                bloom_threshold: c.bloom_threshold,
+                exposure: c.exposure,
+                dither: c.dither,
+            }));
         self.gpu.set_present_config(config);
         self.sync_compute_handle();
     }
@@ -7309,6 +7399,18 @@ impl<V: View> MorfEditor<V> {
     pub fn compute_handle(&self) -> GpuComputeHandle {
         self.compute.clone()
     }
+    /// Immediately releases all idle cached GPU FX render targets (also invoked automatically on
+    /// hide, occlusion, and 0-Hz idle settle).
+    pub fn trim_fx_pools(&mut self) {
+        self.gpu.trim_fx_pools();
+    }
+
+    /// Resident RGBA16F bytes currently held in off-screen GPU FX target pools.
+    #[must_use]
+    pub fn fx_pool_resident_bytes(&self) -> u64 {
+        self.gpu.fx_pool_resident_bytes()
+    }
+
     /// Hardware compute capability of the active native GPU backend.
     #[must_use]
     pub fn compute_capability(&mut self) -> ComputeCapability {
@@ -7700,22 +7802,28 @@ const fn promote_translucent_gpu_damage(
     }
 }
 
-/// Unions every compute `target_image` screen rect into `damage`, merging overlapping tiles into
-/// pairwise-disjoint rects so neither translucent double-blending nor stale pixels outside partial
-/// UI damage (e.g. a moving playhead) can occur. Escalates to [`FrameDamage::Full`] if any target
-/// image's screen rect is unknown or if the union would exceed [`FrameDamage::MAX_TILES`].
-fn union_compute_target_damage(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ComputeTargetDamage {
+    image_id: u64,
+    image_size: [u32; 2],
+    dirty_rect: Option<[u32; 4]>,
+}
+
+/// Unions projected screen-space damage rects for every compute target write into `damage`,
+/// merging overlapping tiles into pairwise-disjoint rects so neither translucent double-blending
+/// nor stale pixels outside partial UI damage can occur. Escalates to [`FrameDamage::Full`] if
+/// any target image has no known screen-space consumer or if the union would exceed
+/// [`FrameDamage::MAX_TILES`].
+fn union_compute_dirty_damage(
     damage: &FrameDamage,
-    target_ids: impl IntoIterator<Item = u64>,
-    screen_rect: impl Fn(u64) -> Option<[u32; 4]>,
+    targets: impl IntoIterator<Item = ComputeTargetDamage>,
+    resolve_rects: impl Fn(ComputeTargetDamage) -> Option<Vec<[u32; 4]>>,
 ) -> FrameDamage {
     let (mut tiles, mut len) = match *damage {
         FrameDamage::Full => return FrameDamage::Full,
         FrameDamage::None => ([[0u32; 4]; FrameDamage::MAX_TILES], 0usize),
         FrameDamage::Tiles { rects, len } => (rects, len.min(FrameDamage::MAX_TILES)),
     };
-    let mut seen_ids = [0u64; FrameDamage::MAX_TILES];
-    let mut seen_len = 0usize;
     let overlaps = |a: [u32; 4], b: [u32; 4]| {
         let (ax1, ay1) = (a[0].saturating_add(a[2]), a[1].saturating_add(a[3]));
         let (bx1, by1) = (b[0].saturating_add(b[2]), b[1].saturating_add(b[3]));
@@ -7728,50 +7836,68 @@ fn union_compute_target_damage(
         let y1 = a[1].saturating_add(a[3]).max(b[1].saturating_add(b[3]));
         [x0, y0, x1 - x0, y1 - y0]
     };
-    for image_id in target_ids {
-        if seen_ids[..seen_len].contains(&image_id) {
-            continue;
-        }
-        if seen_len >= seen_ids.len() {
-            return FrameDamage::Full;
-        }
-        seen_ids[seen_len] = image_id;
-        seen_len += 1;
-        let Some(mut r) = screen_rect(image_id) else {
+    for target in targets {
+        let Some(rects) = resolve_rects(target) else {
             return FrameDamage::Full;
         };
-        if r[2] == 0 || r[3] == 0 {
-            return FrameDamage::Full;
-        }
-        // Merge with any overlapping existing tile to guarantee disjoint scissors & save slots.
-        loop {
-            let mut merged_any = false;
-            let mut i = 0;
-            while i < len {
-                if overlaps(tiles[i], r) {
-                    r = merge(tiles[i], r);
-                    len -= 1;
-                    tiles[i] = tiles[len];
-                    merged_any = true;
-                } else {
-                    i += 1;
+        for mut r in rects {
+            if r[2] == 0 || r[3] == 0 {
+                continue;
+            }
+            // Merge with any overlapping existing tile to guarantee disjoint scissors & save slots.
+            loop {
+                let mut merged_any = false;
+                let mut i = 0;
+                while i < len {
+                    if overlaps(tiles[i], r) {
+                        r = merge(tiles[i], r);
+                        len -= 1;
+                        tiles[i] = tiles[len];
+                        merged_any = true;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !merged_any {
+                    break;
                 }
             }
-            if !merged_any {
-                break;
+            if len >= FrameDamage::MAX_TILES {
+                return FrameDamage::Full;
             }
+            tiles[len] = r;
+            len += 1;
         }
-        if len >= FrameDamage::MAX_TILES {
-            return FrameDamage::Full;
-        }
-        tiles[len] = r;
-        len += 1;
     }
     if len == 0 {
-        FrameDamage::Full
+        FrameDamage::None
     } else {
         FrameDamage::Tiles { rects: tiles, len }
     }
+}
+
+/// Convenience wrapper unioning conservative full-image screen rects for compute target IDs.
+#[cfg(test)]
+fn union_compute_target_damage(
+    damage: &FrameDamage,
+    target_ids: impl IntoIterator<Item = u64>,
+    screen_rect: impl Fn(u64) -> Option<[u32; 4]>,
+) -> FrameDamage {
+    union_compute_dirty_damage(
+        damage,
+        target_ids.into_iter().map(|image_id| ComputeTargetDamage {
+            image_id,
+            image_size: [0, 0],
+            dirty_rect: None,
+        }),
+        |target| {
+            let r = screen_rect(target.image_id)?;
+            if r[2] == 0 || r[3] == 0 {
+                return None;
+            }
+            Some(vec![r])
+        },
+    )
 }
 
 #[cfg(test)]
@@ -18050,6 +18176,345 @@ mod tests {
             ed.window().pixels(),
             Some(ed.pixmap().data()),
             "window pixels must match full pixmap after recovering from present error"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn compute_dirty_subrect_and_shader_image_consumer_tracking() {
+        use crate::gpu_encode::{GpuSceneEncoder, ImageConsumerRect};
+        use morf::image::{Fit, Image, ImageFormat, ImageStyle};
+        use morf::shader::{ShaderDesc, ShaderInput};
+        use morf::{PaintCmd, Rect, ResolvedScene};
+
+        fn dummy_cpu(_: &ShaderInput<'_>, _: &[f32]) -> [f32; 4] {
+            [0.0; 4]
+        }
+        static DUMMY_SHADER: ShaderDesc = ShaderDesc {
+            name: "test_compute_shader_image",
+            id: 0xABCD_1234,
+            spirv: &[0x0723_0203],
+            msl: "",
+            hlsl: "",
+            cpu: dummy_cpu,
+            params: &[],
+            reads_time: false,
+            reads_pointer: false,
+            extended: true,
+            source_path: None,
+        };
+
+        // 1. Direct projection: a 16x256 column dirty rect on a 1024x256 target drawn 1:1 at
+        // [100, 50, 1024, 256] must damage ONLY the matching [164, 50, 16, 256] band.
+        let img = Image::gpu_surface(1024, 256, ImageFormat::Rgba8);
+        let img_id = img.texels().id();
+        let mut scene = ResolvedScene::default();
+        scene.commands.push(PaintCmd::Image {
+            rect: Rect {
+                x: 100.0,
+                y: 50.0,
+                w: 1024.0,
+                h: 256.0,
+            },
+            image: img,
+            style: ImageStyle {
+                fit: Fit::Fill,
+                ..ImageStyle::default()
+            },
+        });
+        let mut enc = GpuSceneEncoder::new();
+        enc.encode(&scene, 1.0, [1280, 400], None);
+
+        let band = union_compute_dirty_damage(
+            &FrameDamage::None,
+            [ComputeTargetDamage {
+                image_id: img_id,
+                image_size: [1024, 256],
+                dirty_rect: Some([64, 0, 16, 256]),
+            }],
+            |t| enc.image_damage_rects(t.image_id, t.image_size, t.dirty_rect),
+        );
+        assert_eq!(
+            band,
+            FrameDamage::from_tiles(&[[164, 50, 16, 256]]).unwrap(),
+            "16x256 dirty column must damage only the matching screen-space band"
+        );
+
+        // 2. `dirty_rect: None` preserves conservative full-image invalidation.
+        let full_img = union_compute_dirty_damage(
+            &FrameDamage::None,
+            [ComputeTargetDamage {
+                image_id: img_id,
+                image_size: [1024, 256],
+                dirty_rect: None,
+            }],
+            |t| enc.image_damage_rects(t.image_id, t.image_size, t.dirty_rect),
+        );
+        assert_eq!(
+            full_img,
+            FrameDamage::from_tiles(&[[100, 50, 1024, 256]]).unwrap(),
+            "dirty_rect: None must conservatively invalidate full image bounds"
+        );
+
+        // 3. Out-of-bounds dirty subrect clamps cleanly to target dimensions.
+        let clamped = union_compute_dirty_damage(
+            &FrameDamage::None,
+            [ComputeTargetDamage {
+                image_id: img_id,
+                image_size: [1024, 256],
+                dirty_rect: Some([1000, 0, 100, 500]),
+            }],
+            |t| enc.image_damage_rects(t.image_id, t.image_size, t.dirty_rect),
+        );
+        assert_eq!(
+            clamped,
+            FrameDamage::from_tiles(&[[1100, 50, 24, 256]]).unwrap(),
+            "overhanging dirty_rect must clamp to target dimensions"
+        );
+
+        // 4. `.shader_image()` referencing a compute texture is registered in the unified
+        // consumer dependency map and gets exact consumer damage invalidation (not missing,
+        // not full-canvas).
+        let shader_img = Image::gpu_surface(256, 128, ImageFormat::Rgba8);
+        let shader_img_id = shader_img.texels().id();
+        let mut shader_scene = ResolvedScene::default();
+        shader_scene.commands.push(PaintCmd::Shader {
+            rect: Rect {
+                x: 40.0,
+                y: 80.0,
+                w: 300.0,
+                h: 160.0,
+            },
+            radii: [0.0; 4],
+            shader: &DUMMY_SHADER,
+            params: Vec::new(),
+            time: 0.0,
+            pointer: [0.0, 0.0],
+            hovered: false,
+            data: None,
+            image: Some(shader_img),
+            ramp: None,
+        });
+        enc.encode(&shader_scene, 1.0, [1280, 400], None);
+        assert_eq!(
+            enc.image_screen_rect(shader_img_id),
+            Some([40, 80, 300, 160]),
+            ".shader_image() must be registered in the unified screen-space consumer map"
+        );
+        let shader_dmg = union_compute_dirty_damage(
+            &FrameDamage::None,
+            [ComputeTargetDamage {
+                image_id: shader_img_id,
+                image_size: [256, 128],
+                dirty_rect: Some([0, 0, 16, 128]),
+            }],
+            |t| enc.image_damage_rects(t.image_id, t.image_size, t.dirty_rect),
+        );
+        assert_eq!(
+            shader_dmg,
+            FrameDamage::from_tiles(&[[40, 80, 300, 160]]).unwrap(),
+            ".shader_image() consumer must invalidate exact shader element bounds conservatively"
+        );
+
+        // 5. Non-trivial UV consumer (`map_rect: None`) falls back to full consumer screen rect.
+        let cropped = ImageConsumerRect {
+            screen_rect: [20, 30, 200, 100],
+            map_rect: None,
+            image_size: [512, 256],
+        };
+        assert_eq!(
+            cropped.project_dirty_rect(Some([0, 0, 8, 8]), [512, 256]),
+            Some([20, 30, 200, 100])
+        );
+
+        // 6. Completely clipped-out dirty band returns `None` without underflow panic!
+        let clipped_consumer = ImageConsumerRect {
+            screen_rect: [100, 100, 50, 50],
+            map_rect: Some([0.0, 0.0, 200.0, 200.0]),
+            image_size: [200, 200],
+        };
+        assert_eq!(
+            clipped_consumer.project_dirty_rect(Some([0, 0, 16, 16]), [200, 200]),
+            None,
+            "completely clipped dirty subrect must return None without underflow"
+        );
+        assert_eq!(
+            clipped_consumer.project_dirty_rect(Some([180, 180, 16, 16]), [200, 200]),
+            None,
+            "dirty subrect past bottom-right clip edge must return None without underflow"
+        );
+
+        // 7. 4× magnified bilinear image expands projected dirty rect by half a source texel
+        // (`ceil(0.5 * 4.0) = 2` screen px on each side) to cover the full bilinear footprint.
+        let mag4x = ImageConsumerRect {
+            screen_rect: [0, 0, 256, 256],
+            map_rect: Some([0.0, 0.0, 256.0, 256.0]),
+            image_size: [64, 64],
+        };
+        // Dirty texel [10, 20, 1, 1] maps to screen [40..44, 80..84], plus +-2 px bilinear pad
+        // -> [38..46, 78..86] = [38, 78, 8, 8] (covers pixels 38..=45 whose uv falls in (9.5, 11.5)).
+        assert_eq!(
+            mag4x.project_dirty_rect(Some([10, 20, 1, 1]), [64, 64]),
+            Some([38, 78, 8, 8]),
+            "4x magnified bilinear image must expand dirty rect by ceil(0.5 * scale) per axis"
+        );
+
+        // 8. Crossing the 512-consumer cap sets overflow and forces conservative full-frame
+        // invalidation (`None` -> `FrameDamage::Full`) instead of under-invalidating evicted images,
+        // until a full scene encode with <= 512 consumers clears overflow.
+        let mut overflow_scene = ResolvedScene::default();
+        let mut first_id = 0u64;
+        for i in 0..520u32 {
+            let im = Image::gpu_surface(4, 4, ImageFormat::Rgba8);
+            if i == 0 {
+                first_id = im.texels().id();
+            }
+            let x = (i % 64) as f32 * 4.0;
+            let y = (i / 64) as f32 * 4.0;
+            overflow_scene.commands.push(PaintCmd::Image {
+                rect: Rect {
+                    x,
+                    y,
+                    w: 4.0,
+                    h: 4.0,
+                },
+                image: im,
+                style: ImageStyle::default(),
+            });
+        }
+        let mut ov_enc = GpuSceneEncoder::new();
+        ov_enc.encode(&overflow_scene, 1.0, [512, 512], None);
+        assert_eq!(
+            ov_enc.image_damage_rects(first_id, [4, 4], Some([0, 0, 2, 2])),
+            None,
+            "overflowing 512-consumer cap must force conservative None (Full) invalidation"
+        );
+        let escalated = union_compute_dirty_damage(
+            &FrameDamage::None,
+            [ComputeTargetDamage {
+                image_id: first_id,
+                image_size: [4, 4],
+                dirty_rect: Some([0, 0, 2, 2]),
+            }],
+            |t| ov_enc.image_damage_rects(t.image_id, t.image_size, t.dirty_rect),
+        );
+        assert_eq!(escalated, FrameDamage::Full);
+
+        // A subsequent full (unculled) encode with <= 512 consumers clears overflow cleanly.
+        ov_enc.encode(&scene, 1.0, [1280, 400], None);
+        assert_eq!(
+            ov_enc.image_damage_rects(img_id, [1024, 256], Some([64, 0, 16, 256])),
+            Some(vec![[164, 50, 16, 256]]),
+            "full rebuild under 512 consumers must clear overflow and restore subrect tracking"
+        );
+    }
+
+    #[test]
+    fn set_present_config_propagates_hdr_settings_to_software_renderer() {
+        use morf::Color;
+
+        struct EmissiveHdrView;
+        impl View for EmissiveHdrView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                col([block(40.0, 40.0).fill(Color::oklch(0.85, 0.25, 145.0).emissive(4.0))])
+                    .w(128.0)
+                    .h(128.0)
+                    .pad(44.0)
+                    .fill(Color::oklch(0.0, 0.0, 0.0))
+            }
+        }
+
+        // Open a CPU-locked editor and let it settle through an initial tick.
+        let mut ed = open_ed(128, 128, 1.0, EmissiveHdrView);
+        ed.gpu_policy = GpuPolicy::ForcedCpu;
+        assert!(
+            !ed.tick(0.016).expect("settled tick"),
+            "editor must be settled idle before PresentConfig toggle"
+        );
+        let halo_idx = ((64 * 128 + 38) * 4) as usize; // 6 px left of the emissive quad
+        assert_eq!(
+            ed.pixmap.data()[halo_idx + 1],
+            0,
+            "without PresentConfig, pixel outside emissive quad must stay black"
+        );
+
+        // Enabling PresentConfig with bloom on a settled CPU-locked editor must schedule a redraw
+        // and update the presented software pixmap on the very next `tick()`.
+        let before_raster = ed.cpu_rasterize_count;
+        ed.set_present_config(Some(PresentConfig {
+            bloom_intensity: 0.75,
+            bloom_threshold: 1.0,
+            exposure: 1.2,
+            dither: false,
+            direct: false,
+        }));
+        assert!(
+            ed.tick(0.016).expect("tick after enabling HDR"),
+            "enabling PresentConfig must trigger an editor tick redraw even in CPU-locked mode"
+        );
+        assert!(ed.cpu_rasterize_count > before_raster);
+        let hdr_halo_g = ed.pixmap.data()[halo_idx + 1];
+        assert!(
+            hdr_halo_g > 20,
+            "set_present_config must propagate bloom/exposure to SoftwareRenderer on tick (got g={hdr_halo_g})"
+        );
+
+        // Settle idle again, then clear PresentConfig back to None (SDR) — must schedule another
+        // redraw and clear bloom on the next `tick()`.
+        assert!(!ed.tick(0.016).expect("settled HDR tick"));
+        let before_clear = ed.cpu_rasterize_count;
+        ed.set_present_config(None);
+        assert!(
+            ed.tick(0.016).expect("tick after clearing HDR"),
+            "clearing PresentConfig back to SDR must trigger an editor tick redraw"
+        );
+        assert!(ed.cpu_rasterize_count > before_clear);
+        assert_eq!(
+            ed.pixmap.data()[halo_idx + 1],
+            0,
+            "set_present_config(None) must disable software HDR bloom on tick"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn set_visible_false_trims_gpu_fx_pools_immediately() {
+        use morf::Color;
+
+        struct BlurLayerView;
+        impl View for BlurLayerView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                col([block(160.0, 120.0)
+                    .fill(Color::oklch(0.6, 0.15, 220.0))
+                    .effects(morf::EffectChain::new().blur(4.0))])
+                .w(256.0)
+                .h(256.0)
+                .fill(Color::oklch(0.12, 0.01, 260.0))
+            }
+        }
+
+        let mut ed = open_ed(256, 256, 1.0, BlurLayerView);
+        if ed.gpu.capabilities().backend == GpuActiveBackend::ParallelCpu {
+            assert!(
+                std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+                "MORF_REQUIRE_GPU set but GPU backend is unavailable"
+            );
+            ed.close();
+            return;
+        }
+        ed.set_present_config(Some(PresentConfig::default()));
+        ed.driver.mark_dirty();
+        assert!(ed.tick(1.0 / 60.0).expect("GPU blur frame"));
+        assert!(
+            ed.fx_pool_resident_bytes() > 0,
+            "GPU blur frame must populate FX target pool"
+        );
+
+        ed.set_visible(false);
+        assert_eq!(
+            ed.fx_pool_resident_bytes(),
+            0,
+            "set_visible(false) must trim GPU FX target pools to 0 bytes immediately"
         );
         ed.close();
     }

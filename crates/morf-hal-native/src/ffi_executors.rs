@@ -292,6 +292,13 @@ impl FfiExecutor for DryRunFfiVerifier {
         self.report.pipeline_binds += 1;
         Ok(())
     }
+    fn bind_image_atlas(&mut self, atlas: AtlasTextureId) -> Result<(), FfiError> {
+        self.pass_extent("BindImageAtlas")?;
+        if atlas != AtlasTextureId::IMAGES && !self.atlases.iter().any(|a| a.id == atlas) {
+            return Err(FfiError::UnknownAtlas(atlas));
+        }
+        Ok(())
+    }
     fn push_layer(&mut self, _layer: u32) -> Result<(), FfiError> {
         self.pass_extent("PushLayer")?;
         self.layer_depth += 1;
@@ -934,6 +941,20 @@ impl GpuPresenter {
         }
     }
 
+    /// Immediately drops all idle cached off-screen FX targets across the active GPU device.
+    pub fn trim_fx_pools(&mut self) {
+        if let Some(dev) = self.gpu_device_mut() {
+            dev.trim_fx_pools();
+        }
+    }
+
+    /// Resident RGBA16F bytes currently held in off-screen FX target pools.
+    #[must_use]
+    pub fn fx_pool_resident_bytes(&self) -> u64 {
+        self.gpu_device()
+            .map_or(0, GpuDevice::fx_pool_resident_bytes)
+    }
+
     #[must_use]
     pub const fn capabilities(&self) -> GpuCapabilities {
         self.caps
@@ -1485,7 +1506,9 @@ impl GpuPresenter {
         while i <= prims.len() {
             while li < fx.layer_splits.len() && fx.layer_splits[li].prim() == i as u32 {
                 self.splits.push(fx.layer_splits[li]);
-                pipe_state = (None, crate::BlendMode::SrcOver);
+                if !matches!(fx.layer_splits[li], Split::ImageAtlas { .. }) {
+                    pipe_state = (None, crate::BlendMode::SrcOver);
+                }
                 li += 1;
             }
             let Some(p) = prims.get(i) else { break };

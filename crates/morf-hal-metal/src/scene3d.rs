@@ -491,6 +491,16 @@ impl MetalScene3dState {
         Ok(())
     }
 
+    /// Returns whether any live `scene3d` target currently owns `id` as its resolved color atlas.
+    pub(crate) fn owns_atlas_id(&self, id: AtlasTextureId) -> bool {
+        self.targets.values().any(|t| t.desc.color_atlas_id == id)
+    }
+
+    /// Returns the live target for `id`, if any.
+    pub(crate) fn target(&self, id: Scene3dTargetId) -> Option<&MetalScene3dTarget> {
+        self.targets.get(&id)
+    }
+
     /// Validates `desc` and allocates all textures for a new offscreen 3D render target without mutating state.
     pub(crate) fn allocate_target(
         &self,
@@ -498,6 +508,15 @@ impl MetalScene3dState {
         desc: Scene3dTargetDesc,
     ) -> Result<MetalScene3dTarget, FfiError> {
         desc.validate_against(&self.cap)?;
+        if self
+            .targets
+            .iter()
+            .any(|(&tid, t)| tid != desc.id && t.desc.color_atlas_id == desc.color_atlas_id)
+        {
+            return Err(FfiError::Backend(
+                "scene3d color_atlas_id is already owned by another live target",
+            ));
+        }
         let color_fmt = map_color_format(desc.color_format);
         let resolved_color = make_tex_with_usage(
             device,
