@@ -211,7 +211,7 @@ impl HostBounds {
 /// Deterministic resolved viewport metrics computed by [`ViewportState::resolve`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResolvedViewport {
-    /// Effective DPI scale (`host_override.unwrap_or(os_dpi)`), clamped to `[0.25, 8.0]`.
+    /// Effective DPI scale (`host_override.or(granted_scale).unwrap_or(os_dpi)`), clamped to `[0.25, 8.0]`.
     pub dpi_scale: f64,
     /// Physical framebuffer dimensions `(round(host_logical.0 * dpi_scale), round(host_logical.1 * dpi_scale))`.
     pub phys_size: (u32, u32),
@@ -230,6 +230,10 @@ pub struct ViewportState {
     pub os_dpi: f64,
     /// Explicit DAW host DPI scale override. `Some(1.0)` is respected over `os_dpi`.
     pub host_override: Option<f64>,
+    /// Retained presentation DPI scale when a host refuses a scale-driven resize while
+    /// `host_override` is `None`. Keeps resolved physical/UI scaling aligned with the host-granted
+    /// surface without clobbering real `os_dpi` telemetry.
+    pub granted_scale: Option<f64>,
     /// Explicit Settings UI scale override (`None` = `1.0`).
     pub user_scale_override: Option<f32>,
     /// The view's window bounds, for [`HostBounds::with_fit_scale`].
@@ -257,6 +261,7 @@ impl ViewportState {
         Self {
             os_dpi: 1.0,
             host_override: None,
+            granted_scale: None,
             user_scale_override: None,
             bounds: None,
             host_logical: sanitize_size(host_logical),
@@ -288,7 +293,11 @@ impl ViewportState {
     #[inline]
     #[must_use]
     pub fn resolve(&self) -> ResolvedViewport {
-        let dpi_scale = clamp_dpi(self.host_override.unwrap_or(self.os_dpi));
+        let dpi_scale = clamp_dpi(
+            self.host_override
+                .or(self.granted_scale)
+                .unwrap_or(self.os_dpi),
+        );
         let (hw, hh) = sanitize_size(self.host_logical);
         let phys_w = (f64::from(hw) * dpi_scale).round().max(1.0) as u32;
         let phys_h = (f64::from(hh) * dpi_scale).round().max(1.0) as u32;
@@ -315,7 +324,7 @@ impl ViewportState {
             .unwrap_or(1.0)
     }
 
-    /// Effective DPI scale (`host_override.unwrap_or(os_dpi)`).
+    /// Effective DPI scale (`host_override.or(granted_scale).unwrap_or(os_dpi)`).
     #[inline]
     #[must_use]
     pub fn dpi_scale(&self) -> f64 {

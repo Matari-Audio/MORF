@@ -1144,7 +1144,7 @@ fn morf_editor_live_vulkan_renders_ui_matching_cpu_pixmap() {
             eprintln!("no Vulkan 1.3 hardware adapter: live MorfEditor GPU comparison skipped");
             return;
         }
-        // The first frame after a present target appears draws on the CPU too, so the pixmap is this frame's reference.
+        // Healthy GPU Frame 1 skips CPU rasterization; render a dedicated CPU oracle from the same scene.
         ed.set_present_config(Some(config));
         assert!(ed.tick(1.0 / 60.0).expect("tick"));
         let receipt = ed.last_gpu_receipt().expect("GPU receipt");
@@ -1157,7 +1157,15 @@ fn morf_editor_live_vulkan_renders_ui_matching_cpu_pixmap() {
             "direct {direct}: unexpected receipt: {receipt:?}"
         );
 
-        let cpu_rgba8 = ed.pixmap().data().to_vec();
+        let (pw, ph) = ed.physical_size();
+        let mut cpu_pm = morf::Pixmap::new(pw, ph);
+        let mut cpu_ren = morf::SoftwareRenderer::new(pw, ph);
+        cpu_ren.render_scene_scaled(
+            ed.driver().ui().scene(),
+            ed.driver().ui_scale() as f32,
+            &mut cpu_pm,
+        );
+        let cpu_rgba8 = cpu_pm.data().to_vec();
         let dev = ed
             .gpu_presenter_mut()
             .vulkan_device_mut()
@@ -1806,7 +1814,15 @@ fn gpu_frame_matches_cpu_reference_for_every_primitive_class() {
             .expect("vk")
             .read_present_rgba8()
             .expect("readback");
-        let cpu = ed.pixmap().data().to_vec();
+        let (pw, ph) = ed.physical_size();
+        let mut cpu_pm = morf::Pixmap::new(pw, ph);
+        let mut cpu_ren = morf::SoftwareRenderer::new(pw, ph);
+        cpu_ren.render_scene_scaled(
+            ed.driver().ui().scene(),
+            ed.driver().ui_scale() as f32,
+            &mut cpu_pm,
+        );
+        let cpu = cpu_pm.data().to_vec();
         assert_eq!(gpu.len(), cpu.len());
         let px = |buf: &[u8], x: u32, y: u32| {
             let i = ((y * w + x) * 4) as usize;
@@ -2492,7 +2508,15 @@ fn direct_gradients_dither_like_the_hdr_present_pass() {
             .expect("vk")
             .read_present_rgba8()
             .expect("readback");
-        Some((gpu, ed.pixmap().data().to_vec()))
+        let (pw, ph) = ed.physical_size();
+        let mut cpu_pm = morf::Pixmap::new(pw, ph);
+        let mut cpu_ren = morf::SoftwareRenderer::new(pw, ph);
+        cpu_ren.render_scene_scaled(
+            ed.driver().ui().scene(),
+            ed.driver().ui_scale() as f32,
+            &mut cpu_pm,
+        );
+        Some((gpu, cpu_pm.data().to_vec()))
     };
     let Some((direct, cpu)) = render(PresentConfig::default()) else {
         assert!(

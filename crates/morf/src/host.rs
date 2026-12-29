@@ -58,6 +58,13 @@ pub trait View {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RefusedFloorRequest {
+    target: (u32, u32),
+    floor_bits: [u32; 2],
+    current: (u32, u32),
+}
+
 pub struct Driver<V: View> {
     // Declared before `ui` so any retained `El` drops before `Ui::drop` clears thread-local pools.
     last_root: Option<crate::El>,
@@ -76,6 +83,7 @@ pub struct Driver<V: View> {
     idle_dt: f64,
     last_grow_state: Option<(f64, [u32; 2])>,
     last_floor_request: Option<(u32, u32, [u32; 2])>,
+    last_refused_floor_request: Option<RefusedFloorRequest>,
     last_view_changed: bool,
     last_view_wants_frame: bool,
     last_advance_full_build: bool,
@@ -121,6 +129,7 @@ impl<V: View> Driver<V> {
             idle_dt: 0.0,
             last_grow_state: None,
             last_floor_request: None,
+            last_refused_floor_request: None,
             last_view_changed: false,
             last_view_wants_frame: false,
             last_advance_full_build: false,
@@ -273,6 +282,18 @@ impl<V: View> Driver<V> {
         self.viewport.host_override = scale
             .filter(|s| s.is_finite() && *s > 0.0)
             .map(|s| s.clamp(0.25, 8.0));
+        if self.viewport.host_override.is_some() {
+            self.viewport.granted_scale = None;
+        }
+        self.ui.set_viewport_state(self.viewport);
+    }
+
+    /// Records or clears the retained presentation scale when a host refuses a scale-driven
+    /// resize, keeping resolved geometry aligned with the granted surface while preserving `os_dpi`.
+    pub fn set_granted_scale(&mut self, scale: Option<f64>) {
+        self.viewport.granted_scale = scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(0.25, 8.0));
         self.ui.set_viewport_state(self.viewport);
     }
 
@@ -413,6 +434,12 @@ impl<V: View> Driver<V> {
         (self.size, self.scale) = (crate::Size::new(w, h), scale);
         if self.viewport.host_override.is_some() {
             self.viewport.host_override = Some(scale);
+        } else if self.viewport.granted_scale.is_some() {
+            if (scale - self.viewport.os_dpi).abs() <= 1e-6 {
+                self.viewport.granted_scale = None;
+            } else {
+                self.viewport.granted_scale = Some(scale);
+            }
         } else {
             self.viewport.os_dpi = scale;
         }
@@ -439,6 +466,11 @@ impl<V: View> Driver<V> {
                 .is_some_and(|(rw, rh, _)| (rw, rh) != logical_u32)
         {
             self.last_floor_request = None;
+        }
+        if (size_changed || scale_changed || zoom_changed)
+            && self.last_refused_floor_request.take().is_some()
+        {
+            self.last_grow_state = None;
         }
         if scale_changed || zoom_changed || size_changed {
             self.view.rescaled(scale, logical_u32);
@@ -696,9 +728,21 @@ impl<V: View> Driver<V> {
                         th = th.min(mh.max(min_h));
                     }
                 }
-                if (tw, th) != cur_u32 && self.last_floor_request != Some((tw, th, floor_bits)) {
-                    self.last_floor_request = Some((tw, th, floor_bits));
-                    self.view.request_resize(tw, th);
+                let refused_key = RefusedFloorRequest {
+                    target: (tw, th),
+                    floor_bits,
+                    current: cur_u32,
+                };
+                if (tw, th) != cur_u32
+                    && self.last_floor_request != Some((tw, th, floor_bits))
+                    && self.last_refused_floor_request != Some(refused_key)
+                {
+                    if self.view.request_resize(tw, th) {
+                        self.last_floor_request = Some((tw, th, floor_bits));
+                        self.last_refused_floor_request = None;
+                    } else {
+                        self.last_refused_floor_request = Some(refused_key);
+                    }
                 }
             }
         }
@@ -762,7 +806,13 @@ impl<V: View> Driver<V> {
                 self.size.h.round().max(1.0) as u32,
             );
             if (rw, rh) != cur_u32 {
-                self.view.request_resize(rw, rh);
+                if self.view.request_resize(rw, rh) {
+                    self.last_refused_floor_request = None;
+                } else {
+                    self.last_floor_request = None;
+                    self.last_grow_state = None;
+                    self.dirty_layout = true;
+                }
             }
         }
     }

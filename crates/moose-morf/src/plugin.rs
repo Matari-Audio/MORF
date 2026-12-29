@@ -1508,7 +1508,7 @@ pub(crate) struct DynView {
     inner: Box<dyn View>,
     fallback_bounds: Option<morf::HostBounds>,
     suppress_host_bounds: bool,
-    host_resize: Option<Box<dyn FnMut(u32, u32)>>,
+    host_resize: Option<Box<dyn FnMut(u32, u32) -> bool>>,
     updates: Option<UpdatePrompt>,
 }
 
@@ -1549,8 +1549,7 @@ impl View for DynView {
             return true;
         }
         if let Some(cb) = self.host_resize.as_mut() {
-            cb(w, h);
-            return true;
+            return cb(w, h);
         }
         false
     }
@@ -2941,16 +2940,15 @@ pub(crate) fn build_editor_state(
                 (true, Some(d)) => crate::dock::wrap_embedded_view(built, d),
                 _ => built,
             };
-            let host_resize: Option<Box<dyn FnMut(u32, u32)>> = if is_docked {
+            let host_resize: Option<Box<dyn FnMut(u32, u32) -> bool>> = if is_docked {
                 None
             } else if is_top_level {
                 Some(Box::new(move |w, h| {
                     self_resize_cell.set(Some((w, h)));
+                    true
                 }))
             } else {
-                Some(Box::new(move |w, h| {
-                    let _ = host_for_resize.request_resize(w, h);
-                }))
+                Some(Box::new(move |w, h| host_for_resize.request_resize(w, h)))
             };
             DynView {
                 inner: wrapped,
@@ -2988,9 +2986,13 @@ pub(crate) fn build_editor_state(
         let _ = host_for_xkb.forward_xkb_key(keycode, keysym, mods, pressed);
     });
     if !is_top_level && !is_docked {
-        ed.on_unsolicited_scale_changed(move |new_scale, (lw, lh)| {
+        ed.on_unsolicited_scale_changed_checked(move |prev_scale, new_scale, (lw, lh)| {
             host_for_scale.window_rescaled(new_scale);
-            let _ = host_for_scale.request_resize(lw, lh);
+            let accepted = host_for_scale.request_resize(lw, lh);
+            if !accepted {
+                host_for_scale.window_rescaled(prev_scale);
+            }
+            accepted
         });
     }
     ed.set_declared_min_size(if is_docked { (1, 1) } else { eff_min });
@@ -3098,10 +3100,10 @@ impl EmbeddedEditor {
         if let Some(mux) = &mut self.fd_mux {
             mux.drain_timer();
         }
-        mailbox.apply_to(&mut self.ed, &mut self.mgr);
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f64();
         self.last = now;
+        mailbox.apply_to(&mut self.ed, &mut self.mgr);
         let ticked = self.ed.tick(dt).unwrap_or(false);
         let child_active = step_windows(
             &mut self.ed,
@@ -7808,6 +7810,11 @@ mod child_window_tests {
         // First host resize draws immediately; a second host resize inside the same refresh
         // hits ResizePace::too_soon and leaves resize_owed() == true with ZERO child windows.
         assert!(editor.set_size(420, 310));
+        // Anchor `h.last` right before the rapid second resize so parallel CPU contention during
+        // the first frame render cannot push wall-clock `dt` past one 16.7ms refresh interval.
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            slot.with(|h| h.last = Instant::now());
+        }
         assert!(editor.set_size(520, 360));
 
         let (slot_key, slot_alive, slot_mb) =
@@ -10597,5 +10604,72 @@ mod child_window_tests {
             "post-visible resize must persist to disk: {disk_after_visible:?}"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn r03_dyn_view_propagates_host_resize_refusal_and_driver_does_not_cache_refused_floor() {
+        struct FloorView {
+            min_w: f32,
+            min_h: f32,
+        }
+        impl View for FloorView {
+            fn host_bounds(&self) -> Option<morf::HostBounds> {
+                Some(morf::HostBounds::new((600, 400), (400, 300)).with_max((1200, 800)))
+            }
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(self.min_w, self.min_h)
+                    .min_w(self.min_w)
+                    .min_h(self.min_h)
+            }
+        }
+
+        let accept_flag = Rc::new(Cell::new(false));
+        let requests = Rc::new(RefCell::new(Vec::<(u32, u32)>::new()));
+        let accept_cb = Rc::clone(&accept_flag);
+        let req_cb = Rc::clone(&requests);
+        let mut dyn_view = DynView {
+            inner: Box::new(FloorView {
+                min_w: 500.0,
+                min_h: 350.0,
+            }),
+            fallback_bounds: None,
+            suppress_host_bounds: false,
+            host_resize: Some(Box::new(move |w, h| {
+                req_cb.borrow_mut().push((w, h));
+                accept_cb.get()
+            })),
+            updates: None,
+        };
+
+        // Direct refusal must propagate `false` (previously returned `true` unconditionally).
+        assert!(
+            !dyn_view.request_resize(640, 420),
+            "DynView must propagate host resize refusal (`false`)"
+        );
+        assert_eq!(requests.borrow().as_slice(), &[(640, 420)]);
+        requests.borrow_mut().clear();
+
+        // Through Driver: refused floor auto-grow must not spam every tick while size is unchanged,
+        // yet once the host later accepts after a host-size/scale change it must fire and succeed.
+        let mut drv = morf::prelude::Driver::new(
+            dyn_view,
+            Ui::new(morf::Look::StudioDark),
+            morf::Size::new(360.0, 240.0),
+            1.0,
+        );
+        assert!(drv.advance(0.016).is_some());
+        assert_eq!(requests.borrow().as_slice(), &[(500, 350)]);
+
+        // Repeated frame at the same refused size does not spam the host.
+        drv.mark_dirty();
+        assert!(drv.advance(0.016).is_some());
+        assert_eq!(requests.borrow().len(), 1);
+
+        // Once the host allows resizing and notifies a new size still below floor, the floor
+        // request re-fires and is accepted cleanly.
+        accept_flag.set(true);
+        drv.resize(380.0, 260.0, 1.0);
+        assert!(drv.advance(0.016).is_some());
+        assert_eq!(requests.borrow().as_slice(), &[(500, 350), (500, 350)]);
     }
 }

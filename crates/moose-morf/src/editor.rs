@@ -1216,7 +1216,9 @@ impl std::fmt::Debug for XkbForward {
 
 /// Callback invoked when an unsolicited OS [`NativeEvent::ScaleChanged`] (`host_scale_override.is_none()`)
 /// updates the window's scale while keeping logical `(width, height)`.
-struct HostScaleChanged(Box<dyn FnMut(f64, (u32, u32))>);
+type HostScaleChangedFn = Box<dyn FnMut(f64, f64, (u32, u32)) -> bool>;
+
+struct HostScaleChanged(HostScaleChangedFn);
 impl std::fmt::Debug for HostScaleChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("HostScaleChanged")
@@ -1294,10 +1296,14 @@ pub struct MorfEditor<V: View> {
     /// True after detaching a live GPU swapchain/layer for a non-fatal CPU fallback or Wayland hide
     /// so GPU retry or visibility restore re-attaches it cleanly.
     gpu_surface_needs_reattach: bool,
-    /// Current registered square side of `AtlasTextureId::IMAGES` (`1024..=8192`).
+    /// Current planned or registered square side of `AtlasTextureId::IMAGES` (`1024..=8192`).
     image_atlas_side: u32,
     /// Hard upper bound for on-demand `IMAGES` atlas growth (clamped down if a grow fails).
     image_atlas_max_side: u32,
+    /// Whether `AtlasTextureId::IMAGES` has been lazily registered on the active GPU device.
+    images_atlas_registered: bool,
+    /// Whether `AtlasTextureId::SHADER_DATA` has been lazily registered on the active GPU device.
+    shader_data_atlas_registered: bool,
     /// Whether `AtlasTextureId::IMAGES` currently has storage/UAV usage enabled for GPU compute.
     images_atlas_has_storage: bool,
     /// Monotonic counter bumped whenever `AtlasTextureId::IMAGES` is re-registered (grow / storage upgrade).
@@ -1308,6 +1314,10 @@ pub struct MorfEditor<V: View> {
     /// `xdg_surface::configure` / `zwlr_layer_surface_v1::configure` on initial open or remap),
     /// deferring GPU swapchain attach/submit and CPU `wl_shm` commits until `surface_ready()`.
     deferred_present_until_ready: bool,
+    /// True when a CPU tick skipped rasterization/present because the window was occluded or hidden.
+    cpu_present_deferred_occluded: bool,
+    /// Last unsolicited OS scale change refused by the host (`(scale_bits, logical_size)`), preventing retry spam.
+    last_refused_scale_request: Option<(u64, (u32, u32))>,
     /// When to draw again after a frame that no one could see (a hidden window has no image to
     /// draw into). Until then the editor draws nothing.
     unseen_retry: Option<Instant>,
@@ -1886,54 +1896,55 @@ fn platform_adapter_probe() -> AdapterProbeInfo {
     probe
 }
 
+/// Registers only the always-needed startup atlases (`GLYPH_CURVES`, `COLOR_RAMP`), deferring
+/// `IMAGES` (16 MiB) and `SHADER_DATA` (4 MiB) until the first actual image/compute/data upload.
+/// All native HALs bind 1×1 dummy textures for unregistered atlases.
 fn register_default_atlases_with(
     local_budget_remaining: Option<u64>,
     mut register: impl FnMut(AtlasTextureDesc) -> Result<(), FfiError>,
 ) -> Result<u32, (AtlasTextureId, FfiError)> {
-    let candidates = crate::images::initial_image_atlas_candidates(local_budget_remaining);
+    let descs = [
+        AtlasTextureDesc::glyph_curves(AtlasTextureId::GLYPH_CURVES),
+        AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP),
+    ];
+    for desc in descs {
+        let id = desc.id;
+        register(desc).map_err(|err| (id, err))?;
+    }
+    Ok(crate::images::initial_image_atlas_side(
+        local_budget_remaining,
+    ))
+}
+
+/// Lazily registers `AtlasTextureId::IMAGES`, stepping down from `preferred_side` to
+/// `MIN_IMAGE_TEXTURE_SIDE` if the device rejects the larger texture or hits OOM.
+fn register_images_atlas_with(
+    preferred_side: u32,
+    storage: bool,
+    mut register: impl FnMut(AtlasTextureDesc) -> Result<(), FfiError>,
+) -> Result<u32, FfiError> {
+    let candidates: &[u32] = if preferred_side <= crate::images::MIN_IMAGE_TEXTURE_SIDE {
+        &[crate::images::MIN_IMAGE_TEXTURE_SIDE]
+    } else {
+        &[preferred_side, crate::images::MIN_IMAGE_TEXTURE_SIDE]
+    };
     let mut last_err = None;
     for (idx, &side) in candidates.iter().enumerate() {
         let has_smaller = idx + 1 < candidates.len();
-        // Start IMAGES without storage/UAV usage so regular 2D UI plugins retain lossless
-        // GPU DCC/AFBC compression and avoid unnecessary UAV allocation overhead. Storage
-        // usage is enabled lazily on the first compute pass targeting `AtlasTextureId::IMAGES`.
-        let descs = [
-            AtlasTextureDesc::images(AtlasTextureId::IMAGES, side).with_storage(false),
-            AtlasTextureDesc::glyph_curves(AtlasTextureId::GLYPH_CURVES),
-            AtlasTextureDesc::color_ramp(AtlasTextureId::COLOR_RAMP),
-            AtlasTextureDesc::shader_data(
-                AtlasTextureId::SHADER_DATA,
-                crate::images::DATA_TEXTURE_SIDE,
-            ),
-        ];
-        let mut failed = None;
-        for desc in descs {
-            let id = desc.id;
-            if let Err(err) = register(desc) {
-                failed = Some((id, err));
-                break;
-            }
-        }
-        match failed {
-            None => return Ok(side),
-            Some((id, err)) => {
-                // Retry the entire default atlas set at a smaller `IMAGES` side when `IMAGES`
-                // itself fails OR when any secondary atlas fails with OOM (freeing VRAM by
-                // shrinking `IMAGES` so the secondary atlases fit).
-                let can_step_down = has_smaller
-                    && (id == AtlasTextureId::IMAGES
-                        || matches!(err.classify(), GpuErrorClass::OutOfMemory));
-                if can_step_down {
-                    last_err = Some((id, err));
+        let desc = AtlasTextureDesc::images(AtlasTextureId::IMAGES, side).with_storage(storage);
+        match register(desc) {
+            Ok(()) => return Ok(side),
+            Err(err) => {
+                if has_smaller {
+                    last_err = Some(err);
                     continue;
                 }
-                return Err((id, err));
+                return Err(err);
             }
         }
     }
-    Err(last_err.unwrap_or((
-        AtlasTextureId::IMAGES,
-        FfiError::Backend("registered atlas exceeds device image limits"),
+    Err(last_err.unwrap_or(FfiError::Backend(
+        "registered atlas exceeds device image limits",
     )))
 }
 
@@ -2730,7 +2741,7 @@ impl<V: View> MorfEditor<V> {
                 window,
                 driver,
                 renderer,
-                pixmap: Pixmap::new(phys_width, phys_height),
+                pixmap: Pixmap::new(0, 0),
                 guard: CallbackGuard::new(),
                 gpu,
                 gpu_encoder,
@@ -2745,10 +2756,14 @@ impl<V: View> MorfEditor<V> {
                     || initial_device_retry,
                 image_atlas_side,
                 image_atlas_max_side: crate::images::IMAGE_TEXTURE_SIDE,
+                images_atlas_registered: false,
+                shader_data_atlas_registered: false,
                 images_atlas_has_storage: false,
                 image_atlas_epoch: 0,
                 gpu_atlas_grew_this_frame: false,
                 deferred_present_until_ready: !surface_ready,
+                cpu_present_deferred_occluded: false,
+                last_refused_scale_request: None,
                 unseen_retry: None,
                 busy_backoff: None,
                 busy_retry: false,
@@ -3267,11 +3282,22 @@ impl<V: View> MorfEditor<V> {
     }
 
     /// Registers a host notification callback invoked whenever an unsolicited OS
-    /// [`NativeEvent::ScaleChanged`] (`host_scale_override.is_none()`) updates the window's scale
-    /// while preserving logical `(width, height)`.
+    /// [`NativeEvent::ScaleChanged`] (`host_scale_override.is_none()`) requests resizing the host
+    /// container to preserve logical `(width, height)` at the new scale.
+    ///
+    /// Returns `true` if the host accepted the resize, or `false` if the host refused (in which
+    /// case the editor reconciles its embedded child window and viewport back to the host-granted
+    /// bounds instead of leaving the child clipped or desynced).
     pub fn on_unsolicited_scale_changed(
         &mut self,
-        callback: impl FnMut(f64, (u32, u32)) + 'static,
+        mut callback: impl FnMut(f64, (u32, u32)) -> bool + 'static,
+    ) {
+        self.on_unsolicited_scale_changed_checked(move |_prev, next, size| callback(next, size));
+    }
+
+    pub(crate) fn on_unsolicited_scale_changed_checked(
+        &mut self,
+        callback: impl FnMut(f64, f64, (u32, u32)) -> bool + 'static,
     ) {
         self.host_scale_changed = Some(HostScaleChanged(Box::new(callback)));
     }
@@ -3647,14 +3673,65 @@ impl<V: View> MorfEditor<V> {
                 let ns = s.clamp(0.25, 8.0);
                 self.driver.set_os_dpi(ns);
                 if self.host_scale_override.is_none() {
-                    let scale_changed = (ns - self.scale).abs() > f64::EPSILON;
-                    self.window.set_scale(ns);
-                    self.sync_window_min_size(ns);
-                    let (pw, ph) = (physical_dim(self.width, ns), physical_dim(self.height, ns));
-                    self.window.resize(pw, ph);
-                    self.apply_resize(self.width, self.height, pw, ph, ns);
-                    if scale_changed && let Some(on_scale) = self.host_scale_changed.as_mut() {
-                        (on_scale.0)(ns, (self.width, self.height));
+                    let prev_scale = self.scale;
+                    let prev_logical = (self.width, self.height);
+                    let prev_phys = (self.phys_width, self.phys_height);
+                    let scale_changed = (ns - prev_scale).abs() > f64::EPSILON;
+                    if scale_changed
+                        && self.last_refused_scale_request == Some((ns.to_bits(), prev_logical))
+                    {
+                        return Ok(false);
+                    }
+                    let host_accepted =
+                        if scale_changed && let Some(on_scale) = self.host_scale_changed.as_mut() {
+                            (on_scale.0)(prev_scale, ns, prev_logical)
+                        } else {
+                            true
+                        };
+                    if host_accepted {
+                        self.last_refused_scale_request = None;
+                        self.driver.set_granted_scale(None);
+                        self.driver.set_os_dpi(ns);
+                        self.window.set_scale(ns);
+                        self.sync_window_min_size(ns);
+                        let (pw, ph) =
+                            (physical_dim(self.width, ns), physical_dim(self.height, ns));
+                        self.window.resize(pw, ph);
+                        self.apply_resize(self.width, self.height, pw, ph, ns);
+                    } else {
+                        let win_sz = self.window.size();
+                        let (granted_pw, granted_ph) = if win_sz.0 > 0 && win_sz.1 > 0 {
+                            win_sz
+                        } else {
+                            prev_phys
+                        };
+                        let (reconciled_w, reconciled_h) = (
+                            logical_dim(granted_pw, prev_scale),
+                            logical_dim(granted_ph, prev_scale),
+                        );
+                        // Keep resolved viewport/UI scaling aligned with the host-granted surface
+                        // scale while preserving real OS monitor DPI telemetry (`viewport.os_dpi`).
+                        self.driver.set_granted_scale(Some(prev_scale));
+                        self.driver.set_os_dpi(ns);
+                        self.window.set_scale(prev_scale);
+                        self.sync_window_min_size(prev_scale);
+                        self.window.resize(granted_pw, granted_ph);
+                        self.apply_resize(
+                            reconciled_w,
+                            reconciled_h,
+                            granted_pw,
+                            granted_ph,
+                            prev_scale,
+                        );
+                        self.last_refused_scale_request =
+                            Some((ns.to_bits(), (reconciled_w, reconciled_h)));
+                        diagnostics::log_event(
+                            "info",
+                            "editor.scale_resize_refused",
+                            &format!(
+                                "requested_scale={ns:.3} kept_scale={prev_scale:.3} granted_phys={granted_pw}x{granted_ph} logical={reconciled_w}x{reconciled_h}"
+                            ),
+                        );
                     }
                 }
             }
@@ -4100,7 +4177,10 @@ impl<V: View> MorfEditor<V> {
         let had_input_events = pump_summary.had_input_events;
         let poll_pause = pump_summary.poll_pause;
         let surface_ready = self.window.surface_ready();
+        let cpu_occluded_or_hidden =
+            !surface_ready || self.explicitly_hidden || self.reported_surface_occluded();
         let newly_ready = surface_ready && self.deferred_present_until_ready;
+        let newly_revealed_cpu = self.cpu_present_deferred_occluded && !cpu_occluded_or_hidden;
         if newly_ready {
             self.deferred_present_until_ready = false;
             self.ui_health.bump_surface_epoch();
@@ -4121,11 +4201,16 @@ impl<V: View> MorfEditor<V> {
         let interval = self.refresh_interval();
         if self.pace.too_soon(interval) {
             self.pace.deferred_dt += dt;
-            self.pace.deferred_expose |=
-                needs_expose || newly_ready || self.has_async_gpu_error_pending();
+            self.pace.deferred_expose |= needs_expose
+                || newly_ready
+                || newly_revealed_cpu
+                || self.has_async_gpu_error_pending();
             return Ok(false);
         }
         self.pace.answered(interval);
+        if newly_revealed_cpu {
+            self.cpu_present_deferred_occluded = false;
+        }
         if !self.driver.ui().accessibility() && self.window.access_requested() {
             self.driver.ui_mut().set_accessibility(true);
             self.driver.mark_dirty();
@@ -4157,6 +4242,7 @@ impl<V: View> MorfEditor<V> {
         let needs_expose = std::mem::take(&mut self.pace.deferred_expose)
             || needs_expose
             || newly_ready
+            || newly_revealed_cpu
             || first_visible_due
             || async_gpu_error
             || retry_unseen
@@ -4173,11 +4259,12 @@ impl<V: View> MorfEditor<V> {
         ) {
             self.driver.mark_dirty();
         }
-        // With a swapchain the GPU draws and the CPU pass only diffs for damage. After a CPU-presented frame the
-        // pixmap stays current with incremental renders, so a scene that keeps falling back never repaints in full.
-        let gpu_draws =
-            !self.gpu_policy.is_cpu_locked() && self.gpu_target() && self.gpu_state.is_active();
-        if !gpu_draws {
+        // With a swapchain or pending reattach the GPU draws (including Frame 1 / `NeedsFull`),
+        // so the CPU pass only diffs for damage and never allocates `LinearFramebuffer`/`Pixmap`.
+        // Covered/hidden/unready CPU editors also skip CPU rasterization until revealed/exposed.
+        let gpu_draws = self.will_draw_on_gpu();
+        let skip_cpu_raster = gpu_draws || cpu_occluded_or_hidden;
+        if !skip_cpu_raster {
             self.ensure_pixmap();
         }
         let (pw, ph) = (self.phys_width, self.phys_height);
@@ -4225,7 +4312,7 @@ impl<V: View> MorfEditor<V> {
                 } else {
                     1.0
                 };
-                if gpu_draws {
+                if skip_cpu_raster {
                     renderer.prepare_scaled(driver.ui().scene(), eff_f32, pw, ph);
                 } else {
                     renderer.render_scene_scaled(driver.ui().scene(), eff_f32, pixmap);
@@ -4253,7 +4340,7 @@ impl<V: View> MorfEditor<V> {
         if let Some((animating, clipboard, request_clipboard, ime, eff_scale, has_file_drag)) =
             advanced
         {
-            let mut cpu_rasterized = !gpu_draws;
+            let mut cpu_rasterized = !skip_cpu_raster;
             let mut resized_in_frame = false;
             self.sync_window_min_size(self.scale);
             // Only one side may size a window. Once the host does, the view asks it to grow instead.
@@ -4334,6 +4421,11 @@ impl<V: View> MorfEditor<V> {
 
             if !surface_ready {
                 self.deferred_present_until_ready = true;
+                self.gpu_force_full = true;
+                return Ok(false);
+            }
+            if !gpu_draws && (self.explicitly_hidden || self.reported_surface_occluded()) {
+                self.cpu_present_deferred_occluded = true;
                 self.gpu_force_full = true;
                 return Ok(false);
             }
@@ -4489,7 +4581,13 @@ impl<V: View> MorfEditor<V> {
             self.present_cpu_after_detach_inner(cpu_already_rasterized)?;
         }
         let present_outcome = gpu_presented.then(|| self.gpu.last_present_outcome());
-        self.ui_health.record_frame_submit();
+        let preflight_skipped = gpu_presented
+            && self
+                .last_gpu_receipt
+                .is_some_and(|r| !r.executed_gpu_work());
+        if !preflight_skipped {
+            self.ui_health.record_frame_submit();
+        }
         self.record_frame_present_milestones(gpu_presented, present_outcome);
         Ok(true)
     }
@@ -4550,7 +4648,8 @@ impl<V: View> MorfEditor<V> {
                 if self.phys_width == 0 || self.phys_height == 0 {
                     return Err(WindowError::PresentFailed);
                 }
-                self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
+                self.pixmap
+                    .resize_in_place(self.phys_width, self.phys_height);
                 self.renderer.render_scene_scaled(
                     self.driver.ui().scene(),
                     self.eff_scale,
@@ -4772,7 +4871,11 @@ impl<V: View> MorfEditor<V> {
                 (false, _) => "cpu:deferred",
             };
         }
-        if !self.first_frame_submitted_reported {
+        let preflight_skipped = gpu_presented
+            && self
+                .last_gpu_receipt
+                .is_some_and(|r| !r.executed_gpu_work());
+        if !self.first_frame_submitted_reported && !preflight_skipped {
             self.first_frame_submitted_reported = true;
             self.record_milestone(
                 moose_core::diagnostics::Milestone::FirstFrameSubmitted,
@@ -5225,6 +5328,8 @@ impl<V: View> MorfEditor<V> {
                 Ok(side) => {
                     self.image_atlas_side = side;
                     self.image_atlas_max_side = crate::images::IMAGE_TEXTURE_SIDE;
+                    self.images_atlas_registered = false;
+                    self.shader_data_atlas_registered = false;
                     self.images_atlas_has_storage = false;
                     self.gpu_surface_attached = false;
                     self.gpu_encoder.set_image_side(side);
@@ -5413,6 +5518,9 @@ impl<V: View> MorfEditor<V> {
             let was_hidden = std::mem::replace(&mut self.explicitly_hidden, false);
             if was_hidden {
                 self.ui_health.bump_surface_epoch();
+                if self.cpu_present_deferred_occluded {
+                    self.pace.deferred_expose = true;
+                }
             }
             self.window.set_visible(true);
             self.maybe_retry_keyboard_focus();
@@ -5436,15 +5544,45 @@ impl<V: View> MorfEditor<V> {
     fn present_expose(&mut self) -> Result<(), WindowError> {
         let probe = self.ui_probe.clone();
         probe.register_current_thread();
+        if !self.will_draw_on_gpu() && (self.explicitly_hidden || self.reported_surface_occluded())
+        {
+            self.cpu_present_deferred_occluded = true;
+            return Ok(());
+        }
         let _ = self.present_frame_with_policy(self.eff_scale, true, false, false)?;
         Ok(())
     }
 
-    /// A GPU-owned editor reallocates the CPU pixmap only when a CPU frame needs it (23 MB at 3200x1824).
-    fn ensure_pixmap(&mut self) {
-        if (self.pixmap.width(), self.pixmap.height()) != (self.phys_width, self.phys_height) {
-            self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
+    /// True when the next frame is expected to draw on the GPU (including Frame 1 / `NeedsFull`
+    /// and surface reattach ticks) so CPU rasterization and `Pixmap`/`LinearFramebuffer` allocation
+    /// can be skipped cleanly.
+    const fn will_draw_on_gpu(&self) -> bool {
+        !self.gpu_policy.is_cpu_locked()
+            && (self.gpu_target()
+                || (self.gpu_surface_needs_reattach
+                    && !matches!(
+                        self.gpu.capabilities().backend,
+                        GpuActiveBackend::ParallelCpu
+                    )))
+            && matches!(self.gpu_state, GpuState::Active | GpuState::NeedsFull)
+    }
+
+    /// Releases any stranded CPU `Pixmap` / `LinearFramebuffer` buffers once the GPU path is
+    /// presenting cleanly.
+    fn release_cpu_buffers_if_gpu_active(&mut self) {
+        if self.pixmap.capacity_bytes() > 0 {
+            self.pixmap.release();
         }
+        if self.renderer.cpu_buffer_capacity_bytes() > 0 {
+            self.renderer.release_cpu_buffers();
+        }
+    }
+
+    /// A GPU-owned editor allocates the CPU pixmap lazily only when a CPU frame needs it, reusing
+    /// existing capacity across live resizes.
+    fn ensure_pixmap(&mut self) {
+        self.pixmap
+            .resize_in_place(self.phys_width, self.phys_height);
     }
 
     fn min_size_u32(&self) -> (u32, u32) {
@@ -5546,6 +5684,9 @@ impl<V: View> MorfEditor<V> {
         }
         if logical_changed || phys_changed {
             self.ui_health.on_tree_or_focus_invalidation(true);
+            self.last_refused_scale_request = None;
+        } else if (scale - self.scale).abs() > f64::EPSILON {
+            self.last_refused_scale_request = None;
         }
         self.pace.owed |= (logical_w, logical_h, phys_w, phys_h)
             != (self.width, self.height, self.phys_width, self.phys_height)
@@ -5578,8 +5719,8 @@ impl<V: View> MorfEditor<V> {
                 self.gpu_state = GpuState::NeedsFull;
             }
             self.renderer.resize(phys_w, phys_h);
-            if !self.gpu_target() {
-                self.pixmap = Pixmap::new(phys_w, phys_h);
+            if !self.gpu_target() && self.pixmap.capacity_bytes() > 0 {
+                self.pixmap.resize_in_place(phys_w, phys_h);
             }
         }
         self.renderer.set_scale(self.driver.ui_scale() as f32);
@@ -5849,6 +5990,10 @@ impl<V: View> MorfEditor<V> {
             || unseen.is_some()
             || self.busy_backoff.is_some()
             || (self.deferred_present_until_ready && self.window.surface_ready())
+            || (self.cpu_present_deferred_occluded
+                && self.window.surface_ready()
+                && !self.explicitly_hidden
+                && !self.reported_surface_occluded())
             || self.driver.ui().is_animating()
             || self.with_diag_session(|this| this.driver.wants_frame())
         {
@@ -5889,6 +6034,10 @@ impl<V: View> MorfEditor<V> {
             || self.redraw_owed()
             || self.ui_health_followup_due()
             || (self.deferred_present_until_ready && self.window.surface_ready())
+            || (self.cpu_present_deferred_occluded
+                && self.window.surface_ready()
+                && !self.explicitly_hidden
+                && !self.reported_surface_occluded())
             || self.driver.ui().is_animating()
             || self.with_diag_session(|this| this.driver.wants_frame())
     }
@@ -5925,6 +6074,10 @@ impl<V: View> MorfEditor<V> {
     #[must_use]
     pub const fn logical_size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+    #[must_use]
+    pub const fn physical_size(&self) -> (u32, u32) {
+        (self.phys_width, self.phys_height)
     }
     #[must_use]
     pub const fn scale(&self) -> f64 {
@@ -6255,6 +6408,7 @@ impl<V: View> MorfEditor<V> {
                 match self.gpu.register_atlas(desc) {
                     Ok(()) => {
                         self.image_atlas_side = next_side;
+                        self.images_atlas_registered = true;
                         self.image_atlas_epoch = self.image_atlas_epoch.saturating_add(1);
                         self.gpu_atlas_grew_this_frame = true;
                         self.gpu_force_full = true;
@@ -6388,12 +6542,20 @@ impl<V: View> MorfEditor<V> {
         }
         let has_target_compute = compute_ops.iter().any(|p| p.target_image().is_some());
         if has_target_compute {
-            if !self.images_atlas_has_storage && self.gpu.supports_compute() {
-                let desc = AtlasTextureDesc::images(AtlasTextureId::IMAGES, self.image_atlas_side)
-                    .with_storage(true);
-                match self.gpu.register_atlas(desc) {
-                    Ok(()) => {
+            if (!self.images_atlas_registered || !self.images_atlas_has_storage)
+                && self.gpu.supports_compute()
+            {
+                match register_images_atlas_with(self.image_atlas_side, true, |desc| {
+                    self.gpu.register_atlas(desc)
+                }) {
+                    Ok(side) => {
+                        self.images_atlas_registered = true;
                         self.images_atlas_has_storage = true;
+                        if side != self.image_atlas_side {
+                            self.image_atlas_side = side;
+                            self.image_atlas_max_side = side;
+                            self.gpu_encoder.images_mut().resize_side(side);
+                        }
                         self.image_atlas_epoch = self.image_atlas_epoch.saturating_add(1);
                         if !self.gpu_encoder.images().is_empty() {
                             self.gpu_encoder.images_mut().reset();
@@ -6621,10 +6783,57 @@ impl<V: View> MorfEditor<V> {
         self.sync_compute_handle();
         let mut damage = damage;
         let (submit_res, curves, ramps, images, data, records) = loop {
+            let mut images = self.gpu_encoder.images().pending_bytes() > 0;
+            if images && !self.images_atlas_registered {
+                if !self.ensure_lazy_images_atlas(eff_scale, [pw, ph]) {
+                    if has_queued_compute {
+                        self.record_compute_failure(
+                            "lazy IMAGES atlas registration failed with queued compute".to_owned(),
+                            false,
+                        );
+                    } else {
+                        self.gpu.clear_queued_compute();
+                    }
+                    return false;
+                }
+                if self.gpu_atlas_grew_this_frame {
+                    damage = FrameDamage::Full;
+                }
+                images = self.gpu_encoder.images().pending_bytes() > 0;
+            }
+            let data = self.gpu_encoder.data().pending_bytes() > 0;
+            if data && !self.shader_data_atlas_registered {
+                let desc = AtlasTextureDesc::shader_data(
+                    AtlasTextureId::SHADER_DATA,
+                    crate::images::DATA_TEXTURE_SIDE,
+                );
+                match self.gpu.register_atlas(desc) {
+                    Ok(()) => self.shader_data_atlas_registered = true,
+                    Err(err) => {
+                        let detail = format!(
+                            "lazy SHADER_DATA atlas registration failed ({:?}): {err}",
+                            self.gpu.capabilities().backend
+                        );
+                        diagnostics::log_event("warn", "gpu.atlas_register_failed", &detail);
+                        self.record_ffi_gpu_error(
+                            "gpu.atlas_register_failed",
+                            &err,
+                            0,
+                            "RegisterAtlas",
+                            &detail,
+                        );
+                        if has_queued_compute {
+                            self.record_compute_failure(detail.clone(), false);
+                        } else {
+                            self.gpu.clear_queued_compute();
+                        }
+                        self.enter_cpu_fallback(FallbackCause::SubmitFailed, 0, &detail);
+                        return false;
+                    }
+                }
+            }
             let curves = self.gpu_encoder.glyph_curves().dirty_rows().is_some();
             let ramps = !self.gpu_encoder.ramp_atlas().dirty_rows().is_empty();
-            let images = self.gpu_encoder.images().pending_bytes() > 0;
-            let data = self.gpu_encoder.data().pending_bytes() > 0;
             let records = self.gpu_encoder.record_arena().has_pending();
             let res = {
                 let mut uploads: Vec<_> = pending_glyph_curve_uploads(
@@ -6724,34 +6933,42 @@ impl<V: View> MorfEditor<V> {
             Ok(receipt) => {
                 self.last_gpu_receipt = Some(receipt);
                 if receipt.hardware_dispatched {
-                    self.gpu_state = GpuState::Active;
-                    self.gpu_reattach_attempts = 0;
-                    self.note_gpu_stable_frame();
-                    self.gpu.record_submit_success();
-                    if receipt.present_outcome == morf_hal_native::PresentOutcome::Shown {
-                        self.presented_phys_size = Some((pw, ph));
+                    let executed_work = receipt.executed_gpu_work();
+                    let confirmed_recovery =
+                        receipt.confirms_gpu_recovery() && !self.has_async_gpu_error_pending();
+                    if confirmed_recovery {
+                        self.gpu_state = GpuState::Active;
+                        self.gpu_reattach_attempts = 0;
+                        self.note_gpu_stable_frame();
+                        self.gpu.record_submit_success();
+                        if receipt.draw_calls > 0 || receipt.damage_px > 0 {
+                            self.presented_phys_size = Some((pw, ph));
+                        }
+                        self.release_cpu_buffers_if_gpu_active();
                     }
-                    if !matches!(damage, FrameDamage::None) {
-                        self.last_gpu_had_effects = self.encoder_has_effects();
-                    }
-                    self.compute.record_upload_bytes(&pending_uploads);
-                    for r in pending_receipts {
-                        self.compute.record_receipt(r);
-                    }
-                    if curves {
-                        self.gpu_encoder.glyph_curves_mut().clear_dirty();
-                    }
-                    if ramps {
-                        self.gpu_encoder.ramp_atlas_mut().clear_dirty();
-                    }
-                    if images {
-                        self.gpu_encoder.images_mut().sent();
-                    }
-                    if data {
-                        self.gpu_encoder.data_mut().sent();
-                    }
-                    if records {
-                        self.gpu_encoder.records_sent();
+                    if executed_work {
+                        if !matches!(damage, FrameDamage::None) {
+                            self.last_gpu_had_effects = self.encoder_has_effects();
+                        }
+                        self.compute.record_upload_bytes(&pending_uploads);
+                        for r in pending_receipts {
+                            self.compute.record_receipt(r);
+                        }
+                        if curves {
+                            self.gpu_encoder.glyph_curves_mut().clear_dirty();
+                        }
+                        if ramps {
+                            self.gpu_encoder.ramp_atlas_mut().clear_dirty();
+                        }
+                        if images {
+                            self.gpu_encoder.images_mut().sent();
+                        }
+                        if data {
+                            self.gpu_encoder.data_mut().sent();
+                        }
+                        if records {
+                            self.gpu_encoder.records_sent();
+                        }
                     }
                 } else {
                     if has_queued_compute {
@@ -6898,8 +7115,9 @@ impl<V: View> MorfEditor<V> {
                 self.pixmap.data().len(),
             )
         {
-            // Reconstruct pixmap to uphold straight-alpha sRGB tight-pitch invariants.
-            self.pixmap = Pixmap::new(self.phys_width, self.phys_height);
+            // Reconstruct pixmap in place to uphold straight-alpha sRGB tight-pitch invariants.
+            self.pixmap
+                .resize_in_place(self.phys_width, self.phys_height);
             diagnostics::log_event("warn", "gpu.cpu_fallback_pixmap_rebuilt", reason);
         }
         self.enter_cpu_fallback_inner(
@@ -7023,6 +7241,15 @@ impl<V: View> MorfEditor<V> {
     pub fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
         let id = desc.id;
         let res = self.gpu.register_atlas(desc);
+        if res.is_ok() {
+            if id == AtlasTextureId::IMAGES {
+                self.images_atlas_registered = true;
+                self.image_atlas_side = desc.width;
+                self.images_atlas_has_storage = desc.storage;
+            } else if id == AtlasTextureId::SHADER_DATA {
+                self.shader_data_atlas_registered = true;
+            }
+        }
         if let Err(err) = &res {
             let detail = format!("atlas {id:?}: {err}");
             diagnostics::log_event("error", "gpu.atlas_register_failed", &detail);
@@ -7035,6 +7262,48 @@ impl<V: View> MorfEditor<V> {
             );
         }
         res
+    }
+
+    fn ensure_lazy_images_atlas(&mut self, eff_scale: f32, vp: [u32; 2]) -> bool {
+        match register_images_atlas_with(
+            self.image_atlas_side,
+            self.images_atlas_has_storage,
+            |desc| self.gpu.register_atlas(desc),
+        ) {
+            Ok(side) => {
+                self.images_atlas_registered = true;
+                if side != self.image_atlas_side {
+                    self.image_atlas_side = side;
+                    self.image_atlas_max_side = side;
+                    self.image_atlas_epoch = self.image_atlas_epoch.saturating_add(1);
+                    self.gpu_atlas_grew_this_frame = true;
+                    self.gpu_force_full = true;
+                    self.gpu_encoder.images_mut().resize_side(side);
+                    self.gpu_encoder.set_cull(None);
+                    if !self.encode_gpu(eff_scale, vp, None) {
+                        return false;
+                    }
+                    self.sync_compute_handle();
+                }
+                true
+            }
+            Err(err) => {
+                let detail = format!(
+                    "lazy IMAGES atlas registration failed ({:?}): {err}",
+                    self.gpu.capabilities().backend
+                );
+                diagnostics::log_event("warn", "gpu.atlas_register_failed", &detail);
+                self.record_ffi_gpu_error(
+                    "gpu.atlas_register_failed",
+                    &err,
+                    0,
+                    "RegisterAtlas",
+                    &detail,
+                );
+                self.enter_cpu_fallback(FallbackCause::SubmitFailed, 0, &detail);
+                false
+            }
+        }
     }
     /// Whether a GPU image (swapchain or offscreen present) is the frame the editor shows.
     const fn gpu_target(&self) -> bool {
@@ -7056,7 +7325,8 @@ impl<V: View> MorfEditor<V> {
     pub const fn gpu_encoder(&self) -> &GpuSceneEncoder {
         &self.gpu_encoder
     }
-    /// The CPU pixmap: the frame on CPU-presented and offscreen frames (stale while the swapchain draws).
+    /// The CPU pixmap: populated on CPU-presented and fallback frames. May be empty (`0×0`) while
+    /// the GPU renders directly until a CPU fallback or explicit software render allocates it.
     #[must_use]
     pub const fn pixmap(&self) -> &Pixmap {
         &self.pixmap
@@ -8960,6 +9230,7 @@ mod tests {
         let rec_cb = Rc::clone(&recorded);
         ed.on_unsolicited_scale_changed(move |ns, sz| {
             rec_cb.borrow_mut().push((ns, sz));
+            true
         });
 
         // Unsolicited ScaleChanged(2.0) when host_scale_override is None notifies host callback.
@@ -10711,6 +10982,8 @@ mod tests {
             viewport,
             command_count: 1,
             draw_calls: 1,
+            compute_dispatched: false,
+            record_copies: 0,
             atlas_uploads: 0,
             atlas_bytes: 0,
             copied_bytes: 0,
@@ -11053,6 +11326,7 @@ mod tests {
         handle_ed.on_unsolicited_scale_changed(move |_scale, _size| {
             let _ = entered_tx.send(());
             let _ = release_rx.recv_timeout(Duration::from_secs(6));
+            true
         });
 
         let watch_dir = dir.clone();
@@ -11611,35 +11885,38 @@ mod tests {
             );
         }
 
-        // Default atlas registration starts at 2048 without storage, and retries the ENTIRE set
-        // at 1024 if a secondary atlas (GLYPH_CURVES / SHADER_DATA / COLOR_RAMP) hits OOM.
+        // Startup atlas registration registers ONLY core atlases (`GLYPH_CURVES`, `COLOR_RAMP`),
+        // deferring `IMAGES` (16 MiB) and `SHADER_DATA` (4 MiB) until first actual upload.
+        let mut startup_seen: Vec<AtlasTextureId> = Vec::new();
+        let initial_side = register_default_atlases_with(None, |desc| {
+            startup_seen.push(desc.id);
+            Ok(())
+        })
+        .expect("core startup atlases must register");
+        assert_eq!(initial_side, crate::images::INITIAL_IMAGE_TEXTURE_SIDE);
+        assert_eq!(
+            startup_seen,
+            vec![AtlasTextureId::GLYPH_CURVES, AtlasTextureId::COLOR_RAMP],
+            "startup must defer IMAGES and SHADER_DATA atlases until first use"
+        );
+
+        // Lazy IMAGES registration starts at 2048 without storage and steps down to 1024 on OOM.
         let mut seen: Vec<(AtlasTextureId, u32, bool)> = Vec::new();
-        let side = register_default_atlases_with(None, |desc| {
+        let side = register_images_atlas_with(initial_side, false, |desc| {
             seen.push((desc.id, desc.width, desc.storage));
-            if desc.id == AtlasTextureId::GLYPH_CURVES
-                && seen
-                    .iter()
-                    .rev()
-                    .find(|(id, _, _)| *id == AtlasTextureId::IMAGES)
-                    .is_some_and(|(_, w, _)| *w == 2048)
-            {
-                return Err(FfiError::OutOfMemory("glyph curves oom at 2048"));
+            if desc.width == 2048 {
+                return Err(FfiError::OutOfMemory("images oom at 2048"));
             }
             Ok(())
         })
-        .expect("secondary atlas OOM must step down full default atlas set to 1024");
+        .expect("lazy IMAGES OOM must step down to 1024");
         assert_eq!(side, crate::images::MIN_IMAGE_TEXTURE_SIDE);
         assert!(
-            seen.iter()
-                .filter(|(id, _, _)| *id == AtlasTextureId::IMAGES)
-                .all(|(_, _, storage)| !storage),
-            "initial IMAGES atlas must not request storage/UAV usage before compute needs it"
+            seen.iter().all(|(_, _, storage)| !storage),
+            "lazy IMAGES atlas must not request storage/UAV usage before compute needs it"
         );
         assert_eq!(
-            seen.iter()
-                .filter(|(id, _, _)| *id == AtlasTextureId::IMAGES)
-                .map(|(_, w, _)| *w)
-                .collect::<Vec<_>>(),
+            seen.iter().map(|(_, w, _)| *w).collect::<Vec<_>>(),
             vec![2048, 1024]
         );
     }
@@ -12507,6 +12784,8 @@ mod tests {
             viewport,
             command_count: 1,
             draw_calls: 1,
+            compute_dispatched: false,
+            record_copies: 0,
             atlas_uploads: 0,
             atlas_bytes: 0,
             copied_bytes: 0,
@@ -16498,5 +16777,867 @@ mod tests {
             }),
             "diagnostics must record ui.attach_visibility_timeout on detached wake"
         );
+    }
+
+    #[test]
+    fn m1_gpu_frame1_zero_cpu_raster_and_zero_cpu_buffers_until_fallback() {
+        struct AccentView;
+        impl View for AccentView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(480.0, 300.0).fill(Color::from_rgb8(42, 128, 210))
+            }
+        }
+
+        // 480×300 @ 2.0× = 960×600 physical px (9.22 MiB LinearFramebuffer + 2.30 MiB Pixmap if allocated).
+        let mut ed = MorfEditor::open(ParentWindow::Headless, 480, 300, 2.0, "M1", AccentView)
+            .expect("open");
+        assert_eq!(ed.physical_size(), (960, 600));
+        assert_eq!(
+            ed.pixmap.capacity_bytes(),
+            0,
+            "M1: newly opened editor must not eagerly allocate Pixmap bytes"
+        );
+        assert_eq!(
+            ed.renderer.cpu_buffer_capacity_bytes(),
+            0,
+            "M1: newly opened editor must not eagerly allocate LinearFramebuffer bytes"
+        );
+        assert_eq!(ed.cpu_rasterize_count, 0);
+
+        // Simulate a healthy GPU editor starting in `GpuState::NeedsFull` (Frame 1).
+        ed.gpu_policy = GpuPolicy::Auto;
+        ed.gpu_surface_attached = true;
+        ed.gpu_state = GpuState::NeedsFull;
+        assert!(
+            ed.will_draw_on_gpu(),
+            "M1: healthy GPU editor in NeedsFull must route Frame 1 to GPU, not CPU"
+        );
+
+        // Advance layout + damage-only prepare, then submit Frame 1 on GPU.
+        let _ = ed.driver.advance(1.0 / 60.0).expect("frame 1 advance");
+        let (pw, ph) = ed.physical_size();
+        ed.renderer
+            .prepare_scaled(ed.driver.ui().scene(), ed.driver.ui_scale() as f32, pw, ph);
+        let ok = ed.draw_gpu_frame_with(ed.driver.ui_scale() as f32, |_, frame, _, _| {
+            Ok(GpuSubmitReceipt {
+                backend: GpuActiveBackend::Vulkan,
+                hardware_dispatched: true,
+                frame_index: 1,
+                primitive_count: frame.prims.len(),
+                style_count: frame.styles.len(),
+                uploaded_bytes: 128,
+                viewport: frame.viewport,
+                command_count: 3,
+                draw_calls: 1,
+                compute_dispatched: false,
+                record_copies: 0,
+                atlas_uploads: 0,
+                atlas_bytes: 0,
+                copied_bytes: 0,
+                damage_px: u64::from(pw) * u64::from(ph),
+                direct: true,
+                gpu_ns: None,
+                present_outcome: morf_hal_native::PresentOutcome::Shown,
+            })
+        });
+        assert!(ok);
+        assert_eq!(ed.gpu_state, GpuState::Active);
+        assert_eq!(
+            ed.cpu_rasterize_count, 0,
+            "M1: Frame 1 GPU render must perform 0 CPU rasterizations"
+        );
+        assert_eq!(
+            ed.pixmap.capacity_bytes(),
+            0,
+            "M1: Frame 1 GPU render must keep Pixmap at 0 bytes"
+        );
+        assert_eq!(
+            ed.renderer.cpu_buffer_capacity_bytes(),
+            0,
+            "M1: Frame 1 GPU render must keep LinearFramebuffer at 0 bytes"
+        );
+
+        // Now force CPU fallback and verify lazy allocation + pixel-identical Frame 1 output.
+        ed.allow_cpu_fallback = true;
+        ed.gpu_policy = GpuPolicy::ForcedCpu;
+        ed.gpu_surface_attached = false;
+        ed.driver.mark_dirty();
+        assert!(ed.tick(1.0 / 60.0).expect("cpu fallback tick"));
+        assert_eq!(ed.cpu_rasterize_count, 1);
+        assert_eq!((ed.pixmap.width(), ed.pixmap.height()), (960, 600));
+        assert!(ed.pixmap.capacity_bytes() >= 960 * 600 * 4);
+        assert!(ed.renderer.cpu_buffer_capacity_bytes() >= 960 * 600 * 16);
+
+        let mut oracle_pm = Pixmap::new(960, 600);
+        let mut oracle_ren = SoftwareRenderer::new(960, 600);
+        oracle_ren.render_scene_scaled(
+            ed.driver.ui().scene(),
+            ed.driver.ui_scale() as f32,
+            &mut oracle_pm,
+        );
+        assert_eq!(
+            ed.pixmap.data(),
+            oracle_pm.data(),
+            "M1: CPU fallback Frame 1 must match fresh CPU oracle pixel-for-pixel"
+        );
+
+        // Transitioning cleanly back onto GPU must release stranded CPU buffers.
+        ed.gpu_policy = GpuPolicy::Auto;
+        ed.gpu_surface_attached = true;
+        ed.gpu_state = GpuState::NeedsFull;
+        let recovered = ed.draw_gpu_frame_with(ed.driver.ui_scale() as f32, |_, frame, _, _| {
+            Ok(GpuSubmitReceipt {
+                backend: GpuActiveBackend::Vulkan,
+                hardware_dispatched: true,
+                frame_index: 2,
+                primitive_count: frame.prims.len(),
+                style_count: frame.styles.len(),
+                uploaded_bytes: 128,
+                viewport: frame.viewport,
+                command_count: 3,
+                draw_calls: 1,
+                compute_dispatched: false,
+                record_copies: 0,
+                atlas_uploads: 0,
+                atlas_bytes: 0,
+                copied_bytes: 0,
+                damage_px: u64::from(pw) * u64::from(ph),
+                direct: true,
+                gpu_ns: None,
+                present_outcome: morf_hal_native::PresentOutcome::Shown,
+            })
+        });
+        assert!(recovered);
+        assert_eq!(
+            ed.pixmap.capacity_bytes(),
+            0,
+            "M1: recovering cleanly onto GPU must release stranded Pixmap"
+        );
+        assert_eq!(
+            ed.renderer.cpu_buffer_capacity_bytes(),
+            0,
+            "M1: recovering cleanly onto GPU must release stranded LinearFramebuffer"
+        );
+        ed.close();
+
+        // Also exercise the live Vulkan offscreen Frame-1 path when a hardware adapter is present.
+        let mut vk_ed = MorfEditor::open(ParentWindow::Headless, 320, 200, 2.0, "M1Vk", AccentView)
+            .expect("open");
+        if vk_ed.gpu_backend() == GpuActiveBackend::Vulkan {
+            vk_ed.set_present_config(Some(PresentConfig::default()));
+            assert!(vk_ed.tick(1.0 / 60.0).expect("live vulkan frame 1"));
+            let receipt = vk_ed.last_gpu_receipt().expect("vulkan receipt");
+            assert!(receipt.hardware_dispatched && receipt.confirms_gpu_recovery());
+            assert_eq!(vk_ed.cpu_rasterize_count, 0);
+            assert_eq!(vk_ed.pixmap.capacity_bytes(), 0);
+            assert_eq!(vk_ed.renderer.cpu_buffer_capacity_bytes(), 0);
+        }
+        vk_ed.close();
+    }
+
+    #[test]
+    fn p3_lazy_images_and_shader_data_atlas_registration() {
+        fn stub_shader_cpu(_: &morf::ShaderInput<'_>, _: &[f32]) -> [f32; 4] {
+            [0.2, 0.4, 0.8, 1.0]
+        }
+        static STUB_SHADER: morf::ShaderFill<()> = morf::ShaderFill::new(morf::ShaderDesc {
+            name: "p3_lazy_data_test",
+            id: 0x0000_0000_5033_DA7A,
+            spirv: &[0x0723_0203],
+            msl: "",
+            hlsl: "",
+            cpu: stub_shader_cpu,
+            params: &[],
+            reads_time: false,
+            reads_pointer: false,
+            extended: true,
+            source_path: None,
+        });
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Stage {
+            VectorOnly,
+            WithImage,
+            WithShaderData,
+        }
+        struct LazyAtlasView {
+            stage: Stage,
+            img: morf::Image,
+            data: morf::ShaderData,
+        }
+        impl View for LazyAtlasView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                match self.stage {
+                    Stage::VectorOnly => block(160.0, 100.0).fill(Color::from_rgb8(40, 50, 70)),
+                    Stage::WithImage => morf::prelude::image(self.img.clone()).size(64.0, 64.0),
+                    Stage::WithShaderData => block(160.0, 100.0)
+                        .shader(&STUB_SHADER, ())
+                        .shader_data(self.data.clone()),
+                }
+            }
+        }
+
+        let img = morf::Image::from_rgba(32, 32, vec![200u8; 32 * 32 * 4]).expect("img");
+        let data = morf::ShaderData::with_id(901, &[0.1, 0.2, 0.3, 0.4], [2, 2]);
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            160,
+            100,
+            1.0,
+            "P3",
+            LazyAtlasView {
+                stage: Stage::VectorOnly,
+                img,
+                data,
+            },
+        )
+        .expect("open");
+
+        // (a) Newly opened vector-only editor must NOT eagerly register IMAGES or SHADER_DATA.
+        assert!(!ed.images_atlas_registered);
+        assert!(!ed.shader_data_atlas_registered);
+        assert!(
+            !ed.gpu.has_registered_atlas(AtlasTextureId::IMAGES),
+            "P3: IMAGES (16 MiB) must not be eagerly registered at open"
+        );
+        assert!(
+            !ed.gpu.has_registered_atlas(AtlasTextureId::SHADER_DATA),
+            "P3: SHADER_DATA (4 MiB) must not be eagerly registered at open"
+        );
+        if ed.gpu_backend() != GpuActiveBackend::ParallelCpu {
+            assert!(ed.gpu.has_registered_atlas(AtlasTextureId::GLYPH_CURVES));
+            assert!(ed.gpu.has_registered_atlas(AtlasTextureId::COLOR_RAMP));
+        }
+
+        // Vector-only GPU frame keeps both IMAGES and SHADER_DATA unregistered (0 MiB).
+        ed.gpu_policy = GpuPolicy::Auto;
+        ed.gpu_surface_attached = true;
+        ed.gpu_state = GpuState::NeedsFull;
+        let _ = ed.driver.advance(1.0 / 60.0).expect("vector advance");
+        let ok_vec = ed.draw_gpu_frame_with(1.0, |_, frame, _, _| {
+            assert!(
+                frame
+                    .atlas_uploads
+                    .iter()
+                    .all(|u| u.texture != AtlasTextureId::IMAGES
+                        && u.texture != AtlasTextureId::SHADER_DATA)
+            );
+            Ok(GpuSubmitReceipt {
+                backend: GpuActiveBackend::Vulkan,
+                hardware_dispatched: true,
+                frame_index: 1,
+                primitive_count: frame.prims.len(),
+                style_count: frame.styles.len(),
+                uploaded_bytes: 64,
+                viewport: frame.viewport,
+                command_count: 2,
+                draw_calls: 1,
+                compute_dispatched: false,
+                record_copies: 0,
+                atlas_uploads: 0,
+                atlas_bytes: 0,
+                copied_bytes: 0,
+                damage_px: 160 * 100,
+                direct: true,
+                gpu_ns: None,
+                present_outcome: morf_hal_native::PresentOutcome::Shown,
+            })
+        });
+        assert!(ok_vec);
+        assert!(!ed.images_atlas_registered);
+        assert!(!ed.shader_data_atlas_registered);
+        assert!(!ed.gpu.has_registered_atlas(AtlasTextureId::IMAGES));
+        assert!(!ed.gpu.has_registered_atlas(AtlasTextureId::SHADER_DATA));
+
+        // (b1) First image upload lazily registers IMAGES on demand while keeping SHADER_DATA unregistered.
+        ed.driver.view_mut().stage = Stage::WithImage;
+        ed.driver.mark_dirty();
+        let _ = ed.driver.advance(1.0 / 60.0).expect("image advance");
+        ed.gpu_force_full = true;
+        let mut saw_image_upload = false;
+        let ok_img = ed.draw_gpu_frame_with(1.0, |gpu, frame, _, _| {
+            saw_image_upload = frame
+                .atlas_uploads
+                .iter()
+                .any(|u| u.texture == AtlasTextureId::IMAGES);
+            assert!(
+                gpu.has_registered_atlas(AtlasTextureId::IMAGES),
+                "P3: IMAGES must be registered before the first image upload reaches submit"
+            );
+            Ok(GpuSubmitReceipt {
+                backend: GpuActiveBackend::Vulkan,
+                hardware_dispatched: true,
+                frame_index: 2,
+                primitive_count: frame.prims.len(),
+                style_count: frame.styles.len(),
+                uploaded_bytes: 64,
+                viewport: frame.viewport,
+                command_count: 3,
+                draw_calls: 1,
+                compute_dispatched: false,
+                record_copies: 0,
+                atlas_uploads: 1,
+                atlas_bytes: 32 * 32 * 4,
+                copied_bytes: 0,
+                damage_px: 160 * 100,
+                direct: true,
+                gpu_ns: None,
+                present_outcome: morf_hal_native::PresentOutcome::Shown,
+            })
+        });
+        assert!(ok_img);
+        assert!(saw_image_upload);
+        assert!(ed.images_atlas_registered);
+        assert!(ed.gpu.has_registered_atlas(AtlasTextureId::IMAGES));
+        assert!(
+            !ed.shader_data_atlas_registered
+                && !ed.gpu.has_registered_atlas(AtlasTextureId::SHADER_DATA),
+            "P3: SHADER_DATA must remain unregistered until custom shader data is uploaded"
+        );
+
+        // (b2) First shader data upload lazily registers SHADER_DATA on demand.
+        ed.driver.view_mut().stage = Stage::WithShaderData;
+        ed.driver.mark_dirty();
+        let _ = ed.driver.advance(1.0 / 60.0).expect("shader data advance");
+        ed.gpu_force_full = true;
+        let mut saw_data_upload = false;
+        let ok_data = ed.draw_gpu_frame_with(1.0, |gpu, frame, _, _| {
+            saw_data_upload = frame
+                .atlas_uploads
+                .iter()
+                .any(|u| u.texture == AtlasTextureId::SHADER_DATA);
+            assert!(
+                gpu.has_registered_atlas(AtlasTextureId::SHADER_DATA),
+                "P3: SHADER_DATA must be registered before the first shader data upload reaches submit"
+            );
+            Ok(GpuSubmitReceipt {
+                backend: GpuActiveBackend::Vulkan,
+                hardware_dispatched: true,
+                frame_index: 3,
+                primitive_count: frame.prims.len(),
+                style_count: frame.styles.len(),
+                uploaded_bytes: 64,
+                viewport: frame.viewport,
+                command_count: 3,
+                draw_calls: 1,
+                compute_dispatched: false,
+                record_copies: 0,
+                atlas_uploads: 1,
+                atlas_bytes: 16,
+                copied_bytes: 0,
+                damage_px: 160 * 100,
+                direct: true,
+                gpu_ns: None,
+                present_outcome: morf_hal_native::PresentOutcome::Shown,
+            })
+        });
+        assert!(ok_data);
+        assert!(saw_data_upload);
+        assert!(ed.shader_data_atlas_registered);
+        assert!(ed.gpu.has_registered_atlas(AtlasTextureId::SHADER_DATA));
+        ed.close();
+    }
+
+    #[test]
+    fn p2_eight_covered_animated_cpu_editors_zero_raster_until_expose() {
+        struct AnimColorView {
+            frame: u32,
+            running: bool,
+        }
+        impl View for AnimColorView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                if self.running {
+                    self.frame += 1;
+                }
+                let r = ((self.frame.wrapping_mul(19) + 40) & 0xff) as u8;
+                block(240.0, 160.0).fill(Color::from_rgb8(r, 96, 180))
+            }
+            fn changed(&mut self) -> bool {
+                self.running
+            }
+        }
+
+        let covered = morf_os::WindowVisibilitySnapshot {
+            view_hidden: false,
+            has_window: true,
+            occlusion_bits: 0,
+            view_w: 240,
+            view_h: 160,
+            layer_w: 240,
+            layer_h: 160,
+            drawable_w: 240,
+            drawable_h: 160,
+        };
+        let visible = morf_os::WindowVisibilitySnapshot {
+            occlusion_bits: 1 << 1,
+            ..covered
+        };
+
+        let mut editors: Vec<_> = (0..8)
+            .map(|i| {
+                let mut ed = MorfEditor::open(
+                    ParentWindow::Headless,
+                    240,
+                    160,
+                    1.0,
+                    "P2Covered",
+                    AnimColorView {
+                        frame: i,
+                        running: true,
+                    },
+                )
+                .expect("open");
+                ed.gpu_policy = GpuPolicy::ForcedCpu;
+                ed.window.set_headless_visibility_snapshot(Some(covered));
+                ed
+            })
+            .collect();
+
+        // Run 20 animated ticks across all 8 covered CPU editors (160 ticks total).
+        for _ in 0..20 {
+            for ed in &mut editors {
+                let presented = ed.tick(1.0 / 60.0).expect("covered tick");
+                assert!(
+                    !presented,
+                    "P2: covered CPU editor must not present while occluded"
+                );
+            }
+        }
+        for (i, ed) in editors.iter().enumerate() {
+            assert_eq!(
+                ed.cpu_rasterize_count, 0,
+                "P2: covered animated CPU editor #{i} must rasterize 0 frames while covered"
+            );
+            assert_eq!(
+                ed.pixmap.capacity_bytes(),
+                0,
+                "P2: covered CPU editor #{i} must not allocate Pixmap while covered"
+            );
+            assert_eq!(
+                ed.renderer.cpu_buffer_capacity_bytes(),
+                0,
+                "P2: covered CPU editor #{i} must not allocate LinearFramebuffer while covered"
+            );
+            assert!(
+                !ed.has_shown_first_frame(),
+                "P2/DJ-03: covered CPU editor #{i} must not earn FirstFramePresentOk"
+            );
+            assert!(ed.cpu_present_deferred_occluded);
+        }
+
+        // Pause animation, uncover all 8 editors, and deliver Expose: every editor must repaint immediately!
+        for (i, ed) in editors.iter_mut().enumerate() {
+            ed.driver.view_mut().running = false;
+            ed.window.set_headless_visibility_snapshot(Some(visible));
+            let presented = ed
+                .tick_with_poll(1.0 / 60.0, |_, evs| evs.push(NativeEvent::Expose))
+                .expect("expose reveal tick");
+            assert!(
+                presented,
+                "P2: revealed CPU editor #{i} must present immediately on Expose"
+            );
+            assert_eq!(
+                ed.cpu_rasterize_count, 1,
+                "P2: revealed CPU editor #{i} must rasterize once on Expose"
+            );
+            assert!(
+                ed.has_shown_first_frame(),
+                "P2: revealed CPU editor #{i} must earn FirstFramePresentOk after visible present"
+            );
+            assert!(!ed.cpu_present_deferred_occluded);
+            assert_eq!((ed.pixmap.width(), ed.pixmap.height()), (240, 160));
+            assert!(
+                ed.pixmap.data().iter().any(|&b| b != 0),
+                "P2: revealed CPU editor #{i} must render non-zero pixels"
+            );
+        }
+        for ed in editors {
+            ed.close();
+        }
+    }
+
+    #[test]
+    fn r01_busy_hidden_and_zero_command_frames_never_clear_device_loss_debt() {
+        struct RecoveryView;
+        impl View for RecoveryView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(240.0, 160.0).fill(Color::from_rgb8(64, 92, 128))
+            }
+        }
+        let mut ed = MorfEditor::open(ParentWindow::Headless, 240, 160, 1.0, "R01", RecoveryView)
+            .expect("open");
+        ed.gpu_policy = GpuPolicy::Auto;
+        ed.gpu_surface_attached = true;
+        ed.gpu_state = GpuState::NeedsFull;
+        let _ = ed.driver.advance(1.0 / 60.0).expect("advance");
+
+        // Inject a device-loss + reattach debt event.
+        let _ = ed.record_device_loss(Instant::now());
+        ed.gpu_reattach_attempts = 2;
+        assert_eq!(ed.consecutive_device_losses, 1);
+        assert_eq!(ed.device_loss_stable_frames, 0);
+        assert_eq!(ed.gpu_reattach_attempts, 2);
+        assert_eq!(ed.gpu.retry_gate().attempts(), 1);
+
+        // Drive 80 non-qualifying frames (preflight Busy, executed Busy/Hidden/Retry, zero-command Shown).
+        let bad_receipts = [
+            GpuSubmitReceipt {
+                backend: GpuActiveBackend::Metal,
+                hardware_dispatched: true,
+                frame_index: 0,
+                primitive_count: 1,
+                style_count: 1,
+                uploaded_bytes: 0,
+                viewport: [240, 160],
+                command_count: 0,
+                draw_calls: 0,
+                compute_dispatched: false,
+                record_copies: 0,
+                atlas_uploads: 0,
+                atlas_bytes: 0,
+                copied_bytes: 0,
+                damage_px: 0,
+                direct: true,
+                gpu_ns: None,
+                present_outcome: morf_hal_native::PresentOutcome::Busy,
+            },
+            GpuSubmitReceipt {
+                backend: GpuActiveBackend::D3d11,
+                hardware_dispatched: true,
+                frame_index: 1,
+                primitive_count: 1,
+                style_count: 1,
+                uploaded_bytes: 64,
+                viewport: [240, 160],
+                command_count: 3,
+                draw_calls: 1,
+                compute_dispatched: false,
+                record_copies: 0,
+                atlas_uploads: 0,
+                atlas_bytes: 0,
+                copied_bytes: 0,
+                damage_px: 240 * 160,
+                direct: true,
+                gpu_ns: None,
+                present_outcome: morf_hal_native::PresentOutcome::Hidden,
+            },
+            GpuSubmitReceipt {
+                backend: GpuActiveBackend::D3d11,
+                hardware_dispatched: true,
+                frame_index: 2,
+                primitive_count: 1,
+                style_count: 1,
+                uploaded_bytes: 64,
+                viewport: [240, 160],
+                command_count: 3,
+                draw_calls: 1,
+                compute_dispatched: false,
+                record_copies: 0,
+                atlas_uploads: 0,
+                atlas_bytes: 0,
+                copied_bytes: 0,
+                damage_px: 240 * 160,
+                direct: true,
+                gpu_ns: None,
+                present_outcome: morf_hal_native::PresentOutcome::Busy,
+            },
+            GpuSubmitReceipt {
+                backend: GpuActiveBackend::Metal,
+                hardware_dispatched: true,
+                frame_index: 3,
+                primitive_count: 1,
+                style_count: 1,
+                uploaded_bytes: 64,
+                viewport: [240, 160],
+                command_count: 3,
+                draw_calls: 1,
+                compute_dispatched: false,
+                record_copies: 0,
+                atlas_uploads: 0,
+                atlas_bytes: 0,
+                copied_bytes: 0,
+                damage_px: 240 * 160,
+                direct: true,
+                gpu_ns: None,
+                present_outcome: morf_hal_native::PresentOutcome::Retry,
+            },
+            GpuSubmitReceipt {
+                backend: GpuActiveBackend::Vulkan,
+                hardware_dispatched: true,
+                frame_index: 4,
+                primitive_count: 0,
+                style_count: 0,
+                uploaded_bytes: 0,
+                viewport: [240, 160],
+                command_count: 0,
+                draw_calls: 0,
+                compute_dispatched: false,
+                record_copies: 0,
+                atlas_uploads: 0,
+                atlas_bytes: 0,
+                copied_bytes: 0,
+                damage_px: 0,
+                direct: true,
+                gpu_ns: None,
+                present_outcome: morf_hal_native::PresentOutcome::Shown,
+            },
+        ];
+
+        for i in 0..(DEVICE_LOSS_STABLE_FRAMES + 20) {
+            ed.gpu_force_full = true;
+            let receipt = bad_receipts[(i as usize) % bad_receipts.len()];
+            let ok = ed.draw_gpu_frame_with(1.0, |_, _, _, _| Ok(receipt));
+            assert!(ok);
+            if !receipt.executed_gpu_work() {
+                ed.record_frame_present_milestones(true, Some(receipt.present_outcome));
+                assert!(
+                    !ed.first_frame_submitted_reported,
+                    "01: zero-command preflight skip must not latch FirstFrameSubmitted"
+                );
+            }
+        }
+
+        assert_eq!(
+            ed.consecutive_device_losses, 1,
+            "01: Busy/Hidden/Retry/zero-command frames must NEVER clear consecutive_device_losses"
+        );
+        assert_eq!(
+            ed.device_loss_stable_frames, 0,
+            "01: Busy/Hidden/Retry/zero-command frames must NEVER earn device_loss_stable_frames"
+        );
+        assert_eq!(
+            ed.gpu_reattach_attempts, 2,
+            "01: non-Shown / zero-command frames must NEVER reset gpu_reattach_attempts"
+        );
+        assert_eq!(
+            ed.gpu.retry_gate().attempts(),
+            1,
+            "01: non-Shown / zero-command frames must NEVER clear GpuRetryGate attempts"
+        );
+        assert_eq!(
+            ed.gpu_state,
+            GpuState::NeedsFull,
+            "01: non-Shown / zero-command frames must keep NeedsFull until a real Shown frame succeeds"
+        );
+
+        // Now submit DEVICE_LOSS_STABLE_FRAMES real executed Shown frames and verify honest recovery.
+        for frame_no in 1..=DEVICE_LOSS_STABLE_FRAMES {
+            ed.gpu_force_full = true;
+            let ok = ed.draw_gpu_frame_with(1.0, |_, frame, _, _| {
+                Ok(GpuSubmitReceipt {
+                    backend: GpuActiveBackend::Vulkan,
+                    hardware_dispatched: true,
+                    frame_index: u64::from(frame_no),
+                    primitive_count: frame.prims.len(),
+                    style_count: frame.styles.len(),
+                    uploaded_bytes: 64,
+                    viewport: frame.viewport,
+                    command_count: 3,
+                    draw_calls: 1,
+                    compute_dispatched: false,
+                    record_copies: 0,
+                    atlas_uploads: 0,
+                    atlas_bytes: 0,
+                    copied_bytes: 0,
+                    damage_px: 240 * 160,
+                    direct: true,
+                    gpu_ns: None,
+                    present_outcome: morf_hal_native::PresentOutcome::Shown,
+                })
+            });
+            assert!(ok);
+            if frame_no == 1 {
+                assert_eq!(ed.gpu_state, GpuState::Active);
+                assert_eq!(ed.gpu_reattach_attempts, 0);
+                assert_eq!(ed.gpu.retry_gate().attempts(), 0);
+                assert_eq!(ed.device_loss_stable_frames, 1);
+            }
+        }
+        assert_eq!(
+            ed.consecutive_device_losses, 0,
+            "01: DEVICE_LOSS_STABLE_FRAMES real Shown frames must clear device-loss debt"
+        );
+        assert_eq!(ed.device_loss_stable_frames, 0);
+        ed.close();
+    }
+
+    #[test]
+    fn r03_refused_unsolicited_scale_resize_reconciles_to_host_granted_bounds() {
+        struct StaticBoxView;
+        impl View for StaticBoxView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(640.0, 360.0)
+            }
+        }
+
+        let mut ed = open_ed(640, 360, 1.0, StaticBoxView);
+        let calls = Rc::new(RefCell::new(Vec::<(f64, f64, (u32, u32))>::new()));
+        let calls_cb = Rc::clone(&calls);
+        ed.on_unsolicited_scale_changed_checked(move |prev_scale, next_scale, logical| {
+            calls_cb
+                .borrow_mut()
+                .push((prev_scale, next_scale, logical));
+            false // Host refuses the mixed-DPI resize!
+        });
+
+        // Unsolicited ScaleChanged(2.0): host refuses, so embedded child and resolved viewport must
+        // stay reconciled to host-granted 640×360 @ 1.0 while preserving real `viewport.os_dpi`.
+        ed.handle_event(NativeEvent::ScaleChanged(2.0))
+            .expect("refused scale 2.0");
+        assert_eq!(calls.borrow().as_slice(), &[(1.0, 2.0, (640, 360))]);
+        assert_eq!(
+            ed.window().size(),
+            (640, 360),
+            "03: refused mixed-DPI resize must keep child window at host-granted physical bounds"
+        );
+        assert_eq!(ed.physical_size(), (640, 360));
+        assert_eq!(ed.logical_size(), (640, 360));
+        assert!((ed.scale() - 1.0).abs() < 1e-6);
+        assert!(
+            (ed.viewport().os_dpi - 2.0).abs() < 1e-6,
+            "03: os_dpi telemetry still tracks reported OS scale"
+        );
+        let resolved_after_refusal = ed.viewport().resolve();
+        assert!(
+            (resolved_after_refusal.dpi_scale - 1.0).abs() < 1e-6,
+            "03: resolved dpi_scale must stay at granted 1.0, not jump to refused 2.0"
+        );
+        assert_eq!(
+            resolved_after_refusal.phys_size,
+            (640, 360),
+            "03: resolved viewport physical bounds must match host-granted 640×360"
+        );
+        assert!(
+            (ed.driver.ui_scale() - 1.0).abs() < 1e-6,
+            "03: ui_scale must stay aligned with granted scale"
+        );
+
+        // Duplicate ScaleChanged(2.0) while bounds unchanged must not spam the host.
+        ed.handle_event(NativeEvent::ScaleChanged(2.0))
+            .expect("duplicate refused scale 2.0");
+        assert_eq!(calls.borrow().len(), 1);
+
+        // Subsequent NativeEvent::Resize must keep reconciled granted scale AND preserve real os_dpi.
+        ed.handle_event(NativeEvent::Resize(700, 400))
+            .expect("subsequent resize after refused scale");
+        assert_eq!(ed.window().size(), (700, 400));
+        assert_eq!(ed.physical_size(), (700, 400));
+        assert_eq!(ed.logical_size(), (700, 400));
+        assert!((ed.scale() - 1.0).abs() < 1e-6);
+        assert!(
+            (ed.viewport().os_dpi - 2.0).abs() < 1e-6,
+            "03: subsequent Resize event must not clobber real os_dpi with retained granted scale"
+        );
+        let resolved_after_resize = ed.viewport().resolve();
+        assert!((resolved_after_resize.dpi_scale - 1.0).abs() < 1e-6);
+        assert_eq!(resolved_after_resize.phys_size, (700, 400));
+
+        // If the host clamps/grants a different physical size before refusing, child reconciles to it.
+        ed.window_mut().resize(500, 300);
+        ed.handle_event(NativeEvent::ScaleChanged(1.5))
+            .expect("refused scale 1.5 with clamped host window");
+        assert_eq!(calls.borrow().len(), 2);
+        assert_eq!(ed.window().size(), (500, 300));
+        assert_eq!(ed.physical_size(), (500, 300));
+        assert_eq!(ed.logical_size(), (500, 300));
+        assert!((ed.scale() - 1.0).abs() < 1e-6);
+        assert!((ed.viewport().os_dpi - 1.5).abs() < 1e-6);
+        assert_eq!(ed.viewport().resolve().phys_size, (500, 300));
+
+        // Subsequent host-committed resize still works cleanly.
+        ed.resize(800, 480, 2.0);
+        assert_eq!(ed.logical_size(), (800, 480));
+        assert_eq!(ed.physical_size(), (1600, 960));
+        assert_eq!(ed.window().size(), (1600, 960));
+        assert!((ed.scale() - 2.0).abs() < 1e-6);
+        assert_eq!(ed.viewport().resolve().phys_size, (1600, 960));
+        ed.close();
+    }
+
+    #[test]
+    fn p2_paced_reveal_without_expose_repaints_once_pacing_yields() {
+        struct ColorToggleView {
+            bright: bool,
+        }
+        impl View for ColorToggleView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                let c = if self.bright {
+                    morf::Color::from_rgb8(220, 120, 40)
+                } else {
+                    morf::Color::from_rgb8(20, 30, 50)
+                };
+                block(240.0, 160.0).fill(c)
+            }
+        }
+
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            240,
+            160,
+            1.0,
+            "P2PacedReveal",
+            ColorToggleView { bright: false },
+        )
+        .expect("open");
+        ed.gpu_policy = GpuPolicy::ForcedCpu;
+        let interval = ed.refresh_interval();
+
+        // Initial visible frame + first resize stamps `pace.answered`.
+        assert!(ed.tick(interval).expect("initial tick"));
+        ed.resize(260, 170, 1.0);
+        assert!(ed.tick(interval).expect("first resize tick"));
+        let rasters_before_cover = ed.cpu_rasterize_count;
+
+        // Hide the editor, dirty the view, and resize while hidden -> `tick(interval)` stamps
+        // `pace.answered = Some(pace.clock)` and consumes the dirty build while skipping CPU
+        // rasterization (`cpu_present_deferred_occluded = true`, clean driver).
+        ed.set_visible(false);
+        ed.driver_mut().view_mut().bright = true;
+        ed.driver_mut().mark_dirty();
+        ed.resize(280, 180, 1.0);
+        assert!(!ed.tick(interval).expect("hidden tick"));
+        assert_eq!(ed.cpu_rasterize_count, rasters_before_cover);
+        assert!(ed.cpu_present_deferred_occluded);
+        assert!(
+            !ed.driver().wants_frame(),
+            "P2 test setup: driver must be clean so only deferred reveal drives the post-pace repaint"
+        );
+
+        // Reveal WITHOUT an explicit Expose event while resize pacing is active (`pace.owed = true`,
+        // `dt < interval`, and driver NOT dirty):
+        ed.pace.owed = true;
+        ed.explicitly_hidden = false;
+        ed.window_mut().set_visible(true);
+        // Paced early return (`dt < interval`) MUST NOT drop the deferred CPU reveal repaint.
+        assert!(
+            !ed.tick_with_poll(interval * 0.1, |_, _| {})
+                .expect("paced reveal tick"),
+            "P2: tick inside refresh interval must be paced"
+        );
+        assert!(ed.resize_owed());
+        assert_eq!(ed.cpu_rasterize_count, rasters_before_cover);
+        assert!(
+            ed.cpu_present_deferred_occluded && ed.pace.deferred_expose,
+            "P2: paced reveal must preserve deferred CPU repaint until pacing yields"
+        );
+
+        // Once pacing yields — with ZERO explicit Expose events and a clean driver — the editor
+        // MUST repaint via the preserved deferred reveal!
+        assert!(
+            ed.tick_with_poll(interval, |_, _| {})
+                .expect("post-pace reveal tick"),
+            "P2: editor must repaint cleanly once resize pacing yields even without Expose"
+        );
+        assert!(!ed.cpu_present_deferred_occluded);
+        assert!(
+            ed.cpu_rasterize_count > rasters_before_cover,
+            "P2: deferred CPU reveal must rasterize once pacing yields"
+        );
+        assert_eq!((ed.pixmap().width(), ed.pixmap().height()), (280, 180));
+        assert!(
+            ed.pixmap().data().iter().any(|&b| b > 180),
+            "P2: revealed frame must contain updated bright pixels"
+        );
+        ed.close();
     }
 }
