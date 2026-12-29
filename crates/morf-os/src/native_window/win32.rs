@@ -1,14 +1,14 @@
 //! Native Windows Win32 window backend (`windows-sys`, dynamic `dwmapi`/`ole32`/`imm32`/`ntdll`).
 
 use super::{
-    CpuSurfaceAlpha, MA_ACTIVATE, NativeButton, NativeButtons, NativeCursor, NativeEvent,
-    NativeImeEvent, NativeInputQueue, NativeKey, NativeMods, RawSurfaceHandle, ResetReason,
-    ScaleState, ScopeRestore, Win32UniChar, WindowError, apply_pointer_reset,
-    decode_win32_unicode_clipboard, is_win_modifier_vk, rgba8_to_bgra8_for_surface,
-    win32_apply_char_queue, win32_backdrop_cap, win32_button, win32_dark_mode_attr,
-    win32_decode_unichar, win32_decode_utf16_char, win32_dlg_code, win32_embedded_window_styles,
-    win32_forwarded_key_lparam, win32_is_embedded_child_flags, win32_scale_for_dpi,
-    win32_supports_system_backdrop,
+    CpuDamagePlan, CpuSlotDamageTracker, CpuSurfaceAlpha, MA_ACTIVATE, NativeButton, NativeButtons,
+    NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey, NativeMods,
+    RawSurfaceHandle, ResetReason, ScaleState, ScopeRestore, Win32UniChar, WindowError,
+    apply_pointer_reset, decode_win32_unicode_clipboard, is_win_modifier_vk,
+    rgba8_to_bgra8_for_surface_plan, win32_apply_char_queue, win32_backdrop_cap, win32_button,
+    win32_dark_mode_attr, win32_decode_unichar, win32_decode_utf16_char, win32_dib_subrect_params,
+    win32_dlg_code, win32_embedded_window_styles, win32_forwarded_key_lparam,
+    win32_is_embedded_child_flags, win32_scale_for_dpi, win32_supports_system_backdrop,
 };
 use crate::dnd::{DropData, InboundDropEvent};
 use std::ffi::c_void;
@@ -2013,14 +2013,23 @@ fn sync_monitor_metrics(hwnd: Ptr, st: &mut Win32State, always_check_dpi: bool) 
         always_check_dpi,
         || try_dpi_for_window(hwnd),
     );
+    let mut refresh_changed = false;
     if mon_changed {
+        let prev_hz = st.refresh_hz;
         st.last_monitor = mon;
         st.refresh_hz = query_refresh_hz(hwnd);
+        refresh_changed = (st.refresh_hz - prev_hz).abs() > 0.05;
     }
     if let Some(changed) = scale_changed {
         st.events.push(NativeEvent::ScaleChanged(changed));
         true
     } else {
+        if refresh_changed {
+            st.events.push(NativeEvent::DisplayMetricsChanged {
+                refresh_hz: st.refresh_hz,
+                scale: st.scale.effective(),
+            });
+        }
         false
     }
 }
@@ -2508,10 +2517,16 @@ fn dispatch_message(hwnd: Ptr, msg: u32, wp: usize, lp: isize) -> isize {
             let dpi = try_dpi_for_window(hwnd);
             let has_appbar = unsafe {
                 let st = &mut *ptr;
+                let prev_hz = st.refresh_hz;
                 st.last_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                 st.refresh_hz = query_refresh_hz(hwnd);
                 if let Some(changed) = super::win32_sync_dpi_change(&mut st.scale, dpi) {
                     st.events.push(NativeEvent::ScaleChanged(changed));
+                } else if (st.refresh_hz - prev_hz).abs() > 0.05 {
+                    st.events.push(NativeEvent::DisplayMetricsChanged {
+                        refresh_hz: st.refresh_hz,
+                        scale: st.scale.effective(),
+                    });
                 }
                 st.appbar.is_some()
             };
@@ -2687,10 +2702,16 @@ fn dispatch_message(hwnd: Ptr, msg: u32, wp: usize, lp: isize) -> isize {
             let hz = query_refresh_hz(hwnd);
             let (top_level, is_docked) = {
                 let st = unsafe { &mut *ptr };
+                let prev_hz = st.refresh_hz;
                 st.last_monitor = mon;
                 st.refresh_hz = hz;
                 if let Some(changed) = super::win32_sync_dpi_change(&mut st.scale, dpi) {
                     st.events.push(NativeEvent::ScaleChanged(changed));
+                } else if (hz - prev_hz).abs() > 0.05 {
+                    st.events.push(NativeEvent::DisplayMetricsChanged {
+                        refresh_hz: hz,
+                        scale: st.scale.effective(),
+                    });
                 }
                 (st.style & 0x4000_0000 == 0, st.appbar.is_some())
             };
@@ -3199,6 +3220,8 @@ pub(super) struct Win32Window {
     wake: Arc<Win32Wake>,
     is_wake_primary: bool,
     bgra: Vec<u8>,
+    bgra_size: (u32, u32),
+    bgra_damage: CpuSlotDamageTracker<1>,
     granted_backdrop: crate::Backdrop,
     bg_color: Option<[u8; 4]>,
     drop_target_pin: DropTargetPin,
@@ -3467,6 +3490,8 @@ impl Win32Window {
             wake,
             is_wake_primary,
             bgra: Vec::new(),
+            bgra_size: (0, 0),
+            bgra_damage: CpuSlotDamageTracker::new(),
             granted_backdrop: crate::Backdrop::Opaque,
             bg_color: None,
             drop_target_pin,
@@ -3947,9 +3972,10 @@ impl Win32Window {
     }
     #[allow(dead_code)]
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
-        self.present_rgba8_with_alpha(w, h, rgba, super::CpuAlphaMode::Straight)
+        self.present_rgba8_damage_with_alpha(w, h, rgba, super::CpuAlphaMode::Straight, None)
     }
 
+    #[allow(dead_code)]
     pub(super) fn present_rgba8_with_alpha(
         &mut self,
         w: u32,
@@ -3957,49 +3983,90 @@ impl Win32Window {
         rgba: &[u8],
         alpha: super::CpuAlphaMode,
     ) -> Result<(), WindowError> {
+        self.present_rgba8_damage_with_alpha(w, h, rgba, alpha, None)
+    }
+
+    pub(super) fn present_rgba8_damage_with_alpha(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        alpha: super::CpuAlphaMode,
+        damage: Option<&[[u32; 4]]>,
+    ) -> Result<(), WindowError> {
         if !unsafe { (*self.state).alive } {
             return Err(WindowError::PresentFailed);
         }
-        unsafe {
-            (*self.state).gpu_owned = false;
+        let was_gpu_owned = unsafe { std::mem::replace(&mut (*self.state).gpu_owned, false) };
+        if was_gpu_owned || self.bgra_size != (w, h) || self.bgra.len() != rgba.len() {
+            self.bgra.resize(rgba.len(), 0);
+            self.bgra_size = (w, h);
+            self.bgra_damage.invalidate_all();
+        }
+        let (copy_plan, surface_plan) = self.bgra_damage.plan_slot(0, w, h, alpha, damage);
+        if surface_plan.is_empty() {
+            return Ok(());
         }
         // `StretchDIBits` with `SRCCOPY` ignores the alpha channel, so preserve straight RGB
         // without darkening translucent pixels against black.
-        rgba8_to_bgra8_for_surface(rgba, alpha, CpuSurfaceAlpha::Opaque, &mut self.bgra);
+        let _ = rgba8_to_bgra8_for_surface_plan(
+            rgba,
+            (w, h),
+            &mut self.bgra,
+            (w as usize).saturating_mul(4),
+            &copy_plan,
+            alpha,
+            CpuSurfaceAlpha::Opaque,
+        );
         let dc = WindowDc::acquire(self.hwnd).ok_or(WindowError::PresentFailed)?;
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: 40,
-                biWidth: w as i32,
-                biHeight: -(h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
+        let full_rect = [[0, 0, w, h]];
+        let blit_rects: &[[u32; 4]] = match &surface_plan {
+            CpuDamagePlan::Full => &full_rect,
+            CpuDamagePlan::Rects(rects) => rects.as_slice(),
+            CpuDamagePlan::Empty => &[],
+        };
+        for &rect in blit_rects {
+            let Some(sub) = win32_dib_subrect_params(w, h, rect) else {
+                continue;
+            };
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: 40,
+                    biWidth: sub.bmi_width,
+                    biHeight: sub.bmi_height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let r = unsafe {
-            StretchDIBits(
-                dc.1,
-                0,
-                0,
-                w as i32,
-                h as i32,
-                0,
-                0,
-                w as i32,
-                h as i32,
-                self.bgra.as_ptr().cast(),
-                &bmi,
-                0,
-                0x00CC_0020,
-            )
-        };
-        if !win32_stretch_dibits_succeeded(r, h) {
-            Err(WindowError::PresentFailed)
-        } else {
-            Ok(())
+            };
+            // SAFETY: `sub.byte_offset` points to row `ry` of the tight-pitch `w x h` BGRA8 DIB,
+            // and `ry + sub.height <= h` so `StretchDIBits` reads strictly inside `self.bgra`.
+            let bits = unsafe { self.bgra.as_ptr().add(sub.byte_offset) };
+            let r = unsafe {
+                StretchDIBits(
+                    dc.1,
+                    sub.dest_x,
+                    sub.dest_y,
+                    sub.width,
+                    sub.height,
+                    sub.src_x,
+                    sub.src_y,
+                    sub.width,
+                    sub.height,
+                    bits.cast(),
+                    &bmi,
+                    0,
+                    0x00CC_0020,
+                )
+            };
+            if !win32_stretch_dibits_succeeded(r, rect[3]) {
+                return Err(WindowError::PresentFailed);
+            }
         }
+        self.bgra_damage
+            .mark_presented(0, w, h, alpha, &surface_plan);
+        Ok(())
     }
     pub(super) fn set_min_size(&mut self, min: Option<(u32, u32)>) {
         let state = unsafe { &mut *self.state };

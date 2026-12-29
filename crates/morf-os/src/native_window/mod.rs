@@ -847,6 +847,12 @@ pub enum NativeEvent {
     CloseRequested,
     Expose,
     OutboundDrag(crate::dnd::OutboundDragEvent),
+    /// Display refresh rate or scale metrics changed on the window's active output (including
+    /// same-scale monitor moves such as 60 Hz 100% -> 144 Hz 100% or live display-mode changes).
+    DisplayMetricsChanged {
+        refresh_hz: f64,
+        scale: f64,
+    },
 }
 
 /// Alias for the unified, causally ordered native input and window event stream.
@@ -934,13 +940,23 @@ impl NativeInputQueue {
         }
     }
 
-    /// Pushes `ev` into `out`, coalescing adjacent `PointerMove` events with identical modifiers.
+    /// Pushes `ev` into `out`, coalescing adjacent `PointerMove` events with identical modifiers
+    /// and adjacent `DisplayMetricsChanged` notifications.
     pub fn push_coalesced(out: &mut Vec<NativeEvent>, ev: NativeEvent) {
         if let NativeEvent::PointerMove(x, y, mods) = ev
             && let Some(NativeEvent::PointerMove(px, py, pmods)) = out.last_mut()
             && *pmods == mods
         {
             (*px, *py) = (x, y);
+            return;
+        }
+        if let NativeEvent::DisplayMetricsChanged { refresh_hz, scale } = ev
+            && let Some(NativeEvent::DisplayMetricsChanged {
+                refresh_hz: prev_hz,
+                scale: prev_scale,
+            }) = out.last_mut()
+        {
+            (*prev_hz, *prev_scale) = (refresh_hz, scale);
             return;
         }
         out.push(ev);
@@ -1125,7 +1141,8 @@ impl NativeInputQueue {
             | NativeEvent::PointerLeave
             | NativeEvent::KeyPassed { .. }
             | NativeEvent::Expose
-            | NativeEvent::OutboundDrag(_) => false,
+            | NativeEvent::OutboundDrag(_)
+            | NativeEvent::DisplayMetricsChanged { .. } => false,
         })
     }
 }
@@ -1921,6 +1938,504 @@ pub fn rgba8_to_premul_bgra8_slice(rgba: &[u8], alpha: CpuAlphaMode, dst: &mut [
 /// resizing `out` to match `rgba.len()`.
 pub fn rgba8_to_premul_bgra8(rgba: &[u8], alpha: CpuAlphaMode, out: &mut Vec<u8>) {
     rgba8_to_bgra8_for_surface(rgba, alpha, CpuSurfaceAlpha::AlphaAware, out);
+}
+
+/// Maximum number of sub-rectangles carried through a partial CPU presentation before falling
+/// back cleanly to a single full-frame upload/blit.
+pub(super) const CPU_DAMAGE_MAX_RECTS: usize = 16;
+
+/// Normalized partial-update plan for a CPU presentation frame (`[x, y, width, height]` in px).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CpuDamagePlan {
+    /// Non-empty damage input whose rects all clipped to zero area; no pixels need updating.
+    Empty,
+    /// Full-frame `[0, 0, width, height]` upload/blit.
+    Full,
+    /// Non-empty bounded list of clipped, non-zero sub-rectangles covering `<= 75%` of the frame.
+    Rects(Vec<[u32; 4]>),
+}
+
+impl CpuDamagePlan {
+    #[allow(dead_code)]
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(super) fn pixel_count(&self, w: u32, h: u32) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Full => (w as usize).saturating_mul(h as usize),
+            Self::Rects(rects) => rects
+                .iter()
+                .map(|r| (r[2] as usize).saturating_mul(r[3] as usize))
+                .sum(),
+        }
+    }
+}
+
+/// Clips `[x, y, rw, rh]` to `(0..w, 0..h)`, returning `None` when the intersection has zero area.
+#[inline]
+fn clip_damage_rect(r: [u32; 4], w: u32, h: u32) -> Option<[u32; 4]> {
+    let x0 = r[0].min(w);
+    let y0 = r[1].min(h);
+    let x1 = r[0].saturating_add(r[2]).min(w);
+    let y1 = r[1].saturating_add(r[3]).min(h);
+    let rw = x1.saturating_sub(x0);
+    let rh = y1.saturating_sub(y0);
+    (rw > 0 && rh > 0).then_some([x0, y0, rw, rh])
+}
+
+#[inline]
+fn rect_contains(outer: [u32; 4], inner: [u32; 4]) -> bool {
+    let ox1 = outer[0].saturating_add(outer[2]);
+    let oy1 = outer[1].saturating_add(outer[3]);
+    let ix1 = inner[0].saturating_add(inner[2]);
+    let iy1 = inner[1].saturating_add(inner[3]);
+    inner[0] >= outer[0] && inner[1] >= outer[1] && ix1 <= ox1 && iy1 <= oy1
+}
+
+#[inline]
+fn rect_overlap_or_edge_merge(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let ax1 = a[0].saturating_add(a[2]);
+    let ay1 = a[1].saturating_add(a[3]);
+    let bx1 = b[0].saturating_add(b[2]);
+    let by1 = b[1].saturating_add(b[3]);
+    let same_x = a[0] == b[0] && ax1 == bx1;
+    let same_y = a[1] == b[1] && ay1 == by1;
+    let overlaps = a[0] < bx1 && b[0] < ax1 && a[1] < by1 && b[1] < ay1;
+    let touches_y = same_x && (ay1 == b[1] || by1 == a[1]);
+    let touches_x = same_y && (ax1 == b[0] || bx1 == a[0]);
+    if overlaps || touches_x || touches_y {
+        let x0 = a[0].min(b[0]);
+        let y0 = a[1].min(b[1]);
+        let x1 = ax1.max(bx1);
+        let y1 = ay1.max(by1);
+        Some([x0, y0, x1 - x0, y1 - y0])
+    } else {
+        None
+    }
+}
+
+/// Inserts `rect` into `acc`, coalescing contained/overlapping/edge-sharing rects in place.
+fn push_coalesced_damage_rect(acc: &mut Vec<[u32; 4]>, mut rect: [u32; 4]) {
+    loop {
+        if acc.iter().any(|&existing| rect_contains(existing, rect)) {
+            return;
+        }
+        acc.retain(|&existing| !rect_contains(rect, existing));
+        if let Some(pos) = acc
+            .iter()
+            .position(|&existing| rect_overlap_or_edge_merge(existing, rect).is_some())
+        {
+            let existing = acc.swap_remove(pos);
+            if let Some(merged) = rect_overlap_or_edge_merge(existing, rect) {
+                rect = merged;
+                continue;
+            }
+        }
+        acc.push(rect);
+        return;
+    }
+}
+
+fn finalize_damage_rects(w: u32, h: u32, rects: Vec<[u32; 4]>) -> CpuDamagePlan {
+    if rects.is_empty() {
+        return CpuDamagePlan::Empty;
+    }
+    if rects.len() > CPU_DAMAGE_MAX_RECTS {
+        return CpuDamagePlan::Full;
+    }
+    let total_area = u64::from(w).saturating_mul(u64::from(h));
+    if total_area == 0 {
+        return CpuDamagePlan::Empty;
+    }
+    let mut damaged_area = 0u64;
+    for r in &rects {
+        if r[0] == 0 && r[1] == 0 && r[2] == w && r[3] == h {
+            return CpuDamagePlan::Full;
+        }
+        damaged_area = damaged_area.saturating_add(u64::from(r[2]).saturating_mul(u64::from(r[3])));
+    }
+    // Fall back to a single full-frame copy/blit when damaged area exceeds 75% of the surface.
+    if damaged_area.saturating_mul(4) > total_area.saturating_mul(3) {
+        return CpuDamagePlan::Full;
+    }
+    CpuDamagePlan::Rects(rects)
+}
+
+/// Normalizes an optional slice of `[x, y, rw, rh]` pixel damage rectangles for a `w x h` surface:
+/// - `None` or `Some(&[])` yields [`CpuDamagePlan::Full`] (safe full-frame upload).
+/// - Every rect is clamped to `(w, h)`; zero-area rects are dropped.
+/// - Overlapping/contained/shared-edge rects are coalesced.
+/// - Exceeding [`CPU_DAMAGE_MAX_RECTS`] or `75%` surface area falls back to [`CpuDamagePlan::Full`].
+pub(super) fn normalize_cpu_damage(w: u32, h: u32, damage: Option<&[[u32; 4]]>) -> CpuDamagePlan {
+    if w == 0 || h == 0 {
+        return CpuDamagePlan::Empty;
+    }
+    let Some(raw) = damage else {
+        return CpuDamagePlan::Full;
+    };
+    if raw.is_empty() {
+        return CpuDamagePlan::Full;
+    }
+    let mut acc = Vec::with_capacity(raw.len().min(CPU_DAMAGE_MAX_RECTS + 1));
+    for &r in raw {
+        if let Some(clipped) = clip_damage_rect(r, w, h) {
+            push_coalesced_damage_rect(&mut acc, clipped);
+            if acc.len() > CPU_DAMAGE_MAX_RECTS {
+                return CpuDamagePlan::Full;
+            }
+        }
+    }
+    finalize_damage_rects(w, h, acc)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum SlotPendingDamage {
+    #[default]
+    Clean,
+    Rects(Vec<[u32; 4]>),
+    Full,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CpuSlotState {
+    initialized: bool,
+    alpha: Option<CpuAlphaMode>,
+    pending: SlotPendingDamage,
+}
+
+/// Per-slot buffer-age damage tracker for 1-, 2-, or 3-buffered CPU presentation backends
+/// (Win32/Headless single-buffer, X11 double-buffered MIT-SHM, Wayland multi-slot `wl_shm`).
+///
+/// Guarantees:
+/// - Any newly allocated, resized, alpha-mode-changed, or invalidated slot always receives a
+///   `Full` copy before presentation so uninitialized backing pixels can never leak.
+/// - When reusing an older initialized slot (e.g. buffer age 2 on double buffering), the slot's
+///   copy plan is the union of all damage committed to other slots since its last update plus the
+///   current frame's damage, while the surface damage emitted to the compositor/server stays
+///   scoped to the current frame's delta.
+#[derive(Debug, Clone)]
+pub(super) struct CpuSlotDamageTracker<const N: usize> {
+    dims: (u32, u32),
+    surface_presented: bool,
+    slots: [CpuSlotState; N],
+}
+
+impl<const N: usize> Default for CpuSlotDamageTracker<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> CpuSlotDamageTracker<N> {
+    #[must_use]
+    pub(super) fn new() -> Self {
+        Self {
+            dims: (0, 0),
+            surface_presented: false,
+            slots: std::array::from_fn(|_| CpuSlotState::default()),
+        }
+    }
+
+    pub(super) fn invalidate_all(&mut self) {
+        self.surface_presented = false;
+        for slot in &mut self.slots {
+            slot.initialized = false;
+            slot.alpha = None;
+            slot.pending = SlotPendingDamage::Full;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn invalidate_slot(&mut self, idx: usize) {
+        if let Some(slot) = self.slots.get_mut(idx) {
+            slot.initialized = false;
+            slot.alpha = None;
+            slot.pending = SlotPendingDamage::Full;
+        }
+    }
+
+    /// Computes `(slot_copy_plan, surface_damage_plan)` for presenting `damage` into `slots[idx]`.
+    pub(super) fn plan_slot(
+        &mut self,
+        idx: usize,
+        w: u32,
+        h: u32,
+        alpha: CpuAlphaMode,
+        damage: Option<&[[u32; 4]]>,
+    ) -> (CpuDamagePlan, CpuDamagePlan) {
+        if self.dims != (w, h) {
+            self.invalidate_all();
+            self.dims = (w, h);
+        }
+        let frame_plan = normalize_cpu_damage(w, h, damage);
+        if !self.surface_presented {
+            return (CpuDamagePlan::Full, CpuDamagePlan::Full);
+        }
+        if matches!(frame_plan, CpuDamagePlan::Empty) {
+            return (CpuDamagePlan::Empty, CpuDamagePlan::Empty);
+        }
+        let slot = &self.slots[idx];
+        if !slot.initialized || slot.alpha != Some(alpha) {
+            return (CpuDamagePlan::Full, frame_plan);
+        }
+        let copy_plan = match (&slot.pending, &frame_plan) {
+            (SlotPendingDamage::Full, _) | (_, CpuDamagePlan::Full) => CpuDamagePlan::Full,
+            (SlotPendingDamage::Clean, CpuDamagePlan::Rects(rects)) => {
+                CpuDamagePlan::Rects(rects.clone())
+            }
+            (SlotPendingDamage::Rects(prev), CpuDamagePlan::Rects(curr)) => {
+                let mut merged =
+                    Vec::with_capacity((prev.len() + curr.len()).min(CPU_DAMAGE_MAX_RECTS + 1));
+                let mut overflow = false;
+                for &r in prev.iter().chain(curr.iter()) {
+                    if let Some(clipped) = clip_damage_rect(r, w, h) {
+                        push_coalesced_damage_rect(&mut merged, clipped);
+                        if merged.len() > CPU_DAMAGE_MAX_RECTS {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                }
+                if overflow {
+                    CpuDamagePlan::Full
+                } else {
+                    finalize_damage_rects(w, h, merged)
+                }
+            }
+            (_, CpuDamagePlan::Empty) => CpuDamagePlan::Empty,
+        };
+        (copy_plan, frame_plan)
+    }
+
+    /// Commits a successful presentation of `slots[idx]`, clearing its pending damage and
+    /// accumulating `surface_plan` into every other initialized slot's buffer-age history.
+    pub(super) fn mark_presented(
+        &mut self,
+        idx: usize,
+        w: u32,
+        h: u32,
+        alpha: CpuAlphaMode,
+        surface_plan: &CpuDamagePlan,
+    ) {
+        self.dims = (w, h);
+        self.surface_presented = true;
+        self.slots[idx].initialized = true;
+        self.slots[idx].alpha = Some(alpha);
+        self.slots[idx].pending = SlotPendingDamage::Clean;
+        for (j, other) in self.slots.iter_mut().enumerate() {
+            if j == idx || !other.initialized {
+                continue;
+            }
+            match surface_plan {
+                CpuDamagePlan::Empty => {}
+                CpuDamagePlan::Full => other.pending = SlotPendingDamage::Full,
+                CpuDamagePlan::Rects(rects) => match &mut other.pending {
+                    SlotPendingDamage::Full => {}
+                    SlotPendingDamage::Clean => {
+                        other.pending = SlotPendingDamage::Rects(rects.clone());
+                    }
+                    SlotPendingDamage::Rects(existing) => {
+                        let mut overflow = false;
+                        for &r in rects {
+                            if let Some(clipped) = clip_damage_rect(r, w, h) {
+                                push_coalesced_damage_rect(existing, clipped);
+                                if existing.len() > CPU_DAMAGE_MAX_RECTS {
+                                    overflow = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if overflow
+                            || matches!(
+                                finalize_damage_rects(w, h, existing.clone()),
+                                CpuDamagePlan::Full
+                            )
+                        {
+                            other.pending = SlotPendingDamage::Full;
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Converts a single clipped `[x, y, rw, rh]` pixel rectangle from tight-pitch `RGBA8` (`dims =
+/// (src_w, src_h)`) into `dst_bgra` (stride `dst_stride_bytes`), returning the number of pixels
+/// converted.
+#[allow(dead_code)]
+pub(super) fn rgba8_to_bgra8_for_surface_rect(
+    src_rgba: &[u8],
+    dims: (u32, u32),
+    dst_bgra: &mut [u8],
+    dst_stride_bytes: usize,
+    rect: [u32; 4],
+    alpha: CpuAlphaMode,
+    surface: CpuSurfaceAlpha,
+) -> usize {
+    let (src_w, src_h) = dims;
+    let Some([rx, ry, rw, rh]) = clip_damage_rect(rect, src_w, src_h) else {
+        return 0;
+    };
+    let src_stride = (src_w as usize).saturating_mul(4);
+    let row_bytes = (rw as usize).saturating_mul(4);
+    let x_byte = (rx as usize).saturating_mul(4);
+    for row in ry..(ry + rh) {
+        let src_off = (row as usize)
+            .saturating_mul(src_stride)
+            .saturating_add(x_byte);
+        let dst_off = (row as usize)
+            .saturating_mul(dst_stride_bytes)
+            .saturating_add(x_byte);
+        if let (Some(src_row), Some(dst_row)) = (
+            src_rgba.get(src_off..src_off + row_bytes),
+            dst_bgra.get_mut(dst_off..dst_off + row_bytes),
+        ) {
+            rgba8_to_bgra8_for_surface_slice(src_row, alpha, surface, dst_row);
+        }
+    }
+    (rw as usize).saturating_mul(rh as usize)
+}
+
+/// Converts `src_rgba` into `dst_bgra` for every pixel covered by `plan`, returning the number of
+/// pixels converted.
+#[allow(dead_code)]
+pub(super) fn rgba8_to_bgra8_for_surface_plan(
+    src_rgba: &[u8],
+    dims: (u32, u32),
+    dst_bgra: &mut [u8],
+    dst_stride_bytes: usize,
+    plan: &CpuDamagePlan,
+    alpha: CpuAlphaMode,
+    surface: CpuSurfaceAlpha,
+) -> usize {
+    let (src_w, src_h) = dims;
+    let src_stride = (src_w as usize).saturating_mul(4);
+    match plan {
+        CpuDamagePlan::Empty => 0,
+        CpuDamagePlan::Full => {
+            if dst_stride_bytes == src_stride && dst_bgra.len() >= src_rgba.len() {
+                rgba8_to_bgra8_for_surface_slice(
+                    src_rgba,
+                    alpha,
+                    surface,
+                    &mut dst_bgra[..src_rgba.len()],
+                );
+                (src_w as usize).saturating_mul(src_h as usize)
+            } else {
+                rgba8_to_bgra8_for_surface_rect(
+                    src_rgba,
+                    dims,
+                    dst_bgra,
+                    dst_stride_bytes,
+                    [0, 0, src_w, src_h],
+                    alpha,
+                    surface,
+                )
+            }
+        }
+        CpuDamagePlan::Rects(rects) => {
+            let mut converted = 0usize;
+            for &rect in rects {
+                converted = converted.saturating_add(rgba8_to_bgra8_for_surface_rect(
+                    src_rgba,
+                    dims,
+                    dst_bgra,
+                    dst_stride_bytes,
+                    rect,
+                    alpha,
+                    surface,
+                ));
+            }
+            converted
+        }
+    }
+}
+
+/// Copies `src_rgba` into tight-pitch `dst_rgba` for every pixel covered by `plan`.
+fn copy_rgba8_plan(src_rgba: &[u8], w: u32, h: u32, dst_rgba: &mut Vec<u8>, plan: &CpuDamagePlan) {
+    match plan {
+        CpuDamagePlan::Empty => {}
+        CpuDamagePlan::Full => {
+            dst_rgba.resize(src_rgba.len(), 0);
+            dst_rgba.copy_from_slice(src_rgba);
+        }
+        CpuDamagePlan::Rects(rects) => {
+            if dst_rgba.len() != src_rgba.len() {
+                dst_rgba.resize(src_rgba.len(), 0);
+                dst_rgba.copy_from_slice(src_rgba);
+                return;
+            }
+            let stride = (w as usize).saturating_mul(4);
+            for &rect in rects {
+                if let Some([rx, ry, rw, rh]) = clip_damage_rect(rect, w, h) {
+                    let row_bytes = (rw as usize).saturating_mul(4);
+                    let x_byte = (rx as usize).saturating_mul(4);
+                    for row in ry..(ry + rh) {
+                        let off = (row as usize).saturating_mul(stride).saturating_add(x_byte);
+                        if let (Some(src_row), Some(dst_row)) = (
+                            src_rgba.get(off..off + row_bytes),
+                            dst_rgba.get_mut(off..off + row_bytes),
+                        ) {
+                            dst_row.copy_from_slice(src_row);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Top-down Win32 DIB slice parameters for blitting a single clipped `[x, y, rw, rh]` sub-rect
+/// via `StretchDIBits` with `ySrc = 0` and `biHeight = -(rh as i32)`.
+///
+/// Shifting `lpvBits` by `byte_offset = ry * buf_w * 4` and setting `biHeight = -(rh as i32)`
+/// keeps `ySrc == 0 && SrcHeight == |biHeight|`, avoiding GDI top-down vs bottom-up `ySrc`
+/// driver discrepancies across Windows versions and Wine.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Win32DibSubrect {
+    pub(super) byte_offset: usize,
+    pub(super) bmi_width: i32,
+    pub(super) bmi_height: i32,
+    pub(super) dest_x: i32,
+    pub(super) dest_y: i32,
+    pub(super) src_x: i32,
+    pub(super) src_y: i32,
+    pub(super) width: i32,
+    pub(super) height: i32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn win32_dib_subrect_params(
+    buf_w: u32,
+    buf_h: u32,
+    rect: [u32; 4],
+) -> Option<Win32DibSubrect> {
+    let [rx, ry, rw, rh] = clip_damage_rect(rect, buf_w, buf_h)?;
+    let bmi_width = i32::try_from(buf_w).ok()?;
+    let width = i32::try_from(rw).ok()?;
+    let height = i32::try_from(rh).ok()?;
+    let bmi_height = height.checked_neg()?;
+    let dest_x = i32::try_from(rx).ok()?;
+    let dest_y = i32::try_from(ry).ok()?;
+    let byte_offset = (ry as usize).checked_mul(buf_w as usize)?.checked_mul(4)?;
+    Some(Win32DibSubrect {
+        byte_offset,
+        bmi_width,
+        bmi_height,
+        dest_x,
+        dest_y,
+        src_x: dest_x,
+        src_y: 0,
+        width,
+        height,
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -4212,6 +4727,13 @@ impl NativeWindow {
         }
     }
 
+    /// Configures whether a headless test window simulates a failing CPU present.
+    pub fn set_headless_present_error(&mut self, fail: bool) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.present_error = fail;
+        }
+    }
+
     /// Ensures an outer standalone Wayland `xdg_toplevel` host surface (which embeds a child
     /// `wl_subsurface` editor) has a valid `wl_shm` backing buffer attached and committed after
     /// `xdg_surface::configure` and on resize so strict compositors (e.g. KWin) map the window.
@@ -4510,6 +5032,23 @@ impl NativeWindow {
         Some(self.headless()?.last_alpha_mode)
     }
 
+    /// Last damage rectangle list applied on a headless test window (`None` when the last present
+    /// was a full-frame upload, `Some(rects)` when a partial damage-rect present ran).
+    #[must_use]
+    pub fn headless_last_present_damage(&self) -> Option<&[[u32; 4]]> {
+        self.headless()?.last_present_damage.as_deref()
+    }
+
+    /// Overrides the reported display refresh rate (Hz) on a headless test window.
+    pub fn set_headless_refresh_hz(&mut self, hz: f64) {
+        if let Backend::Headless(h) = &mut self.backend
+            && hz.is_finite()
+            && hz > 0.0
+        {
+            h.refresh_hz = hz;
+        }
+    }
+
     /// Start a read without waiting for remote selection owners.
     pub fn request_clipboard(&self) -> ClipboardResponse {
         if let Backend::Headless(h) = &self.backend
@@ -4576,7 +5115,7 @@ impl NativeWindow {
     }
 
     pub fn refresh_hz(&self) -> f64 {
-        dispatch!(&self.backend, _h => 60.0, w => w.refresh_hz())
+        dispatch!(&self.backend, h => h.refresh_hz, w => w.refresh_hz())
     }
 
     #[allow(unused_variables)]
@@ -4803,6 +5342,21 @@ impl NativeWindow {
         rgba: &[u8],
         alpha: CpuAlphaMode,
     ) -> Result<(), WindowError> {
+        self.present_rgba8_damage_with_alpha(width, height, rgba, alpha, None)
+    }
+
+    /// Presents an sRGB `RGBA8` pixel buffer with optional `[x, y, rw, rh]` physical pixel damage
+    /// rectangles. Passing `None` or an empty slice performs a full-frame upload/blit; backends
+    /// also force a full-frame upload whenever a backing buffer is newly allocated, resized, or
+    /// invalidated.
+    pub fn present_rgba8_damage_with_alpha(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        alpha: CpuAlphaMode,
+        damage: Option<&[[u32; 4]]>,
+    ) -> Result<(), WindowError> {
         let exp = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
@@ -4815,15 +5369,34 @@ impl NativeWindow {
         dispatch!(
             &mut self.backend,
             h => {
+                if h.present_error {
+                    h.damage_tracker.invalidate_all();
+                    return Err(WindowError::PresentFailed);
+                }
                 if !h.surface_ready || h.cpu_present_deferred {
+                    h.damage_tracker.invalidate_all();
                     return Ok(());
                 }
-                h.pixels.clear();
-                h.pixels.extend_from_slice(rgba);
+                if h.pixels_size != (width, height) || h.pixels.len() != rgba.len() {
+                    h.damage_tracker.invalidate_all();
+                    h.pixels_size = (width, height);
+                }
+                let (copy_plan, surface_plan) =
+                    h.damage_tracker.plan_slot(0, width, height, alpha, damage);
+                copy_rgba8_plan(rgba, width, height, &mut h.pixels, &copy_plan);
                 h.last_alpha_mode = alpha;
+                h.last_present_damage = match &surface_plan {
+                    CpuDamagePlan::Rects(rects) => Some(rects.clone()),
+                    CpuDamagePlan::Full => None,
+                    CpuDamagePlan::Empty => Some(Vec::new()),
+                };
+                if !surface_plan.is_empty() {
+                    h.damage_tracker
+                        .mark_presented(0, width, height, alpha, &surface_plan);
+                }
                 Ok(())
             },
-            w => w.present_rgba8_with_alpha(width, height, rgba, alpha)
+            w => w.present_rgba8_damage_with_alpha(width, height, rgba, alpha, damage)
         )
     }
 
@@ -7494,5 +8067,268 @@ mod tests {
         );
         // Cleanly release the detached worker so the test leaks no thread.
         let _ = unblock_tx.send(());
+    }
+
+    #[test]
+    fn cpu_damage_clipper_clamps_coalesces_and_falls_back_to_full() {
+        // None / empty slice -> Full (safe full-frame upload).
+        assert_eq!(normalize_cpu_damage(200, 100, None), CpuDamagePlan::Full);
+        assert_eq!(
+            normalize_cpu_damage(200, 100, Some(&[])),
+            CpuDamagePlan::Full
+        );
+
+        // Non-empty slice where every rect is zero-area or out of bounds -> Empty.
+        assert_eq!(
+            normalize_cpu_damage(
+                200,
+                100,
+                Some(&[[0, 0, 0, 10], [200, 10, 20, 20], [10, 100, 10, 10]])
+            ),
+            CpuDamagePlan::Empty
+        );
+
+        // Out-of-bounds clamping + overlapping/edge-touching coalescing.
+        assert_eq!(
+            normalize_cpu_damage(
+                200,
+                100,
+                Some(&[
+                    [190, 90, 50, 50], // clipped to [190, 90, 10, 10]
+                    [10, 10, 20, 20],
+                    [20, 10, 20, 20], // overlaps [10, 10, 20, 20] -> [10, 10, 30, 20]
+                    [10, 30, 30, 10], // touches bottom edge -> [10, 10, 30, 30]
+                    [15, 15, 5, 5],   // contained -> dropped
+                ])
+            ),
+            CpuDamagePlan::Rects(vec![[190, 90, 10, 10], [10, 10, 30, 30]])
+        );
+
+        // > 75% damaged surface area -> Full fallback (100x100 = 10_000 px, 7600 > 7500).
+        assert_eq!(
+            normalize_cpu_damage(100, 100, Some(&[[0, 0, 100, 76]])),
+            CpuDamagePlan::Full
+        );
+        // Exactly 75% stays partial.
+        assert_eq!(
+            normalize_cpu_damage(100, 100, Some(&[[0, 0, 100, 75]])),
+            CpuDamagePlan::Rects(vec![[0, 0, 100, 75]])
+        );
+
+        // Exceeding CPU_DAMAGE_MAX_RECTS disjoint rects -> Full fallback.
+        let many: Vec<[u32; 4]> = (0..=CPU_DAMAGE_MAX_RECTS as u32)
+            .map(|i| [i * 4, 0, 2, 2])
+            .collect();
+        assert_eq!(
+            normalize_cpu_damage(200, 200, Some(&many)),
+            CpuDamagePlan::Full
+        );
+    }
+
+    #[test]
+    fn cpu_slot_damage_tracker_multi_slot_buffer_age_produces_bit_exact_parity() {
+        let (w, h) = (64u32, 48u32);
+        let total_bytes = (w * h * 4) as usize;
+        let mut tracker = CpuSlotDamageTracker::<3>::new();
+        let mut slots = [
+            vec![0xAAu8; total_bytes],
+            vec![0xBBu8; total_bytes],
+            vec![0xCCu8; total_bytes],
+        ];
+        let mut rgba = vec![0u8; total_bytes];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off] = (x * 3) as u8;
+                rgba[off + 1] = (y * 5) as u8;
+                rgba[off + 2] = ((x ^ y) * 7) as u8;
+                rgba[off + 3] = if (x + y) % 5 == 0 { 128 } else { 255 };
+            }
+        }
+
+        let paint_rect = |buf: &mut [u8], r: [u32; 4], color: [u8; 4]| {
+            for y in r[1]..(r[1] + r[3]) {
+                for x in r[0]..(r[0] + r[2]) {
+                    let off = ((y * w + x) * 4) as usize;
+                    buf[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        };
+
+        let mut expected_bgra = Vec::new();
+        // Frame 1 into slot 0 (first frame -> forced Full).
+        let (copy1, surf1) =
+            tracker.plan_slot(0, w, h, CpuAlphaMode::Straight, Some(&[[4, 4, 8, 8]]));
+        assert_eq!(copy1, CpuDamagePlan::Full);
+        assert_eq!(surf1, CpuDamagePlan::Full);
+        rgba8_to_bgra8_for_surface_plan(
+            &rgba,
+            (w, h),
+            &mut slots[0],
+            (w * 4) as usize,
+            &copy1,
+            CpuAlphaMode::Straight,
+            CpuSurfaceAlpha::AlphaAware,
+        );
+        tracker.mark_presented(0, w, h, CpuAlphaMode::Straight, &surf1);
+        rgba8_to_premul_bgra8(&rgba, CpuAlphaMode::Straight, &mut expected_bgra);
+        assert_eq!(slots[0], expected_bgra);
+
+        // Frame 2 into slot 1 (uninitialized slot -> copy Full, surface damage = R2).
+        let r2 = [8, 8, 12, 10];
+        paint_rect(&mut rgba, r2, [200, 40, 20, 200]);
+        let (copy2, surf2) = tracker.plan_slot(1, w, h, CpuAlphaMode::Straight, Some(&[r2]));
+        assert_eq!(copy2, CpuDamagePlan::Full);
+        assert_eq!(surf2, CpuDamagePlan::Rects(vec![r2]));
+        rgba8_to_bgra8_for_surface_plan(
+            &rgba,
+            (w, h),
+            &mut slots[1],
+            (w * 4) as usize,
+            &copy2,
+            CpuAlphaMode::Straight,
+            CpuSurfaceAlpha::AlphaAware,
+        );
+        tracker.mark_presented(1, w, h, CpuAlphaMode::Straight, &surf2);
+        rgba8_to_premul_bgra8(&rgba, CpuAlphaMode::Straight, &mut expected_bgra);
+        assert_eq!(slots[1], expected_bgra);
+
+        // Frame 3 reuses slot 0 (buffer age 2): must copy union(R2, R3), surface damage = R3 only!
+        let r3 = [36, 20, 10, 12];
+        paint_rect(&mut rgba, r3, [20, 180, 90, 255]);
+        let (copy3, surf3) = tracker.plan_slot(0, w, h, CpuAlphaMode::Straight, Some(&[r3]));
+        assert_eq!(copy3, CpuDamagePlan::Rects(vec![r2, r3]));
+        assert_eq!(surf3, CpuDamagePlan::Rects(vec![r3]));
+        let converted = rgba8_to_bgra8_for_surface_plan(
+            &rgba,
+            (w, h),
+            &mut slots[0],
+            (w * 4) as usize,
+            &copy3,
+            CpuAlphaMode::Straight,
+            CpuSurfaceAlpha::AlphaAware,
+        );
+        assert_eq!(converted, (12 * 10) + (10 * 12));
+        tracker.mark_presented(0, w, h, CpuAlphaMode::Straight, &surf3);
+        rgba8_to_premul_bgra8(&rgba, CpuAlphaMode::Straight, &mut expected_bgra);
+        assert_eq!(
+            slots[0], expected_bgra,
+            "buffer-age slot 0 must match full frame bit-for-bit"
+        );
+
+        // Frame 4 into slot 2 (uninitialized 3rd slot -> copy Full, surface damage = R4).
+        let r4 = [2, 30, 8, 8];
+        paint_rect(&mut rgba, r4, [90, 50, 240, 150]);
+        let (copy4, surf4) = tracker.plan_slot(2, w, h, CpuAlphaMode::Straight, Some(&[r4]));
+        assert_eq!(copy4, CpuDamagePlan::Full);
+        assert_eq!(surf4, CpuDamagePlan::Rects(vec![r4]));
+        rgba8_to_bgra8_for_surface_plan(
+            &rgba,
+            (w, h),
+            &mut slots[2],
+            (w * 4) as usize,
+            &copy4,
+            CpuAlphaMode::Straight,
+            CpuSurfaceAlpha::AlphaAware,
+        );
+        tracker.mark_presented(2, w, h, CpuAlphaMode::Straight, &surf4);
+
+        // Frame 5 reuses slot 1 (buffer age 3: missed R3 and R4, now R5): must copy union(R3, R4, R5)!
+        let r5 = [48, 4, 6, 6];
+        paint_rect(&mut rgba, r5, [255, 255, 10, 255]);
+        let (copy5, surf5) = tracker.plan_slot(1, w, h, CpuAlphaMode::Straight, Some(&[r5]));
+        assert_eq!(copy5, CpuDamagePlan::Rects(vec![r3, r4, r5]));
+        assert_eq!(surf5, CpuDamagePlan::Rects(vec![r5]));
+        rgba8_to_bgra8_for_surface_plan(
+            &rgba,
+            (w, h),
+            &mut slots[1],
+            (w * 4) as usize,
+            &copy5,
+            CpuAlphaMode::Straight,
+            CpuSurfaceAlpha::AlphaAware,
+        );
+        tracker.mark_presented(1, w, h, CpuAlphaMode::Straight, &surf5);
+        rgba8_to_premul_bgra8(&rgba, CpuAlphaMode::Straight, &mut expected_bgra);
+        assert_eq!(
+            slots[1], expected_bgra,
+            "buffer-age slot 1 must match full frame bit-for-bit"
+        );
+
+        // Alpha-mode transition forces Full copy on reused slot.
+        let (copy_alpha, _) = tracker.plan_slot(1, w, h, CpuAlphaMode::Premultiplied, Some(&[r5]));
+        assert_eq!(copy_alpha, CpuDamagePlan::Full);
+    }
+
+    #[test]
+    fn partial_rect_conversion_handles_padded_stride_and_win32_dib_subrect_math() {
+        let (w, h) = (8u32, 6u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize {
+            rgba[i * 4] = (i * 7) as u8;
+            rgba[i * 4 + 1] = (i * 11) as u8;
+            rgba[i * 4 + 2] = (i * 13) as u8;
+            rgba[i * 4 + 3] = 200;
+        }
+        // Padded row stride (e.g. 40 bytes per row vs 32 tight).
+        let stride = 40usize;
+        let mut padded_dst = vec![0x55u8; stride * (h as usize)];
+        let rect = [2, 1, 4, 3];
+        let px = rgba8_to_bgra8_for_surface_rect(
+            &rgba,
+            (w, h),
+            &mut padded_dst,
+            stride,
+            rect,
+            CpuAlphaMode::Straight,
+            CpuSurfaceAlpha::Opaque,
+        );
+        assert_eq!(px, 12);
+        for row in 0..h {
+            for col in 0..w {
+                let d_off = (row as usize) * stride + (col as usize) * 4;
+                let s_off = ((row * w + col) * 4) as usize;
+                let inside = (2..6).contains(&col) && (1..4).contains(&row);
+                if inside {
+                    assert_eq!(
+                        &padded_dst[d_off..d_off + 4],
+                        &[
+                            rgba[s_off + 2],
+                            rgba[s_off + 1],
+                            rgba[s_off],
+                            rgba[s_off + 3]
+                        ]
+                    );
+                } else {
+                    assert_eq!(&padded_dst[d_off..d_off + 4], &[0x55; 4]);
+                }
+            }
+            // Padding bytes at end of row remain untouched.
+            let pad_off = (row as usize) * stride + (w as usize) * 4;
+            assert_eq!(&padded_dst[pad_off..pad_off + 8], &[0x55; 8]);
+        }
+
+        // Win32 top-down DIB subrect math: ySrc == 0, biHeight == -(rh), byte_offset == ry * w * 4.
+        let sub = win32_dib_subrect_params(1920, 1080, [100, 200, 32, 48]).expect("valid subrect");
+        assert_eq!(sub.byte_offset, 200 * 1920 * 4);
+        assert_eq!(sub.bmi_width, 1920);
+        assert_eq!(sub.bmi_height, -48);
+        assert_eq!(sub.dest_x, 100);
+        assert_eq!(sub.dest_y, 200);
+        assert_eq!(sub.src_x, 100);
+        assert_eq!(sub.src_y, 0);
+        assert_eq!(sub.width, 32);
+        assert_eq!(sub.height, 48);
+
+        // Edge clipping and out-of-bounds rejection.
+        let edge = win32_dib_subrect_params(100, 50, [90, 45, 30, 30]).expect("clipped subrect");
+        assert_eq!(
+            (edge.dest_x, edge.dest_y, edge.width, edge.height),
+            (90, 45, 10, 5)
+        );
+        assert_eq!(edge.bmi_height, -5);
+        assert_eq!(edge.byte_offset, 45 * 100 * 4);
+        assert!(win32_dib_subrect_params(100, 50, [100, 0, 10, 10]).is_none());
+        assert!(win32_dib_subrect_params(100, 50, [0, 0, 0, 10]).is_none());
     }
 }

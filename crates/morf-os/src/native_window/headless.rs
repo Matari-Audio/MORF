@@ -7,7 +7,11 @@ use std::sync::atomic::AtomicBool;
 #[derive(Debug)]
 pub(super) struct HeadlessState {
     pub(super) pixels: Vec<u8>,
+    pub(super) pixels_size: (u32, u32),
+    pub(super) damage_tracker: super::CpuSlotDamageTracker<1>,
+    pub(super) last_present_damage: Option<Vec<[u32; 4]>>,
     pub(super) last_alpha_mode: super::CpuAlphaMode,
+    pub(super) refresh_hz: f64,
     pub(super) wake: Arc<AtomicBool>,
     pub(super) clipboard: Option<String>,
     pub(super) clipboard_set_override: Option<bool>,
@@ -36,6 +40,7 @@ pub(super) struct HeadlessState {
     pub(super) bg_color: Option<[u8; 4]>,
     pub(super) last_gpu_prepare_size: Option<(u32, u32)>,
     pub(super) cpu_present_deferred: bool,
+    pub(super) present_error: bool,
     pub(super) first_frame_shown: bool,
     pub(super) visibility_snapshot: Option<super::WindowVisibilitySnapshot>,
     #[cfg(target_os = "linux")]
@@ -54,7 +59,11 @@ impl HeadlessState {
     ) -> Self {
         Self {
             pixels: vec![0; (w as usize).saturating_mul(h as usize).saturating_mul(4)],
+            pixels_size: (0, 0),
+            damage_tracker: super::CpuSlotDamageTracker::new(),
+            last_present_damage: None,
             last_alpha_mode: super::CpuAlphaMode::Straight,
+            refresh_hz: 60.0,
             wake: Arc::new(AtomicBool::new(false)),
             clipboard: None,
             clipboard_set_override: None,
@@ -87,6 +96,7 @@ impl HeadlessState {
             bg_color: None,
             last_gpu_prepare_size: None,
             cpu_present_deferred: false,
+            present_error: false,
             first_frame_shown: false,
             visibility_snapshot: None,
             #[cfg(target_os = "linux")]

@@ -9,9 +9,10 @@ use super::wayland_input::{
     WlClipboardSource, clipboard_source_listener, read_clipboard_pipe, sweep_clipboard_sources,
 };
 use super::{
-    NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeInputQueue, NativeKey,
-    NativeMods, RawSurfaceHandle, ResetReason, ScaleState, WindowError, apply_pointer_reset,
-    rgba8_to_premul_bgra8, wayland_button,
+    CpuDamagePlan, CpuSlotDamageTracker, CpuSurfaceAlpha, NativeButton, NativeButtons,
+    NativeCursor, NativeEvent, NativeInputQueue, NativeKey, NativeMods, RawSurfaceHandle,
+    ResetReason, ScaleState, WindowError, apply_pointer_reset, rgba8_to_bgra8_for_surface_plan,
+    wayland_button,
 };
 use rustix::event::epoll;
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
@@ -1513,6 +1514,7 @@ struct WaylandOutputTracker {
     effective_scale: i32,
     effective_refresh_hz: f64,
     scale_dirty: bool,
+    refresh_dirty: bool,
 }
 
 impl Default for WaylandOutputTracker {
@@ -1525,6 +1527,7 @@ impl Default for WaylandOutputTracker {
             effective_scale: 1,
             effective_refresh_hz: 60.0,
             scale_dirty: false,
+            refresh_dirty: false,
         }
     }
 }
@@ -1613,6 +1616,7 @@ impl WaylandOutputTracker {
 
     fn recompute(&mut self) {
         let prev_scale = self.effective_scale;
+        let prev_hz = self.effective_refresh_hz;
         let active_infos: Vec<WaylandOutputInfo> = self
             .active
             .iter()
@@ -1671,6 +1675,9 @@ impl WaylandOutputTracker {
         if self.effective_scale != prev_scale {
             self.scale_dirty = true;
         }
+        if (self.effective_refresh_hz - prev_hz).abs() > 0.05 {
+            self.refresh_dirty = true;
+        }
     }
 
     fn effective_phys(&self) -> Option<(u32, u32)> {
@@ -1689,6 +1696,15 @@ impl WaylandOutputTracker {
         if self.scale_dirty {
             self.scale_dirty = false;
             Some(self.effective_scale)
+        } else {
+            None
+        }
+    }
+
+    fn take_refresh_dirty(&mut self) -> Option<f64> {
+        if self.refresh_dirty {
+            self.refresh_dirty = false;
+            Some(self.effective_refresh_hz)
         } else {
             None
         }
@@ -2709,7 +2725,7 @@ pub(super) struct WaylandWindow {
     resizable: bool,
     pub(super) scale: f64,
     pub(super) wake: Arc<WakeFd>,
-    bgra: Vec<u8>,
+    shm_damage: CpuSlotDamageTracker<MAX_SHM_SLOTS>,
     last_transient: Option<String>,
     pending_activation: Option<Box<WlActDone>>,
     last_activation_token: Option<String>,
@@ -2914,7 +2930,7 @@ impl WaylandWindow {
             resizable: options.resizable,
             scale: 1.0,
             wake: Arc::new(WakeFd::new()),
-            bgra: Vec::new(),
+            shm_damage: CpuSlotDamageTracker::new(),
             last_transient: None,
             pending_activation: None,
             last_activation_token: None,
@@ -3270,6 +3286,7 @@ impl WaylandWindow {
         let shell = unsafe { &mut *win.xdg_state };
         let output_scale = shell.outputs.effective_scale();
         let _ = shell.outputs.take_scale_dirty();
+        let _ = shell.outputs.take_refresh_dirty();
         let scale = if input.received_fractional_scale {
             input.pending_preferred_scale = None;
             input
@@ -4500,6 +4517,7 @@ impl WaylandWindow {
         slot.w = w;
         slot.h = h;
         self.slots[idx] = slot;
+        self.shm_damage.invalidate_slot(idx);
         Ok(())
     }
 
@@ -4706,6 +4724,11 @@ impl WaylandWindow {
                 .fire_due_gated(Instant::now(), st.mods, &mut st.keys, &mut st.events);
             let mut pref = st.pending_preferred_scale.take();
             let has_override = st.scale_state.has_host_override();
+            let refresh_changed = if !self.xdg_state.is_null() {
+                unsafe { (*self.xdg_state).outputs.take_refresh_dirty() }
+            } else {
+                None
+            };
             if !self.xdg_state.is_null()
                 && let Some(out_scale) = unsafe { (*self.xdg_state).outputs.take_scale_dirty() }
                 && !st.received_fractional_scale
@@ -4715,7 +4738,7 @@ impl WaylandWindow {
                 pref = Some(eff);
             }
             st.events.drain_into(out);
-            if !has_override && let Some(eff) = pref {
+            let emitted_scale = if !has_override && let Some(eff) = pref {
                 self.scale = eff;
                 let layer_cfg = if !self.xdg_state.is_null() {
                     let xst = unsafe { &mut *self.xdg_state };
@@ -4726,6 +4749,20 @@ impl WaylandWindow {
                 };
                 emit_preferred_scale_and_layer_resize(out, ev_start, eff, layer_cfg);
                 self.pending_surface_geometry = true;
+                true
+            } else {
+                false
+            };
+            if let Some(hz) = refresh_changed
+                && !emitted_scale
+            {
+                NativeInputQueue::push_coalesced(
+                    out,
+                    NativeEvent::DisplayMetricsChanged {
+                        refresh_hz: hz,
+                        scale: self.scale,
+                    },
+                );
             }
         }
         if let Some((w, h)) = out[ev_start..].iter().rev().find_map(|e| match *e {
@@ -4737,15 +4774,27 @@ impl WaylandWindow {
     }
     #[allow(dead_code)]
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
-        self.present_rgba8_with_alpha(w, h, rgba, super::CpuAlphaMode::Straight)
+        self.present_rgba8_damage_with_alpha(w, h, rgba, super::CpuAlphaMode::Straight, None)
     }
 
+    #[allow(dead_code)]
     pub(super) fn present_rgba8_with_alpha(
         &mut self,
         w: u32,
         h: u32,
         rgba: &[u8],
         alpha: super::CpuAlphaMode,
+    ) -> Result<(), WindowError> {
+        self.present_rgba8_damage_with_alpha(w, h, rgba, alpha, None)
+    }
+
+    pub(super) fn present_rgba8_damage_with_alpha(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        alpha: super::CpuAlphaMode,
+        damage: Option<&[[u32; 4]]>,
     ) -> Result<(), WindowError> {
         if !self.readiness.can_commit_buffer() {
             if !self.disconnected {
@@ -4759,6 +4808,7 @@ impl WaylandWindow {
                 // Initial xdg/layer configure has not arrived yet; avoid committing an
                 // unconfigured buffer (Wayland protocol error) and wake once configure arrives.
                 self.last_cpu_present_deferred = true;
+                self.shm_damage.invalidate_all();
                 self.flush_track();
                 return Ok(());
             }
@@ -4785,43 +4835,94 @@ impl WaylandWindow {
                 // Compositor is holding all 3 slots; arm a redraw on the next `wl_buffer::release`
                 // and skip this frame gracefully instead of tripping fatal CPU present failure.
                 self.last_cpu_present_deferred = true;
+                self.shm_damage.invalidate_all();
                 self.shm_backpressure_waiting.store(true, Ordering::Release);
                 let _ = self.arm_frame_callback();
                 self.flush_track();
                 return Ok(());
             }
         };
-        if self.slots[idx].w != w
+        let needs_alloc = self.slots[idx].w != w
             || self.slots[idx].h != h
             || self.slots[idx].ptr.is_null()
-            || self.slots[idx].buffer.is_null()
-        {
-            self.alloc_slot(idx, w, h)
-                .map_err(|_| WindowError::PresentFailed)?;
-        }
-        rgba8_to_premul_bgra8(rgba, alpha, &mut self.bgra);
-        if self.bgra.len() > self.slots[idx].size {
+            || self.slots[idx].buffer.is_null();
+        if needs_alloc && self.alloc_slot(idx, w, h).is_err() {
+            self.shm_damage.invalidate_all();
             return Err(WindowError::PresentFailed);
         }
-        let dst = self.slots[idx].ptr.cast::<u8>();
-        self.apply_pending_surface_state(w, h);
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.bgra.as_ptr(), dst, self.bgra.len());
+        if rgba.len() > self.slots[idx].size {
+            self.shm_damage.invalidate_all();
+            return Err(WindowError::PresentFailed);
         }
+        let (copy_plan, surface_plan) = self.shm_damage.plan_slot(idx, w, h, alpha, damage);
+        if surface_plan.is_empty() {
+            self.last_cpu_present_deferred = false;
+            return Ok(());
+        }
+        // SAFETY: `slots[idx].ptr` is an mmap'd SHM region of `slots[idx].size >= rgba.len()` bytes
+        // and the slot is not busy (released by the compositor or newly allocated).
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(self.slots[idx].ptr.cast::<u8>(), rgba.len()) };
+        let _ = rgba8_to_bgra8_for_surface_plan(
+            rgba,
+            (w, h),
+            dst,
+            (w as usize).saturating_mul(4),
+            &copy_plan,
+            alpha,
+            CpuSurfaceAlpha::AlphaAware,
+        );
+        self.apply_pending_surface_state(w, h);
         self.attach_slot(idx);
-        unsafe {
-            let damage_op = if self.compositor_ver >= 4 { 9 } else { 2 };
-            (self.fns.marshal_flags)(
-                self.surface,
-                damage_op,
-                null(),
-                self.compositor_ver,
-                0,
-                0i32,
-                0i32,
-                w as i32,
-                h as i32,
-            );
+        let full_rect = [[0, 0, w, h]];
+        let emit_rects: &[[u32; 4]] = match &surface_plan {
+            CpuDamagePlan::Full => &full_rect,
+            CpuDamagePlan::Rects(rects) => rects.as_slice(),
+            CpuDamagePlan::Empty => &[],
+        };
+        if self.compositor_ver >= 4 {
+            for &[rx, ry, rw, rh] in emit_rects {
+                // SAFETY: `wl_surface::damage_buffer` (opcode 9) takes buffer pixel coords.
+                unsafe {
+                    (self.fns.marshal_flags)(
+                        self.surface,
+                        9,
+                        null(),
+                        self.compositor_ver,
+                        0,
+                        rx as i32,
+                        ry as i32,
+                        rw as i32,
+                        rh as i32,
+                    );
+                }
+            }
+        } else {
+            let inv_scale = 1.0 / self.scale.clamp(0.25, 8.0);
+            for &[rx, ry, rw, rh] in emit_rects {
+                let sx = (f64::from(rx) * inv_scale).floor().max(0.0) as i32;
+                let sy = (f64::from(ry) * inv_scale).floor().max(0.0) as i32;
+                let sx1 = (f64::from(rx.saturating_add(rw)) * inv_scale)
+                    .ceil()
+                    .max(f64::from(sx) + 1.0) as i32;
+                let sy1 = (f64::from(ry.saturating_add(rh)) * inv_scale)
+                    .ceil()
+                    .max(f64::from(sy) + 1.0) as i32;
+                // SAFETY: `wl_surface::damage` (opcode 2) takes surface-local coordinates.
+                unsafe {
+                    (self.fns.marshal_flags)(
+                        self.surface,
+                        2,
+                        null(),
+                        self.compositor_ver,
+                        0,
+                        sx,
+                        sy,
+                        (sx1 - sx).max(1),
+                        (sy1 - sy).max(1),
+                    );
+                }
+            }
         }
         let _ = self.arm_frame_callback();
         unsafe {
@@ -4829,9 +4930,12 @@ impl WaylandWindow {
         }
         let flush_rc = self.flush_track();
         if flush_rc < 0 && !self.wants_write {
+            self.shm_damage.invalidate_all();
             self.disconnected = true;
             return Err(WindowError::PresentFailed);
         }
+        self.shm_damage
+            .mark_presented(idx, w, h, alpha, &surface_plan);
         self.last_cpu_present_deferred = false;
         self.last_presented_slot = Some(idx);
         self.next_slot = (idx + 1) % MAX_SHM_SLOTS;
@@ -4902,6 +5006,7 @@ impl WaylandWindow {
         if self.slots[0].buffer.is_null() {
             return false;
         }
+        self.shm_damage.invalidate_slot(0);
         self.commit_standalone_host_surface_with_buffer(buf_w, buf_h, lw, lh, use_viewport);
         self.host_backdrop_size = Some((lw, lh));
         self.host_backdrop_seq = cur_seq;
@@ -6904,7 +7009,7 @@ mod tests {
             resizable: true,
             scale: 1.0,
             wake: Arc::new(WakeFd::new()),
-            bgra: Vec::new(),
+            shm_damage: CpuSlotDamageTracker::new(),
             last_transient: None,
             pending_activation: None,
             last_activation_token: None,
@@ -7194,7 +7299,7 @@ mod tests {
             resizable: true,
             scale: 1.0,
             wake: Arc::new(WakeFd::new()),
-            bgra: Vec::new(),
+            shm_damage: CpuSlotDamageTracker::new(),
             last_transient: None,
             pending_activation: None,
             last_activation_token: None,
@@ -7291,6 +7396,95 @@ mod tests {
         );
 
         win.slots[0].set_busy(false);
+        // Verify P1-04: allocation failure and fatal flush error both invalidate `shm_damage` so
+        // direct `present_rgba8_damage_with_alpha` callers never retain stale slot damage state.
+        let (pre_err_copy, _) = win.shm_damage.plan_slot(
+            0,
+            4,
+            4,
+            super::super::CpuAlphaMode::Straight,
+            Some(&[[0, 0, 1, 1]]),
+        );
+        assert!(
+            matches!(pre_err_copy, CpuDamagePlan::Rects(_)),
+            "slot 0 must track incremental damage before error injection"
+        );
+        win.next_slot = 0;
+        let big_rgba = vec![0u8; 8 * 8 * 4];
+        assert!(
+            matches!(
+                win.present_rgba8_damage_with_alpha(
+                    8,
+                    8,
+                    &big_rgba,
+                    super::super::CpuAlphaMode::Straight,
+                    Some(&[[0, 0, 2, 2]]),
+                ),
+                Err(WindowError::PresentFailed)
+            ),
+            "alloc_slot failure with null wl_shm must return PresentFailed"
+        );
+        assert_eq!(
+            win.shm_damage.plan_slot(
+                0,
+                4,
+                4,
+                super::super::CpuAlphaMode::Straight,
+                Some(&[[0, 0, 1, 1]]),
+            ),
+            (CpuDamagePlan::Full, CpuDamagePlan::Full),
+            "alloc_slot failure must invalidate shm_damage"
+        );
+
+        // Re-warm slot 0 with a clean flush, then inject fatal EPIPE flush failure.
+        FLUSH_MODE.with(|m| m.set(0));
+        win.wants_write = false;
+        win.next_slot = 0;
+        assert!(win.present_rgba8(4, 4, &rgba).is_ok());
+        win.slots[0].set_busy(false);
+        assert!(matches!(
+            win.shm_damage
+                .plan_slot(
+                    0,
+                    4,
+                    4,
+                    super::super::CpuAlphaMode::Straight,
+                    Some(&[[0, 0, 1, 1]])
+                )
+                .0,
+            CpuDamagePlan::Rects(_)
+        ));
+        FLUSH_MODE.with(|m| m.set(2)); // EPIPE fatal flush error
+        win.next_slot = 0;
+        assert!(
+            matches!(
+                win.present_rgba8_damage_with_alpha(
+                    4,
+                    4,
+                    &rgba,
+                    super::super::CpuAlphaMode::Straight,
+                    Some(&[[0, 0, 1, 1]]),
+                ),
+                Err(WindowError::PresentFailed)
+            ),
+            "fatal flush error must return PresentFailed"
+        );
+        assert!(win.disconnected);
+        assert_eq!(
+            win.shm_damage.plan_slot(
+                0,
+                4,
+                4,
+                super::super::CpuAlphaMode::Straight,
+                Some(&[[0, 0, 1, 1]]),
+            ),
+            (CpuDamagePlan::Full, CpuDamagePlan::Full),
+            "fatal flush error must invalidate shm_damage"
+        );
+        win.disconnected = false;
+        FLUSH_MODE.with(|m| m.set(0));
+        win.slots[0].set_busy(false);
+
         let role = std::mem::replace(&mut win.xdg_surface, null_mut());
         win.set_visible(true);
         win.xdg_surface = role;
@@ -7835,5 +8029,31 @@ mod tests {
         unsafe { wl_registry_global_remove((&raw mut reg).cast(), 0x9999usize as Ptr, 42) };
         assert!(reg.added_outputs.is_empty());
         assert!(reg.removed_names.is_empty());
+    }
+
+    #[test]
+    fn wayland_output_tracker_flags_refresh_dirty_on_same_scale_monitor_move() {
+        let mut tracker = WaylandOutputTracker::default();
+        let out_60 = 0x1001usize;
+        let out_144 = 0x1002usize;
+        tracker.register(1, out_60);
+        tracker.register(2, out_144);
+        tracker.update_scale(out_60, 1);
+        tracker.update_mode(out_60, (1920, 1080), Some(60.0));
+        tracker.update_scale(out_144, 1);
+        tracker.update_mode(out_144, (2560, 1440), Some(144.0));
+
+        tracker.on_surface_enter(out_60);
+        let _ = tracker.take_scale_dirty();
+        let _ = tracker.take_refresh_dirty();
+        assert_eq!(tracker.effective_scale(), 1);
+        assert_eq!(tracker.effective_refresh_hz(), 60.0);
+
+        // Same-scale move from 60 Hz 1x -> 144 Hz 1x must flag refresh_dirty while scale stays unchanged.
+        tracker.on_surface_enter(out_144);
+        tracker.on_surface_leave(out_60);
+        assert_eq!(tracker.take_scale_dirty(), None);
+        assert_eq!(tracker.take_refresh_dirty(), Some(144.0));
+        assert_eq!(tracker.take_refresh_dirty(), None);
     }
 }

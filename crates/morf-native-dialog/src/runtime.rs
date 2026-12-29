@@ -201,8 +201,200 @@ pub fn run_blocking(_request: &DialogRequest) -> DialogResult {
     Err("Native file dialogs are not supported on this platform".into())
 }
 
+/// Maximum bytes captured from a Linux dialog subprocess's `stderr` (bounded so verbose toolkit
+/// logs can never grow unboundedly while still capturing display/init errors).
+#[cfg(any(target_os = "linux", test))]
+const MAX_LINUX_DIALOG_STDERR_BYTES: usize = 4096;
+
+/// Maximum characters included from sanitized stderr in a surfaced dialog error string.
+#[cfg(any(target_os = "linux", test))]
+const MAX_LINUX_DIALOG_ERR_SUMMARY_CHARS: usize = 200;
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxDialogBackend {
+    Zenity,
+    Kdialog,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxDialogBackend {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Zenity => "zenity",
+            Self::Kdialog => "kdialog",
+        }
+    }
+}
+
+/// Parses newline-delimited dialog stdout paths while stripping ONLY line terminators (`\r`, `\n`),
+/// preserving valid leading and trailing spaces in filenames (e.g. `"  song  .wav "`).
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_dialog_paths(output: &str) -> Option<Vec<PathBuf>> {
+    let paths: Vec<PathBuf> = output
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// Normalizes captured stderr bytes into a single-line string with control characters and
+/// whitespace collapsed (WITHOUT display truncation) so failure signatures anywhere in the
+/// bounded 4 KiB capture are evaluated accurately before truncating for display.
+#[cfg(any(target_os = "linux", test))]
+fn normalize_linux_dialog_stderr(bytes: &[u8]) -> String {
+    let bounded = &bytes[..bytes.len().min(MAX_LINUX_DIALOG_STDERR_BYTES)];
+    let text = String::from_utf8_lossy(bounded);
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Truncates a normalized stderr string to at most [`MAX_LINUX_DIALOG_ERR_SUMMARY_CHARS`]
+/// characters, optionally starting from a character offset so a late fatal error stays visible.
+#[cfg(any(target_os = "linux", test))]
+fn truncate_linux_dialog_stderr_summary(normalized: &str, start_byte: usize) -> String {
+    let slice = normalized.get(start_byte..).unwrap_or(normalized);
+    slice
+        .chars()
+        .take(MAX_LINUX_DIALOG_ERR_SUMMARY_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Specific fatal failure signatures in `zenity`/`kdialog` stderr when exiting with code 1.
+/// Intentionally excludes overly broad tokens like `"error:"` so benign GTK CSS warnings
+/// (e.g. `Theme parsing error:`) on an ordinary user cancel do not false-positive.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_DIALOG_FATAL_STDERR_SIGNATURES: &[&str] = &[
+    "cannot open display",
+    "failed to open display",
+    "unable to init server",
+    "could not connect to display",
+    "couldn't connect to display",
+    "cannot connect to x server",
+    "could not load the qt platform plugin",
+    "no qt platform plugin could be initialized",
+    "gtk-critical",
+    "gdk-critical",
+    "g-io-error",
+    "segmentation fault",
+    "aborted",
+    "killed",
+    "fatal",
+    "permission denied",
+    "no such file",
+    "command not found",
+    "dbus",
+    "d-bus",
+    "failed to launch",
+];
+
+/// Returns the byte offset in `normalized_stderr` of the first fatal failure signature if stderr
+/// indicates a real display/toolkit/execution failure rather than benign desktop warnings.
+#[cfg(any(target_os = "linux", test))]
+fn find_linux_dialog_failure_offset(normalized_stderr: &str) -> Option<usize> {
+    if normalized_stderr.is_empty() {
+        return None;
+    }
+    let lower = normalized_stderr.to_ascii_lowercase();
+    LINUX_DIALOG_FATAL_STDERR_SIGNATURES
+        .iter()
+        .filter_map(|needle| lower.find(needle))
+        .min()
+}
+
+/// Classifies the completed result of a `zenity`/`kdialog` subprocess:
+/// - `exit 0`: parses newline-delimited paths (preserving leading/trailing spaces) and propagates
+///   any `stdout` I/O error instead of silently ignoring it.
+/// - `exit 1` with empty/benign stderr: documented user cancel (`Ok(None)`).
+/// - `exit 1` with fatal display/toolkit stderr (evaluated over the full bounded 4 KiB capture
+///   before display truncation), any other non-zero exit code (e.g. `255`/`-1`, `5`, `2`, `127`),
+///   or termination by signal (`exit_code == None`): returns an honest `Err(...)` with a sanitized
+///   message.
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_dialog_result(
+    backend: LinuxDialogBackend,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    stdout_res: Result<&str, &str>,
+    stderr_bytes: &[u8],
+) -> DialogResult {
+    let name = backend.name();
+    let normalized_stderr = normalize_linux_dialog_stderr(stderr_bytes);
+    match exit_code {
+        Some(0) => {
+            let output = stdout_res
+                .map_err(|err| format!("Linux file dialog ({name}) stdout read failed: {err}"))?;
+            Ok(parse_linux_dialog_paths(output))
+        }
+        Some(1) => {
+            if let Some(match_offset) = find_linux_dialog_failure_offset(&normalized_stderr) {
+                let start = if normalized_stderr[..match_offset].chars().count()
+                    < MAX_LINUX_DIALOG_ERR_SUMMARY_CHARS / 2
+                {
+                    0
+                } else {
+                    match_offset
+                };
+                let summary = truncate_linux_dialog_stderr_summary(&normalized_stderr, start);
+                Err(format!(
+                    "Linux file dialog ({name}) failed (exit 1): {summary}"
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        Some(code) => {
+            let stderr_summary = truncate_linux_dialog_stderr_summary(&normalized_stderr, 0);
+            if stderr_summary.is_empty() {
+                Err(format!(
+                    "Linux file dialog ({name}) failed with exit code {code}"
+                ))
+            } else {
+                Err(format!(
+                    "Linux file dialog ({name}) failed with exit code {code}: {stderr_summary}"
+                ))
+            }
+        }
+        None => {
+            let stderr_summary = truncate_linux_dialog_stderr_summary(&normalized_stderr, 0);
+            let sig_desc = match signal {
+                Some(sig) => format!("terminated by signal {sig}"),
+                None => "terminated abnormally".to_string(),
+            };
+            if stderr_summary.is_empty() {
+                Err(format!("Linux file dialog ({name}) {sig_desc}"))
+            } else {
+                Err(format!(
+                    "Linux file dialog ({name}) {sig_desc}: {stderr_summary}"
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn spawn_linux_subprocess(request: &DialogRequest) -> Result<std::process::Child, String> {
+fn spawn_linux_subprocess(
+    request: &DialogRequest,
+) -> Result<(std::process::Child, LinuxDialogBackend), String> {
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new("zenity");
@@ -210,7 +402,7 @@ fn spawn_linux_subprocess(request: &DialogRequest) -> Result<std::process::Child
         .arg(format!("--title={}", request.title))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     match &request.kind {
         DialogKind::OpenFile { multiple } => {
             if *multiple {
@@ -247,7 +439,7 @@ fn spawn_linux_subprocess(request: &DialogRequest) -> Result<std::process::Child
         }
     }
     if let Ok(child) = cmd.spawn() {
-        return Ok(child);
+        return Ok((child, LinuxDialogBackend::Zenity));
     }
 
     let mut kcmd = Command::new("kdialog");
@@ -255,7 +447,7 @@ fn spawn_linux_subprocess(request: &DialogRequest) -> Result<std::process::Child
         .arg(&request.title)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     match &request.kind {
         DialogKind::OpenFile { multiple } => {
             kcmd.arg("--getopenfilename");
@@ -276,24 +468,28 @@ fn spawn_linux_subprocess(request: &DialogRequest) -> Result<std::process::Child
         kcmd.arg(".");
     }
     kcmd.spawn()
+        .map(|child| (child, LinuxDialogBackend::Kdialog))
         .map_err(|err| format!("Could not launch Linux file chooser (zenity/kdialog): {err}"))
 }
 
 #[cfg(target_os = "linux")]
-fn run_linux_subprocess(request: &DialogRequest, cancel: &DialogCancel) -> Option<DialogResult> {
-    use std::io::Read as _;
+struct LinuxSubprocessOutput {
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    stdout_res: Result<String, String>,
+    stderr_bytes: Vec<u8>,
+}
 
-    if morf_os::external::denied() {
-        return Some(Ok(None));
-    }
-    if cancel.is_cancelled() {
-        return None;
-    }
-    let mut child = match spawn_linux_subprocess(request) {
-        Ok(child) => child,
-        Err(err) => return Some(Err(err)),
-    };
+#[cfg(target_os = "linux")]
+fn collect_linux_subprocess_output(
+    mut child: std::process::Child,
+    cancel: &DialogCancel,
+) -> Option<Result<LinuxSubprocessOutput, String>> {
+    use std::io::Read as _;
+    use std::os::unix::process::ExitStatusExt as _;
+
     let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
     let gate = Arc::new(Mutex::new(Some(child)));
     let kill_gate = Arc::clone(&gate);
     cancel.on_cancel(move || {
@@ -306,10 +502,37 @@ fn run_linux_subprocess(request: &DialogRequest, cancel: &DialogCancel) -> Optio
         }
     });
 
+    // Drain `stderr` concurrently (bounded at 4 KiB in memory, overflowing into `io::sink`) so a
+    // verbose child process can never deadlock waiting on a full stderr pipe while we read stdout.
+    let stderr_thread = stderr.map(|mut pipe| {
+        std::thread::Builder::new()
+            .name("morf-file-dialog-stderr".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe
+                    .by_ref()
+                    .take(MAX_LINUX_DIALOG_STDERR_BYTES as u64)
+                    .read_to_end(&mut buf);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                buf
+            })
+            .ok()
+    });
+
     let mut output = String::new();
-    if let Some(mut stdout) = stdout {
-        let _ = stdout.read_to_string(&mut output);
-    }
+    let stdout_res = match stdout {
+        Some(mut pipe) => pipe
+            .read_to_string(&mut output)
+            .map(|_| output)
+            .map_err(|err| err.to_string()),
+        None => Ok(output),
+    };
+
+    let stderr_bytes = stderr_thread
+        .flatten()
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+
     // Only this worker reaps the child, including after a cancellation.
     let mut child = gate.lock().unwrap_or_else(PoisonError::into_inner).take()?;
     let status = match child.wait() {
@@ -319,16 +542,37 @@ fn run_linux_subprocess(request: &DialogRequest, cancel: &DialogCancel) -> Optio
     if cancel.is_cancelled() {
         return None;
     }
-    if !status.success() {
+    Some(Ok(LinuxSubprocessOutput {
+        exit_code: status.code(),
+        signal: status.signal(),
+        stdout_res,
+        stderr_bytes,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_subprocess(request: &DialogRequest, cancel: &DialogCancel) -> Option<DialogResult> {
+    if morf_os::external::denied() {
         return Some(Ok(None));
     }
-    let paths: Vec<PathBuf> = output
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect();
-    Some(Ok((!paths.is_empty()).then_some(paths)))
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let (child, backend) = match spawn_linux_subprocess(request) {
+        Ok(spawned) => spawned,
+        Err(err) => return Some(Err(err)),
+    };
+    let collected = match collect_linux_subprocess_output(child, cancel)? {
+        Ok(out) => out,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(classify_linux_dialog_result(
+        backend,
+        collected.exit_code,
+        collected.signal,
+        collected.stdout_res.as_deref().map_err(String::as_str),
+        &collected.stderr_bytes,
+    ))
 }
 
 /// Single-active-dialog non-blocking slot for editor views.
@@ -1320,5 +1564,170 @@ mod tests {
         assert_eq!(req.directory, Some(PathBuf::from("/tmp")));
         assert_eq!(req.filters.len(), 1);
         assert_eq!(req.filters[0].extensions, vec!["wav", "flac"]);
+    }
+
+    #[test]
+    fn linux_dialog_cancel_vs_error_and_trailing_space_paths() {
+        // (a) Documented user cancel (exit 1 with empty or benign GTK theme stderr) -> Ok(None).
+        assert_eq!(
+            classify_linux_dialog_result(LinuxDialogBackend::Zenity, Some(1), None, Ok(""), b""),
+            Ok(None)
+        );
+        assert_eq!(
+            classify_linux_dialog_result(
+                LinuxDialogBackend::Zenity,
+                Some(1),
+                None,
+                Ok(""),
+                b"Gtk-Message: 12:00:00.000: Failed to load module \"canberra-gtk-module\"\n"
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            classify_linux_dialog_result(LinuxDialogBackend::Kdialog, Some(1), None, Ok(""), b""),
+            Ok(None)
+        );
+
+        // (b) Crash / signal / error exit codes / fatal display stderr / stdout read error -> Err(...).
+        let sig_err = classify_linux_dialog_result(
+            LinuxDialogBackend::Zenity,
+            None,
+            Some(11),
+            Ok(""),
+            b"Segmentation fault\n",
+        )
+        .expect_err("signal termination must return Err");
+        assert!(sig_err.contains("signal 11"), "got: {sig_err}");
+
+        let exit255 = classify_linux_dialog_result(
+            LinuxDialogBackend::Zenity,
+            Some(255),
+            None,
+            Ok(""),
+            b"Gtk-WARNING **: cannot open display: :99\r\n\x07",
+        )
+        .expect_err("zenity exit 255 must return Err");
+        assert!(exit255.contains("exit code 255"), "got: {exit255}");
+        assert!(exit255.contains("cannot open display"), "got: {exit255}");
+        assert!(
+            !exit255.chars().any(char::is_control),
+            "stderr must be sanitized"
+        );
+
+        let exit5 =
+            classify_linux_dialog_result(LinuxDialogBackend::Zenity, Some(5), None, Ok(""), b"")
+                .expect_err("zenity exit 5 must return Err");
+        assert!(exit5.contains("exit code 5"), "got: {exit5}");
+
+        let fatal_exit1 = classify_linux_dialog_result(
+            LinuxDialogBackend::Zenity,
+            Some(1),
+            None,
+            Ok(""),
+            b"Unable to init server: Could not connect: Connection refused\n",
+        )
+        .expect_err("exit 1 with fatal display error must return Err, not Ok(None)");
+        assert!(
+            fatal_exit1.contains("Unable to init server"),
+            "got: {fatal_exit1}"
+        );
+
+        let io_err = classify_linux_dialog_result(
+            LinuxDialogBackend::Kdialog,
+            Some(0),
+            None,
+            Err("invalid UTF-8"),
+            b"",
+        )
+        .expect_err("stdout read error must return Err");
+        assert!(io_err.contains("stdout read failed"), "got: {io_err}");
+
+        // Long stderr is cleanly bounded and sanitized.
+        let huge_stderr = vec![b'E'; MAX_LINUX_DIALOG_STDERR_BYTES * 2];
+        let bounded =
+            truncate_linux_dialog_stderr_summary(&normalize_linux_dialog_stderr(&huge_stderr), 0);
+        assert_eq!(bounded.len(), MAX_LINUX_DIALOG_ERR_SUMMARY_CHARS);
+
+        // (c) Filenames with leading/trailing spaces survive round-trip intact (only \r/\n stripped).
+        let spaced = classify_linux_dialog_result(
+            LinuxDialogBackend::Zenity,
+            Some(0),
+            None,
+            Ok("  song  .wav \n/tmp/  lead and trail  .flac \r\n"),
+            b"",
+        )
+        .expect("exit 0 must succeed")
+        .expect("paths must be Some");
+        assert_eq!(
+            spaced,
+            vec![
+                PathBuf::from("  song  .wav "),
+                PathBuf::from("/tmp/  lead and trail  .flac "),
+            ]
+        );
+
+        // (d) Benign GTK CSS Theme parsing warning on exit 1 MUST stay Ok(None) (user cancel).
+        assert_eq!(
+            classify_linux_dialog_result(
+                LinuxDialogBackend::Zenity,
+                Some(1),
+                None,
+                Ok(""),
+                b"Gtk-WARNING **: 12:00:00.000: Theme parsing error: gtk.css:1:0: Expected a valid selector\n"
+            ),
+            Ok(None),
+            "benign GTK Theme parsing error on exit 1 must not be misclassified as dialog failure"
+        );
+
+        // (e) Late fatal error appearing past 200 bytes of verbose GTK warnings (still inside 4 KiB
+        // capture) MUST be classified as Err(...), not truncated into Ok(None)!
+        let mut late_stderr = "Gtk-WARNING **: Theme parsing error: gtk.css:1:0: padding warning\n"
+            .repeat(6)
+            .into_bytes();
+        assert!(late_stderr.len() > MAX_LINUX_DIALOG_ERR_SUMMARY_CHARS);
+        late_stderr.extend_from_slice(b"Gtk-WARNING **: cannot open display: :99\n");
+        let late_err = classify_linux_dialog_result(
+            LinuxDialogBackend::Zenity,
+            Some(1),
+            None,
+            Ok(""),
+            &late_stderr,
+        )
+        .expect_err("fatal display error past 200 bytes must still return Err");
+        assert!(
+            late_err.contains("cannot open display"),
+            "late fatal signature must be preserved in summary, got: {late_err}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_dialog_subprocess_drains_large_stdout_and_stderr_without_pipe_deadlock() {
+        use std::process::{Command, Stdio};
+
+        // Emit > 128 KiB to stderr BEFORE emitting > 128 KiB to stdout (exceeding the Linux 64 KiB
+        // pipe buffer on both pipes) to prove concurrent stderr draining prevents deadlock.
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'E' >&2; dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'A'")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn pipe-stress subprocess");
+
+        let cancel = DialogCancel::new();
+        let collected = collect_linux_subprocess_output(child, &cancel)
+            .expect("subprocess should not be cancelled")
+            .expect("subprocess should complete without I/O error");
+        assert_eq!(collected.exit_code, Some(0));
+        assert_eq!(collected.signal, None);
+        let stdout = collected.stdout_res.expect("stdout must read cleanly");
+        assert_eq!(stdout.len(), 128 * 1024);
+        assert_eq!(
+            collected.stderr_bytes.len(),
+            MAX_LINUX_DIALOG_STDERR_BYTES,
+            "captured stderr must be capped at 4 KiB while draining the rest of the pipe"
+        );
     }
 }

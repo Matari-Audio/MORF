@@ -1387,6 +1387,11 @@ pub struct MorfEditor<V: View> {
     /// on GPU or successful `present_rgba8` on CPU). Used to ensure static shrinks cannot skip
     /// presentation when `damage` is `FrameDamage::None`.
     presented_phys_size: Option<(u32, u32)>,
+    /// True once the most recent completed present used the CPU path (reset on GPU present,
+    /// resize, or surface detach so GPU -> CPU fallback transitions always force a full-frame blit).
+    last_present_was_cpu: bool,
+    /// Most recently recorded `(display_hz, display_scale_pct)` telemetry pair.
+    last_recorded_display_metrics: Option<(u32, u32)>,
     /// Last sRGB 8-bit RGBA background color pushed to `NativeWindow::set_background_color`.
     last_window_bg_rgba: Option<[u8; 4]>,
     declared_min: (u32, u32),
@@ -2827,6 +2832,8 @@ impl<V: View> MorfEditor<V> {
                 phys_width,
                 phys_height,
                 presented_phys_size: None,
+                last_present_was_cpu: false,
+                last_recorded_display_metrics: Some((display_hz, display_scale_pct)),
                 last_window_bg_rgba: Some(initial_bg_rgba),
                 declared_min: (1, 1),
                 max_size: None,
@@ -3002,6 +3009,13 @@ impl<V: View> MorfEditor<V> {
         sink: Rc<RefCell<Vec<moose_core::diagnostics::UiHealthRecord>>>,
     ) {
         self.ui_health_test_sink = Some(sink);
+    }
+
+    /// Emits a sanitized, path-free `ui_health_v1` record for a native file-dialog execution
+    /// failure (for example, when a Linux dialog helper crashes or fails to open a display rather
+    /// than being cancelled by the user).
+    pub fn record_dialog_failure(&self) {
+        self.emit_ui_health(self.ui_health.record_dialog_failure());
     }
 
     /// Emits a `ui_health_v1` record strictly through this editor's explicitly bound
@@ -3680,6 +3694,7 @@ impl<V: View> MorfEditor<V> {
                     if scale_changed
                         && self.last_refused_scale_request == Some((ns.to_bits(), prev_logical))
                     {
+                        self.sync_display_info_if_changed(None);
                         return Ok(false);
                     }
                     let host_accepted =
@@ -3733,9 +3748,16 @@ impl<V: View> MorfEditor<V> {
                             ),
                         );
                     }
+                } else {
+                    self.sync_display_info_if_changed(None);
                 }
             }
             NativeEvent::ScaleChanged(_) => {}
+            NativeEvent::DisplayMetricsChanged { refresh_hz, .. } => {
+                let override_hz =
+                    (refresh_hz.is_finite() && refresh_hz > 0.0).then_some(refresh_hz);
+                self.sync_display_info_if_changed(override_hz);
+            }
             NativeEvent::PointerMove(x, y, mods) => {
                 let pos = self.to_logical_pos(x, y);
                 self.ui_health.on_pointer_move([pos.x, pos.y]);
@@ -4422,24 +4444,22 @@ impl<V: View> MorfEditor<V> {
             if !surface_ready {
                 self.deferred_present_until_ready = true;
                 self.gpu_force_full = true;
+                self.last_present_was_cpu = false;
                 return Ok(false);
             }
             if !gpu_draws && (self.explicitly_hidden || self.reported_surface_occluded()) {
                 self.cpu_present_deferred_occluded = true;
                 self.gpu_force_full = true;
+                self.last_present_was_cpu = false;
                 return Ok(false);
             }
             if self.unseen_retry.is_some() || self.busy_backoff.is_some() {
                 self.retry_frames = self.retry_frames.saturating_add(1);
                 self.gpu_force_full = true;
+                self.last_present_was_cpu = false;
                 return Ok(false);
             }
-            if !self.present_frame_with_policy(
-                eff_scale,
-                needs_expose && self.first_visible_pending(),
-                cpu_rasterized,
-                true,
-            )? {
+            if !self.present_frame_with_policy(eff_scale, needs_expose, cpu_rasterized, true)? {
                 return Ok(false);
             }
             let frame_elapsed = frame_start.elapsed();
@@ -4520,10 +4540,12 @@ impl<V: View> MorfEditor<V> {
     ) -> Result<bool, WindowError> {
         if !self.window.surface_ready() {
             self.deferred_present_until_ready = true;
+            self.last_present_was_cpu = false;
             return Ok(false);
         }
         if self.phys_width == 0 || self.phys_height == 0 {
             self.gpu_force_full = true;
+            self.last_present_was_cpu = false;
             return Ok(false);
         }
         let probe = self.ui_probe.clone();
@@ -4565,7 +4587,9 @@ impl<V: View> MorfEditor<V> {
             }
             false
         };
-        if !gpu_presented {
+        if gpu_presented {
+            self.last_present_was_cpu = false;
+        } else {
             #[cfg(test)]
             let require_gpu = enforce_gpu_required
                 && morf_hal_native::gpu_required()
@@ -4578,7 +4602,7 @@ impl<V: View> MorfEditor<V> {
             if want_gpu && require_gpu {
                 return Err(WindowError::PresentFailed);
             }
-            self.present_cpu_after_detach_inner(cpu_already_rasterized)?;
+            self.present_cpu_after_detach_inner(cpu_already_rasterized, force_full)?;
         }
         let present_outcome = gpu_presented.then(|| self.gpu.last_present_outcome());
         let preflight_skipped = gpu_presented
@@ -4597,19 +4621,26 @@ impl<V: View> MorfEditor<V> {
     fn present_cpu_after_detach_inner(
         &mut self,
         already_rasterized: bool,
+        force_full: bool,
     ) -> Result<(), WindowError> {
         let probe = self.ui_probe.clone();
         let _stage = probe.enter_static_stage(WatchdogStage::UiPresent);
         self.detach_gpu_surface_for_cpu_fallback(None);
         debug_assert!(!self.has_live_wayland_gpu_surface());
-        self.present_cpu_inner(already_rasterized)
+        self.present_cpu_inner(already_rasterized, force_full)
     }
 
     /// Rasterizes the scene on the CPU if the last pass did not already rasterize it into
-    /// `self.pixmap`, enforces the straight-alpha sRGB tight-pitch pixel contract, and blits.
-    fn present_cpu_inner(&mut self, already_rasterized: bool) -> Result<(), WindowError> {
+    /// `self.pixmap`, enforces the straight-alpha sRGB tight-pitch pixel contract, and blits
+    /// using the renderer's physical pixel damage rectangles on steady-state CPU frames.
+    fn present_cpu_inner(
+        &mut self,
+        already_rasterized: bool,
+        force_full: bool,
+    ) -> Result<(), WindowError> {
         if !self.window.surface_ready() {
             self.deferred_present_until_ready = true;
+            self.last_present_was_cpu = false;
             return Ok(());
         }
         let resized =
@@ -4637,9 +4668,11 @@ impl<V: View> MorfEditor<V> {
             } else {
                 None
             };
+        let mut rebuilt_pixmap = false;
         let contract = match contract {
             Some(c) => c,
             None => {
+                rebuilt_pixmap = true;
                 diagnostics::log_event(
                     "warn",
                     "gpu.cpu_fallback_pixmap_rebuilt",
@@ -4670,14 +4703,35 @@ impl<V: View> MorfEditor<V> {
         if self.backdrop == Backdrop::Opaque {
             self.sync_window_background_color(self.renderer.clear_color());
         }
-        self.window.present_rgba8_with_alpha(
+        let full_present = force_full
+            || resized
+            || rebuilt_pixmap
+            || !self.last_present_was_cpu
+            || self.presented_phys_size != Some((self.phys_width, self.phys_height));
+        let damage_rects: Vec<[u32; 4]> = if full_present {
+            Vec::new()
+        } else {
+            self.renderer
+                .damage_px(self.phys_width, self.phys_height)
+                .collect()
+        };
+        let damage = (!full_present && !damage_rects.is_empty()).then_some(damage_rects.as_slice());
+        let present_res = self.window.present_rgba8_damage_with_alpha(
             self.phys_width,
             self.phys_height,
             self.pixmap.data(),
             map_cpu_alpha_mode(contract.alpha_mode),
-        )?;
-        if !self.window.cpu_present_deferred() {
+            damage,
+        );
+        if let Err(err) = present_res {
+            self.last_present_was_cpu = false;
+            return Err(err);
+        }
+        if self.window.cpu_present_deferred() {
+            self.last_present_was_cpu = false;
+        } else {
             self.presented_phys_size = Some((self.phys_width, self.phys_height));
+            self.last_present_was_cpu = true;
         }
         Ok(())
     }
@@ -5172,11 +5226,36 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
-    fn record_display_info(&self, mode: &str) {
-        let (hz, scale_pct) = display_metrics(&self.window, self.scale);
+    fn current_display_mode_name(&self) -> &'static str {
+        if self.gpu_surface_attached && !self.gpu_policy.is_cpu_locked() {
+            self.gpu.swapchain_mode_name()
+        } else {
+            "Software"
+        }
+    }
+
+    fn record_display_info_values(&mut self, mode: &str, hz: u32, scale_pct: u32) {
+        self.last_recorded_display_metrics = Some((hz, scale_pct));
         match &self.diag_session {
             Some(s) => s.record_display_info(mode, hz, scale_pct),
             None => moose_core::diagnostics::record_display_info(mode, hz, scale_pct),
+        }
+    }
+
+    fn record_display_info(&mut self, mode: &str) {
+        let (hz, scale_pct) = display_metrics(&self.window, self.scale);
+        self.record_display_info_values(mode, hz, scale_pct);
+    }
+
+    fn sync_display_info_if_changed(&mut self, override_hz: Option<f64>) {
+        let raw_hz = override_hz
+            .filter(|hz| hz.is_finite() && *hz > 0.0)
+            .unwrap_or_else(|| self.window.refresh_hz());
+        let hz = raw_hz.round().clamp(0.0, f64::from(u32::MAX)) as u32;
+        let scale_pct = (self.scale * 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+        if self.last_recorded_display_metrics != Some((hz, scale_pct)) {
+            let mode = self.current_display_mode_name();
+            self.record_display_info_values(mode, hz, scale_pct);
         }
     }
 
@@ -5186,6 +5265,7 @@ impl<V: View> MorfEditor<V> {
         if self.gpu_surface_attached {
             self.gpu.detach_surface();
             self.gpu_surface_attached = false;
+            self.last_present_was_cpu = false;
             self.ui_health.bump_surface_epoch();
             self.busy_backoff = None;
             self.busy_retry = false;
@@ -5701,6 +5781,7 @@ impl<V: View> MorfEditor<V> {
         self.driver
             .resize(logical_w as f32, logical_h as f32, scale);
         if phys_changed {
+            self.last_present_was_cpu = false;
             // R5: a new physical size immediately supersedes any prior busy-present Retry backoff
             // (preserving `unseen_retry` for genuinely hidden/occluded windows).
             self.busy_backoff = None;
@@ -5724,6 +5805,7 @@ impl<V: View> MorfEditor<V> {
             }
         }
         self.renderer.set_scale(self.driver.ui_scale() as f32);
+        self.sync_display_info_if_changed(None);
     }
 
     pub fn wait_and_tick(&mut self, timeout_ms: Option<u32>, dt: f64) -> Result<bool, WindowError> {
@@ -9620,7 +9702,7 @@ mod tests {
 
         // Production present_cpu() enforces CpuFallbackPixelContract even if pixmap was mismatched.
         ed.pixmap = Pixmap::new(1, 1);
-        ed.present_cpu_inner(false)
+        ed.present_cpu_inner(false, false)
             .expect("present_cpu must rebuild mismatched pixmap to match contract");
         assert_eq!(
             (ed.pixmap.width(), ed.pixmap.height()),
@@ -12742,7 +12824,7 @@ mod tests {
             ed.pixmap = Pixmap::new(120, 80);
             assert!(ed.gpu_surface_attached());
             assert!(ed.pixmap().data().iter().all(|&b| b == 0));
-            ed.present_cpu_after_detach_inner(false)
+            ed.present_cpu_after_detach_inner(false, false)
                 .expect("present_cpu_after_detach must detach and present CPU pixels");
             assert!(!ed.gpu_surface_attached());
             assert!(!ed.has_live_wayland_gpu_surface());
@@ -17633,10 +17715,341 @@ mod tests {
             ed.cpu_rasterize_count > rasters_before_cover,
             "P2: deferred CPU reveal must rasterize once pacing yields"
         );
+        assert_eq!(ed.pixmap().width(), 280);
         assert_eq!((ed.pixmap().width(), ed.pixmap().height()), (280, 180));
         assert!(
             ed.pixmap().data().iter().any(|&b| b > 180),
             "P2: revealed frame must contain updated bright pixels"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn cpu_present_passes_narrow_damage_on_steady_updates_and_full_on_first_expose_resize() {
+        struct ToggleCornerView {
+            hot: bool,
+        }
+        impl View for ToggleCornerView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                let badge = if self.hot {
+                    Color::from_rgb8(240, 40, 60)
+                } else {
+                    Color::from_rgb8(30, 120, 220)
+                };
+                col([
+                    block(24.0, 24.0).fill(badge),
+                    block(320.0, 200.0).fill(Color::from_rgb8(20, 22, 28)),
+                ])
+                .w(320.0)
+                .h(224.0)
+            }
+        }
+
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            320,
+            224,
+            1.0,
+            "CpuDamageTest",
+            ToggleCornerView { hot: false },
+        )
+        .expect("open headless editor");
+        ed.gpu_policy = GpuPolicy::ForcedCpu;
+
+        // First present must be full-frame (`headless_last_present_damage() == None`).
+        assert!(ed.tick(0.016).expect("frame 1"));
+        assert!(
+            ed.window().headless_last_present_damage().is_none(),
+            "first CPU present must upload full frame"
+        );
+
+        // Steady-state small change in top-left 24x24 corner must pass narrow partial damage.
+        ed.driver.view_mut().hot = true;
+        ed.driver.mark_dirty();
+        assert!(ed.tick(0.016).expect("frame 2"));
+        let damage = ed
+            .window()
+            .headless_last_present_damage()
+            .expect("steady-state CPU update must pass partial damage rects");
+        assert!(!damage.is_empty());
+        let damaged_px: u64 = damage
+            .iter()
+            .map(|r| u64::from(r[2]) * u64::from(r[3]))
+            .sum();
+        assert!(
+            damaged_px < (320 * 224) / 4,
+            "partial damage area ({damaged_px} px) must stay narrow"
+        );
+        assert_eq!(
+            ed.window().pixels(),
+            Some(ed.pixmap().data()),
+            "partial CPU present must keep window pixels bit-for-bit identical to full pixmap"
+        );
+
+        // Expose must force full-frame present.
+        assert!(
+            ed.tick_with_poll(0.016, |_, evs| evs.push(NativeEvent::Expose))
+                .expect("expose")
+        );
+        assert!(
+            ed.window().headless_last_present_damage().is_none(),
+            "Expose must force a full-frame CPU present"
+        );
+
+        // Resize must force full-frame present.
+        ed.resize(340, 240, 1.0);
+        assert!(ed.tick(0.05).expect("resize frame"));
+        assert!(
+            ed.window().headless_last_present_damage().is_none(),
+            "Resize must force a full-frame CPU present"
+        );
+        assert_eq!(
+            ed.window().pixels(),
+            Some(ed.pixmap().data()),
+            "post-resize CPU present must match full pixmap"
+        );
+        ed.close();
+    }
+
+    #[test]
+    fn scale_changed_and_same_scale_monitor_move_sync_live_diagnostics_display_metrics() {
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
+        use moose_core::diagnostics::{SessionGuard, SessionInfo};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct StaticView;
+        impl View for StaticView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(200.0, 120.0).fill(Color::from_rgb8(24, 24, 28))
+            }
+        }
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-display-sync-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: "com.matari.test.display_sync".to_owned(),
+                plugin_name: "display_sync".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Standalone,
+                host_name: "TestHost".to_owned(),
+            },
+        );
+        let handle = guard.handle();
+        handle.record_display_info("Software", 60, 100);
+
+        let mut ed = open_ed(200, 120, 1.0, StaticView);
+        ed.bind_diagnostics_session(handle.clone());
+
+        // 1. Committed ScaleChanged (1.0 -> 1.5) updates display_scale_pct in LiveDiagnosticsSnapshot.
+        ed.handle_event(NativeEvent::ScaleChanged(1.5))
+            .expect("handle ScaleChanged(1.5)");
+        let snap1 = handle.snapshot();
+        assert_eq!(snap1.display_hz, 60);
+        assert_eq!(snap1.display_scale_pct, 150);
+
+        // Return to 100% scale (1.0).
+        ed.handle_event(NativeEvent::ScaleChanged(1.0))
+            .expect("handle ScaleChanged(1.0)");
+        let snap2 = handle.snapshot();
+        assert_eq!(snap2.display_hz, 60);
+        assert_eq!(snap2.display_scale_pct, 100);
+
+        // 2. Same-scale monitor move (60 Hz 100% -> 144 Hz 100%) updates display_hz while keeping scale 100%.
+        ed.window_mut().set_headless_refresh_hz(144.0);
+        ed.handle_event(NativeEvent::DisplayMetricsChanged {
+            refresh_hz: 144.0,
+            scale: 1.0,
+        })
+        .expect("handle DisplayMetricsChanged(144 Hz)");
+        let snap3 = handle.snapshot();
+        assert_eq!(snap3.display_hz, 144);
+        assert_eq!(snap3.display_scale_pct, 100);
+
+        ed.close();
+        drop(guard);
+    }
+
+    #[test]
+    fn dirty_frame_with_expose_after_first_visible_forces_full_cpu_upload() {
+        struct ToggleCornerView {
+            hot: bool,
+        }
+        impl View for ToggleCornerView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                let badge = if self.hot {
+                    Color::from_rgb8(240, 40, 60)
+                } else {
+                    Color::from_rgb8(30, 120, 220)
+                };
+                col([
+                    block(24.0, 24.0).fill(badge),
+                    block(320.0, 200.0).fill(Color::from_rgb8(20, 22, 28)),
+                ])
+                .w(320.0)
+                .h(224.0)
+            }
+        }
+
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            320,
+            224,
+            1.0,
+            "ExposeDirtyCpuTest",
+            ToggleCornerView { hot: false },
+        )
+        .expect("open headless editor");
+        ed.gpu_policy = GpuPolicy::ForcedCpu;
+
+        // Frame 1 completes first_visible_pending().
+        assert!(ed.tick(0.016).expect("frame 1"));
+        assert!(!ed.first_visible_pending());
+        assert!(ed.window().headless_last_present_damage().is_none());
+
+        // Frame 2: steady dirty update without Expose uses narrow partial damage.
+        ed.driver.view_mut().hot = true;
+        ed.driver.mark_dirty();
+        assert!(ed.tick(0.016).expect("frame 2"));
+        assert!(ed.window().headless_last_present_damage().is_some());
+
+        // Frame 3: dirty update coinciding with Expose AFTER first_visible MUST force full upload.
+        ed.driver.view_mut().hot = false;
+        ed.driver.mark_dirty();
+        assert!(
+            ed.tick_with_poll(0.016, |_, evs| evs.push(NativeEvent::Expose))
+                .expect("dirty frame + Expose")
+        );
+        assert!(
+            ed.window().headless_last_present_damage().is_none(),
+            "dirty frame coinciding with Expose after first_visible must force a full CPU upload"
+        );
+        assert_eq!(ed.window().pixels(), Some(ed.pixmap().data()));
+        ed.close();
+    }
+
+    #[test]
+    fn deferred_or_failed_cpu_present_forces_full_upload_on_next_frame_preserving_skipped_damage() {
+        struct TwoCornersView {
+            left_hot: bool,
+            right_hot: bool,
+        }
+        impl View for TwoCornersView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                let left = if self.left_hot {
+                    Color::from_rgb8(245, 50, 60)
+                } else {
+                    Color::from_rgb8(30, 60, 120)
+                };
+                let right = if self.right_hot {
+                    Color::from_rgb8(40, 230, 90)
+                } else {
+                    Color::from_rgb8(60, 30, 120)
+                };
+                col([
+                    row([
+                        block(24.0, 24.0).fill(left),
+                        block(272.0, 24.0).fill(Color::from_rgb8(20, 22, 28)),
+                        block(24.0, 24.0).fill(right),
+                    ])
+                    .w(320.0)
+                    .h(24.0),
+                    block(320.0, 200.0).fill(Color::from_rgb8(20, 22, 28)),
+                ])
+                .w(320.0)
+                .h(224.0)
+            }
+        }
+
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            320,
+            224,
+            1.0,
+            "DeferredCpuDamageTest",
+            TwoCornersView {
+                left_hot: false,
+                right_hot: false,
+            },
+        )
+        .expect("open headless editor");
+        ed.gpu_policy = GpuPolicy::ForcedCpu;
+
+        // Frame 1: initial full present.
+        assert!(ed.tick(0.016).expect("frame 1"));
+        assert!(ed.window().headless_last_present_damage().is_none());
+        assert!(
+            ed.last_present_was_cpu,
+            "successful CPU present must set last_present_was_cpu"
+        );
+
+        // Frame 2 (deferred): mutate left corner while CPU present is deferred (backpressure).
+        ed.window_mut().set_headless_cpu_present_deferred(true);
+        ed.driver.view_mut().left_hot = true;
+        ed.driver.mark_dirty();
+        assert!(ed.tick(0.016).expect("deferred frame 2"));
+        assert!(
+            !ed.last_present_was_cpu,
+            "deferred CPU present must invalidate editor.last_present_was_cpu directly"
+        );
+
+        // Frame 3 (recovered): mutate ONLY disjoint right corner. Because Frame 2 was deferred,
+        // Frame 3 must force a full upload so the skipped left-corner change is not lost!
+        ed.window_mut().set_headless_cpu_present_deferred(false);
+        ed.driver.view_mut().right_hot = true;
+        ed.driver.mark_dirty();
+        assert!(ed.tick(0.016).expect("recovered frame 3"));
+        assert!(ed.last_present_was_cpu);
+        assert!(
+            ed.window().headless_last_present_damage().is_none(),
+            "first CPU present after a deferred frame must upload full frame"
+        );
+        assert_eq!(
+            ed.window().pixels(),
+            Some(ed.pixmap().data()),
+            "window pixels must include both skipped left-corner and new right-corner updates"
+        );
+
+        // Frame 4 (error): mutate left corner back while present returns Err(PresentFailed).
+        ed.window_mut().set_headless_present_error(true);
+        ed.driver.view_mut().left_hot = false;
+        ed.driver.mark_dirty();
+        assert!(ed.tick(0.016).is_err());
+        assert!(
+            !ed.last_present_was_cpu,
+            "failed CPU present must invalidate editor.last_present_was_cpu directly"
+        );
+
+        // Frame 5 (recovered): mutate ONLY right corner back -> must force full upload again.
+        ed.window_mut().set_headless_present_error(false);
+        ed.driver.view_mut().right_hot = false;
+        ed.driver.mark_dirty();
+        assert!(ed.tick(0.016).expect("recovered frame 5"));
+        assert!(ed.last_present_was_cpu);
+        assert!(
+            ed.window().headless_last_present_damage().is_none(),
+            "first CPU present after a failed frame must upload full frame"
+        );
+        assert_eq!(
+            ed.window().pixels(),
+            Some(ed.pixmap().data()),
+            "window pixels must match full pixmap after recovering from present error"
         );
         ed.close();
     }
