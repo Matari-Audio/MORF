@@ -8,6 +8,9 @@ pub const QUAD_MSL_SRC: &str = include_str!("../shaders/quad.metal");
 pub const POST_MSL_SRC: &str = include_str!("../shaders/post.metal");
 pub const STROKE_MSL_SRC: &str = include_str!("../shaders/stroke.metal");
 
+pub mod drawable_request;
+pub mod shared;
+
 #[cfg(feature = "metal-ffi")]
 mod backend;
 #[cfg(all(target_os = "macos", feature = "metal-ffi"))]
@@ -21,3 +24,12 @@ mod scene3d;
 pub(crate) use backend::device;
 #[cfg(feature = "metal-ffi")]
 pub use backend::*;
+pub use drawable_request::{
+    ASYNC_ACQUIRE_WAIT, DROP_JOIN_GRACE, DrawablePoll, DrawablePrefetcher, LayerInFlightState,
+    LayerOpGuard, LayerQuiescenceRegistry, PARKED_DRAWABLE_TTL, SYNC_QUIESCE_WAIT,
+    metal_sync_drawable_env_enabled, parse_sync_drawable_env, should_use_sync_drawable,
+};
+pub use shared::{
+    BlendedPipeCacheKey, ComputePipeCacheKey, EffectPipeCacheKey, QuadPipeKey, ShaderContentHash,
+    SharedMetalRegistry, SharedPipelineStore, StrokePipeKey,
+};
