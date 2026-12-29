@@ -1,45 +1,28 @@
 #![deny(unsafe_code)]
 //! `morf-font`: Pure-Rust OpenType (`.ttf` / `.otf`) font engine supporting
-//! `cmap` Formats 4 & 12, TrueType `glyf`/`loca`, `CFF ` Type 2 CharStrings,
-//! variable fonts (`fvar`/`gvar`/`HVAR`), `GSUB` Type 4 ligatures, `GPOS`
-//! Type 2 + `kern` Format 0 kerning, cross-platform `skrifa` hinting, and
-//! analytic scanline rasterization.
+//! `cmap` Formats 4 & 12, `skrifa`-backed outline, CFF, variable-axis, and
+//! cross-platform hinting decoding, `GSUB` Type 4 ligatures, `GPOS` Type 2 +
+//! `kern` Format 0 kerning, and analytic scanline rasterization.
 
-pub mod cff;
 pub mod opentype;
 pub mod placement;
 pub mod system;
 pub mod variable;
 
 pub use opentype::{GposTable, GsubTable, ShapedGlyph};
-pub use variable::{
-    AxisTag, FontEntry, FontStack, FvarTable, GvarTable, HvarTable, KernPair, KernTable,
-    VariationAxis, apply_variation_deltas,
-};
+pub use variable::{KernPair, KernTable};
 
-use cff::{CffTable, compute_bbox};
 use skrifa::instance::{Location, LocationRef, Size};
+use skrifa::metrics::GlyphMetrics;
 use skrifa::outline::{
-    DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target,
+    DrawSettings, Engine, HintingInstance, HintingOptions, OutlineGlyphFormat, OutlinePen,
+    SmoothMode, Target,
 };
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-const MAX_COMPOUND_DEPTH: u8 = 8;
 const HINT_CACHE_CAPACITY: usize = 64;
-
-/// Returns the quantized half-pixel hinting bucket (`hint_px = bucket * 0.5`) for `px_size`,
-/// or `0` for unhinted outlines (`px_size <= 0.0`, non-finite, or `px_size > 48.0`).
-#[inline]
-#[must_use]
-pub fn hint_ppem_for_px(px_size: f32) -> u16 {
-    if px_size.is_finite() && px_size > 0.0 && px_size <= 48.0 {
-        (px_size * 2.0).round().clamp(2.0, 96.0) as u16
-    } else {
-        0
-    }
-}
 
 /// Returns the 26.6-precision (`1/64 px`) hinting key for `px_size`, or `0` for unhinted outlines
 /// (`px_size <= 0.0`, non-finite, or `px_size > 48.0`).
@@ -138,16 +121,11 @@ pub struct RasterizedGlyph {
     pub bitmap: Vec<u8>,
 }
 
-/// Reusable scratch buffers for zero-allocation glyph and SDF rasterization.
+/// Reusable scratch buffers for zero-allocation glyph rasterization.
 #[derive(Debug, Clone, Default)]
 pub struct RasterScratch {
     edges: Vec<(Point, Point)>,
     deltas: Vec<f32>,
-    sdf_f: Vec<f32>,
-    sdf_v: Vec<usize>,
-    sdf_z: Vec<f32>,
-    sdf_ext: Vec<f32>,
-    sdf_int: Vec<f32>,
 }
 
 impl RasterScratch {
@@ -205,20 +183,11 @@ impl<'a> Reader<'a> {
         self.pos += N;
         Ok(out)
     }
-    fn u8(&mut self) -> Result<u8, FontError> {
-        Ok(self.read_bytes::<1>()?[0])
-    }
     fn u16(&mut self) -> Result<u16, FontError> {
         Ok(u16::from_be_bytes(self.read_bytes::<2>()?))
     }
-    fn i8(&mut self) -> Result<i8, FontError> {
-        Ok(self.u8()? as i8)
-    }
     fn i16(&mut self) -> Result<i16, FontError> {
         Ok(i16::from_be_bytes(self.read_bytes::<2>()?))
-    }
-    fn f2dot14(&mut self) -> Result<f32, FontError> {
-        Ok(f32::from(self.i16()?) / 16384.0)
     }
     fn u32(&mut self) -> Result<u32, FontError> {
         Ok(u32::from_be_bytes(self.read_bytes::<4>()?))
@@ -359,17 +328,6 @@ impl CmapTable {
     }
 }
 
-#[derive(Debug, Clone)]
-enum GlyphOutlines {
-    Truetype {
-        loca: Vec<usize>,
-        glyf: Vec<u8>,
-    },
-    Cff(CffTable),
-    /// Drawn by `skrifa` from the file's own bytes: a system font may be CID-keyed, and is too big to hold twice.
-    System,
-}
-
 /// Glyph faces from here up are [`system`] fonts; below are the face itself and its fallbacks.
 const SYSTEM_FACES: usize = 1 << 16;
 
@@ -401,14 +359,13 @@ pub struct FontFace {
     content_hash: u64,
     raw_bytes: Arc<[u8]>,
     face_index: u32,
+    is_system: bool,
+    is_cff: bool,
+    has_variations: bool,
     hint_cache: HintCache,
     hmtx: Vec<(u16, i16)>,
     cmap: CmapTable,
     ascii_glyphs: [u16; 128],
-    outlines: GlyphOutlines,
-    fvar: Option<FvarTable>,
-    gvar: Option<GvarTable>,
-    hvar: Option<HvarTable>,
     gsub: Option<GsubTable>,
     gpos: Option<GposTable>,
     kern: Option<KernTable>,
@@ -546,32 +503,38 @@ impl FontFace {
                 *slot = gid;
             }
         }
-        let outlines = if system {
-            GlyphOutlines::System
-        } else if let Some(cff_bytes) = opt_table(*b"CFF ") {
-            GlyphOutlines::Cff(CffTable::parse(cff_bytes)?)
-        } else {
-            let (glyf_bytes, mut lr, loca_len) = (
-                table(*b"glyf")?,
-                Reader::new(table(*b"loca")?),
-                usize::from(num_glyphs) + 1,
-            );
-            let loca = match loca_fmt {
-                0 => lr
-                    .u16_vec(loca_len)?
-                    .into_iter()
-                    .map(|v| usize::from(v) * 2)
-                    .collect(),
-                1 => (0..loca_len)
-                    .map(|_| lr.u32().map(|v| v as usize))
-                    .collect::<Result<_, _>>()?,
-                _ => return Err(FontError::MalformedTable("indexToLocFormat")),
-            };
-            GlyphOutlines::Truetype {
-                loca,
-                glyf: glyf_bytes.to_vec(),
+        let font_ref = FontRef::from_index(bytes, resolved_index)
+            .map_err(|_| FontError::MalformedTable("sfnt"))?;
+        let outline_fmt = font_ref.outline_glyphs().format();
+        let is_cff = matches!(
+            outline_fmt,
+            Some(OutlineGlyphFormat::Cff | OutlineGlyphFormat::Cff2)
+        );
+        if !system {
+            if opt_table(*b"CFF ").is_some() || opt_table(*b"CFF2").is_some() {
+                if !is_cff {
+                    return Err(FontError::MalformedTable("CFF "));
+                }
+            } else {
+                let _ = table(*b"glyf")?;
+                let loca_bytes = table(*b"loca")?;
+                let entry_sz = match loca_fmt {
+                    0 => 2usize,
+                    1 => 4usize,
+                    _ => return Err(FontError::MalformedTable("indexToLocFormat")),
+                };
+                if (usize::from(num_glyphs) + 1)
+                    .checked_mul(entry_sz)
+                    .is_none_or(|need| need > loca_bytes.len())
+                {
+                    return Err(FontError::UnexpectedEof);
+                }
+                if outline_fmt.is_none() {
+                    return Err(FontError::MalformedTable("glyf"));
+                }
             }
-        };
+        }
+        let has_variations = !font_ref.axes().is_empty();
 
         Ok(Self {
             units_per_em,
@@ -586,14 +549,13 @@ impl FontFace {
             content_hash: fnv1a_64_face(bytes, resolved_index),
             raw_bytes: Arc::from(bytes),
             face_index: resolved_index,
+            is_system: system,
+            is_cff,
+            has_variations,
             hint_cache: HintCache::default(),
             hmtx,
             cmap,
             ascii_glyphs,
-            outlines,
-            fvar: opt_table(*b"fvar").and_then(|d| FvarTable::parse(d).ok()),
-            gvar: opt_table(*b"gvar").and_then(|d| GvarTable::parse(d).ok()),
-            hvar: opt_table(*b"HVAR").and_then(|d| HvarTable::parse(d).ok()),
             gsub: opt_table(*b"GSUB").and_then(|d| GsubTable::parse(d).ok()),
             gpos: opt_table(*b"GPOS").and_then(|d| GposTable::parse(d).ok()),
             kern: opt_table(*b"kern").and_then(|d| KernTable::parse(d).ok()),
@@ -663,7 +625,7 @@ impl FontFace {
     #[inline]
     #[must_use]
     pub const fn is_system(&self) -> bool {
-        matches!(self.outlines, GlyphOutlines::System)
+        self.is_system
     }
     #[inline]
     #[must_use]
@@ -714,16 +676,29 @@ impl FontFace {
             .map_or_else(|| glyphs.to_vec(), |g| g.apply_ligatures(glyphs))
     }
 
+    #[inline]
+    fn skrifa_font(&self) -> Result<FontRef<'_>, FontError> {
+        FontRef::from_index(&self.raw_bytes, self.face_index)
+            .map_err(|_| FontError::MalformedTable("sfnt"))
+    }
+
     #[must_use]
     pub fn advance_width_for_axes(&self, gid: u16, axes: &[(&str, f32)]) -> f32 {
-        let base = self
-            .hmtx
+        if !axes.is_empty()
+            && self.has_variations
+            && let Ok(font) = self.skrifa_font()
+        {
+            let loc = skrifa_location(&font, axes);
+            if let Some(adv) = font
+                .glyph_metrics(Size::unscaled(), LocationRef::from(&loc))
+                .advance_width(GlyphId::from(gid))
+            {
+                return adv.max(0.0);
+            }
+        }
+        self.hmtx
             .get(usize::from(gid))
-            .map_or(0.0, |&(adv, _)| f32::from(adv));
-        let (Some(fvar), Some(hvar)) = (&self.fvar, &self.hvar) else {
-            return base;
-        };
-        (base + hvar.advance_width_delta(gid, &fvar.normalize_axes(axes))).max(0.0)
+            .map_or(0.0, |&(adv, _)| f32::from(adv))
     }
 
     #[must_use]
@@ -752,29 +727,16 @@ impl FontFace {
         ))
     }
 
-    #[must_use]
-    pub fn rasterize_glyph_sdf(
-        &self,
-        gid: u16,
-        px_size: f32,
-        spread_px: f32,
-        axes: &[(&str, f32)],
-        scratch: &mut RasterScratch,
-    ) -> Option<RasterizedGlyph> {
-        let outline = self.outline_glyph_with_axes(gid, axes).ok()?;
-        Some(rasterize_outline_sdf(&outline, px_size, spread_px, scratch))
-    }
-
     #[inline]
-    fn advance_with_coords(&self, gid: u16, coords: Option<&[f32]>) -> f32 {
-        let base = self
-            .hmtx
-            .get(usize::from(gid))
-            .map_or(0.0, |&(adv, _)| f32::from(adv));
-        match (coords, &self.hvar) {
-            (Some(c), Some(hvar)) => (base + hvar.advance_width_delta(gid, c)).max(0.0),
-            _ => base,
+    fn advance_with_metrics(&self, gid: u16, metrics: Option<&GlyphMetrics<'_>>) -> f32 {
+        if let Some(m) = metrics
+            && let Some(adv) = m.advance_width(GlyphId::from(gid))
+        {
+            return adv.max(0.0);
         }
+        self.hmtx
+            .get(usize::from(gid))
+            .map_or(0.0, |&(adv, _)| f32::from(adv))
     }
 
     /// Zero-allocation text width measurement (skips `Vec<ShapedGlyph>` when no GSUB ligatures exist).
@@ -793,12 +755,18 @@ impl FontFace {
                 .max(0.0);
         }
         let scale = px_size / f32::from(self.units_per_em);
-        let norm = if !axes.is_empty() && self.hvar.is_some() {
-            self.fvar.as_ref().map(|f| f.normalize_axes(axes))
-        } else {
-            None
-        };
-        let (coords, has_kern) = (norm.as_deref(), self.gpos.is_some() || self.kern.is_some());
+        let var_font = (!axes.is_empty() && self.has_variations)
+            .then(|| self.skrifa_font().ok())
+            .flatten();
+        let var_loc = var_font.as_ref().map(|f| skrifa_location(f, axes));
+        let var_metrics = var_font
+            .as_ref()
+            .zip(var_loc.as_ref())
+            .map(|(f, loc)| f.glyph_metrics(Size::unscaled(), LocationRef::from(loc)));
+        let (metrics, has_kern) = (
+            var_metrics.as_ref(),
+            self.gpos.is_some() || self.kern.is_some(),
+        );
         if self.gsub.is_none() {
             let (mut total, mut prev) = (0.0f32, None::<u16>);
             for ch in text.chars() {
@@ -806,7 +774,7 @@ impl FontFace {
                 if has_kern && let Some(p) = prev {
                     total += f32::from(self.kerning(p, gid));
                 }
-                total += self.advance_with_coords(gid, coords);
+                total += self.advance_with_metrics(gid, metrics);
                 prev = Some(gid);
             }
             return total * scale;
@@ -821,7 +789,7 @@ impl FontFace {
             } else {
                 0.0
             };
-            total + self.advance_with_coords(gid, coords) + kern_fu
+            total + self.advance_with_metrics(gid, metrics) + kern_fu
         }) * scale
     }
 
@@ -835,12 +803,18 @@ impl FontFace {
         } else {
             px_size / f32::from(self.units_per_em)
         };
-        let norm = if !axes.is_empty() && self.hvar.is_some() {
-            self.fvar.as_ref().map(|f| f.normalize_axes(axes))
-        } else {
-            None
-        };
-        let (coords, has_kern) = (norm.as_deref(), self.gpos.is_some() || self.kern.is_some());
+        let var_font = (!axes.is_empty() && self.has_variations)
+            .then(|| self.skrifa_font().ok())
+            .flatten();
+        let var_loc = var_font.as_ref().map(|f| skrifa_location(f, axes));
+        let var_metrics = var_font
+            .as_ref()
+            .zip(var_loc.as_ref())
+            .map(|(f, loc)| f.glyph_metrics(Size::unscaled(), LocationRef::from(loc)));
+        let (metrics, has_kern) = (
+            var_metrics.as_ref(),
+            self.gpos.is_some() || self.kern.is_some(),
+        );
         let mut out = Vec::with_capacity(text.len());
         let mut cursor_x = 0.0f32;
         let mut emit = |gid: u16, next: Option<u16>| {
@@ -849,7 +823,7 @@ impl FontFace {
             } else {
                 0.0
             };
-            let x_advance = (self.advance_with_coords(gid, coords) + kern_fu) * scale;
+            let x_advance = (self.advance_with_metrics(gid, metrics) + kern_fu) * scale;
             out.push(ShapedGlyph {
                 glyph_id: gid,
                 x_offset: cursor_x,
@@ -953,7 +927,7 @@ impl FontFace {
             .transpose()
     }
     pub fn outline_glyph(&self, glyph_id: u16) -> Result<GlyphOutline, FontError> {
-        self.outline_glyph_with_coords(glyph_id, 0, &[])
+        self.outline_glyph_with_axes(glyph_id, &[])
     }
 
     pub fn outline_glyph_with_axes(
@@ -961,51 +935,33 @@ impl FontFace {
         glyph_id: u16,
         axes: &[(&str, f32)],
     ) -> Result<GlyphOutline, FontError> {
-        let norm = if !axes.is_empty() {
-            self.fvar.as_ref().map(|f| f.normalize_axes(axes))
-        } else {
-            None
-        };
-        let coords = norm.as_deref().unwrap_or(&[]);
-        let mut outline = if self.is_system() {
-            self.outline_from_file(glyph_id, axes)?
-        } else {
-            self.outline_glyph_with_coords(glyph_id, 0, coords)?
-        };
-        outline.advance_width = self
-            .advance_with_coords(glyph_id, norm.as_deref())
-            .round()
-            .clamp(0.0, f32::from(u16::MAX)) as u16;
-        Ok(outline)
-    }
-
-    /// The unhinted outline `skrifa` reads from this face's own bytes.
-    fn outline_from_file(&self, gid: u16, axes: &[(&str, f32)]) -> Result<GlyphOutline, FontError> {
-        let &(advance_width, left_side_bearing) = self
+        let &(base_adv, base_lsb) = self
             .hmtx
-            .get(usize::from(gid))
-            .ok_or(FontError::InvalidGlyphId(gid))?;
-        let font = FontRef::from_index(&self.raw_bytes, self.face_index)
-            .map_err(|_| FontError::MalformedTable("sfnt"))?;
+            .get(usize::from(glyph_id))
+            .ok_or(FontError::InvalidGlyphId(glyph_id))?;
+        let font = self.skrifa_font()?;
+        let gid = GlyphId::from(glyph_id);
         let glyph = font
             .outline_glyphs()
-            .get(GlyphId::from(gid))
-            .ok_or(FontError::InvalidGlyphId(gid))?;
-        let location = font
-            .axes()
-            .location(axes.iter().copied().filter(|&(_, v)| v.is_finite()));
-        let mut pen = HintOutlinePen::new(1.0);
-        let drawn = glyph.draw(
-            DrawSettings::unhinted(Size::unscaled(), LocationRef::from(&location)),
-            &mut pen,
-        );
+            .get(gid)
+            .ok_or(FontError::InvalidGlyphId(glyph_id))?;
+        let location = if !axes.is_empty() && self.has_variations {
+            skrifa_location(&font, axes)
+        } else {
+            Location::default()
+        };
+        let loc_ref = LocationRef::from(&location);
+        let mut pen = OutlineSink::new(1.0);
+        let drawn = glyph.draw(DrawSettings::unhinted(Size::unscaled(), loc_ref), &mut pen);
         if drawn.is_err() || pen.non_finite {
             return Err(FontError::MalformedTable("glyph"));
         }
         pen.finish_contour();
         let bbox = compute_bbox(&pen.contours);
+        let (advance_width, left_side_bearing) =
+            self.resolved_metrics(&font, gid, loc_ref, base_adv, base_lsb);
         Ok(GlyphOutline {
-            glyph_id: gid,
+            glyph_id,
             units_per_em: self.units_per_em,
             contours: pen.contours,
             bbox,
@@ -1024,25 +980,24 @@ impl FontFace {
         px_size: f32,
         axes: &[(&str, f32)],
     ) -> Result<GlyphOutline, FontError> {
-        let idx = usize::from(gid);
-        if idx >= usize::from(self.num_glyphs) {
-            return Err(FontError::InvalidGlyphId(gid));
-        }
+        let &(base_adv, base_lsb) = self
+            .hmtx
+            .get(usize::from(gid))
+            .ok_or(FontError::InvalidGlyphId(gid))?;
         let hint_q6 = hint_size_q6(px_size);
         if hint_q6 == 0 || self.units_per_em == 0 {
             return self.outline_glyph_with_axes(gid, axes);
         }
-        let Ok(font_ref) = FontRef::from_index(&self.raw_bytes, self.face_index) else {
+        let Ok(font_ref) = self.skrifa_font() else {
             return self.outline_glyph_with_axes(gid, axes);
         };
         let outlines = font_ref.outline_glyphs();
-        let Some(glyph) = outlines.get(GlyphId::from(gid)) else {
+        let skrifa_gid = GlyphId::from(gid);
+        let Some(glyph) = outlines.get(skrifa_gid) else {
             return self.outline_glyph_with_axes(gid, axes);
         };
-        let location = if !axes.is_empty() && self.fvar.is_some() {
-            font_ref
-                .axes()
-                .location(axes.iter().copied().filter(|&(_, v)| v.is_finite()))
+        let location = if !axes.is_empty() && self.has_variations {
+            skrifa_location(&font_ref, axes)
         } else {
             Location::default()
         };
@@ -1053,7 +1008,7 @@ impl FontFace {
         };
         let hint_px = hint_px_from_q6(hint_q6);
         let inv_scale = f32::from(self.units_per_em) / hint_px;
-        let mut pen = HintOutlinePen::new(inv_scale);
+        let mut pen = OutlineSink::new(inv_scale);
         if glyph
             .draw(DrawSettings::hinted(&hinter, false), &mut pen)
             .is_err()
@@ -1063,16 +1018,8 @@ impl FontFace {
         }
         pen.finish_contour();
         let bbox = compute_bbox(&pen.contours);
-        let norm = if !axes.is_empty() {
-            self.fvar.as_ref().map(|f| f.normalize_axes(axes))
-        } else {
-            None
-        };
-        let advance_width = self
-            .advance_with_coords(gid, norm.as_deref())
-            .round()
-            .clamp(0.0, f32::from(u16::MAX)) as u16;
-        let left_side_bearing = self.hmtx[idx].1;
+        let (advance_width, left_side_bearing) =
+            self.resolved_metrics(&font_ref, skrifa_gid, loc_ref, base_adv, base_lsb);
         Ok(GlyphOutline {
             glyph_id: gid,
             units_per_em: self.units_per_em,
@@ -1081,6 +1028,28 @@ impl FontFace {
             advance_width,
             left_side_bearing,
         })
+    }
+
+    #[inline]
+    fn resolved_metrics(
+        &self,
+        font: &FontRef<'_>,
+        gid: GlyphId,
+        loc: LocationRef<'_>,
+        base_adv: u16,
+        base_lsb: i16,
+    ) -> (u16, i16) {
+        if loc.is_default() || !self.has_variations {
+            return (base_adv, base_lsb);
+        }
+        let metrics = font.glyph_metrics(Size::unscaled(), loc);
+        let adv = metrics.advance_width(gid).map_or(base_adv, |a| {
+            a.round().clamp(0.0, f32::from(u16::MAX)) as u16
+        });
+        let lsb = metrics.left_side_bearing(gid).map_or(base_lsb, |l| {
+            l.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+        });
+        (adv, lsb)
     }
 
     fn cached_hinter(
@@ -1121,9 +1090,10 @@ impl FontFace {
         // Use the vertical-only autohinter for TrueType outlines (matching FreeType's FT_LOAD_TARGET_LIGHT)
         // so modern variable/Google Fonts TTFs that ship a stub `prep` table without glyph bytecode still get
         // crisp horizontal stem snapping; keep `Engine::AutoFallback` for CFF/OTF native stem hinting.
-        let engine = match self.outlines {
-            GlyphOutlines::Truetype { .. } | GlyphOutlines::System => Engine::Auto(None),
-            GlyphOutlines::Cff(_) => Engine::AutoFallback,
+        let engine = if !self.is_system && self.is_cff {
+            Engine::AutoFallback
+        } else {
+            Engine::Auto(None)
         };
         let opts = HintingOptions {
             engine,
@@ -1158,191 +1128,47 @@ impl FontFace {
         }
         built
     }
+}
 
-    fn outline_glyph_with_coords(
-        &self,
-        glyph_id: u16,
-        depth: u8,
-        coords: &[f32],
-    ) -> Result<GlyphOutline, FontError> {
-        if depth > MAX_COMPOUND_DEPTH {
-            return Err(FontError::CompoundRecursionLimit(glyph_id));
-        }
-        let idx = usize::from(glyph_id);
-        if idx >= usize::from(self.num_glyphs) {
-            return Err(FontError::InvalidGlyphId(glyph_id));
-        }
-        let (advance_width, left_side_bearing) = self.hmtx[idx];
+#[inline]
+fn skrifa_location(font: &FontRef<'_>, axes: &[(&str, f32)]) -> Location {
+    font.axes()
+        .location(axes.iter().copied().filter(|&(_, v)| v.is_finite()))
+}
 
-        match &self.outlines {
-            GlyphOutlines::System => self.outline_from_file(glyph_id, &[]),
-            GlyphOutlines::Cff(cff) => {
-                let (contours, bbox) = cff.outline_glyph(glyph_id)?;
-                Ok(GlyphOutline {
-                    glyph_id,
-                    units_per_em: self.units_per_em,
-                    contours,
-                    bbox,
-                    advance_width,
-                    left_side_bearing,
-                })
-            }
-            GlyphOutlines::Truetype { loca, glyf } => {
-                let (start, end) = (loca[idx], loca[idx + 1]);
-                if start > end || end > glyf.len() {
-                    return Err(FontError::MalformedTable("loca"));
+fn compute_bbox(contours: &[Contour]) -> BBox {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    let mut visit = |p: Point| {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    };
+    for c in contours {
+        visit(c.start);
+        for &seg in &c.segments {
+            match seg {
+                Segment::Line { to } => visit(to),
+                Segment::Quad { ctrl, to } => {
+                    visit(ctrl);
+                    visit(to);
                 }
-                if start == end {
-                    return Ok(GlyphOutline {
-                        glyph_id,
-                        units_per_em: self.units_per_em,
-                        contours: Vec::new(),
-                        bbox: BBox::default(),
-                        advance_width,
-                        left_side_bearing,
-                    });
-                }
-                let mut r = Reader::new(&glyf[start..end]);
-                let num_contours = r.i16()?;
-                let mut bbox = BBox {
-                    x_min: r.i16()?,
-                    y_min: r.i16()?,
-                    x_max: r.i16()?,
-                    y_max: r.i16()?,
-                };
-                let contours = if num_contours < 0 {
-                    self.decode_compound_contours(&mut r, depth, coords)?
-                } else if num_contours == 0 {
-                    Vec::new()
-                } else {
-                    let end_pts: Vec<usize> = r
-                        .u16_vec(num_contours as usize)?
-                        .into_iter()
-                        .map(usize::from)
-                        .collect();
-                    let total_pts = end_pts
-                        .last()
-                        .copied()
-                        .and_then(|v| v.checked_add(1))
-                        .ok_or(FontError::MalformedTable("glyf"))?;
-                    let mut first = 0usize;
-                    for &last in &end_pts {
-                        if last < first || last >= total_pts {
-                            return Err(FontError::MalformedTable("glyf"));
-                        }
-                        first = last + 1;
-                    }
-                    let instr_len = usize::from(r.u16()?);
-                    r.skip(instr_len)?;
-                    let mut flags = Vec::with_capacity(total_pts);
-                    while flags.len() < total_pts {
-                        let f = r.u8()?;
-                        flags.push(f);
-                        if f & 0x08 != 0 {
-                            let add =
-                                usize::from(r.u8()?).min(total_pts.saturating_sub(flags.len()));
-                            flags.resize(flags.len() + add, f);
-                        }
-                    }
-                    let (mut xs, mut ys) = (
-                        decode_coords(&mut r, &flags, 0x02, 0x10)?,
-                        decode_coords(&mut r, &flags, 0x04, 0x20)?,
-                    );
-                    if let Some(ref gvar) = self.gvar
-                        && !coords.is_empty()
-                    {
-                        for (i, &(dx, dy)) in gvar
-                            .compute_deltas(glyph_id, &xs, &ys, &end_pts, coords)
-                            .iter()
-                            .enumerate()
-                        {
-                            xs[i] += dx;
-                            ys[i] += dy;
-                        }
-                    }
-                    let (mut out, mut first) = (Vec::with_capacity(end_pts.len()), 0usize);
-                    for &last in &end_pts {
-                        out.push(reconstruct_contour(
-                            &flags[first..=last],
-                            &xs[first..=last],
-                            &ys[first..=last],
-                        ));
-                        first = last + 1;
-                    }
-                    out
-                };
-                if num_contours != 0 && self.gvar.is_some() && !coords.is_empty() {
-                    bbox = compute_bbox(&contours);
-                }
-                Ok(GlyphOutline {
-                    glyph_id,
-                    units_per_em: self.units_per_em,
-                    contours,
-                    bbox,
-                    advance_width,
-                    left_side_bearing,
-                })
             }
         }
     }
-
-    fn decode_compound_contours(
-        &self,
-        r: &mut Reader<'_>,
-        depth: u8,
-        coords: &[f32],
-    ) -> Result<Vec<Contour>, FontError> {
-        let mut contours = Vec::new();
-        loop {
-            let (flags, comp_gid) = (r.u16()?, r.u16()?);
-            let (dx, dy) = match (flags & 0x0002 != 0, flags & 0x0001 != 0) {
-                (true, true) => (f32::from(r.i16()?), f32::from(r.i16()?)),
-                (true, false) => (f32::from(r.i8()?), f32::from(r.i8()?)),
-                (false, true) => {
-                    let _ = (r.u16()?, r.u16()?);
-                    (0.0, 0.0)
-                }
-                (false, false) => {
-                    let _ = (r.u8()?, r.u8()?);
-                    (0.0, 0.0)
-                }
-            };
-            let (a, b, c, d) = if flags & 0x0008 != 0 {
-                let s = r.f2dot14()?;
-                (s, 0.0, 0.0, s)
-            } else if flags & 0x0040 != 0 {
-                (r.f2dot14()?, 0.0, 0.0, r.f2dot14()?)
-            } else if flags & 0x0080 != 0 {
-                (r.f2dot14()?, r.f2dot14()?, r.f2dot14()?, r.f2dot14()?)
-            } else {
-                (1.0, 0.0, 0.0, 1.0)
-            };
-            let xform = |p: Point| Point::new(a * p.x + c * p.y + dx, b * p.x + d * p.y + dy);
-            for contour in self
-                .outline_glyph_with_coords(comp_gid, depth + 1, coords)?
-                .contours
-            {
-                let segments = contour
-                    .segments
-                    .into_iter()
-                    .map(|seg| match seg {
-                        Segment::Line { to } => Segment::Line { to: xform(to) },
-                        Segment::Quad { ctrl, to } => Segment::Quad {
-                            ctrl: xform(ctrl),
-                            to: xform(to),
-                        },
-                    })
-                    .collect();
-                contours.push(Contour {
-                    start: xform(contour.start),
-                    segments,
-                });
-            }
-            if flags & 0x0020 == 0 {
-                break;
-            }
-        }
-        Ok(contours)
+    if !min_x.is_finite() {
+        return BBox::default();
+    }
+    BBox {
+        x_min: min_x.floor() as i16,
+        y_min: min_y.floor() as i16,
+        x_max: max_x.ceil() as i16,
+        y_max: max_y.ceil() as i16,
     }
 }
 
@@ -1390,7 +1216,7 @@ fn flatten_cubic_to_quads(p0: Point, p1: Point, p2: Point, p3: Point, out: &mut 
     }
 }
 
-struct HintOutlinePen {
+struct OutlineSink {
     inv_scale: f32,
     contours: Vec<Contour>,
     cur_start: Option<Point>,
@@ -1399,7 +1225,7 @@ struct HintOutlinePen {
     non_finite: bool,
 }
 
-impl HintOutlinePen {
+impl OutlineSink {
     const fn new(inv_scale: f32) -> Self {
         Self {
             inv_scale,
@@ -1438,7 +1264,7 @@ impl HintOutlinePen {
     }
 }
 
-impl OutlinePen for HintOutlinePen {
+impl OutlinePen for OutlineSink {
     fn move_to(&mut self, x: f32, y: f32) {
         self.finish_contour();
         let p = self.pt(x, y);
@@ -1517,69 +1343,6 @@ fn parse_cmap(cmap_bytes: &[u8]) -> Result<CmapTable, FontError> {
         (_, 4, off) => Ok(CmapTable::Format4(CmapFormat4::parse(&cmap_bytes[off..])?)),
         _ => Err(FontError::UnsupportedCmap),
     }
-}
-
-fn decode_coords(
-    r: &mut Reader<'_>,
-    flags: &[u8],
-    short_mask: u8,
-    same_or_pos_mask: u8,
-) -> Result<Vec<f32>, FontError> {
-    let (mut coords, mut cur) = (Vec::with_capacity(flags.len()), 0i32);
-    for &f in flags {
-        let (short, sop) = (f & short_mask != 0, f & same_or_pos_mask != 0);
-        cur += if short {
-            let v = i32::from(r.u8()?);
-            if sop { v } else { -v }
-        } else if sop {
-            0
-        } else {
-            i32::from(r.i16()?)
-        };
-        coords.push(cur as f32);
-    }
-    Ok(coords)
-}
-
-fn reconstruct_contour(flags: &[u8], xs: &[f32], ys: &[f32]) -> Contour {
-    let n = flags.len();
-    if n == 0 {
-        return Contour {
-            start: Point::new(0.0, 0.0),
-            segments: Vec::new(),
-        };
-    }
-    let (pt, on) = (
-        |i: usize| Point::new(xs[i], ys[i]),
-        |i: usize| (flags[i] & 0x01) != 0,
-    );
-    let (start, s0, s1) = if on(0) {
-        (pt(0), 1, n)
-    } else if on(n - 1) {
-        (pt(n - 1), 0, n - 1)
-    } else {
-        (pt(n - 1).midpoint(pt(0)), 0, n)
-    };
-    let (mut segments, mut pending) = (Vec::with_capacity(n), None::<Point>);
-    for i in s0..s1 {
-        let p = pt(i);
-        if on(i) {
-            segments.push(match pending.take() {
-                Some(ctrl) => Segment::Quad { ctrl, to: p },
-                None => Segment::Line { to: p },
-            });
-        } else if let Some(ctrl) = pending.replace(p) {
-            segments.push(Segment::Quad {
-                ctrl,
-                to: ctrl.midpoint(p),
-            });
-        }
-    }
-    segments.push(match pending {
-        Some(ctrl) => Segment::Quad { ctrl, to: start },
-        None => Segment::Line { to: start },
-    });
-    Contour { start, segments }
 }
 
 /// Analytic anti-aliased scanline coverage rasterizer (exact signed-area edge accumulation).
@@ -1766,173 +1529,6 @@ pub fn rasterize_outline_subpixel(
         height,
         bearing_x: x0_px,
         bearing_y: y1_px,
-        bitmap,
-    }
-}
-
-const EDT_INF: f32 = 1e20;
-
-fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
-    let mut k = 0usize;
-    let mut has_any = false;
-    for (q, &fq) in f.iter().enumerate() {
-        if fq >= EDT_INF {
-            continue;
-        }
-        if !has_any {
-            v[0] = q;
-            z[0] = f32::NEG_INFINITY;
-            z[1] = f32::INFINITY;
-            has_any = true;
-            continue;
-        }
-        let qf = q as f32;
-        let fq_q2 = fq + qf * qf;
-        loop {
-            let vk = v[k];
-            let vkf = vk as f32;
-            let s = (fq_q2 - (f[vk] + vkf * vkf)) / (2.0 * (qf - vkf));
-            if s <= z[k] {
-                if k == 0 {
-                    break;
-                }
-                k -= 1;
-            } else {
-                k += 1;
-                v[k] = q;
-                z[k] = s;
-                z[k + 1] = f32::INFINITY;
-                break;
-            }
-        }
-    }
-    if !has_any {
-        out.fill(EDT_INF);
-        return;
-    }
-    let mut k = 0usize;
-    for (q, dst) in out.iter_mut().enumerate() {
-        let qf = q as f32;
-        while z[k + 1] < qf {
-            k += 1;
-        }
-        let vk = v[k];
-        let d = qf - vk as f32;
-        *dst = d * d + f[vk];
-    }
-}
-
-fn edt_2d(grid: &mut [f32], w: usize, h: usize, f_buf: &mut [f32], v: &mut [usize], z: &mut [f32]) {
-    let dim = w.max(h);
-    let (f_in, f_out) = f_buf.split_at_mut(dim);
-    for x in 0..w {
-        for y in 0..h {
-            f_in[y] = grid[y * w + x];
-        }
-        edt_1d(&f_in[..h], &mut f_out[..h], &mut v[..h], &mut z[..=h]);
-        for y in 0..h {
-            grid[y * w + x] = f_out[y];
-        }
-    }
-    for y in 0..h {
-        let row = &mut grid[y * w..(y + 1) * w];
-        edt_1d(row, &mut f_out[..w], &mut v[..w], &mut z[..=w]);
-        row.copy_from_slice(&f_out[..w]);
-    }
-}
-
-/// Signed Distance Field (R8) glyph rasterizer via 2-pass O(W*H) separable squared-Euclidean Distance Transform.
-pub fn rasterize_outline_sdf(
-    outline: &GlyphOutline,
-    px_size: f32,
-    spread_px: f32,
-    scratch: &mut RasterScratch,
-) -> RasterizedGlyph {
-    let empty = RasterizedGlyph {
-        width: 0,
-        height: 0,
-        bearing_x: 0,
-        bearing_y: 0,
-        bitmap: Vec::new(),
-    };
-    if !spread_px.is_finite() || spread_px <= 0.0 || spread_px > 256.0 {
-        return empty;
-    }
-    let cov = rasterize_outline_subpixel(outline, px_size, 0.0, scratch);
-    if cov.width == 0 || cov.height == 0 || !cov.bitmap.iter().any(|&a| a > 0) {
-        return empty;
-    }
-    let pad = (spread_px.ceil() as usize).max(1);
-    let (w, h) = (cov.width + 2 * pad, cov.height + 2 * pad);
-    if w > 4096 || h > 4096 {
-        return empty;
-    }
-
-    let total = w * h;
-    scratch.sdf_ext.clear();
-    scratch.sdf_ext.resize(total, EDT_INF);
-    scratch.sdf_int.clear();
-    scratch.sdf_int.resize(total, 0.0);
-    for y in 0..cov.height {
-        let src_row = &cov.bitmap[y * cov.width..(y + 1) * cov.width];
-        let dst_off = (y + pad) * w + pad;
-        for (x, &a) in src_row.iter().enumerate() {
-            let idx = dst_off + x;
-            if a == 255 {
-                scratch.sdf_ext[idx] = 0.0;
-                scratch.sdf_int[idx] = EDT_INF;
-            } else if a > 0 {
-                let alpha = f32::from(a) / 255.0;
-                let de = 0.5 - alpha;
-                scratch.sdf_ext[idx] = if de > 0.0 { de * de } else { 0.0 };
-                let di = alpha - 0.5;
-                scratch.sdf_int[idx] = if di > 0.0 { di * di } else { 0.0 };
-            }
-        }
-    }
-
-    let dim = w.max(h);
-    if scratch.sdf_f.len() < 2 * dim {
-        scratch.sdf_f.resize(2 * dim, 0.0);
-    }
-    if scratch.sdf_v.len() < dim {
-        scratch.sdf_v.resize(dim, 0);
-    }
-    if scratch.sdf_z.len() < dim + 1 {
-        scratch.sdf_z.resize(dim + 1, 0.0);
-    }
-
-    edt_2d(
-        &mut scratch.sdf_ext,
-        w,
-        h,
-        &mut scratch.sdf_f,
-        &mut scratch.sdf_v,
-        &mut scratch.sdf_z,
-    );
-    edt_2d(
-        &mut scratch.sdf_int,
-        w,
-        h,
-        &mut scratch.sdf_f,
-        &mut scratch.sdf_v,
-        &mut scratch.sdf_z,
-    );
-
-    let inv_spread = 1.0 / spread_px;
-    let mut bitmap = vec![0u8; total];
-    for (dst, (&ext_sq, &int_sq)) in bitmap
-        .iter_mut()
-        .zip(scratch.sdf_ext.iter().zip(scratch.sdf_int.iter()))
-    {
-        let signed_dist = int_sq.sqrt() - ext_sq.sqrt();
-        *dst = (128.0 + (signed_dist * inv_spread).clamp(-1.0, 1.0) * 127.0).round() as u8;
-    }
-    RasterizedGlyph {
-        width: w,
-        height: h,
-        bearing_x: cov.bearing_x.saturating_sub(pad as i32),
-        bearing_y: cov.bearing_y.saturating_add(pad as i32),
         bitmap,
     }
 }

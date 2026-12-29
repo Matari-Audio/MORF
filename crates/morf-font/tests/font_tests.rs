@@ -1,11 +1,8 @@
 #![forbid(unsafe_code)]
 
-use morf_font::variable::ShapedGlyph as StackShapedGlyph;
 use morf_font::{
-    AxisTag, BBox, Contour, FontEntry, FontError, FontFace, FontStack, FvarTable, GlyphOutline,
-    GposTable, GvarTable, HvarTable, KernTable, Point, RasterScratch, Segment,
-    apply_variation_deltas, hint_ppem_for_px, rasterize_outline, rasterize_outline_sdf,
-    rasterize_outline_subpixel,
+    BBox, Contour, FontError, FontFace, GlyphOutline, GposTable, KernTable, Point, RasterScratch,
+    Segment, rasterize_outline, rasterize_outline_subpixel,
 };
 
 fn pack_sfnt(ver: u32, tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
@@ -590,82 +587,7 @@ fn subpixel_x_shift_produces_distinct_bitmaps_and_scratch_reuse_is_bit_exact() {
 }
 
 #[test]
-fn rasterize_outline_sdf_inside_edge_outside_and_scratch_reuse() {
-    let square = GlyphOutline {
-        glyph_id: 1,
-        units_per_em: 1000,
-        contours: vec![Contour {
-            start: Point::new(0.5, 0.5),
-            segments: vec![
-                Segment::Line {
-                    to: Point::new(10.5, 0.5),
-                },
-                Segment::Line {
-                    to: Point::new(10.5, 10.5),
-                },
-                Segment::Line {
-                    to: Point::new(0.5, 10.5),
-                },
-                Segment::Line {
-                    to: Point::new(0.5, 0.5),
-                },
-            ],
-        }],
-        bbox: BBox {
-            x_min: 0,
-            y_min: 0,
-            x_max: 11,
-            y_max: 11,
-        },
-        advance_width: 12,
-        left_side_bearing: 0,
-    };
-    let spread = 4.0f32;
-    let mut scratch = RasterScratch::new();
-    let sdf = rasterize_outline_sdf(&square, 1000.0, spread, &mut scratch);
-    let pad = spread.ceil() as usize;
-    assert_eq!((sdf.width, sdf.height), (11 + 2 * pad, 11 + 2 * pad));
-
-    let center = sdf.bitmap[(pad + 5) * sdf.width + (pad + 5)];
-    let edge = sdf.bitmap[(pad + 5) * sdf.width + pad];
-    let outside = sdf.bitmap[0];
-    assert!(
-        center > 128,
-        "interior center should be > 128, got {center}"
-    );
-    assert!(
-        (edge as i32 - 128).abs() <= 2,
-        "edge pixel should be ~128, got {edge}"
-    );
-    assert!(
-        outside < 128,
-        "exterior corner should be < 128, got {outside}"
-    );
-
-    let mut tables = base_tables(2, &[(500, 0), (600, 40)], build_cmap_fmt4_single(65, 1));
-    let (glyf, loca) = build_triangle_glyf_loca(2);
-    tables.extend([(*b"glyf", glyf), (*b"loca", loca)]);
-    let face = FontFace::parse(&pack_sfnt(0x0001_0000, tables)).expect("parse ttf");
-    let tri_sdf_reused = face
-        .rasterize_glyph_sdf(1, 32.0, 4.0, &[], &mut scratch)
-        .expect("tri sdf");
-    let mut fresh_scratch = RasterScratch::new();
-    let tri_sdf_fresh = face
-        .rasterize_glyph_sdf(1, 32.0, 4.0, &[], &mut fresh_scratch)
-        .expect("tri sdf fresh");
-    assert_eq!(tri_sdf_reused, tri_sdf_fresh);
-    assert!(tri_sdf_reused.bitmap.iter().any(|&v| v > 160));
-    assert!(
-        tri_sdf_reused
-            .bitmap
-            .iter()
-            .any(|&v| (v as i32 - 128).abs() <= 4)
-    );
-    assert!(tri_sdf_reused.bitmap.iter().any(|&v| v < 64));
-}
-
-#[test]
-fn edge_case_fixes_sdf_bearings_zero_area_subpx_and_compound_var_bbox() {
+fn edge_case_fixes_subpx_and_compound_var_bbox() {
     let mk_rect = |x0: f32, y0: f32, x1: f32, y1: f32| Contour {
         start: Point::new(x0, y0),
         segments: vec![
@@ -684,54 +606,6 @@ fn edge_case_fixes_sdf_bearings_zero_area_subpx_and_compound_var_bbox() {
         ],
     };
     let mut scratch = RasterScratch::new();
-    let extreme = GlyphOutline {
-        glyph_id: 1,
-        units_per_em: 1000,
-        contours: vec![mk_rect(
-            -2_147_483_648.0,
-            2_147_483_264.0,
-            -2_147_483_392.0,
-            2_147_483_520.0,
-        )],
-        bbox: BBox::default(),
-        advance_width: 0,
-        left_side_bearing: 0,
-    };
-    let sdf_ext = rasterize_outline_sdf(&extreme, 1000.0, 160.0, &mut scratch);
-    assert!(sdf_ext.width > 0 && sdf_ext.bearing_x == i32::MIN && sdf_ext.bearing_y == i32::MAX);
-
-    let cancelling = GlyphOutline {
-        glyph_id: 1,
-        units_per_em: 1000,
-        contours: vec![
-            mk_rect(0.0, 0.0, 10.0, 10.0),
-            Contour {
-                start: Point::new(0.0, 0.0),
-                segments: vec![
-                    Segment::Line {
-                        to: Point::new(0.0, 10.0),
-                    },
-                    Segment::Line {
-                        to: Point::new(10.0, 10.0),
-                    },
-                    Segment::Line {
-                        to: Point::new(10.0, 0.0),
-                    },
-                    Segment::Line {
-                        to: Point::new(0.0, 0.0),
-                    },
-                ],
-            },
-        ],
-        bbox: BBox::default(),
-        advance_width: 0,
-        left_side_bearing: 0,
-    };
-    assert_eq!(
-        rasterize_outline_sdf(&cancelling, 1000.0, 4.0, &mut scratch).width,
-        0
-    );
-
     let unit = GlyphOutline {
         glyph_id: 1,
         units_per_em: 1000,
@@ -800,7 +674,7 @@ fn edge_case_fixes_sdf_bearings_zero_area_subpx_and_compound_var_bbox() {
     gvar.extend_from_slice(&g1_var);
     let mut tables = base_tables(
         3,
-        &[(500, 0), (600, 40), (600, 40)],
+        &[(500, 0), (600, 100), (600, 100)],
         build_cmap_fmt4_single(65, 2),
     );
     tables.extend([
@@ -823,71 +697,6 @@ fn edge_case_fixes_sdf_bearings_zero_area_subpx_and_compound_var_bbox() {
 }
 
 #[test]
-fn fvar_parse_and_normalize() {
-    let fvar = FvarTable::parse(&build_fvar(&[
-        (*b"wght", 100.0, 400.0, 900.0),
-        (*b"wdth", 75.0, 100.0, 125.0),
-    ]))
-    .expect("fvar");
-    let w = fvar.axis(AxisTag::WGHT).expect("wght");
-    assert!(
-        fvar.axes.len() == 2
-            && (w.normalize(400.0) - 0.0).abs() < 1e-6
-            && (w.normalize(700.0) - 0.6).abs() < 1e-6
-    );
-    assert!(
-        (w.normalize(100.0) + 1.0).abs() < 1e-6
-            && (w.normalize(50.0) + 1.0).abs() < 1e-6
-            && (w.normalize(1000.0) - 1.0).abs() < 1e-6
-    );
-}
-
-#[test]
-fn variation_deltas_scale_outline_points() {
-    let mut o = GlyphOutline {
-        glyph_id: 1,
-        units_per_em: 1000,
-        bbox: BBox::default(),
-        advance_width: 600,
-        left_side_bearing: 0,
-        contours: vec![Contour {
-            start: Point::new(10.0, 20.0),
-            segments: vec![
-                Segment::Line {
-                    to: Point::new(50.0, 20.0),
-                },
-                Segment::Quad {
-                    ctrl: Point::new(60.0, 40.0),
-                    to: Point::new(50.0, 80.0),
-                },
-            ],
-        }],
-    };
-    apply_variation_deltas(
-        &mut o,
-        0.5,
-        &[(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (10.0, 20.0)],
-    );
-    assert_eq!(
-        (
-            o.contours[0].start,
-            o.contours[0].segments[0],
-            o.contours[0].segments[1]
-        ),
-        (
-            Point::new(15.0, 20.0),
-            Segment::Line {
-                to: Point::new(60.0, 20.0)
-            },
-            Segment::Quad {
-                ctrl: Point::new(70.0, 45.0),
-                to: Point::new(55.0, 90.0)
-            }
-        )
-    );
-}
-
-#[test]
 fn kern_format0_parse_and_lookup() {
     let kern = KernTable::parse(&build_kern_fmt0(&[(36, 57, -80), (57, 36, -65)])).expect("kern");
     assert_eq!(
@@ -898,152 +707,6 @@ fn kern_format0_parse_and_lookup() {
         ),
         (-80, -65, 0)
     );
-}
-
-#[test]
-fn font_stack_fallback_and_same_face_kerning() {
-    let kern = KernTable::parse(&build_kern_fmt0(&[(36, 57, -80)])).expect("kern");
-    let stack = FontStack::new(vec![
-        FontEntry {
-            id: 1,
-            units_per_em: 1000,
-            glyphs: vec![('A', 36, 600), ('V', 57, 600)],
-            kern,
-        },
-        FontEntry {
-            id: 2,
-            units_per_em: 1000,
-            glyphs: vec![('\u{2605}', 10, 800)],
-            kern: KernTable::default(),
-        },
-    ]);
-    assert_eq!(
-        (
-            stack.resolve_char('A'),
-            stack.resolve_char('\u{2605}'),
-            stack.resolve_char('Z')
-        ),
-        (Some((1, 36, 600, 1000)), Some((2, 10, 800, 1000)), None)
-    );
-    assert_eq!(
-        stack.shape_line("AV\u{2605}A", 100.0),
-        vec![
-            StackShapedGlyph {
-                font_id: 1,
-                glyph_id: 36,
-                x_offset_px: 0.0,
-                advance_px: 52.0
-            },
-            StackShapedGlyph {
-                font_id: 1,
-                glyph_id: 57,
-                x_offset_px: 52.0,
-                advance_px: 60.0
-            },
-            StackShapedGlyph {
-                font_id: 2,
-                glyph_id: 10,
-                x_offset_px: 112.0,
-                advance_px: 80.0
-            },
-            StackShapedGlyph {
-                font_id: 1,
-                glyph_id: 36,
-                x_offset_px: 192.0,
-                advance_px: 60.0
-            },
-        ]
-    );
-}
-
-#[test]
-fn hvar_u32_max_map_rejects_oom_and_null_subtable_succeeds() {
-    let mut hvar = Vec::new();
-    for v in [1u16, 0] {
-        hvar.extend_from_slice(&v.to_be_bytes());
-    }
-    for v in [20u32, 0, 0, 0] {
-        hvar.extend_from_slice(&v.to_be_bytes());
-    }
-    hvar.extend_from_slice(&1u16.to_be_bytes());
-    hvar.extend_from_slice(&12u32.to_be_bytes());
-    hvar.extend_from_slice(&1u16.to_be_bytes());
-    hvar.extend_from_slice(&0u32.to_be_bytes());
-    for v in [1u16, 1, 0, 0x4000, 0x4000] {
-        hvar.extend_from_slice(&v.to_be_bytes());
-    }
-    assert_eq!(
-        HvarTable::parse(&hvar)
-            .expect("null subtable allowed")
-            .advance_width_delta(0, &[1.0]),
-        0.0
-    );
-
-    let map_off = hvar.len() as u32;
-    hvar[8..12].copy_from_slice(&map_off.to_be_bytes());
-    hvar.extend_from_slice(&[1, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
-    assert!(HvarTable::parse(&hvar).is_err());
-}
-
-#[test]
-fn gvar_sparse_iup_interpolates_untouched_and_oob_shared_tuple_is_zero() {
-    let (t0, t1) = ([2u8, 1, 0, 3, 1, 0, 40, 1, 0, 20], [0u8, 0, 99, 0, 99]);
-    let mut g0 = Vec::new();
-    for v in [
-        2u16,
-        14,
-        t0.len() as u16,
-        0xA000,
-        0x4000,
-        t1.len() as u16,
-        0x2005,
-    ] {
-        g0.extend_from_slice(&v.to_be_bytes());
-    }
-    g0.extend_from_slice(&t0);
-    g0.extend_from_slice(&t1);
-    let mut gvar = Vec::new();
-    for v in [1u16, 0, 1, 0] {
-        gvar.extend_from_slice(&v.to_be_bytes());
-    }
-    gvar.extend_from_slice(&28u32.to_be_bytes());
-    for v in [1u16, 1] {
-        gvar.extend_from_slice(&v.to_be_bytes());
-    }
-    for v in [28u32, 0, g0.len() as u32] {
-        gvar.extend_from_slice(&v.to_be_bytes());
-    }
-    gvar.extend_from_slice(&g0);
-    let d = GvarTable::parse(&gvar).expect("gvar").compute_deltas(
-        0,
-        &[0.0, 50.0, 100.0, 100.0, 0.0],
-        &[0.0, 25.0, 0.0, 100.0, 100.0],
-        &[4],
-        &[1.0],
-    );
-    assert_eq!(
-        d,
-        vec![
-            (0.0, 0.0),
-            (20.0, 5.0),
-            (40.0, 0.0),
-            (40.0, 20.0),
-            (0.0, 20.0)
-        ]
-    );
-}
-
-#[test]
-fn font_stack_non_finite_shape_line_returns_empty() {
-    let stack = FontStack::new(vec![FontEntry {
-        id: 1,
-        units_per_em: 1000,
-        glyphs: vec![('A', 1, 600)],
-        kern: KernTable::default(),
-    }]);
-    for bad_px in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -5.0] {
-        assert!(stack.shape_line("A", bad_px).is_empty());
-    }
 }
 
 #[test]
@@ -1189,20 +852,6 @@ fn assert_outline_finite(outline: &GlyphOutline) {
                 ),
             }
         }
-    }
-}
-
-#[test]
-fn hint_ppem_for_px_buckets_ui_sizes_and_disables_hero_or_invalid_sizes() {
-    assert_eq!(hint_ppem_for_px(12.0), 24);
-    assert_eq!(hint_ppem_for_px(10.5), 21);
-    assert_eq!(hint_ppem_for_px(11.25), 23);
-    assert_eq!(hint_ppem_for_px(0.25), 2);
-    assert_eq!(hint_ppem_for_px(48.0), 96);
-    assert_eq!(hint_ppem_for_px(48.01), 0);
-    assert_eq!(hint_ppem_for_px(72.0), 0);
-    for bad in [0.0, -1.0, -14.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert_eq!(hint_ppem_for_px(bad), 0, "expected 0 for {bad}");
     }
 }
 
@@ -1790,7 +1439,7 @@ fn a_collection_reads_as_its_first_font() {
 }
 
 #[test]
-fn ttc_face_index_distinguishes_content_hash() {
+fn ttc_face_index_distinguishes_content_hash_and_outlines() {
     let shift_sfnt_offsets = |sfnt: &[u8], delta: u32| -> Vec<u8> {
         let mut out = sfnt.to_vec();
         let tables = usize::from(u16::from_be_bytes([out[4], out[5]]));
@@ -1801,27 +1450,35 @@ fn ttc_face_index_distinguishes_content_hash() {
         }
         out
     };
-    let with_glyf = |mut tables: Vec<([u8; 4], Vec<u8>)>| {
-        tables.push((*b"glyf", vec![0u8; 4]));
-        tables.push((*b"loca", vec![0u8; 12]));
-        tables.sort_by_key(|(tag, _)| *tag);
-        tables
+    let build_face_sfnt = |adv: u16, lsb: i16, contour: &[(i16, i16, bool)]| {
+        let g1 = encode_simple_glyf(&[contour]);
+        let loca: Vec<u8> = [0u32, 0, g1.len() as u32]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        let mut tables = valid_base_tables(
+            2,
+            &[(500, 0), (adv, lsb)],
+            build_cmap_fmt4_single(u16::from(b'A'), 1),
+            false,
+        );
+        tables.extend([(*b"glyf", g1), (*b"loca", loca)]);
+        pack_sfnt_sorted(0x0001_0000, tables)
     };
-    let sfnt0 = pack_sfnt(
-        0x0001_0000,
-        with_glyf(base_tables(
-            2,
-            &[(500, 0), (600, 10)],
-            build_cmap_fmt4_single(b'A' as u16, 1),
-        )),
+    let sfnt0 = build_face_sfnt(
+        600,
+        100,
+        &[(100, 0, true), (400, 0, true), (250, 700, true)],
     );
-    let sfnt1 = pack_sfnt(
-        0x0001_0000,
-        with_glyf(base_tables(
-            2,
-            &[(500, 0), (850, 20)],
-            build_cmap_fmt4_single(b'A' as u16, 1),
-        )),
+    let sfnt1 = build_face_sfnt(
+        850,
+        50,
+        &[
+            (50, 0, true),
+            (750, 0, true),
+            (750, 800, true),
+            (50, 800, true),
+        ],
     );
     // TTC v1 header: tag(4) + version(4) + numFonts(4) + 2 offsets(8) = 20 bytes.
     const HEADER: u32 = 20;
@@ -1847,8 +1504,451 @@ fn ttc_face_index_distinguishes_content_hash() {
         face0.advance_width_for_axes(face0.glyph_id('A'), &[]),
         face1.advance_width_for_axes(face1.glyph_id('A'), &[])
     );
-    // Default parse resolves index 0 with the same hash as parse_at(0).
+
+    let o0 = face0.outline_glyph(face0.glyph_id('A')).expect("outline 0");
+    let o1 = face1.outline_glyph(face1.glyph_id('A')).expect("outline 1");
+    assert_outline_finite(&o0);
+    assert_outline_finite(&o1);
+    assert!(!o0.contours.is_empty() && !o1.contours.is_empty());
+    assert_eq!(
+        o0.bbox,
+        BBox {
+            x_min: 100,
+            y_min: 0,
+            x_max: 400,
+            y_max: 700
+        }
+    );
+    assert_eq!(
+        o1.bbox,
+        BBox {
+            x_min: 50,
+            y_min: 0,
+            x_max: 750,
+            y_max: 800
+        }
+    );
+    assert_ne!(o0.contours, o1.contours);
+
+    // Default parse resolves index 0 with identical hash and outline to parse_at(0).
     let default_face = FontFace::parse(&ttc).expect("default face");
     assert_eq!(default_face.face_index(), 0);
     assert_eq!(default_face.content_hash(), face0.content_hash());
+    assert_eq!(
+        default_face
+            .outline_glyph(default_face.glyph_id('A'))
+            .expect("default outline"),
+        o0
+    );
+}
+
+#[test]
+fn variable_measure_shape_outline_and_hinted_agree_across_axes_and_invalid_values() {
+    // Variable TTF with wght (400..700) + wdth (75..100..125), gvar deltas + HVAR deltas.
+    let fvar = build_fvar(&[
+        (*b"wght", 400.0, 400.0, 700.0),
+        (*b"wdth", 75.0, 100.0, 125.0),
+    ]);
+    // Tuple 0: peak (wght=1.0, wdth=0.0) -> +120 x on pt1, +60 x on pt2
+    let tdata = [0x00u8, 6, 0, 120, 60, 0, 0, 0, 0, 0x86];
+    let mut g1_var = Vec::new();
+    for v in [1u16, 12, tdata.len() as u16, 0xA000, 0x4000, 0x0000] {
+        g1_var.extend_from_slice(&v.to_be_bytes());
+    }
+    g1_var.extend_from_slice(&tdata);
+    let mut gvar = Vec::new();
+    for v in [1u16, 0, 2, 0] {
+        gvar.extend_from_slice(&v.to_be_bytes());
+    }
+    gvar.extend_from_slice(&32u32.to_be_bytes());
+    for v in [2u16, 1] {
+        gvar.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [32u32, 0, 0, g1_var.len() as u32] {
+        gvar.extend_from_slice(&v.to_be_bytes());
+    }
+    gvar.extend_from_slice(&g1_var);
+
+    // HVAR: 2 axes, 1 region [(0.0, 1.0, 1.0), (0.0, 0.0, 0.0)] -> +150 advance on gid 1 at wght=700.
+    let mut hvar = Vec::new();
+    for v in [1u16, 0] {
+        hvar.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [20u32, 0, 0, 0] {
+        hvar.extend_from_slice(&v.to_be_bytes());
+    }
+    hvar.extend_from_slice(&1u16.to_be_bytes());
+    hvar.extend_from_slice(&12u32.to_be_bytes());
+    hvar.extend_from_slice(&1u16.to_be_bytes());
+    hvar.extend_from_slice(&28u32.to_be_bytes());
+    for v in [
+        2u16, 1, 0, 0x4000, 0x4000, 0, 0, 0, // region 0
+        2, 1, 1, 0, 0, 150, // ItemVarData: 2 items (gid 0: 0, gid 1: +150)
+    ] {
+        hvar.extend_from_slice(&v.to_be_bytes());
+    }
+
+    let mut tables = valid_base_tables(
+        2,
+        &[(500, 0), (600, 100)],
+        build_cmap_fmt4_single(u16::from(b'A'), 1),
+        false,
+    );
+    let (glyf, loca) = build_triangle_glyf_loca(2);
+    tables.extend([
+        (*b"glyf", glyf),
+        (*b"loca", loca),
+        (*b"fvar", fvar),
+        (*b"gvar", gvar),
+        (*b"HVAR", hvar),
+    ]);
+    let face =
+        FontFace::from_bytes(&pack_sfnt_sorted(0x0001_0000, tables)).expect("parse multi-axis var");
+
+    let px = 20.0f32;
+    let scale = px / f32::from(face.units_per_em);
+    type AxisCase<'a> = (&'a [(&'a str, f32)], f32, i16);
+    let cases: &[AxisCase<'_>] = &[
+        (&[], 600.0, 500),
+        (&[("wght", 400.0)], 600.0, 500),
+        (&[("wght", 550.0)], 675.0, 560),
+        (&[("wght", 700.0), ("wdth", 110.0)], 750.0, 620),
+        // Out-of-range clamps to axis max (700)
+        (&[("wght", 950.0)], 750.0, 620),
+        // Non-finite axis coordinate is ignored safely (stays at default)
+        (&[("wght", f32::NAN), ("wdth", f32::INFINITY)], 600.0, 500),
+        // Unknown axis tag is ignored safely
+        (&[("zzzz", 500.0)], 600.0, 500),
+    ];
+
+    for &(axes, want_adv, want_xmax) in cases {
+        let adv = face.advance_width_for_axes(1, axes);
+        assert!(
+            (adv - want_adv).abs() < 1e-3,
+            "axes={axes:?}: advance_width_for_axes expected {want_adv}, got {adv}"
+        );
+        let width = face.measure_text_width("AA", px, axes);
+        assert!(
+            (width - 2.0 * want_adv * scale).abs() < 1e-3,
+            "axes={axes:?}: measure_text_width expected {}, got {width}",
+            2.0 * want_adv * scale
+        );
+        let shaped = face.shape_text("AA", px, axes);
+        assert_eq!(shaped.len(), 2);
+        assert!((shaped[0].x_advance - want_adv * scale).abs() < 1e-3);
+        assert!((shaped[1].x_offset - want_adv * scale).abs() < 1e-3);
+
+        let outline = face.outline_glyph_with_axes(1, axes).expect("var outline");
+        assert_outline_finite(&outline);
+        assert_eq!(outline.advance_width, want_adv as u16);
+        assert_eq!(outline.bbox.x_max, want_xmax, "axes={axes:?}");
+
+        let hinted_ui = face
+            .outline_glyph_hinted(1, 14.0, axes)
+            .expect("hinted var ui");
+        assert_outline_finite(&hinted_ui);
+        assert_eq!(hinted_ui.advance_width, want_adv as u16);
+
+        let hinted_hero = face
+            .outline_glyph_hinted(1, 64.0, axes)
+            .expect("hinted var hero");
+        assert_eq!(hinted_hero, outline);
+    }
+}
+
+#[test]
+fn malformed_and_truncated_font_bytes_never_panic() {
+    // 1. Empty, tiny, invalid magic, zero-font TTC, and truncated TTC headers.
+    let bad_inputs: &[&[u8]] = &[
+        b"",
+        b"\x00",
+        b"NOPE0123456789abcdef",
+        b"ttcf\x00\x01\x00\x00\x00\x00\x00\x00",
+        b"ttcf\x00\x01\x00\x00\x00\x00\x00\x01",
+        b"\x00\x01\x00\x00\xFF\xFF\x00\x00\x00\x00\x00\x00",
+    ];
+    for bytes in bad_inputs {
+        assert!(FontFace::parse(bytes).is_err());
+        assert!(FontFace::parse_at(bytes, 1).is_err());
+    }
+
+    // 2. Prefix truncations of valid TTF and CFF OTF must cleanly reject truncated tables without panicking.
+    let mut ttf_tables = valid_base_tables(
+        2,
+        &[(500, 0), (600, 100)],
+        build_cmap_fmt4_single(65, 1),
+        false,
+    );
+    let (glyf, loca) = build_triangle_glyf_loca(2);
+    ttf_tables.extend([(*b"glyf", glyf.clone()), (*b"loca", loca.clone())]);
+    let valid_ttf = pack_sfnt_sorted(0x0001_0000, ttf_tables);
+    assert!(FontFace::parse(&valid_ttf).is_ok());
+    // Every strict prefix before the final 4-byte alignment padding cuts at least one table and must return Err.
+    for len in 0..valid_ttf.len().saturating_sub(3) {
+        assert!(
+            FontFace::parse(&valid_ttf[..len]).is_err(),
+            "truncated TTF prefix len={len}/{} must return Err",
+            valid_ttf.len()
+        );
+    }
+
+    let mut cs1 = Vec::new();
+    for v in [100i16, 100] {
+        cs1.extend_from_slice(&cff_i16(v));
+    }
+    cs1.push(21);
+    for v in [400i16, 0, 0, 400] {
+        cs1.extend_from_slice(&cff_i16(v));
+    }
+    cs1.extend_from_slice(&[5, 14]);
+    let (name_idx, str_idx, gsubr_idx) = (cff_index(&[b"T"]), cff_index(&[]), cff_index(&[]));
+    let cs_off = (4
+        + name_idx.len()
+        + cff_index(&[&[28, 0, 0, 17]]).len()
+        + str_idx.len()
+        + gsubr_idx.len()) as i16;
+    let mut top_dict = cff_i16(cs_off).to_vec();
+    top_dict.push(17);
+    let mut cff = vec![1, 0, 4, 1];
+    for part in [
+        name_idx,
+        cff_index(&[&top_dict]),
+        str_idx,
+        gsubr_idx,
+        cff_index(&[&[14], &cs1]),
+    ] {
+        cff.extend_from_slice(&part);
+    }
+    let mut otf_tables = valid_base_tables(
+        2,
+        &[(500, 0), (600, 50)],
+        build_cmap_fmt4_single(65, 1),
+        true,
+    );
+    otf_tables.push((*b"CFF ", cff));
+    let valid_otf = pack_sfnt_sorted(0x4F54_544F, otf_tables);
+    assert!(FontFace::parse(&valid_otf).is_ok());
+    for len in 0..valid_otf.len().saturating_sub(3) {
+        assert!(
+            FontFace::parse(&valid_otf[..len]).is_err(),
+            "truncated OTF prefix len={len}/{} must return Err",
+            valid_otf.len()
+        );
+    }
+
+    // 3. Invalid indexToLocFormat and truncated loca rejected eagerly at parse time.
+    let mut bad_loca_fmt = valid_base_tables(
+        2,
+        &[(500, 0), (600, 100)],
+        build_cmap_fmt4_single(65, 1),
+        false,
+    );
+    for (tag, data) in &mut bad_loca_fmt {
+        if tag == b"head" {
+            data[50..52].copy_from_slice(&2i16.to_be_bytes());
+        }
+    }
+    bad_loca_fmt.extend([(*b"glyf", glyf.clone()), (*b"loca", loca)]);
+    assert_eq!(
+        FontFace::parse(&pack_sfnt_sorted(0x0001_0000, bad_loca_fmt)).unwrap_err(),
+        FontError::MalformedTable("indexToLocFormat")
+    );
+
+    let mut short_loca = valid_base_tables(
+        2,
+        &[(500, 0), (600, 100)],
+        build_cmap_fmt4_single(65, 1),
+        false,
+    );
+    short_loca.extend([(*b"glyf", glyf), (*b"loca", vec![0u8; 4])]);
+    assert!(FontFace::parse(&pack_sfnt_sorted(0x0001_0000, short_loca)).is_err());
+
+    // 4. Corrupted glyf contour stream and zero-axis gvar/HVAR never panic when outlining/shaping.
+    let mut bad_glyf_tables = valid_base_tables(
+        2,
+        &[(500, 0), (600, 100)],
+        build_cmap_fmt4_single(65, 1),
+        false,
+    );
+    let corrupt_glyf = vec![0x00, 0x05, 0, 0, 0, 0, 0, 100, 0, 100, 0xFF, 0xFF];
+    let corrupt_loca: Vec<u8> = [0u32, 0, corrupt_glyf.len() as u32]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+    let mut zero_gvar = Vec::new();
+    for v in [1u16, 0, 0, u16::MAX] {
+        zero_gvar.extend_from_slice(&v.to_be_bytes());
+    }
+    zero_gvar.extend_from_slice(&20u32.to_be_bytes());
+    for v in [0u16, 0] {
+        zero_gvar.extend_from_slice(&v.to_be_bytes());
+    }
+    zero_gvar.extend_from_slice(&22u32.to_be_bytes());
+    zero_gvar.extend_from_slice(&0u16.to_be_bytes());
+
+    let mut zero_hvar = Vec::new();
+    for v in [1u16, 0] {
+        zero_hvar.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [20u32, 0, 0, 0] {
+        zero_hvar.extend_from_slice(&v.to_be_bytes());
+    }
+    zero_hvar.extend_from_slice(&1u16.to_be_bytes());
+    zero_hvar.extend_from_slice(&8u32.to_be_bytes());
+    for v in [0u16, 0, u16::MAX] {
+        zero_hvar.extend_from_slice(&v.to_be_bytes());
+    }
+
+    bad_glyf_tables.extend([
+        (*b"glyf", corrupt_glyf),
+        (*b"loca", corrupt_loca),
+        (*b"gvar", zero_gvar),
+        (*b"HVAR", zero_hvar),
+    ]);
+    let face =
+        FontFace::parse(&pack_sfnt_sorted(0x0001_0000, bad_glyf_tables)).expect("sfnt wrapper ok");
+    // Corrupted glyf stream must either return Err or a safe empty/finite outline — never panic.
+    if let Ok(out) = face.outline_glyph(1) {
+        assert_outline_finite(&out);
+        assert!(out.contours.is_empty());
+    }
+    if let Ok(out) = face.outline_glyph_hinted(1, 12.0, &[("wght", 700.0)]) {
+        assert_outline_finite(&out);
+        assert!(out.contours.is_empty());
+    }
+    assert_eq!(face.outline_glyph(99), Err(FontError::InvalidGlyphId(99)));
+    assert_eq!(face.advance_width_for_axes(1, &[("wght", 700.0)]), 600.0);
+    assert!(
+        (face.measure_text_width("A", 16.0, &[("wght", 700.0)]) - 9.6).abs() < 1e-4,
+        "fallback width must remain finite and match base advance"
+    );
+}
+
+#[test]
+fn sparse_gvar_iup_and_oversized_or_null_hvar_maps_via_public_api() {
+    // 1. Sparse gvar IUP: 5-point pentagon where only pts 0 and 3 are touched in tuple 0
+    //    (deltas (0,0) and (40,20)), plus tuple 1 referencing an out-of-bounds shared tuple (idx 5).
+    let pentagon = encode_simple_glyf(&[&[
+        (0, 0, true),
+        (50, 25, true),
+        (100, 0, true),
+        (100, 100, true),
+        (0, 100, true),
+    ]]);
+    let loca: Vec<u8> = [0u32, 0, pentagon.len() as u32]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+    let fvar = build_fvar(&[(*b"wght", 400.0, 400.0, 700.0)]);
+    let (t0, t1) = ([2u8, 1, 0, 3, 1, 0, 40, 1, 0, 20], [0u8, 0, 99, 0, 99]);
+    let mut g1_var = Vec::new();
+    for v in [
+        2u16,
+        14,
+        t0.len() as u16,
+        0xA000,
+        0x4000,
+        t1.len() as u16,
+        0x2005,
+    ] {
+        g1_var.extend_from_slice(&v.to_be_bytes());
+    }
+    g1_var.extend_from_slice(&t0);
+    g1_var.extend_from_slice(&t1);
+    let mut gvar = Vec::new();
+    for v in [1u16, 0, 1, 0] {
+        gvar.extend_from_slice(&v.to_be_bytes());
+    }
+    gvar.extend_from_slice(&32u32.to_be_bytes());
+    for v in [2u16, 1] {
+        gvar.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [32u32, 0, 0, g1_var.len() as u32] {
+        gvar.extend_from_slice(&v.to_be_bytes());
+    }
+    gvar.extend_from_slice(&g1_var);
+
+    // 2. Null ItemVariationData subtable in HVAR must cleanly yield zero advance delta.
+    let mut hvar_null = Vec::new();
+    for v in [1u16, 0] {
+        hvar_null.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [20u32, 0, 0, 0] {
+        hvar_null.extend_from_slice(&v.to_be_bytes());
+    }
+    hvar_null.extend_from_slice(&1u16.to_be_bytes());
+    hvar_null.extend_from_slice(&12u32.to_be_bytes());
+    hvar_null.extend_from_slice(&1u16.to_be_bytes());
+    hvar_null.extend_from_slice(&0u32.to_be_bytes());
+    for v in [1u16, 1, 0, 0x4000, 0x4000] {
+        hvar_null.extend_from_slice(&v.to_be_bytes());
+    }
+
+    let mut tables = valid_base_tables(
+        2,
+        &[(500, 0), (600, 0)],
+        build_cmap_fmt4_single(u16::from(b'A'), 1),
+        false,
+    );
+    tables.extend([
+        (*b"glyf", pentagon.clone()),
+        (*b"loca", loca.clone()),
+        (*b"fvar", fvar.clone()),
+        (*b"gvar", gvar),
+        (*b"HVAR", hvar_null.clone()),
+    ]);
+    let face = FontFace::from_bytes(&pack_sfnt_sorted(0x0001_0000, tables))
+        .expect("parse sparse gvar + null HVAR font");
+    assert_eq!(face.advance_width_for_axes(1, &[("wght", 700.0)]), 600.0);
+
+    let out = face
+        .outline_glyph_with_axes(1, &[("wght", 700.0)])
+        .expect("sparse gvar IUP outline");
+    assert_eq!(out.contours.len(), 1);
+    let mut pts = vec![out.contours[0].start];
+    for seg in &out.contours[0].segments {
+        if let Segment::Line { to } = *seg {
+            pts.push(to);
+        }
+    }
+    // Untouched points 1, 2, 4 must interpolate linearly via IUP (+20/+5, +40/0, 0/+20); OOB tuple 1 adds 0.
+    assert_eq!(
+        &pts[..5],
+        &[
+            Point::new(0.0, 0.0),
+            Point::new(70.0, 30.0),
+            Point::new(140.0, 0.0),
+            Point::new(140.0, 120.0),
+            Point::new(0.0, 120.0),
+        ]
+    );
+
+    // 3. Oversized DeltaSetIndexMap (u32::MAX entries) in HVAR must never OOM or panic.
+    let mut hvar_oom = hvar_null;
+    let map_off = hvar_oom.len() as u32;
+    hvar_oom[8..12].copy_from_slice(&map_off.to_be_bytes());
+    hvar_oom.extend_from_slice(&[1, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let mut oom_tables = valid_base_tables(
+        2,
+        &[(500, 0), (600, 0)],
+        build_cmap_fmt4_single(u16::from(b'A'), 1),
+        false,
+    );
+    oom_tables.extend([
+        (*b"glyf", pentagon),
+        (*b"loca", loca),
+        (*b"fvar", fvar),
+        (*b"HVAR", hvar_oom),
+    ]);
+    let oom_face = FontFace::from_bytes(&pack_sfnt_sorted(0x0001_0000, oom_tables))
+        .expect("oversized HVAR map must not fail SFNT wrapper or OOM");
+    assert_eq!(
+        oom_face.advance_width_for_axes(1, &[("wght", 700.0)]),
+        600.0
+    );
+    assert!(
+        oom_face
+            .outline_glyph_with_axes(1, &[("wght", 700.0)])
+            .is_ok()
+    );
 }
