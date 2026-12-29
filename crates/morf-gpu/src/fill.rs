@@ -192,32 +192,6 @@ pub(crate) struct PathFillScratch {
     delta: Vec<f32>,
 }
 
-/// Exact-area CPU rasterizer for `path` with optional non-rectangular `clip_masks`.
-#[allow(clippy::too_many_arguments)]
-pub fn composite_path_fill_masked(
-    pixels: &mut [[f32; 4]],
-    width: u32,
-    height: u32,
-    path: &Path,
-    paint: &Paint,
-    rule: FillRule,
-    clip: Option<Rect>,
-    clip_masks: &[ClipMask],
-) {
-    let mut scratch = PathFillScratch::default();
-    composite_path_fill_with_scratch(
-        pixels,
-        width,
-        height,
-        path,
-        paint,
-        rule,
-        clip,
-        clip_masks,
-        &mut scratch,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composite_path_fill_with_scratch(
     pixels: &mut [[f32; 4]],
@@ -500,17 +474,6 @@ fn sd_arc_trig(
     (len2(qx, qy) - ra).abs() - rb
 }
 
-/// Signed distance to a circular arc of radius `ra`, half-width `rb`, matching `quad.frag::sd_arc`.
-#[inline]
-#[must_use]
-pub fn sd_arc(px: f32, py: f32, start: f32, sweep: f32, ra: f32, rb: f32, round_caps: bool) -> f32 {
-    let (s, c) = (start + sweep * 0.5).sin_cos();
-    let (sx, cy) = (sweep.abs() * 0.5)
-        .clamp(1e-4, core::f32::consts::PI)
-        .sin_cos();
-    sd_arc_trig(px, py, s, c, sx, cy, ra, rb, round_caps)
-}
-
 #[inline]
 fn sd_wedge_trig(px: f32, py: f32, s: f32, c: f32, sx: f32, cy: f32, r: f32) -> f32 {
     let (qx, qy) = ((px * s - py * c).abs(), px * c + py * s);
@@ -527,19 +490,6 @@ fn sd_wedge_trig(px: f32, py: f32, s: f32, c: f32, sx: f32, cy: f32, r: f32) -> 
             0.0
         },
     )
-}
-
-/// Signed distance to a circular pie wedge of radius `r`, matching `quad.frag::sd_wedge`.
-#[inline]
-#[must_use]
-pub fn sd_wedge(px: f32, py: f32, start: f32, sweep: f32, r: f32) -> f32 {
-    let ap = (sweep.abs() * 0.5).clamp(1e-4, core::f32::consts::PI);
-    if ap >= core::f32::consts::PI - 1e-4 {
-        return len2(px, py) - r;
-    }
-    let (s, c) = (start + sweep * 0.5).sin_cos();
-    let (sx, cy) = ap.sin_cos();
-    sd_wedge_trig(px, py, s, c, sx, cy, r)
 }
 
 #[inline]

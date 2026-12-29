@@ -1302,9 +1302,6 @@ dependencies = [
 [[package]]
 name = "morf-weld"
 version = "2.3.2"
-dependencies = [
- "morf-geometry",
-]
 
 [[package]]
 name = "nix"

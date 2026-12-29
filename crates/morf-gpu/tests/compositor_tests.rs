@@ -934,9 +934,61 @@ fn tile_grid_extract_damage_rects_disjoint_bounded_and_full_threshold() {
 
 #[test]
 fn hoisted_arc_and_wedge_match_scalar_sd_oracle_and_scratch_resize_is_bit_exact() {
-    use morf_gpu::fill::{
-        composite_arc_into_masked, composite_wedge_into_masked, sd_arc, sd_wedge,
-    };
+    use morf_gpu::fill::{composite_arc_into_masked, composite_wedge_into_masked};
+
+    fn len2(x: f32, y: f32) -> f32 {
+        (x * x + y * y).sqrt()
+    }
+
+    fn oracle_sd_arc(
+        px: f32,
+        py: f32,
+        start: f32,
+        sweep: f32,
+        ra: f32,
+        rb: f32,
+        round_caps: bool,
+    ) -> f32 {
+        let (s, c) = (start + sweep * 0.5).sin_cos();
+        let (sx, cy) = (sweep.abs() * 0.5)
+            .clamp(1e-4, core::f32::consts::PI)
+            .sin_cos();
+        let (qx, qy) = ((px * s - py * c).abs(), px * c + py * s);
+        if cy * qx > sx * qy {
+            let (dx, dy) = (qx - sx * ra, qy - cy * ra);
+            if round_caps {
+                return len2(dx, dy) - rb;
+            }
+            return len2(
+                ((dx * sx + dy * cy).abs() - rb).max(0.0),
+                (dx * cy - dy * sx).max(0.0),
+            );
+        }
+        (len2(qx, qy) - ra).abs() - rb
+    }
+
+    fn oracle_sd_wedge(px: f32, py: f32, start: f32, sweep: f32, r: f32) -> f32 {
+        let ap = (sweep.abs() * 0.5).clamp(1e-4, core::f32::consts::PI);
+        if ap >= core::f32::consts::PI - 1e-4 {
+            return len2(px, py) - r;
+        }
+        let (s, c) = (start + sweep * 0.5).sin_cos();
+        let (sx, cy) = ap.sin_cos();
+        let (qx, qy) = ((px * s - py * c).abs(), px * c + py * s);
+        let l = len2(qx, qy) - r;
+        let proj = (qx * sx + qy * cy).clamp(0.0, r);
+        let m = len2(qx - sx * proj, qy - cy * proj);
+        let side = cy * qx - sx * qy;
+        l.max(
+            m * if side > 0.0 {
+                1.0
+            } else if side < 0.0 {
+                -1.0
+            } else {
+                0.0
+            },
+        )
+    }
 
     let (w, h) = (128u32, 128u32);
     let paint = Paint::Solid([0.3, 0.75, 0.95, 0.85]);
@@ -965,7 +1017,7 @@ fn hoisted_arc_and_wedge_match_scalar_sd_oracle_and_scratch_resize_is_bit_exact(
         for py in 0..h as usize {
             for px in 0..w as usize {
                 let cov = (0.5
-                    - sd_arc(
+                    - oracle_sd_arc(
                         px as f32 + 0.5 - cx,
                         py as f32 + 0.5 - cy,
                         start,
@@ -1019,7 +1071,7 @@ fn hoisted_arc_and_wedge_match_scalar_sd_oracle_and_scratch_resize_is_bit_exact(
         for py in 0..h as usize {
             for px in 0..w as usize {
                 let cov = (0.5
-                    - sd_wedge(
+                    - oracle_sd_wedge(
                         px as f32 + 0.5 - cx,
                         py as f32 + 0.5 - cy,
                         start,

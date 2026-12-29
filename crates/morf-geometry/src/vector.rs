@@ -134,40 +134,6 @@ impl Path {
         })
     }
 
-    /// Returns `Some(bounds)` if `rects` (ignoring empty/non-finite rects) union to a single axis-aligned
-    /// rectangle with no holes or step corners; otherwise returns `None`.
-    pub fn rects_cover_single_rect(rects: &[Rect]) -> Option<Rect> {
-        let valid = valid_union_rects(rects);
-        if valid.is_empty() {
-            return None;
-        }
-        if valid.len() == 1 {
-            return Some(valid[0]);
-        }
-        let (xs, ys, occ) = rect_union_grid(&valid);
-        if xs.len() < 2 || ys.len() < 2 || !occ.iter().all(|&v| v) {
-            return None;
-        }
-        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        );
-        for r in &valid {
-            min_x = min_x.min(r.x);
-            min_y = min_y.min(r.y);
-            max_x = max_x.max(r.x + r.w);
-            max_y = max_y.max(r.y + r.h);
-        }
-        Some(Rect {
-            x: min_x,
-            y: min_y,
-            w: max_x - min_x,
-            h: max_y - min_y,
-        })
-    }
-
     /// Computes the exact rectilinear union of axis-aligned `rects` and fillets every outer (90°) corner
     /// by `convex` and every inner/reflex (270°) corner by `concave`, returning `None` when the union
     /// is empty or collapses to a single axis-aligned rectangle (computes the union grid once).
@@ -186,17 +152,6 @@ impl Path {
         }
         let p = Self::trace_union_grid(&xs, &ys, &occ, convex, concave);
         (!p.cmds.is_empty()).then_some(p)
-    }
-
-    /// Computes the exact rectilinear union of axis-aligned `rects` and fillets every outer (90°) corner
-    /// by `convex` and every inner/reflex (270°) corner by `concave` using circular quarter-arcs.
-    pub fn union_rects_filleted(rects: &[Rect], convex: f32, concave: f32) -> Self {
-        let valid = valid_union_rects(rects);
-        if valid.is_empty() {
-            return Self::new();
-        }
-        let (xs, ys, occ) = rect_union_grid(&valid);
-        Self::trace_union_grid(&xs, &ys, &occ, convex, concave)
     }
 
     fn trace_union_grid(xs: &[f32], ys: &[f32], occ: &[bool], convex: f32, concave: f32) -> Self {
@@ -2300,10 +2255,6 @@ impl Draw {
     pub fn text(pos: Point, text: impl Into<String>, size_px: f32, color: [f32; 4]) -> Self {
         Self::Text(Box::new(DrawText::new(pos, text, size_px, color)))
     }
-    /// Draws box-anchored text inside `rect` with linear RGBA `color` (matching `PaintCmd::Text`).
-    pub fn text_in(rect: Rect, text: impl Into<String>, size_px: f32, color: [f32; 4]) -> Self {
-        Self::Text(Box::new(DrawText::in_rect(rect, text, size_px, color)))
-    }
     /// Draws styled text specified by [`DrawText`].
     pub fn text_styled(spec: DrawText) -> Self {
         Self::Text(Box::new(spec))
@@ -2783,9 +2734,6 @@ impl<K: PartialEq> CanvasCache<K> {
     pub fn invalidate(&mut self) {
         self.key = None;
         self.ops.clear();
-    }
-    pub fn cached_ops(&self) -> &[Draw] {
-        &self.ops
     }
     pub fn get_or_build(&mut self, key: K, build: impl FnOnce() -> Vec<Draw>) -> &[Draw] {
         if self.key.as_ref() != Some(&key) {
