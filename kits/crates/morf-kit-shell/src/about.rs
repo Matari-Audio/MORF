@@ -846,6 +846,11 @@ fn render_about(
         if activated(ui, &details_id) {
             state.details = !state.details;
         }
+        let details_state = if state.details {
+            "expanded"
+        } else {
+            "collapsed"
+        };
         let details = button(ui, t, details_id, "Build details")
             .label(if state.details {
                 "−  Build details"
@@ -854,8 +859,10 @@ fn render_about(
             })
             .variant(Variant::Ghost)
             .tone(Tone::Ink)
-            .inline();
-        body.push(row([details.el()]));
+            .inline()
+            .el()
+            .a11y(A11y::new("Build details", "button").value(details_state));
+        body.push(row([details]));
         if state.details {
             let cells = facts.flat_map(|(label, value)| {
                 [
@@ -1586,5 +1593,56 @@ Preamble text
             );
             assert!(!scene_has_text(&bench, "Showing latest"));
         }
+    }
+
+    #[test]
+    fn about_details_toggle_exposes_collapsed_and_expanded_a11y_state() {
+        let t = Tokens::studio();
+        let mut state = AboutState::default();
+        let mut bench = Bench::new((760.0, 520.0));
+        bench.ui.set_accessibility(true);
+
+        let mut view = |ui: &mut Ui| {
+            AboutSpec::plugin("SynthBox", "1.2.3", "Modular studio instrument")
+                .revision("a1b2c3d")
+                .formats("CLAP · VST3")
+                .show(ui, &t, &mut state)
+                .el
+        };
+
+        let details_a11y = |bench: &Bench| {
+            let node = bench
+                .ui
+                .access_nodes()
+                .into_iter()
+                .find(|n| n.id == morf::Id::of("about.details"))
+                .expect("about.details a11y node");
+            assert!(node.focusable, "about.details toggle must remain focusable");
+            (
+                node.a11y.name.clone(),
+                node.a11y.role.as_str(),
+                node.a11y.value.clone(),
+            )
+        };
+
+        bench.frame(Input::default(), &mut view);
+        assert!(bench.ui.rect("about.metadata").is_none());
+        let collapsed = details_a11y(&bench);
+        assert_eq!(collapsed.0, "Build details");
+        assert_eq!(collapsed.1, "button");
+        assert_eq!(collapsed.2.as_deref(), Some("collapsed"));
+
+        bench.click(centre(bench.rect("about.details")), &mut view);
+        assert!(bench.ui.rect("about.metadata").is_some());
+        let expanded = details_a11y(&bench);
+        assert_eq!(expanded.0, "Build details");
+        assert_eq!(expanded.1, "button");
+        assert_eq!(expanded.2.as_deref(), Some("expanded"));
+        assert_ne!(collapsed.2, expanded.2);
+
+        bench.click(centre(bench.rect("about.details")), &mut view);
+        assert!(bench.ui.rect("about.metadata").is_none());
+        let collapsed_again = details_a11y(&bench);
+        assert_eq!(collapsed_again.2.as_deref(), Some("collapsed"));
     }
 }
