@@ -1,10 +1,12 @@
 //! Native macOS AppKit / CoreGraphics window backend (typed `objc2` / `objc2-app-kit` / `objc2-foundation` / `objc2-quartz-core`).
 
 use super::macos_logic::{
-    KeyEquivDedup, MacImeShadowBuffer, OcclusionState, OcclusionTransition, PerformKeyEquivPlan,
-    ime_consumed_keydown_after_handle_event, is_out_of_process_macos_host, macos_scroll_event,
-    plan_insert_text, plan_perform_key_equivalent, plan_view_did_move_to_window,
-    should_pause_pump_for_occlusion_gated, should_sync_drawable_size,
+    KeyEquivDedup, MacImeShadowBuffer, NS_WINDOW_OCCLUSION_STATE_VISIBLE, OcclusionState,
+    OcclusionTransition, PerformKeyEquivPlan, PumpOcclusionView, effective_macos_occlusion_bits,
+    embedded_initial_logical_size, ime_consumed_keydown_after_handle_event,
+    is_out_of_process_macos_host, macos_scroll_event, macos_view_is_occluded, plan_insert_text,
+    plan_perform_key_equivalent, plan_view_did_move_to_window,
+    should_pause_pump_for_occlusion_gated, should_sync_drawable_size, should_sync_layer_frame,
 };
 use super::{
     NativeButton, NativeButtons, NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue,
@@ -22,15 +24,17 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType,
     NSColor, NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSDragOperation,
     NSDraggingInfo, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSPanel, NSPasteboard,
-    NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
-    NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
+    NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement,
+    NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate,
+    NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSDate, NSDefaultRunLoopMode, NSNotFound,
-    NSNumber, NSPoint, NSProcessInfo, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSURL,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSBundle, NSDate, NSDefaultRunLoopMode,
+    NSNotFound, NSNumber, NSPoint, NSProcessInfo, NSRange, NSRangePointer, NSRect, NSSize,
+    NSString, NSURL,
 };
-use objc2_quartz_core::{CALayer, CATransaction};
+use objc2_quartz_core::{CAAutoresizingMask, CALayer, CAMetalLayer, CATransaction};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_int, c_void};
@@ -943,12 +947,86 @@ impl Drop for DisableActionsTransaction {
     }
 }
 
-/// Synchronizes `view.layer()` backing scale and (when backed by a `CAMetalLayer` and `phys_size`
-/// is supplied) `drawableSize` atomically inside a non-animated `CATransaction`.
+const CPU_FALLBACK_LAYER_NAME: &str = "morf.cpu_fallback";
+
+struct MacosProcessHostIdentity {
+    process_name: String,
+    bundle_path: String,
+    activation_policy_prohibited: bool,
+    process_out_of_process: bool,
+}
+
+fn cached_macos_process_identity() -> &'static MacosProcessHostIdentity {
+    static IDENTITY: std::sync::OnceLock<MacosProcessHostIdentity> = std::sync::OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        let mtm = MainThreadMarker::new();
+        let activation_policy_prohibited = mtm.is_some_and(|mtm| {
+            NSApplication::sharedApplication(mtm).activationPolicy()
+                == NSApplicationActivationPolicy::Prohibited
+        });
+        let process_name = NSProcessInfo::processInfo().processName().to_string();
+        let bundle_path = NSBundle::mainBundle().bundlePath().to_string();
+        let process_out_of_process = is_out_of_process_macos_host(
+            true,
+            activation_policy_prohibited,
+            None,
+            Some(process_name.as_str()),
+            &bundle_path,
+        );
+        MacosProcessHostIdentity {
+            process_name,
+            bundle_path,
+            activation_policy_prohibited,
+            process_out_of_process,
+        }
+    })
+}
+
+fn detect_out_of_process_for_view(view: &NSView, hosted: bool) -> bool {
+    if !hosted {
+        return false;
+    }
+    let proc_id = cached_macos_process_identity();
+    if proc_id.process_out_of_process {
+        return true;
+    }
+    let parent_window = view.window();
+    let parent_window_class = parent_window
+        .as_deref()
+        .and_then(|win| win.class().name().to_str().ok());
+    is_out_of_process_macos_host(
+        true,
+        proc_id.activation_policy_prohibited,
+        parent_window_class,
+        Some(proc_id.process_name.as_str()),
+        &proc_id.bundle_path,
+    )
+}
+
+fn find_cpu_fallback_sublayer(layer: &CALayer) -> Option<Retained<CALayer>> {
+    // SAFETY: `sublayers` returns an optional `NSArray<CALayer>` owned by `layer`.
+    let sublayers = unsafe { layer.sublayers() }?;
+    sublayers.iter().find(|sub| {
+        sub.name()
+            .is_some_and(|n| n.to_string() == CPU_FALLBACK_LAYER_NAME)
+    })
+}
+
+/// Synchronizes `view.layer()` `frame`, backing `contentsScale`, and (when backed by a
+/// `CAMetalLayer` and `phys_size` is supplied) `drawableSize` atomically inside a non-animated
+/// `CATransaction`. Also keeps any active CPU-fallback sublayer in sync.
 fn sync_view_layer_geometry(view: &NSView, scale: f64, phys_size: Option<(u32, u32)>) {
     let Some(layer) = view.layer() else {
         return;
     };
+    let bounds = view.bounds();
+    let lf = layer.frame();
+    let need_frame = should_sync_layer_frame(
+        (lf.origin.x, lf.origin.y),
+        (lf.size.width, lf.size.height),
+        (bounds.origin.x, bounds.origin.y),
+        (bounds.size.width, bounds.size.height),
+    );
     let need_scale = should_sync_layer_scale(layer.contentsScale(), scale);
     let need_drawable = phys_size.and_then(|(pw, ph)| {
         if !layer.respondsToSelector(sel!(setDrawableSize:))
@@ -961,10 +1039,14 @@ fn sync_view_layer_geometry(view: &NSView, scale: f64, phys_size: Option<(u32, u
         let cur: NSSize = unsafe { msg_send![obj, drawableSize] };
         should_sync_drawable_size(cur.width, cur.height, pw, ph).then_some((pw, ph))
     });
-    if !need_scale && need_drawable.is_none() {
+    let cpu_sublayer = find_cpu_fallback_sublayer(&layer);
+    if !need_frame && !need_scale && need_drawable.is_none() && cpu_sublayer.is_none() {
         return;
     }
     let _tx = DisableActionsTransaction::begin();
+    if need_frame {
+        layer.setFrame(bounds);
+    }
     if need_scale {
         layer.setContentsScale(scale);
     }
@@ -973,6 +1055,21 @@ fn sync_view_layer_geometry(view: &NSView, scale: f64, phys_size: Option<(u32, u
         let sz = NSSize::new(f64::from(pw.max(1)), f64::from(ph.max(1)));
         // SAFETY: `layer` confirmed it responds to `setDrawableSize:`.
         let _: () = unsafe { msg_send![obj, setDrawableSize: sz] };
+    }
+    if let Some(sub) = cpu_sublayer {
+        let root_bounds = layer.bounds();
+        let sf = sub.frame();
+        if should_sync_layer_frame(
+            (sf.origin.x, sf.origin.y),
+            (sf.size.width, sf.size.height),
+            (root_bounds.origin.x, root_bounds.origin.y),
+            (root_bounds.size.width, root_bounds.size.height),
+        ) {
+            sub.setFrame(root_bounds);
+        }
+        if should_sync_layer_scale(sub.contentsScale(), scale) {
+            sub.setContentsScale(scale);
+        }
     }
 }
 
@@ -1001,6 +1098,9 @@ pub(super) struct AppKitEventQueue {
     ime_handled_keydown: bool,
     ime_deferred_to_keydown: bool,
     ime_did_command: bool,
+    hosted: bool,
+    is_out_of_process: bool,
+    has_been_visible: bool,
     occlusion: OcclusionState,
     has_presented_once: bool,
     dock: Option<crate::shell::DockOptions>,
@@ -1095,13 +1195,25 @@ pub(super) fn screen_rect(view: &NSView, [x, y, w, h]: [f32; 4]) -> NSRect {
         .map_or(in_window, |win| win.convertRectToScreen(in_window))
 }
 
-extern "C-unwind" fn access_children_imp(view: &NSView, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn access_children_imp(view: *const NSView, _cmd: Sel) -> *mut AnyObject {
+    // SAFETY: AppKit passes a valid `NSView` receiver; guard against null across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return null_mut();
+    };
     let children = super::macos_access::children(view);
     wake_view(view);
     Retained::autorelease_ptr(children).cast()
 }
 
-extern "C-unwind" fn access_hit_test_imp(view: &NSView, _cmd: Sel, at: NSPoint) -> *mut AnyObject {
+extern "C-unwind" fn access_hit_test_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    at: NSPoint,
+) -> *mut AnyObject {
+    // SAFETY: AppKit passes a valid `NSView` receiver; guard against null across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return null_mut();
+    };
     let (hit, newly_requested) = super::macos_access::hit(view, at);
     if newly_requested {
         wake_view(view);
@@ -1112,8 +1224,11 @@ extern "C-unwind" fn access_hit_test_imp(view: &NSView, _cmd: Sel, at: NSPoint) 
     )
 }
 
-extern "C-unwind" fn access_focused_imp(view: &NSView, _cmd: Sel) -> *mut AnyObject {
-    // SAFETY: AppKit invokes the method with a live `NSView` receiver.
+extern "C-unwind" fn access_focused_imp(view: *const NSView, _cmd: Sel) -> *mut AnyObject {
+    // SAFETY: AppKit passes a valid `NSView` receiver; guard against null across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return null_mut();
+    };
     let focused = super::macos_access::focused(view);
     focused.map_or_else(
         || std::ptr::from_ref(view).cast_mut().cast(),
@@ -1250,19 +1365,44 @@ fn handle_drag_updated(
     .unwrap_or(NSDragOperation::None)
 }
 
-extern "C-unwind" fn yes_imp(_view: &NSView, _cmd: Sel) -> Bool {
+/// Layer-backed `NSView` override (`-[NSView makeBackingLayer]`): returns an autoreleased
+/// `CAMetalLayer` configured for top-left anchored, bounds-following Metal presentation.
+///
+/// Returned via `Retained::autorelease_return` in the caller's autorelease pool (NEVER inside a
+/// nested `autoreleasepool`) to match Objective-C's non-owning `make*` convention.
+extern "C-unwind" fn make_backing_layer_imp(view: *const NSView, _cmd: Sel) -> *mut CALayer {
+    let layer: Retained<CALayer> = Retained::into_super(CAMetalLayer::layer());
+    layer.setNeedsDisplayOnBoundsChange(true);
+    layer.setAutoresizingMask(
+        CAAutoresizingMask::LayerWidthSizable | CAAutoresizingMask::LayerHeightSizable,
+    );
+    layer.setMasksToBounds(true);
+    // SAFETY: `kCAGravityTopLeft` is an immutable QuartzCore framework constant.
+    unsafe { layer.setContentsGravity(objc2_quartz_core::kCAGravityTopLeft) };
+    // SAFETY: Guard against null receiver across FFI.
+    if let Some(view) = unsafe { view.as_ref() } {
+        layer.setContentsScale(view_scale(view));
+    }
+    Retained::autorelease_return(layer)
+}
+
+extern "C-unwind" fn yes_imp(_view: *const NSView, _cmd: Sel) -> Bool {
     Bool::YES
 }
 
 extern "C-unwind" fn accepts_first_mouse_imp(
-    _view: &NSView,
+    _view: *const NSView,
     _cmd: Sel,
     _ev: *const NSEvent,
 ) -> Bool {
     Bool::YES
 }
 
-extern "C-unwind" fn flags_changed_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn flags_changed_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     let mods = ns_mods(ev);
     let emitted = with_view(view, |q| {
         if let Some(next) = macos_modifiers_changed(&mut q.last_mods, mods) {
@@ -1280,11 +1420,19 @@ extern "C-unwind" fn flags_changed_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
     let _: () = unsafe { msg_send![super(view, NSView::class()), flagsChanged: ev] };
 }
 
-extern "C-unwind" fn mouse_down_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     handle_pointer_button(view, ev, NativeButton::Primary, true);
 }
 
-extern "C-unwind" fn mouse_dragged_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn mouse_dragged_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     let (x, y) = ns_point_phys(view, ev.locationInWindow());
     let mods = ns_mods(ev);
     with_view(view, |q| {
@@ -1295,35 +1443,63 @@ extern "C-unwind" fn mouse_dragged_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
     });
 }
 
-extern "C-unwind" fn mouse_up_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     handle_pointer_button(view, ev, NativeButton::Primary, false);
 }
 
-extern "C-unwind" fn right_mouse_down_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn right_mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     handle_pointer_button(view, ev, NativeButton::Secondary, true);
 }
 
-extern "C-unwind" fn right_mouse_up_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn right_mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     handle_pointer_button(view, ev, NativeButton::Secondary, false);
 }
 
-extern "C-unwind" fn other_mouse_down_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn other_mouse_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     if let Some(btn) = macos_other_button(ev.buttonNumber()) {
         handle_pointer_button(view, ev, btn, true);
     }
 }
 
-extern "C-unwind" fn other_mouse_up_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn other_mouse_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     if let Some(btn) = macos_other_button(ev.buttonNumber()) {
         handle_pointer_button(view, ev, btn, false);
     }
 }
 
-extern "C-unwind" fn mouse_moved_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn mouse_moved_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     handle_mouse_moved(view, ev);
 }
 
-extern "C-unwind" fn scroll_wheel_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn scroll_wheel_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     let scroll_ev = macos_scroll_event(
         ev.scrollingDeltaX(),
         ev.scrollingDeltaY(),
@@ -1337,7 +1513,11 @@ extern "C-unwind" fn scroll_wheel_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
 }
 
 /// A trackpad pinch zooms like Ctrl with the wheel, as Windows sends it by itself.
-extern "C-unwind" fn magnify_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn magnify_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     /// Wheel steps in a pinch that doubles the size.
     const STEPS_PER_DOUBLING: f32 = 10.0;
     let mods = NativeMods {
@@ -1349,10 +1529,14 @@ extern "C-unwind" fn magnify_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
 }
 
 extern "C-unwind" fn resize_with_old_superview_size_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     old_size: NSSize,
 ) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     // SAFETY: AppKit invokes `resizeWithOldSuperviewSize:` on the main thread with a live `NSView`.
     if let Some(sv) = unsafe { view.superview() } {
         let cur = view.frame().size;
@@ -1370,7 +1554,11 @@ extern "C-unwind" fn resize_with_old_superview_size_imp(
         unsafe { msg_send![super(view, NSView::class()), resizeWithOldSuperviewSize: old_size] };
 }
 
-extern "C-unwind" fn set_frame_size_imp(view: &NSView, _cmd: Sel, size: NSSize) {
+extern "C-unwind" fn set_frame_size_imp(view: *const NSView, _cmd: Sel, size: NSSize) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     let s = view_scale(view);
     let (pw, ph) = (
         (size.width * s).round().max(1.0) as u32,
@@ -1380,7 +1568,9 @@ extern "C-unwind" fn set_frame_size_imp(view: &NSView, _cmd: Sel, size: NSSize) 
         let _tx = DisableActionsTransaction::begin();
         // SAFETY: `view` is a subclass of `NSView`; forwarding `setFrameSize:` to `NSView` superclass.
         let _: () = unsafe { msg_send![super(view, NSView::class()), setFrameSize: size] };
-        sync_view_layer_geometry(view, s, view.inLiveResize().then_some((pw, ph)));
+        // Always synchronize `layer.frame`, `contentsScale`, and `drawableSize` on every frame size
+        // change — including programmatic host attach/resize frames outside `inLiveResize`.
+        sync_view_layer_geometry(view, s, Some((pw, ph)));
     }
     with_view(view, |q| {
         q.last_phys_size = (pw, ph);
@@ -1399,7 +1589,11 @@ fn observe_backing(view: &NSView, backing: f64) -> f64 {
     .unwrap_or(backing)
 }
 
-extern "C-unwind" fn backing_changed_imp(view: &NSView, _cmd: Sel) {
+extern "C-unwind" fn backing_changed_imp(view: *const NSView, _cmd: Sel) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     // SAFETY: `view` is a subclass of `NSView`; forwarding `viewDidChangeBackingProperties` to superclass.
     let _: () = unsafe { msg_send![super(view, NSView::class()), viewDidChangeBackingProperties] };
     let backing = query_scale(view);
@@ -1425,7 +1619,7 @@ fn sync_pump_occlusion_for_waker(waker: &super::MainThreadWaker) {
         return;
     };
     let pump_id = pump.id();
-    let states: Vec<(bool, bool)> = VIEWS
+    let states: Vec<PumpOcclusionView> = VIEWS
         .try_with(|views| {
             views
                 .borrow()
@@ -1437,7 +1631,12 @@ fn sync_pump_occlusion_for_waker(waker: &super::MainThreadWaker) {
                         .and_then(|w| w.mac_pump_shared())
                         .is_some_and(|p| p.id() == pump_id)
                 })
-                .map(|q| (q.occlusion.is_occluded(), q.has_presented_once))
+                .map(|q| PumpOcclusionView {
+                    occluded: q.occlusion.is_occluded(),
+                    has_presented_once: q.has_presented_once,
+                    has_been_visible: q.has_been_visible,
+                    is_out_of_process: q.is_out_of_process,
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1446,8 +1645,17 @@ fn sync_pump_occlusion_for_waker(waker: &super::MainThreadWaker) {
 
 /// Updates occlusion state for `view`, pauses/resumes any attached `MainThreadPump`, and emits
 /// `NativeEvent::Expose` on occluded -> visible transitions so the window repaints immediately.
-fn apply_window_occlusion(view: &NSView, now_occluded: bool) {
+fn apply_window_occlusion(view: &NSView, raw_occlusion_bits: u64) {
+    let hosted = with_view(view, |q| q.hosted).unwrap_or(false);
+    let is_out_of_process = detect_out_of_process_for_view(view, hosted);
     let outcome = with_view(view, |q| {
+        q.is_out_of_process = is_out_of_process;
+        let now_occluded = macos_view_is_occluded(
+            true,
+            raw_occlusion_bits,
+            q.is_out_of_process,
+            &mut q.has_been_visible,
+        );
         let transition = q.occlusion.update(now_occluded);
         if matches!(transition, OcclusionTransition::BecameVisible) {
             q.events.push(NativeEvent::Expose);
@@ -1463,10 +1671,14 @@ fn apply_window_occlusion(view: &NSView, now_occluded: bool) {
 }
 
 extern "C-unwind" fn view_will_move_to_window_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     new_window: *const NSWindow,
 ) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     unregister_window_resign_key_observer(view);
     unregister_window_occlusion_observer(view);
     let detached_waker = with_view(view, |q| {
@@ -1488,7 +1700,11 @@ extern "C-unwind" fn view_will_move_to_window_imp(
         unsafe { msg_send![super(view, NSView::class()), viewWillMoveToWindow: new_window] };
 }
 
-extern "C-unwind" fn view_did_move_to_window_imp(view: &NSView, _cmd: Sel) {
+extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     // SAFETY: `view` is a subclass of `NSView`; forwarding `viewDidMoveToWindow` to superclass.
     let _: () = unsafe { msg_send![super(view, NSView::class()), viewDidMoveToWindow] };
     unregister_window_resign_key_observer(view);
@@ -1509,9 +1725,10 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: &NSView, _cmd: Sel) {
     };
     let observing_resign = register_window_resign_key_observer(view, &win);
     let observing_occlusion = register_window_occlusion_observer(view, &win);
-    let is_occluded = !win
-        .occlusionState()
-        .contains(NSWindowOcclusionState::Visible);
+    let raw_occlusion_bits = win.occlusionState().0 as u64;
+    let hosted = with_view(view, |q| q.hosted).unwrap_or(false);
+    // Refresh out-of-process / `parent_window_class` detection now that `view.window()` is non-nil.
+    let is_out_of_process = detect_out_of_process_for_view(view, hosted);
     let backing = query_scale(view);
     let scale = observe_backing(view, backing);
     let r = view.bounds();
@@ -1522,6 +1739,13 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: &NSView, _cmd: Sel) {
     let move_outcome = with_view(view, |q| {
         q.observing_window_resign_key = observing_resign;
         q.observing_window_occlusion = observing_occlusion;
+        q.is_out_of_process = is_out_of_process;
+        let is_occluded = macos_view_is_occluded(
+            true,
+            raw_occlusion_bits,
+            q.is_out_of_process,
+            &mut q.has_been_visible,
+        );
         if q.last_phys_size != (pw, ph) {
             q.last_phys_size = (pw, ph);
             q.events.push(NativeEvent::Resize(pw, ph));
@@ -1540,25 +1764,31 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: &NSView, _cmd: Sel) {
             waker.wake();
         }
     }
-    sync_view_layer_geometry(view, scale, None);
+    sync_view_layer_geometry(view, scale, Some((pw, ph)));
     win.invalidateCursorRectsForView(view);
 }
 
 extern "C-unwind" fn window_did_change_occlusion_state_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     _notif: *const AnyObject,
 ) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     let Some(win) = view.window() else {
         return;
     };
-    let is_occluded = !win
-        .occlusionState()
-        .contains(NSWindowOcclusionState::Visible);
-    apply_window_occlusion(view, is_occluded);
+    let raw_occlusion_bits = win.occlusionState().0 as u64;
+    apply_window_occlusion(view, raw_occlusion_bits);
 }
 
-extern "C-unwind" fn dealloc_imp(view: &NSView, _cmd: Sel) {
+extern "C-unwind" fn dealloc_imp(view: *const NSView, _cmd: Sel) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     // SAFETY: AppKit invokes `dealloc` on our `NSView` subclass when its last strong reference drops.
     {
         let key = view_key(view);
@@ -1575,7 +1805,15 @@ extern "C-unwind" fn dealloc_imp(view: &NSView, _cmd: Sel) {
     }
 }
 
-extern "C-unwind" fn screen_params_changed_imp(view: &NSView, _cmd: Sel, _notif: *const AnyObject) {
+extern "C-unwind" fn screen_params_changed_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    _notif: *const AnyObject,
+) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     let Some((opts, panel_ptr)) =
         with_view(view, |q| Some((q.dock.clone()?, q.owned_panel?))).flatten()
     else {
@@ -1658,7 +1896,11 @@ fn appkit_cursor(cursor: NativeCursor) -> Retained<NSCursor> {
     }
 }
 
-extern "C-unwind" fn reset_cursor_rects_imp(view: &NSView, _cmd: Sel) {
+extern "C-unwind" fn reset_cursor_rects_imp(view: *const NSView, _cmd: Sel) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     let Some(cursor) = with_view(view, |q| q.cursor) else {
         return;
     };
@@ -1666,7 +1908,11 @@ extern "C-unwind" fn reset_cursor_rects_imp(view: &NSView, _cmd: Sel) {
     view.addCursorRect_cursor(view.bounds(), &cur);
 }
 
-extern "C-unwind" fn mouse_entered_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn mouse_entered_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     with_view(view, |q| {
         q.pointer_inside = true;
         q.events.push(NativeEvent::PointerEnter);
@@ -1674,19 +1920,31 @@ extern "C-unwind" fn mouse_entered_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
     handle_mouse_moved(view, ev);
 }
 
-extern "C-unwind" fn mouse_exited_imp(view: &NSView, _cmd: Sel, _ev: *const NSEvent) {
+extern "C-unwind" fn mouse_exited_imp(view: *const NSView, _cmd: Sel, _ev: *const NSEvent) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     with_view(view, |q| {
         q.pointer_inside = false;
         q.events.push(NativeEvent::PointerLeave);
     });
 }
 
-extern "C-unwind" fn gain_focus_imp(view: &NSView, _cmd: Sel) -> Bool {
+extern "C-unwind" fn gain_focus_imp(view: *const NSView, _cmd: Sel) -> Bool {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return Bool::NO;
+    };
     push_view_event(view, NativeEvent::FocusChanged(true));
     Bool::YES
 }
 
-extern "C-unwind" fn lose_focus_imp(view: &NSView, _cmd: Sel) -> Bool {
+extern "C-unwind" fn lose_focus_imp(view: *const NSView, _cmd: Sel) -> Bool {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return Bool::YES;
+    };
     {
         with_view(view, |q| {
             let _ = q.reset_input(ResetReason::FocusLost);
@@ -1697,10 +1955,14 @@ extern "C-unwind" fn lose_focus_imp(view: &NSView, _cmd: Sel) -> Bool {
 }
 
 extern "C-unwind" fn window_did_resign_key_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     _notification: *const AnyObject,
 ) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     {
         with_view(view, |q| {
             let cancelled = q.reset_input(ResetReason::CaptureCancelled);
@@ -1721,7 +1983,15 @@ extern "C-unwind" fn window_did_resign_key_imp(
     }
 }
 
-extern "C-unwind" fn request_close_imp(view: &NSView, _cmd: Sel, _sender: *const NSWindow) -> Bool {
+extern "C-unwind" fn request_close_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    _sender: *const NSWindow,
+) -> Bool {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return Bool::NO;
+    };
     push_view_event(view, NativeEvent::CloseRequested);
     Bool::NO
 }
@@ -1747,12 +2017,12 @@ fn file_paths(drag: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<String> {
 }
 
 extern "C-unwind" fn drag_entered_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     drag: *const ProtocolObject<dyn NSDraggingInfo>,
 ) -> NSDragOperation {
-    // SAFETY: AppKit invokes `draggingEntered:` with a live `NSView` and `id<NSDraggingInfo>`.
-    let Some(drag) = (unsafe { drag.as_ref() }) else {
+    // SAFETY: AppKit invokes `draggingEntered:` with `NSView` and `id<NSDraggingInfo>`; guard null.
+    let (Some(view), Some(drag)) = (unsafe { (view.as_ref(), drag.as_ref()) }) else {
         return NSDragOperation::None;
     };
     if !drag
@@ -1773,22 +2043,26 @@ extern "C-unwind" fn drag_entered_imp(
 }
 
 extern "C-unwind" fn drag_updated_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     drag: *const ProtocolObject<dyn NSDraggingInfo>,
 ) -> NSDragOperation {
-    // SAFETY: AppKit invokes `draggingUpdated:` with a live `NSView` and `id<NSDraggingInfo>`.
-    let Some(drag) = (unsafe { drag.as_ref() }) else {
+    // SAFETY: AppKit invokes `draggingUpdated:` with `NSView` and `id<NSDraggingInfo>`; guard null.
+    let (Some(view), Some(drag)) = (unsafe { (view.as_ref(), drag.as_ref()) }) else {
         return NSDragOperation::None;
     };
     handle_drag_updated(view, drag)
 }
 
 extern "C-unwind" fn drag_exited_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     _drag: *const ProtocolObject<dyn NSDraggingInfo>,
 ) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     with_view(view, |q| {
         if std::mem::take(&mut q.dragging) {
             q.events.push_file_drop(InboundDropEvent::Leave);
@@ -1797,12 +2071,12 @@ extern "C-unwind" fn drag_exited_imp(
 }
 
 extern "C-unwind" fn drag_performed_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     drag: *const ProtocolObject<dyn NSDraggingInfo>,
 ) -> Bool {
-    // SAFETY: AppKit invokes `performDragOperation:` with a live `NSView` and `id<NSDraggingInfo>`.
-    let Some(drag) = (unsafe { drag.as_ref() }) else {
+    // SAFETY: AppKit invokes `performDragOperation:` with `NSView` and `id<NSDraggingInfo>`; guard null.
+    let (Some(view), Some(drag)) = (unsafe { (view.as_ref(), drag.as_ref()) }) else {
         return Bool::NO;
     };
     let paths = file_paths(drag);
@@ -1826,7 +2100,15 @@ extern "C-unwind" fn drag_performed_imp(
 /// responder and `KeyClaims` (or active IME composition) claims them, preventing the host DAW's
 /// menu bar (e.g. `Edit -> Delete`) from stealing them while deduplicating any re-dispatched
 /// `keyDown:` for the exact same `NSEvent`.
-extern "C-unwind" fn perform_key_equivalent_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) -> Bool {
+extern "C-unwind" fn perform_key_equivalent_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    ev: *const NSEvent,
+) -> Bool {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return Bool::NO;
+    };
     if ev.r#type() == NSEventType::KeyDown {
         let mods = ns_mods(ev);
         let is_first = view
@@ -2034,7 +2316,11 @@ fn interpret_keydown_with_ime(
     )
 }
 
-extern "C-unwind" fn key_down_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn key_down_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     let raw_code = ev.keyCode();
     let raw_mods = ns_mods(ev);
     let already_handled = with_view(view, |q| {
@@ -2089,7 +2375,11 @@ extern "C-unwind" fn key_down_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
     });
 }
 
-extern "C-unwind" fn key_up_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
+extern "C-unwind" fn key_up_imp(view: *const NSView, _cmd: Sel, ev: *const NSEvent) {
+    // SAFETY: Guard against null FFI arguments from host/AppKit callers.
+    let (Some(view), Some(ev)) = (unsafe { (view.as_ref(), ev.as_ref()) }) else {
+        return;
+    };
     if let Some((key, code, _, mods, _)) = admit_key(view, ev, false) {
         with_view(view, |q| {
             q.events
@@ -2101,11 +2391,15 @@ extern "C-unwind" fn key_up_imp(view: &NSView, _cmd: Sel, ev: &NSEvent) {
 // ---- NSTextInputClient protocol callbacks ----
 
 extern "C-unwind" fn insert_text_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     text_obj: *const AnyObject,
     replacement: NSRange,
 ) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     // SAFETY: `text_obj` is either null or a live `NSString`/`NSAttributedString`.
     let text = filter_macos_event_chars(&ns_string_or_attributed_to_rust(unsafe {
         text_obj.as_ref()
@@ -2139,12 +2433,16 @@ extern "C-unwind" fn insert_text_imp(
 }
 
 extern "C-unwind" fn set_marked_text_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     text_obj: *const AnyObject,
     _selected: NSRange,
     _replacement: NSRange,
 ) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     // SAFETY: `text_obj` is either null or a live `NSString`/`NSAttributedString`.
     let text = filter_macos_event_chars(&ns_string_or_attributed_to_rust(unsafe {
         text_obj.as_ref()
@@ -2160,7 +2458,11 @@ extern "C-unwind" fn set_marked_text_imp(
     });
 }
 
-extern "C-unwind" fn unmark_text_imp(view: &NSView, _cmd: Sel) {
+extern "C-unwind" fn unmark_text_imp(view: *const NSView, _cmd: Sel) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     with_view(view, |q| {
         if !q.marked_text.is_empty() {
             q.marked_text.clear();
@@ -2170,12 +2472,22 @@ extern "C-unwind" fn unmark_text_imp(view: &NSView, _cmd: Sel) {
     });
 }
 
-extern "C-unwind" fn has_marked_text_imp(view: &NSView, _cmd: Sel) -> Bool {
+extern "C-unwind" fn has_marked_text_imp(view: *const NSView, _cmd: Sel) -> Bool {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return Bool::NO;
+    };
     Bool::new(with_view(view, |q| !q.marked_text.is_empty()).unwrap_or(false))
 }
 
-extern "C-unwind" fn marked_range_imp(view: &NSView, _cmd: Sel) -> NSRange {
-    // SAFETY: AppKit invokes `markedRange` with a live `NSView` receiver.
+extern "C-unwind" fn marked_range_imp(view: *const NSView, _cmd: Sel) -> NSRange {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return NSRange {
+            location: NSNotFound as usize,
+            length: 0,
+        };
+    };
     let range = with_view(view, |q| {
         q.ime_shadow
             .marked_range(q.marked_text.encode_utf16().count())
@@ -2190,25 +2502,35 @@ extern "C-unwind" fn marked_range_imp(view: &NSView, _cmd: Sel) -> NSRange {
     }
 }
 
-extern "C-unwind" fn selected_range_imp(view: &NSView, _cmd: Sel) -> NSRange {
-    // SAFETY: AppKit invokes `selectedRange` with a live `NSView` receiver.
+extern "C-unwind" fn selected_range_imp(view: *const NSView, _cmd: Sel) -> NSRange {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return NSRange {
+            location: 0,
+            length: 0,
+        };
+    };
     let (location, length) = with_view(view, |q| q.ime_shadow.selected_range()).unwrap_or((0, 0));
     NSRange { location, length }
 }
 
 extern "C-unwind" fn valid_attrs_imp(
-    _view: &NSView,
+    _view: *const NSView,
     _cmd: Sel,
 ) -> *mut NSArray<NSAttributedStringKey> {
     Retained::autorelease_return(NSArray::new())
 }
 
 extern "C-unwind" fn attr_substring_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     range: NSRange,
     actual: NSRangePointer,
 ) -> *mut NSAttributedString {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return null_mut();
+    };
     if range.location == NSNotFound as usize || range.length == 0 {
         return null_mut();
     }
@@ -2233,11 +2555,15 @@ extern "C-unwind" fn attr_substring_imp(
 }
 
 extern "C-unwind" fn first_rect_for_range_imp(
-    view: &NSView,
+    view: *const NSView,
     _cmd: Sel,
     _range: NSRange,
     _actual: NSRangePointer,
 ) -> NSRect {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return NSRect::ZERO;
+    };
     let local = with_view(view, |q| q.ime_rect).flatten().map_or_else(
         || NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 16.0)),
         |r| {
@@ -2254,11 +2580,19 @@ extern "C-unwind" fn first_rect_for_range_imp(
     win.convertRectToScreen(in_win)
 }
 
-extern "C-unwind" fn char_index_for_point_imp(_view: &NSView, _cmd: Sel, _pt: NSPoint) -> usize {
+extern "C-unwind" fn char_index_for_point_imp(
+    _view: *const NSView,
+    _cmd: Sel,
+    _pt: NSPoint,
+) -> usize {
     0
 }
 
-extern "C-unwind" fn do_command_by_sel_imp(view: &NSView, _cmd: Sel, _sel: Sel) {
+extern "C-unwind" fn do_command_by_sel_imp(view: *const NSView, _cmd: Sel, _sel: Sel) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     {
         with_view(view, |q| {
             q.ime_did_command = true;
@@ -2266,7 +2600,15 @@ extern "C-unwind" fn do_command_by_sel_imp(view: &NSView, _cmd: Sel, _sel: Sel) 
     }
 }
 
-extern "C-unwind" fn cancel_operation_imp(view: &NSView, _cmd: Sel, _sender: *const AnyObject) {
+extern "C-unwind" fn cancel_operation_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    _sender: *const AnyObject,
+) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
     {
         with_view(view, |q| {
             if !q.marked_text.is_empty() {
@@ -2339,32 +2681,33 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
         // exact architecture-specific type encodings from the Rust function types.
         macro_rules! methods {
             ($( [$($sel:tt)+] $imp:ident ($($arg:ty),*) $(-> $ret:ty)?; )+) => {
-                $(unsafe { builder.add_method(sel!($($sel)+), $imp as extern "C-unwind" fn(_, Sel, $($arg),*) $(-> $ret)?); })+
+                $(unsafe { builder.add_method(sel!($($sel)+), $imp as extern "C-unwind" fn(*const NSView, Sel, $($arg),*) $(-> $ret)?); })+
             }
         }
         methods! {
+            [makeBackingLayer] make_backing_layer_imp() -> *mut CALayer;
             [acceptsFirstResponder] yes_imp() -> Bool;
             [acceptsFirstMouse:] accepts_first_mouse_imp(*const NSEvent) -> Bool;
             [accessibilityChildren] access_children_imp() -> *mut AnyObject;
             [accessibilityHitTest:] access_hit_test_imp(NSPoint) -> *mut AnyObject;
             [accessibilityFocusedUIElement] access_focused_imp() -> *mut AnyObject;
             [isFlipped] yes_imp() -> Bool;
-            [mouseDown:] mouse_down_imp(_);
-            [mouseUp:] mouse_up_imp(_);
-            [rightMouseDown:] right_mouse_down_imp(_);
-            [rightMouseUp:] right_mouse_up_imp(_);
-            [otherMouseDown:] other_mouse_down_imp(_);
-            [otherMouseUp:] other_mouse_up_imp(_);
-            [mouseMoved:] mouse_moved_imp(_);
-            [mouseDragged:] mouse_dragged_imp(_);
-            [rightMouseDragged:] mouse_moved_imp(_);
-            [otherMouseDragged:] mouse_moved_imp(_);
-            [scrollWheel:] scroll_wheel_imp(_);
-            [magnifyWithEvent:] magnify_imp(_);
-            [performKeyEquivalent:] perform_key_equivalent_imp(_) -> Bool;
-            [keyDown:] key_down_imp(_);
-            [keyUp:] key_up_imp(_);
-            [flagsChanged:] flags_changed_imp(_);
+            [mouseDown:] mouse_down_imp(*const NSEvent);
+            [mouseUp:] mouse_up_imp(*const NSEvent);
+            [rightMouseDown:] right_mouse_down_imp(*const NSEvent);
+            [rightMouseUp:] right_mouse_up_imp(*const NSEvent);
+            [otherMouseDown:] other_mouse_down_imp(*const NSEvent);
+            [otherMouseUp:] other_mouse_up_imp(*const NSEvent);
+            [mouseMoved:] mouse_moved_imp(*const NSEvent);
+            [mouseDragged:] mouse_dragged_imp(*const NSEvent);
+            [rightMouseDragged:] mouse_moved_imp(*const NSEvent);
+            [otherMouseDragged:] mouse_moved_imp(*const NSEvent);
+            [scrollWheel:] scroll_wheel_imp(*const NSEvent);
+            [magnifyWithEvent:] magnify_imp(*const NSEvent);
+            [performKeyEquivalent:] perform_key_equivalent_imp(*const NSEvent) -> Bool;
+            [keyDown:] key_down_imp(*const NSEvent);
+            [keyUp:] key_up_imp(*const NSEvent);
+            [flagsChanged:] flags_changed_imp(*const NSEvent);
             [resizeWithOldSuperviewSize:] resize_with_old_superview_size_imp(NSSize);
             [setFrameSize:] set_frame_size_imp(NSSize);
             [viewDidChangeBackingProperties] backing_changed_imp();
@@ -2376,7 +2719,7 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
             [becomeFirstResponder] gain_focus_imp() -> Bool;
             [resignFirstResponder] lose_focus_imp() -> Bool;
             [resetCursorRects] reset_cursor_rects_imp();
-            [mouseEntered:] mouse_entered_imp(_);
+            [mouseEntered:] mouse_entered_imp(*const NSEvent);
             [mouseExited:] mouse_exited_imp(*const NSEvent);
             [windowShouldClose:] request_close_imp(*const NSWindow) -> Bool;
             [windowDidResignKey:] window_did_resign_key_imp(*const AnyObject);
@@ -2668,6 +3011,9 @@ fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
                 ime_handled_keydown: false,
                 ime_deferred_to_keydown: false,
                 ime_did_command: false,
+                hosted,
+                is_out_of_process: detect_out_of_process_for_view(view, hosted),
+                has_been_visible: false,
                 occlusion: OcclusionState::default(),
                 has_presented_once: false,
                 dock: None,
@@ -2689,14 +3035,12 @@ fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
     view.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
-    // Apple AppKit layer-hosting contract: assign a hosted `CALayer` via `setLayer:` BEFORE
-    // `setWantsLayer:YES` so AppKit never initializes `MorfNSView` as a layer-backed view.
-    let layer = CALayer::layer();
-    layer.setFrame(r);
-    layer.setMasksToBounds(true);
-    layer.setContentsScale(scale);
-    view.setLayer(Some(&layer));
+    // Standard Apple AppKit layer-backed `NSView`: AppKit calls our `makeBackingLayer`
+    // override (returning a configured `CAMetalLayer`) when `wantsLayer = YES` is set.
+    view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::DuringViewResize);
+    view.setLayerContentsPlacement(NSViewLayerContentsPlacement::TopLeft);
     view.setWantsLayer(true);
+    sync_view_layer_geometry(view, scale, Some(init_phys));
     let file_url_type = NSString::from_str("public.file-url");
     let types = NSArray::from_slice(&[&*file_url_type]);
     view.registerForDraggedTypes(&types);
@@ -3052,10 +3396,10 @@ impl AppKitWindow {
             // SAFETY: caller supplied a live parent `NSView` handle on the main thread.
             let parent_view = unsafe { parent_ptr.as_ref() };
             let scale = query_scale(parent_view);
-            let frame = NSRect::new(
-                NSPoint::new(0.0, 0.0),
-                NSSize::new(f64::from(w) / scale, f64::from(h) / scale),
-            );
+            let pb = parent_view.bounds();
+            let (lw, lh) =
+                embedded_initial_logical_size((pb.size.width, pb.size.height), (w, h), scale);
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(lw, lh));
             let view =
                 alloc_custom_view(view_cls, frame, mtm).ok_or(WindowError::WindowCreateFailed)?;
             let family = view_key(&view);
@@ -3163,7 +3507,29 @@ impl AppKitWindow {
             };
             let win = view.window();
             let has_window = win.is_some();
-            let occlusion_bits = win.as_deref().map_or(0, |w| w.occlusionState().0 as u64);
+            let raw_occlusion_bits = win.as_deref().map_or(0, |w| w.occlusionState().0 as u64);
+            let hosted = self.parent.is_some();
+            let is_out_of_process = if has_window {
+                detect_out_of_process_for_view(view, hosted)
+            } else {
+                with_view(view, |q| q.is_out_of_process).unwrap_or(false)
+            };
+            let has_been_visible = with_view(view, |q| {
+                if has_window {
+                    q.is_out_of_process = is_out_of_process;
+                    if (raw_occlusion_bits & NS_WINDOW_OCCLUSION_STATE_VISIBLE) != 0 {
+                        q.has_been_visible = true;
+                    }
+                }
+                q.has_been_visible
+            })
+            .unwrap_or(false);
+            let occlusion_bits = effective_macos_occlusion_bits(
+                has_window,
+                raw_occlusion_bits,
+                is_out_of_process,
+                has_been_visible,
+            );
             let bounds = view.bounds();
             let dim = |v: f64| -> u32 {
                 if v.is_finite() && v > 0.0 {
@@ -3513,25 +3879,24 @@ impl AppKitWindow {
         if hosted {
             let out_of_process = autoreleasepool(|_| {
                 let mtm = MainThreadMarker::new();
+                if let Some(view) = mtm.and_then(|_| self.view.as_deref()) {
+                    let detected = detect_out_of_process_for_view(view, hosted);
+                    let _ = with_view(view, |q| {
+                        q.is_out_of_process = detected;
+                    });
+                    return detected;
+                }
                 let activation_policy_prohibited = mtm.is_some_and(|mtm| {
                     NSApplication::sharedApplication(mtm).activationPolicy()
                         == NSApplicationActivationPolicy::Prohibited
                 });
-                let parent_window = mtm
-                    .and_then(|_| self.view.as_deref())
-                    .and_then(|view| view.window());
-                let parent_window_class = parent_window
-                    .as_deref()
-                    .and_then(|win| win.class().name().to_str().ok());
                 let process_name = NSProcessInfo::processInfo().processName().to_string();
                 is_out_of_process_macos_host(
                     hosted,
                     activation_policy_prohibited,
-                    parent_window_class,
+                    None,
                     Some(process_name.as_str()),
-                    &objc2_foundation::NSBundle::mainBundle()
-                        .bundlePath()
-                        .to_string(),
+                    &NSBundle::mainBundle().bundlePath().to_string(),
                 )
             });
             if out_of_process {
@@ -3924,22 +4289,81 @@ impl AppKitWindow {
                 return Err(WindowError::PresentFailed);
             }
             let res = if let Some(view) = self.view.as_deref() {
-                let layer = view.layer().unwrap_or_else(|| {
-                    let backing = CALayer::layer();
-                    backing.setFrame(view.bounds());
-                    backing.setMasksToBounds(true);
-                    backing.setContentsScale(view_scale(view));
-                    view.setWantsLayer(false);
-                    view.setLayer(Some(&backing));
+                let scale = view_scale(view);
+                let bounds = view.bounds();
+                let _tx = DisableActionsTransaction::begin();
+                let root_layer = view.layer().unwrap_or_else(|| {
                     view.setWantsLayer(true);
-                    backing
+                    view.layer().unwrap_or_else(|| {
+                        let backing = CALayer::layer();
+                        backing.setAutoresizingMask(
+                            CAAutoresizingMask::LayerWidthSizable
+                                | CAAutoresizingMask::LayerHeightSizable,
+                        );
+                        backing.setMasksToBounds(true);
+                        // SAFETY: `kCAGravityTopLeft` is an immutable QuartzCore constant.
+                        unsafe { backing.setContentsGravity(objc2_quartz_core::kCAGravityTopLeft) };
+                        view.setLayer(Some(&backing));
+                        backing
+                    })
                 });
+                let lf = root_layer.frame();
+                if should_sync_layer_frame(
+                    (lf.origin.x, lf.origin.y),
+                    (lf.size.width, lf.size.height),
+                    (bounds.origin.x, bounds.origin.y),
+                    (bounds.size.width, bounds.size.height),
+                ) {
+                    root_layer.setFrame(bounds);
+                }
+                if should_sync_layer_scale(root_layer.contentsScale(), scale) {
+                    root_layer.setContentsScale(scale);
+                }
+                // Apple Core Animation invariant: assigning a `CGImageRef` directly to
+                // `CAMetalLayer.contents` can be ignored by Core Animation. When `view.layer()` is
+                // a `CAMetalLayer` (from `makeBackingLayer`), composite CPU fallback frames onto a
+                // dedicated plain `CALayer` sublayer (`morf.cpu_fallback`) inside this disabled-
+                // actions `CATransaction` so the view stays layer-backed without thrashing
+                // `wantsLayer`, remains immune to host `setNeedsDisplay:YES`, and stays crisp at
+                // Retina scale.
+                let target_layer = if root_layer.isKindOfClass(CAMetalLayer::class()) {
+                    let sub = find_cpu_fallback_sublayer(&root_layer).unwrap_or_else(|| {
+                        let cpu = CALayer::layer();
+                        let name = NSString::from_str(CPU_FALLBACK_LAYER_NAME);
+                        cpu.setName(Some(&name));
+                        cpu.setAutoresizingMask(
+                            CAAutoresizingMask::LayerWidthSizable
+                                | CAAutoresizingMask::LayerHeightSizable,
+                        );
+                        cpu.setMasksToBounds(true);
+                        // SAFETY: `kCAGravityTopLeft` is an immutable QuartzCore constant.
+                        unsafe { cpu.setContentsGravity(objc2_quartz_core::kCAGravityTopLeft) };
+                        root_layer.addSublayer(&cpu);
+                        cpu
+                    });
+                    let rb = root_layer.bounds();
+                    let sf = sub.frame();
+                    if should_sync_layer_frame(
+                        (sf.origin.x, sf.origin.y),
+                        (sf.size.width, sf.size.height),
+                        (rb.origin.x, rb.origin.y),
+                        (rb.size.width, rb.size.height),
+                    ) {
+                        sub.setFrame(rb);
+                    }
+                    if should_sync_layer_scale(sub.contentsScale(), scale) {
+                        sub.setContentsScale(scale);
+                    }
+                    sub
+                } else {
+                    root_layer
+                };
                 // SAFETY: `CGImageRef` is toll-free bridged to `id` (`AnyObject`) for `CALayer.contents`;
                 // `CALayer` retains the image on assignment. Do NOT call `setNeedsDisplay` afterward,
                 // which tells Core Animation to discard directly assigned `.contents`.
                 unsafe {
                     let img_obj = &*cg_image.cast::<AnyObject>();
-                    layer.setContents(Some(img_obj));
+                    target_layer.setContents(Some(img_obj));
                 }
                 Ok(())
             } else {

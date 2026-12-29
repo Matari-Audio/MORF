@@ -605,6 +605,9 @@ pub enum GpuInitStatus {
 
 /// Pause between frames while the window is hidden.
 const UNSEEN_RETRY: Duration = Duration::from_millis(100);
+/// Wall-clock timeout after editor open before emitting a rate-limited attach/visibility diagnostic
+/// if `FirstFramePresentOk` has still not completed (even when eligible time never advances).
+const WALL_CLOCK_ATTACH_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Retry scheduling after a GPU frame submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1418,6 +1421,8 @@ pub struct MorfEditor<V: View> {
     #[cfg(test)]
     async_gpu_error_pending: AtomicBool,
     never_visible_reported: bool,
+    wall_clock_visibility_timeout_reported: bool,
+    initial_tick_error: Option<String>,
     reported_encode_fallbacks: u8,
     /// Boxed: keeps `MorfEditor` stack frames compact (`<= 2 KiB` heap, zero per-frame allocs).
     ui_health: Box<crate::ui_health::UiHealthMonitor>,
@@ -2841,6 +2846,8 @@ impl<V: View> MorfEditor<V> {
                 #[cfg(test)]
                 async_gpu_error_pending: AtomicBool::new(false),
                 never_visible_reported: false,
+                wall_clock_visibility_timeout_reported: false,
+                initial_tick_error: None,
                 reported_encode_fallbacks: 0,
                 ui_health: Box::new(crate::ui_health::UiHealthMonitor::new(
                     crate::ui_health::UiHealthContext::default(),
@@ -4614,6 +4621,36 @@ impl<V: View> MorfEditor<V> {
         !self.first_frame_present_ok_reported
     }
 
+    /// True once at least one visible frame has completed presentation.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_shown_first_frame(&self) -> bool {
+        self.first_frame_present_ok_reported
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_explicitly_hidden(&self) -> bool {
+        self.explicitly_hidden
+    }
+
+    /// Records a structured error diagnostic and `ui_health_v1` event when the initial `tick(0.0)`
+    /// fails during embedded editor open.
+    pub(crate) fn record_initial_tick_error(&mut self, err: &WindowError) {
+        let msg = err.to_string();
+        self.initial_tick_error = Some(msg.clone());
+        let detail = format!(
+            "role={} blocker=initial_tick_error err={msg} size={}x{}",
+            self.window_role.label(),
+            self.width,
+            self.height
+        );
+        crate::diagnostics::log_event("error", "editor.initial_tick_failed", &detail);
+        self.record_error("ui.initial_tick_failed", &detail);
+        let rec = self.ui_health.build_initial_tick_error_record();
+        self.emit_ui_health(rec);
+    }
+
     fn reported_surface_visibility(&self) -> Option<SurfaceVisibilitySnapshot> {
         self.gpu.surface_visibility_snapshot().or_else(|| {
             self.window
@@ -4700,7 +4737,7 @@ impl<V: View> MorfEditor<V> {
                     && !self.has_async_gpu_error_pending()
             }
         } else {
-            !self.window.cpu_present_deferred()
+            !self.window.cpu_present_deferred() && !reported_occluded && !self.explicitly_hidden
         };
         if gpu_presented {
             match outcome {
@@ -4731,6 +4768,7 @@ impl<V: View> MorfEditor<V> {
                 (true, Some(PresentOutcome::Retry)) => "gpu:retry",
                 (true, None) => "gpu",
                 (false, _) if visible_now => "cpu",
+                (false, _) if reported_occluded || self.explicitly_hidden => "cpu:hidden",
                 (false, _) => "cpu:deferred",
             };
         }
@@ -4810,8 +4848,79 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
+    fn wall_clock_visibility_blocker(&self, vis: &SurfaceVisibilitySnapshot) -> &'static str {
+        if self.initial_tick_error.is_some() {
+            "initial_tick_error"
+        } else if !vis.has_window {
+            "detached"
+        } else if vis.view_hidden || self.explicitly_hidden {
+            "hidden"
+        } else if vis.view_w <= crate::ui_health::TINY_VIEWPORT_MAX_PT
+            || vis.view_h <= crate::ui_health::TINY_VIEWPORT_MAX_PT
+            || vis.drawable_w <= crate::ui_health::TINY_VIEWPORT_MAX_PT
+            || vis.drawable_h <= crate::ui_health::TINY_VIEWPORT_MAX_PT
+        {
+            "tiny_viewport"
+        } else if (vis.occlusion_bits & (1 << 1)) == 0 {
+            "occlusion_bits"
+        } else if self.retry_frames > 0 || self.busy_frames > 0 {
+            "drawable_nil"
+        } else if !self.window.surface_ready() {
+            "surface_not_ready"
+        } else {
+            "no_frames_presented"
+        }
+    }
+
+    /// Emits a rate-limited (once per editor open) wall-clock attach/visibility timeout breadcrumb
+    /// and private `ui_health_v1` event if `FirstFramePresentOk` still has not completed 5 s after
+    /// open — even when detached, hidden, occluded, or `<= 2pt` where eligible time never advances.
+    fn maybe_report_wall_clock_attach_visibility_timeout(&mut self, now: Instant) {
+        if self.shown_frames > 0
+            || self.first_frame_present_ok_reported
+            || self.wall_clock_visibility_timeout_reported
+        {
+            return;
+        }
+        let elapsed = now.saturating_duration_since(self.opened_at);
+        if elapsed < WALL_CLOCK_ATTACH_VISIBILITY_TIMEOUT {
+            return;
+        }
+        self.wall_clock_visibility_timeout_reported = true;
+        let vis = self.current_surface_visibility();
+        let blocker = self.wall_clock_visibility_blocker(&vis);
+        let detail = format!(
+            "role={} blocker={blocker} open_ms={} eligible_ms={} has_window={} view_hidden={} view={}x{} drawable={}x{} occ=0x{:x} backend={} hidden={} busy={} retry={} last={}",
+            self.window_role.label(),
+            elapsed.as_millis(),
+            self.eligible_elapsed.as_millis(),
+            vis.has_window,
+            vis.view_hidden,
+            vis.view_w,
+            vis.view_h,
+            vis.drawable_w,
+            vis.drawable_h,
+            vis.occlusion_bits,
+            gpu_backend_label(self.gpu.capabilities().backend),
+            self.hidden_frames,
+            self.busy_frames,
+            self.retry_frames,
+            self.last_transition,
+        );
+        crate::diagnostics::log_event("warn", "ui.attach_visibility_timeout", &detail);
+        self.record_error("ui.attach_visibility_timeout", &detail);
+        let occ_u32 = u32::try_from(vis.occlusion_bits).unwrap_or(u32::MAX);
+        let rec = self.ui_health.build_attach_visibility_timeout_record(
+            blocker,
+            [vis.view_w, vis.view_h],
+            occ_u32,
+        );
+        self.emit_ui_health(rec);
+    }
+
     fn maybe_report_ui_never_visible(&mut self, now: Instant) {
         self.sync_confirmed_gpu_presents();
+        self.maybe_report_wall_clock_attach_visibility_timeout(now);
         if self.shown_frames > 0 || self.never_visible_reported {
             return;
         }
@@ -5757,7 +5866,18 @@ impl<V: View> MorfEditor<V> {
             .filter(|_| !detached)
             .map(|at| at.saturating_duration_since(now));
         let ui_health = self.ui_health_wake_delay(refresh_delay);
-        blink.into_iter().chain(first).chain(ui_health).min()
+        let wall_clock_attach = (self.first_visible_pending()
+            && !self.wall_clock_visibility_timeout_reported)
+            .then(|| {
+                let deadline = self.opened_at + WALL_CLOCK_ATTACH_VISIBILITY_TIMEOUT;
+                deadline.saturating_duration_since(now)
+            });
+        blink
+            .into_iter()
+            .chain(first)
+            .chain(ui_health)
+            .chain(wall_clock_attach)
+            .min()
     }
 
     /// True when the editor wants a VSync-paced frame (active animation, deferred resize, or dirty/input frame).
@@ -9902,7 +10022,7 @@ mod tests {
         //    must bind `ui_probe` directly to session A.
         let guard_a = SessionGuard::begin_in(&dir, sample_info(id_a));
         let handle_a = guard_a.handle();
-        let ed_a = MorfEditor::open(ParentWindow::Headless, 120, 80, 1.0, "ProbeA", EmptyView)
+        let mut ed_a = MorfEditor::open(ParentWindow::Headless, 120, 80, 1.0, "ProbeA", EmptyView)
             .expect("open A");
         assert_eq!(
             ed_a.diag_session
@@ -9946,6 +10066,11 @@ mod tests {
         )
         .expect("open rebound");
         ed_rebound.bind_diagnostics_session(handle_c);
+        // Keep this hang-watchdog test's 5s+ unticked drop cleanup off the process-wide
+        // `UI_HEALTH_PROCESS_CAP` budget shared by `ui_health_e2e_*` tests in `cargo test`.
+        let watchdog_ui_health_sink = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        ed_a.set_ui_health_test_sink(std::rc::Rc::clone(&watchdog_ui_health_sink));
+        ed_rebound.set_ui_health_test_sink(watchdog_ui_health_sink);
         assert_eq!(
             ed_rebound
                 .diag_session
@@ -12808,7 +12933,18 @@ mod tests {
             ed.startup_blocker(&ed.current_surface_visibility()),
             Some("detached")
         );
+        // Rendering retry (`UNSEEN_RETRY`) is suppressed while detached; only the bounded one-shot
+        // wall-clock attach timeout deadline remains scheduled until reported or first-visible.
+        let detached_wake = ed
+            .autonomous_wake_delay(now, refresh)
+            .expect("one-shot wall-clock attach timeout wake must be scheduled while detached");
+        assert!(
+            detached_wake > UNSEEN_RETRY && detached_wake <= WALL_CLOCK_ATTACH_VISIBILITY_TIMEOUT,
+            "detached wake must reflect the one-shot 5s attach timeout, not UNSEEN_RETRY: {detached_wake:?}"
+        );
+        ed.wall_clock_visibility_timeout_reported = true;
         assert_eq!(ed.autonomous_wake_delay(now, refresh), None);
+        ed.wall_clock_visibility_timeout_reported = false;
         vis.has_window = true;
         vis.view_w = 1;
         ed.window.set_headless_visibility_snapshot(Some(vis));
@@ -12905,13 +13041,16 @@ mod tests {
         let id_nv = "com.matari.test.diag_v2.never_visible";
         let guard_nv = SessionGuard::begin_in(&dir, sample_info(id_nv));
         let handle_nv = guard_nv.handle();
+        let nv_health_sink = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut ed_nv =
             MorfEditor::open(ParentWindow::Headless, 400, 240, 2.0, "NV", SolidView).expect("open");
         ed_nv.bind_diagnostics_session(handle_nv.clone());
+        ed_nv.set_ui_health_test_sink(std::rc::Rc::clone(&nv_health_sink));
         let mut child =
             MorfEditor::open(ParentWindow::Headless, 120, 80, 1.0, "Child", SolidView).unwrap();
         child.window_role = WindowRole::Child;
         child.bind_diagnostics_session(handle_nv.clone());
+        child.set_ui_health_test_sink(std::rc::Rc::clone(&nv_health_sink));
         child.maybe_report_ui_never_visible(child.opened_at + UI_NEVER_VISIBLE_THRESHOLD);
         assert!(child.never_visible_reported);
         assert!(handle_nv.snapshot().ui_never_visible.is_none());
@@ -15981,5 +16120,383 @@ mod tests {
         ed_drag.close();
 
         drop(guard);
+    }
+
+    #[test]
+    fn wall_clock_attach_visibility_timeout_fires_once_for_detached_occluded_and_tiny_viewports() {
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, UiHealthDetector, take_pending_crash_reports_in,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
+        struct StaticView;
+        impl View for StaticView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(320.0, 200.0)
+            }
+        }
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-wall-clock-vis-timeout-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let cases = [
+            (
+                "com.matari.test.wall_clock.detached",
+                morf_os::WindowVisibilitySnapshot {
+                    view_hidden: false,
+                    has_window: false,
+                    occlusion_bits: 0,
+                    view_w: 320,
+                    view_h: 200,
+                    layer_w: 320,
+                    layer_h: 200,
+                    drawable_w: 320,
+                    drawable_h: 200,
+                },
+                "detached",
+            ),
+            (
+                "com.matari.test.wall_clock.occluded",
+                morf_os::WindowVisibilitySnapshot {
+                    view_hidden: false,
+                    has_window: true,
+                    occlusion_bits: 0,
+                    view_w: 320,
+                    view_h: 200,
+                    layer_w: 320,
+                    layer_h: 200,
+                    drawable_w: 320,
+                    drawable_h: 200,
+                },
+                "occlusion_bits",
+            ),
+            (
+                "com.matari.test.wall_clock.tiny",
+                morf_os::WindowVisibilitySnapshot {
+                    view_hidden: false,
+                    has_window: true,
+                    occlusion_bits: 0x2002,
+                    view_w: 1,
+                    view_h: 1,
+                    layer_w: 1,
+                    layer_h: 1,
+                    drawable_w: 1,
+                    drawable_h: 1,
+                },
+                "tiny_viewport",
+            ),
+        ];
+
+        for (plugin_id, vis, expected_blocker) in cases {
+            let guard = SessionGuard::begin_in(
+                &dir,
+                SessionInfo {
+                    plugin_id: plugin_id.to_owned(),
+                    plugin_name: "WallClockTest".to_owned(),
+                    plugin_version: "0.1.0".to_owned(),
+                    git_sha: "0000000".to_owned(),
+                    format: moose_core::HostFormat::Au,
+                    host_name: "AUHostingService".to_owned(),
+                },
+            );
+            let sink = Rc::new(RefCell::new(Vec::new()));
+            let mut ed = MorfEditor::open(ParentWindow::Headless, 320, 200, 1.0, "WC", StaticView)
+                .expect("open");
+            ed.bind_diagnostics_session(guard.handle());
+            ed.set_ui_health_test_sink(Rc::clone(&sink));
+            ed.window.set_headless_visibility_snapshot(Some(vis));
+
+            // Before 5 s: nothing fires.
+            ed.maybe_report_ui_never_visible(ed.opened_at + Duration::from_secs(4));
+            assert!(!ed.wall_clock_visibility_timeout_reported);
+            assert!(sink.borrow().is_empty());
+
+            // At 5 s: wall-clock attach/visibility timeout fires even though eligible time is 0.
+            ed.maybe_report_ui_never_visible(ed.opened_at + WALL_CLOCK_ATTACH_VISIBILITY_TIMEOUT);
+            assert!(ed.wall_clock_visibility_timeout_reported);
+            assert!(
+                !ed.never_visible_reported,
+                "wall-clock timeout must not consume eligible-time UiNeverVisible for {expected_blocker}"
+            );
+            assert_eq!(ed.eligible_elapsed, Duration::ZERO);
+
+            // Second call at 6 s is rate-limited (fires once per open).
+            ed.maybe_report_ui_never_visible(
+                ed.opened_at + WALL_CLOCK_ATTACH_VISIBILITY_TIMEOUT + Duration::from_secs(1),
+            );
+            {
+                let reports = sink.borrow();
+                assert_eq!(
+                    reports.len(),
+                    1,
+                    "wall-clock timeout must emit exactly once for {expected_blocker}"
+                );
+                let expected_detector = if expected_blocker == "tiny_viewport" {
+                    UiHealthDetector::StuckZeroOrTinyViewport
+                } else {
+                    UiHealthDetector::SilentBlankOrMonochromeFrame
+                };
+                assert_eq!(reports[0].detector, expected_detector);
+                assert_eq!(reports[0].reason, expected_blocker);
+            }
+            ed.close();
+            drop(guard);
+
+            let incidents = take_pending_crash_reports_in(&dir, plugin_id);
+            assert!(
+                incidents.iter().any(|r| {
+                    r.report.kind == ReportKind::Error
+                        && r.report.breadcrumbs.iter().any(|b| {
+                            b.milestone.contains("ui.attach_visibility_timeout")
+                                && b.detail.contains(&format!("blocker={expected_blocker}"))
+                        })
+                }),
+                "diagnostics must record ui.attach_visibility_timeout for {expected_blocker}"
+            );
+        }
+    }
+
+    #[test]
+    fn static_editor_tiny_viewport_schedules_bounded_wake_and_reports_stuck_tiny() {
+        use moose_core::diagnostics::{SessionGuard, SessionInfo, UiHealthDetector};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
+        struct StaticTinyView;
+        impl View for StaticTinyView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(400.0, 300.0)
+            }
+        }
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-static-tiny-wake-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: "com.matari.test.static_tiny_wake".to_owned(),
+                plugin_name: "StaticTinyWake".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Au,
+                host_name: "TestHost".to_owned(),
+            },
+        );
+        let sink = Rc::new(RefCell::new(Vec::new()));
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            400,
+            300,
+            1.0,
+            "Tiny",
+            StaticTinyView,
+        )
+        .expect("open");
+        ed.bind_diagnostics_session(guard.handle());
+        ed.set_ui_health_test_sink(Rc::clone(&sink));
+        ed.set_ui_health_clock_ms(Some(0));
+        let _ = ed.tick(0.0).expect("initial tick");
+
+        // Shrink to 1x1 pt on a completely static/timerless editor.
+        ed.window_mut().resize(1, 1);
+        let mut clock_ms = 1_000u64;
+        ed.set_ui_health_clock_ms(Some(clock_ms));
+        let _ = ed.tick(1.0 / 60.0).expect("first tiny tick");
+
+        // Drive exclusively via autonomous_wake_delay() to prove a static editor wakes itself.
+        let mut emitted = false;
+        for _ in 0..8 {
+            let wake = ed.autonomous_wake_delay(Instant::now(), Duration::from_millis(16));
+            let delay = wake.expect("tiny viewport must schedule a bounded wake on static editor");
+            assert!(
+                delay <= Duration::from_secs(1),
+                "tiny viewport wake delay must be bounded to <= 1s, got {delay:?}"
+            );
+            clock_ms = clock_ms.saturating_add(delay.as_millis().max(1) as u64);
+            ed.set_ui_health_clock_ms(Some(clock_ms));
+            let _ = ed
+                .tick(delay.as_secs_f64())
+                .expect("scheduled tiny wake tick");
+            if sink
+                .borrow()
+                .iter()
+                .any(|r| r.detector == UiHealthDetector::StuckZeroOrTinyViewport)
+            {
+                emitted = true;
+                break;
+            }
+        }
+        assert!(
+            emitted,
+            "static editor stuck at 1x1 must emit StuckZeroOrTinyViewport via autonomous_wake_delay"
+        );
+        // Once reported, a static editor must settle back to 0 Hz idle.
+        assert_eq!(
+            ed.autonomous_wake_delay(Instant::now(), Duration::from_millis(16)),
+            None,
+            "static editor must return to 0 Hz idle after StuckZeroOrTinyViewport is emitted"
+        );
+        ed.close();
+        drop(guard);
+    }
+
+    #[test]
+    fn detached_static_editor_schedules_oneshot_attach_timeout_wake_and_settles_idle() {
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, UiHealthDetector, take_pending_crash_reports_in,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
+        struct StaticDetachedView;
+        impl View for StaticDetachedView {
+            fn build(&mut self, _ui: &mut Ui) -> morf::El {
+                block(320.0, 200.0)
+            }
+        }
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-detached-oneshot-wake-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let plugin_id = "com.matari.test.dj01.detached_oneshot_wake";
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: "DetachedWake".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Au,
+                host_name: "AUHostingService".to_owned(),
+            },
+        );
+        let sink = Rc::new(RefCell::new(Vec::new()));
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            320,
+            200,
+            1.0,
+            "DetachedWake",
+            StaticDetachedView,
+        )
+        .expect("open");
+        ed.bind_diagnostics_session(guard.handle());
+        ed.set_ui_health_test_sink(Rc::clone(&sink));
+        ed.window
+            .set_headless_visibility_snapshot(Some(morf_os::WindowVisibilitySnapshot {
+                view_hidden: false,
+                has_window: false,
+                occlusion_bits: 0,
+                view_w: 320,
+                view_h: 200,
+                layer_w: 320,
+                layer_h: 200,
+                drawable_w: 320,
+                drawable_h: 200,
+            }));
+
+        // Initial tick while detached must NOT mark first visible (DJ-03).
+        let _ = ed.tick(0.0).expect("initial detached tick");
+        assert!(
+            !ed.has_shown_first_frame(),
+            "detached CPU present must not earn FirstFramePresentOk"
+        );
+        assert!(sink.borrow().is_empty());
+
+        // Static detached editor must still schedule a bounded one-shot <= 5s diagnostic wake.
+        let refresh = Duration::from_millis(16);
+        let wake = ed
+            .autonomous_wake_delay(ed.opened_at, refresh)
+            .expect("detached static editor must schedule one-shot wall-clock timeout wake");
+        assert!(
+            wake <= WALL_CLOCK_ATTACH_VISIBILITY_TIMEOUT,
+            "detached wake must be <= 5s, got {wake:?}"
+        );
+
+        // Advance opened_at past 5s so the scheduled wake fires on the next tick().
+        ed.opened_at =
+            Instant::now() - WALL_CLOCK_ATTACH_VISIBILITY_TIMEOUT - Duration::from_secs(1);
+        assert_eq!(
+            ed.autonomous_wake_delay(Instant::now(), refresh),
+            Some(Duration::ZERO),
+            "expired wall-clock attach timeout must wake immediately"
+        );
+        let _ = ed.tick(0.016).expect("timeout wake tick");
+        assert!(ed.wall_clock_visibility_timeout_reported);
+        assert_eq!(sink.borrow().len(), 1);
+        assert_eq!(
+            sink.borrow()[0].detector,
+            UiHealthDetector::SilentBlankOrMonochromeFrame
+        );
+        assert_eq!(sink.borrow()[0].reason, "detached");
+
+        // Once reported, a detached static editor settles cleanly back to 0 Hz idle (`None`)
+        // and does not emit a duplicate timeout on subsequent ticks.
+        assert_eq!(
+            ed.autonomous_wake_delay(Instant::now(), refresh),
+            None,
+            "detached static editor must return None (0 Hz) after one-shot timeout fires"
+        );
+        let _ = ed.tick(0.016).expect("post-timeout tick");
+        assert_eq!(sink.borrow().len(), 1);
+
+        ed.close();
+        drop(guard);
+
+        let incidents = take_pending_crash_reports_in(&dir, plugin_id);
+        assert!(
+            incidents.iter().any(|r| {
+                r.report.kind == ReportKind::Error
+                    && r.report.breadcrumbs.iter().any(|b| {
+                        b.milestone.contains("ui.attach_visibility_timeout")
+                            && b.detail.contains("blocker=detached")
+                    })
+            }),
+            "diagnostics must record ui.attach_visibility_timeout on detached wake"
+        );
     }
 }

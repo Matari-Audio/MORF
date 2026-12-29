@@ -48,7 +48,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
 
 /// Process-wide quarantine latched when a Metal `MTLBinaryArchive` causes pipeline creation to
 /// fail on an incompatible driver (e.g. macOS 13 Intel + AMD RX 580) while archive-free creation
@@ -623,42 +622,119 @@ pub const fn metal_max_texture_dim_2d(supports_16k_family: bool) -> u32 {
     if supports_16k_family { 16_384 } else { 8_192 }
 }
 
-/// Classifies the [`PresentOutcome`] of a Metal frame submission from surface/visibility/drawable state.
-/// Bounded probe interval when a pre-first-frame macOS surface reports `occlusionState == 0`
-/// (e.g. `AUHostingServiceXPC` ViewBridge `NSServiceWindow` before window server visibility syncs).
-#[cfg_attr(
-    not(target_os = "macos"),
-    allow(
-        dead_code,
-        reason = "exercised on macOS and in cross-platform unit tests"
-    )
-)]
-const FIRST_FRAME_OCCLUDED_PROBE_INTERVAL: Duration = Duration::from_millis(150);
+/// `NSWindowOcclusionStateVisible` bit (`1 << 1`) from AppKit's `NSWindow.h`.
+pub const NS_WINDOW_OCCLUSION_STATE_VISIBLE: u64 = 1 << 1;
 
-/// Decides whether `nextDrawable()` should be requested for a Metal surface on this frame.
-///
-/// Before the first `Shown` frame lands on a live, attached, non-hidden view, `occlusionState == 0`
-/// (common under `AUHostingServiceXPC` ViewBridge `NSServiceWindow`) is probed at a bounded cadence
-/// (`FIRST_FRAME_OCCLUDED_PROBE_INTERVAL`) rather than permanently blocking presentation.
-#[inline]
-#[must_use]
-pub fn should_probe_first_frame_drawable(
-    has_presented_once: bool,
-    view_hidden: bool,
-    has_window: bool,
-    occluded: bool,
-    elapsed_since_probe: Option<Duration>,
-) -> bool {
-    if view_hidden || !has_window {
-        return false;
-    }
-    if !occluded {
+/// Maximum consecutive `nextDrawable() == None` frames on a non-hidden attached surface before
+/// returning a backend error so the caller can fall back to CPU presentation cleanly.
+pub const MAX_CONSECUTIVE_NIL_DRAWABLES: u32 = 8;
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
         return true;
     }
-    if has_presented_once {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Returns `true` when an embedded macOS view is hosted inside an out-of-process XPC / ViewBridge
+/// service host (such as `AUHostingService` / `NSServiceWindow` / `.appex`), where AppKit's
+/// `NSWindow.occlusionState` can remain `0` while the remote view is visibly composited.
+#[must_use]
+pub fn is_out_of_process_macos_host(
+    hosted: bool,
+    activation_policy_prohibited: bool,
+    parent_window_class: Option<&str>,
+    process_name: Option<&str>,
+    bundle_path: &str,
+) -> bool {
+    if !hosted {
         return false;
     }
-    elapsed_since_probe.is_none_or(|elapsed| elapsed >= FIRST_FRAME_OCCLUDED_PROBE_INTERVAL)
+    if activation_policy_prohibited
+        || std::path::Path::new(bundle_path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("appex"))
+    {
+        return true;
+    }
+    if parent_window_class.is_some_and(|cls| {
+        contains_ascii_case_insensitive(cls, "nsservicewindow")
+            || contains_ascii_case_insensitive(cls, "viewservice")
+            || contains_ascii_case_insensitive(cls, "remoteview")
+            || contains_ascii_case_insensitive(cls, "auhosting")
+            || contains_ascii_case_insensitive(cls, "tuinswindow")
+    }) {
+        return true;
+    }
+    process_name.is_some_and(|name| contains_ascii_case_insensitive(name, "auhostingservice"))
+}
+
+/// Updates `has_been_visible` (`wgpu#8309`) and returns `true` iff a Metal surface should be
+/// treated as hidden/occluded and skip `nextDrawable()`.
+///
+/// Never treats an attached non-hidden surface as occluded on out-of-process ViewBridge hosts OR
+/// before `NS_WINDOW_OCCLUSION_STATE_VISIBLE` has ever been observed.
+#[inline]
+#[must_use]
+pub fn metal_surface_is_hidden(
+    view_hidden: bool,
+    has_window: bool,
+    occlusion_bits: u64,
+    is_out_of_process: bool,
+    has_been_visible: &AtomicBool,
+) -> bool {
+    if has_window && (occlusion_bits & NS_WINDOW_OCCLUSION_STATE_VISIBLE) != 0 {
+        has_been_visible.store(true, Ordering::Release);
+    }
+    view_hidden
+        || !has_window
+        || (!is_out_of_process
+            && has_been_visible.load(Ordering::Acquire)
+            && (occlusion_bits & NS_WINDOW_OCCLUSION_STATE_VISIBLE) == 0)
+}
+
+/// Computes effective visibility snapshot occlusion bits matching [`metal_surface_is_hidden`],
+/// so callers never report occluded when `occlusionState == 0` on an out-of-process ViewBridge
+/// host or before `has_been_visible` has ever been observed.
+#[inline]
+#[must_use]
+pub const fn effective_metal_occlusion_bits(
+    has_window: bool,
+    raw_occlusion_bits: u64,
+    is_out_of_process: bool,
+    has_been_visible: bool,
+) -> u64 {
+    if !has_window {
+        0
+    } else if (raw_occlusion_bits & NS_WINDOW_OCCLUSION_STATE_VISIBLE) != 0 {
+        raw_occlusion_bits
+    } else if is_out_of_process || !has_been_visible {
+        raw_occlusion_bits | NS_WINDOW_OCCLUSION_STATE_VISIBLE
+    } else {
+        raw_occlusion_bits
+    }
+}
+
+/// Tracks consecutive `nextDrawable() == None` attempts on a non-hidden attached surface and
+/// returns `true` once the bounded failure limit is reached so CPU fallback can engage.
+#[inline]
+#[must_use]
+pub fn track_nil_drawable_escalation(
+    consecutive_nil: &mut u32,
+    got_drawable: bool,
+    hidden: bool,
+) -> bool {
+    if got_drawable || hidden {
+        *consecutive_nil = 0;
+        false
+    } else {
+        *consecutive_nil = consecutive_nil.saturating_add(1);
+        *consecutive_nil >= MAX_CONSECUTIVE_NIL_DRAWABLES
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -679,65 +755,27 @@ fn required_blit_encoder<T>(
 }
 
 #[cfg(any(target_os = "macos", test))]
-#[derive(Default, Debug)]
-struct DrawableSubmissions {
-    visible: u64,
-    probes: u64,
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl DrawableSubmissions {
-    fn record(&mut self, occluded_probe: bool) {
-        if occluded_probe {
-            self.probes += 1;
-        } else {
-            self.visible += 1;
-        }
-    }
-    fn has_presented_once(&self) -> bool {
-        self.visible != 0
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
 fn complete_present(count: &AtomicU64, eligible: bool, wake: impl FnOnce()) {
     if eligible && count.fetch_add(1, Ordering::Release) == 0 {
         wake();
     }
 }
 
-/// Classifies the present outcome when `nextDrawable()` may have been probed on an occluded
-/// pre-first-frame window.
-#[inline]
-#[must_use]
-pub const fn classify_metal_present_outcome_with_probe(
-    has_surface: bool,
-    covered: bool,
-    probed_occluded: bool,
-    got_drawable: bool,
-) -> PresentOutcome {
-    if probed_occluded && got_drawable {
-        PresentOutcome::Hidden
-    } else if !has_surface || got_drawable {
-        PresentOutcome::Shown
-    } else if probed_occluded {
-        PresentOutcome::Busy
-    } else if covered {
-        PresentOutcome::Hidden
-    } else {
-        PresentOutcome::Retry
-    }
-}
-
-/// Classifies Metal's surface presentation outcome from coverage and drawable acquisition.
+/// Classifies Metal's surface presentation outcome from hidden state and drawable acquisition.
 #[inline]
 #[must_use]
 pub const fn classify_metal_present_outcome(
     has_surface: bool,
-    covered: bool,
+    hidden: bool,
     got_drawable: bool,
 ) -> PresentOutcome {
-    classify_metal_present_outcome_with_probe(has_surface, covered, false, got_drawable)
+    if !has_surface || got_drawable {
+        PresentOutcome::Shown
+    } else if hidden {
+        PresentOutcome::Hidden
+    } else {
+        PresentOutcome::Retry
+    }
 }
 
 /// Lightweight properties of an enumerated `MTLDevice` used for deterministic GPU selection.
@@ -2288,7 +2326,7 @@ pub(crate) mod device {
     use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject};
     use objc2::{Message, msg_send, sel};
     use objc2_core_foundation::{CGRect as CoreCGRect, CGSize as CoreCGSize};
-    use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+    use objc2_foundation::{NSArray, NSBundle, NSError, NSProcessInfo, NSString, NSURL};
     use objc2_metal::{
         MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLBlendFactor, MTLBlendOperation,
         MTLBlitCommandEncoder, MTLBuffer, MTLClearColor as MetalClearColor, MTLColorWriteMask,
@@ -2296,14 +2334,16 @@ pub(crate) mod device {
         MTLCompileOptions, MTLComputeCommandEncoder, MTLCopyAllDevices,
         MTLCreateSystemDefaultDevice, MTLCullMode, MTLDataType, MTLDevice, MTLDrawable,
         MTLFunction, MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary, MTLLoadAction,
-        MTLOrigin as MetalOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-        MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-        MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-        MTLSamplerState, MTLScissorRect as MetalScissorRect, MTLSize as MetalSize, MTLStorageMode,
-        MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
-        MTLViewport as MetalViewport,
+        MTLMathMode, MTLOrigin as MetalOrigin, MTLPixelFormat, MTLPrimitiveType,
+        MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+        MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
+        MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect as MetalScissorRect,
+        MTLSize as MetalSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
+        MTLTextureUsage, MTLViewport as MetalViewport,
     };
-    use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer, CATransaction};
+    use objc2_quartz_core::{
+        CAAutoresizingMask, CALayer, CAMetalDrawable, CAMetalLayer, CATransaction,
+    };
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -2670,9 +2710,14 @@ pub(crate) mod device {
         let ns = NSString::from_str(src);
         let opts = MTLCompileOptions::new();
         // Disable fast-math explicitly so macOS 15+ Metal compiler updates never fold away
-        // `1e-6f` / NaN guards in SDF, glyph, or gradient shaders.
-        #[allow(deprecated)]
-        opts.setFastMathEnabled(false);
+        // `1e-6f` / NaN guards in SDF, glyph, or gradient shaders. Prefer `MTLMathMode::Safe`
+        // on macOS 15+ and fall back to deprecated `setFastMathEnabled:` on macOS 11-14.
+        if opts.respondsToSelector(sel!(setMathMode:)) {
+            opts.setMathMode(MTLMathMode::Safe);
+        } else {
+            #[allow(deprecated)]
+            opts.setFastMathEnabled(false);
+        }
         device
             .newLibraryWithSource_options_error(&ns, Some(&opts))
             .map_err(|err| {
@@ -3051,7 +3096,9 @@ pub(crate) mod device {
         Ok(())
     }
 
-    fn clear_tex_sync(
+    /// Submits a zero-clear command buffer on `queue` without stalling the calling thread.
+    /// Metal guarantees strict execution ordering for command buffers committed on the same queue.
+    fn clear_tex_async(
         queue: &ProtocolObject<dyn MTLCommandQueue>,
         tex: &ProtocolObject<dyn MTLTexture>,
     ) -> Result<(), FfiError> {
@@ -3060,11 +3107,6 @@ pub(crate) mod device {
             .ok_or(FfiError::Backend("Metal commandBuffer failed"))?;
         clear_tex_in_cb(&cb, tex)?;
         cb.commit();
-        cb.waitUntilCompleted();
-        if cb.status() == MTLCommandBufferStatus::Error {
-            let (_, err) = handle_cb_error("clear_tex_sync failed", &cb);
-            return Err(err);
-        }
         Ok(())
     }
 
@@ -3090,9 +3132,62 @@ pub(crate) mod device {
         }
     }
 
+    fn query_activation_policy_prohibited() -> bool {
+        let Some(thread_cls) = AnyClass::get(c"NSThread") else {
+            return false;
+        };
+        // SAFETY: `+[NSThread isMainThread]` is a documented Foundation class method.
+        let is_main: bool = unsafe { msg_send![thread_cls, isMainThread] };
+        if !is_main {
+            return false;
+        }
+        let Some(app_cls) = AnyClass::get(c"NSApplication") else {
+            return false;
+        };
+        // SAFETY: On the main thread, `+[NSApplication sharedApplication]` returns the singleton
+        // `NSApplication`, whose `activationPolicy` returns `NSApplicationActivationPolicy` (`2 == Prohibited`).
+        unsafe {
+            let app: Option<Retained<AnyObject>> = msg_send![app_cls, sharedApplication];
+            let Some(app) = app else {
+                return false;
+            };
+            let policy: isize = msg_send![&*app, activationPolicy];
+            policy == 2
+        }
+    }
+
+    struct MacosProcessHostIdentity {
+        process_name: String,
+        bundle_path: String,
+        activation_policy_prohibited: bool,
+        process_out_of_process: bool,
+    }
+
+    fn cached_macos_process_identity() -> &'static MacosProcessHostIdentity {
+        static IDENTITY: std::sync::OnceLock<MacosProcessHostIdentity> = std::sync::OnceLock::new();
+        IDENTITY.get_or_init(|| {
+            let process_name = NSProcessInfo::processInfo().processName().to_string();
+            let bundle_path = NSBundle::mainBundle().bundlePath().to_string();
+            let activation_policy_prohibited = query_activation_policy_prohibited();
+            let process_out_of_process = is_out_of_process_macos_host(
+                true,
+                activation_policy_prohibited,
+                None,
+                Some(process_name.as_str()),
+                &bundle_path,
+            );
+            MacosProcessHostIdentity {
+                process_name,
+                bundle_path,
+                activation_policy_prohibited,
+                process_out_of_process,
+            }
+        })
+    }
+
     /// Queries live AppKit visibility & geometry for an attached `NSView`:
-    /// `(view_hidden, has_window, occlusion_bits, view_w, view_h)`.
-    fn query_view_visibility(view: &AnyObject) -> (bool, bool, u64, u32, u32) {
+    /// `(view_hidden, has_window, occlusion_bits, is_out_of_process, view_w, view_h)`.
+    fn query_view_visibility(view: &AnyObject) -> (bool, bool, u64, bool, u32, u32) {
         // SAFETY: `view` is a live `NSView`; `respondsToSelector:` and `isHiddenOrHasHiddenAncestor`
         // are standard AppKit methods returning `BOOL`.
         let view_hidden = unsafe {
@@ -3106,11 +3201,39 @@ pub(crate) mod device {
         // SAFETY: `view` is a live `NSView`; `window` returns an optional `NSWindow`.
         let win: Option<Retained<AnyObject>> = unsafe { msg_send![view, window] };
         let Some(win) = win else {
-            return (view_hidden, false, 0, view_w, view_h);
+            return (view_hidden, false, 0, false, view_w, view_h);
         };
-        // SAFETY: `win` is a live `NSWindow`; `occlusionState` returns an `NSUInteger` option set.
+        // SAFETY: `win` is a live `NSWindow`; `occlusionState` and `contentView` are standard AppKit methods.
         let state: usize = unsafe { msg_send![&*win, occlusionState] };
-        (view_hidden, true, state as u64, view_w, view_h)
+        let content_view: Option<Retained<AnyObject>> = unsafe { msg_send![&*win, contentView] };
+        let hosted = content_view
+            .as_deref()
+            .is_none_or(|cv| !core::ptr::eq(cv, view));
+        let is_out_of_process = if !hosted {
+            false
+        } else {
+            let proc_id = cached_macos_process_identity();
+            if proc_id.process_out_of_process {
+                true
+            } else {
+                let parent_window_class = win.class().name().to_str().ok();
+                is_out_of_process_macos_host(
+                    true,
+                    proc_id.activation_policy_prohibited,
+                    parent_window_class,
+                    Some(proc_id.process_name.as_str()),
+                    &proc_id.bundle_path,
+                )
+            }
+        };
+        (
+            view_hidden,
+            true,
+            state as u64,
+            is_out_of_process,
+            view_w,
+            view_h,
+        )
     }
 
     fn query_view_backing_scale(view: &AnyObject) -> Option<f64> {
@@ -3926,23 +4049,37 @@ pub(crate) mod device {
         }
     }
 
-    // Keep the layer alive through submission, including early errors and an
-    // occluded nextDrawable. There may never be a subsequent steady frame.
-    struct ResizeTransaction(Retained<CAMetalLayer>);
+    // Explicit `CATransaction` scope for Apple's `CAMetalLayer.presentsWithTransaction` contract:
+    // opens `CATransaction::begin()` + `setDisableActions(true)` before enabling transactional
+    // presentation, and commits the transaction BEFORE resetting `presentsWithTransaction = false`
+    // so remote `CALayerHost` compositors never see the flag cleared mid-transaction.
+    struct ResizeTransaction {
+        layer: Retained<CAMetalLayer>,
+        tx_open: bool,
+    }
 
     impl ResizeTransaction {
         fn begin(layer: &Retained<CAMetalLayer>) -> Option<Self> {
             if !layer.respondsToSelector(sel!(setPresentsWithTransaction:)) {
                 return None;
             }
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
             layer.setPresentsWithTransaction(true);
-            Some(Self(layer.clone()))
+            Some(Self {
+                layer: layer.clone(),
+                tx_open: true,
+            })
         }
     }
 
     impl Drop for ResizeTransaction {
         fn drop(&mut self) {
-            self.0.setPresentsWithTransaction(false);
+            if self.tx_open {
+                self.tx_open = false;
+                CATransaction::commit();
+            }
+            self.layer.setPresentsWithTransaction(false);
         }
     }
 
@@ -3968,8 +4105,9 @@ pub(crate) mod device {
         transparent: bool,
         last_present_mode: MetalPresentMode,
         tracker: DrawableTracker,
-        submissions: DrawableSubmissions,
-        last_occluded_probe_at: Option<std::time::Instant>,
+        has_been_visible: AtomicBool,
+        presented_frames: u64,
+        consecutive_nil_drawables: u32,
     }
 
     #[derive(Clone, Default)]
@@ -4337,7 +4475,7 @@ pub(crate) mod device {
                 .newSamplerStateWithDescriptor(&sd)
                 .ok_or(FfiError::Backend("Metal sampler creation failed"))?;
             let dummy_tex = make_tex(device, 1, 1, MTLPixelFormat::RGBA16Float, true)?;
-            clear_tex_sync(queue, &dummy_tex)?;
+            clear_tex_async(queue, &dummy_tex)?;
             let cache_path = pipeline_cache_path(shared.cache_key, builtin_shader_fingerprint());
             let (binary_archive, pipeline_cache_loaded_bytes) =
                 open_binary_archive(device, cache_path.as_deref());
@@ -4721,8 +4859,23 @@ pub(crate) mod device {
             autoreleasepool(|_| {
                 // SAFETY: `surf.ns_view` was attached as a live `NSView` and stays valid until `detach_surface`.
                 let view = unsafe { surf.ns_view.as_ref() };
-                let (view_hidden, has_window, occlusion_bits, view_w, view_h) =
-                    query_view_visibility(view);
+                let (
+                    view_hidden,
+                    has_window,
+                    raw_occlusion_bits,
+                    is_out_of_process,
+                    view_w,
+                    view_h,
+                ) = query_view_visibility(view);
+                if has_window && (raw_occlusion_bits & NS_WINDOW_OCCLUSION_STATE_VISIBLE) != 0 {
+                    surf.has_been_visible.store(true, Ordering::Release);
+                }
+                let occlusion_bits = effective_metal_occlusion_bits(
+                    has_window,
+                    raw_occlusion_bits,
+                    is_out_of_process,
+                    surf.has_been_visible.load(Ordering::Acquire),
+                );
                 let layer_bounds = surf.layer.bounds();
                 let drawable_size = surf.layer.drawableSize();
                 Some(SurfaceVisibilitySnapshot {
@@ -4984,7 +5137,7 @@ pub(crate) mod device {
                     atlas_fmt(desc.format),
                     usage,
                 )?;
-                clear_tex_sync(&self.shared.queue, &tex)?;
+                clear_tex_async(&self.shared.queue, &tex)?;
                 if let Some((old, _)) =
                     morf_hal_core::atlas::replace_slot(&mut self.atlases, (tex, desc), |s| s.1.id)
                 {
@@ -5186,7 +5339,19 @@ pub(crate) mod device {
                 let view_ptr = NonNull::new(ns_view as *mut AnyObject)
                     .ok_or(FfiError::Backend("null NSView"))?;
                 self.detach_surface();
-                let layer = CAMetalLayer::layer();
+                // SAFETY: caller passed a live `NSView` in `NativeSurface::Metal`.
+                let view = unsafe { view_ptr.as_ref() };
+                // Adopt an existing `CAMetalLayer` (provided by a layer-backed `NSView`'s
+                // `makeBackingLayer`) in place instead of thrashing `setWantsLayer:NO -> setLayer:
+                // -> setWantsLayer:YES`.
+                // SAFETY: `-[NSView layer]` returns an optional `CALayer`.
+                let existing_layer: Option<Retained<AnyObject>> = unsafe { msg_send![view, layer] };
+                let (layer, adopted_existing) = match existing_layer
+                    .and_then(|existing| existing.downcast::<CAMetalLayer>().ok())
+                {
+                    Some(metal) => (metal, true),
+                    None => (CAMetalLayer::layer(), false),
+                };
                 layer.setDevice(Some(&self.shared.device));
                 layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
                 if layer.respondsToSelector(sel!(setColorspace:))
@@ -5203,15 +5368,17 @@ pub(crate) mod device {
                 layer.setMaximumDrawableCount(FRAMES_IN_FLIGHT);
                 layer.setDisplaySyncEnabled(true);
                 // Keep Apple's default 1-second `allowsNextDrawableTimeout` safety net so visible
-                // drawable exhaustion cannot deadlock the DAW main thread indefinitely; occluded
-                // windows are already skipped before `nextDrawable()` via `window_is_covered`.
+                // drawable exhaustion cannot deadlock the DAW main thread indefinitely.
                 if layer.respondsToSelector(sel!(setPresentsWithTransaction:)) {
                     layer.setPresentsWithTransaction(false);
                 }
-                // SAFETY: caller passed a live `NSView` in `NativeSurface::Metal`.
-                let view = unsafe { view_ptr.as_ref() };
                 {
                     let _tx = DisableActionsTransaction::begin();
+                    layer.setNeedsDisplayOnBoundsChange(true);
+                    layer.setAutoresizingMask(
+                        CAAutoresizingMask::LayerWidthSizable
+                            | CAAutoresizingMask::LayerHeightSizable,
+                    );
                     layer.setFrame(query_view_bounds(view));
                     layer.setMasksToBounds(true);
                     layer.setDrawableSize(CoreCGSize::new(f64::from(width), f64::from(height)));
@@ -5220,14 +5387,29 @@ pub(crate) mod device {
                     // gravity stretches it to the new bounds.
                     // SAFETY: a `CALayer` property set to a framework constant.
                     unsafe { layer.setContentsGravity(objc2_quartz_core::kCAGravityTopLeft) };
-                    // Apple AppKit layer-hosting contract: clear any prior layer-backed state
-                    // (`setWantsLayer:NO`), install our hosted `CAMetalLayer` via `setLayer:`,
-                    // then enable layer hosting via `setWantsLayer:YES`.
-                    // SAFETY: `view` is a live `NSView` and `layer` is a live `CAMetalLayer` subclass of `CALayer`.
-                    unsafe {
-                        let _: () = msg_send![view, setWantsLayer: false];
-                        let _: () = msg_send![view, setLayer: &*layer];
-                        let _: () = msg_send![view, setWantsLayer: true];
+                    // Remove any prior CPU-fallback sublayer before presenting Metal drawables.
+                    // SAFETY: `sublayers` returns an optional `NSArray<CALayer>`; we collect matching
+                    // sublayers before mutating the layer hierarchy.
+                    if let Some(sublayers) = unsafe { layer.sublayers() } {
+                        let stale: Vec<Retained<CALayer>> = sublayers
+                            .iter()
+                            .filter(|sub| {
+                                sub.name()
+                                    .is_some_and(|n| n.to_string() == "morf.cpu_fallback")
+                            })
+                            .collect();
+                        for sub in stale {
+                            sub.removeFromSuperlayer();
+                        }
+                    }
+                    if !adopted_existing {
+                        // External non-`CAMetalLayer`-backed `NSView`: install our `CAMetalLayer`.
+                        // SAFETY: `view` is a live `NSView` and `layer` is a live `CAMetalLayer`.
+                        unsafe {
+                            let _: () = msg_send![view, setWantsLayer: false];
+                            let _: () = msg_send![view, setLayer: &*layer];
+                            let _: () = msg_send![view, setWantsLayer: true];
+                        }
                     }
                 }
                 self.surface = Some(MetalSurface {
@@ -5238,8 +5420,9 @@ pub(crate) mod device {
                     transparent,
                     last_present_mode: MetalPresentMode::Async,
                     tracker: DrawableTracker::default(),
-                    submissions: DrawableSubmissions::default(),
-                    last_occluded_probe_at: None,
+                    has_been_visible: AtomicBool::new(false),
+                    presented_frames: 0,
+                    consecutive_nil_drawables: 0,
                 });
                 self.in_flight_drawables = Arc::new(AtomicUsize::new(0));
                 let wake = self.completed_shared.wake.clone();
@@ -5269,26 +5452,12 @@ pub(crate) mod device {
                     {
                         s.layer.setPresentsWithTransaction(false);
                     }
-                    // Restore a fresh backing `CALayer` (NEVER `nil`) so `AppKitWindow::present_rgba8`
-                    // continues to have a live layer after detaching Metal.
-                    // SAFETY: `s.ns_view` was attached as a live `NSView` by the caller and remains valid until detach.
-                    let view = unsafe { s.ns_view.as_ref() };
-                    let backing = CALayer::layer();
-                    {
-                        let _tx = DisableActionsTransaction::begin();
-                        backing.setFrame(query_view_bounds(view));
-                        backing.setMasksToBounds(true);
-                        backing.setContentsScale(s.layer.contentsScale());
-                        sync_layer_scale(view, &backing);
-                        backing.setOpaque(!s.transparent);
-                        // SAFETY: `view` is a live `NSView`; resetting `wantsLayer` before `setLayer:`
-                        // then `setWantsLayer:YES` follows Apple's strict layer-hosting contract.
-                        unsafe {
-                            let _: () = msg_send![view, setWantsLayer: false];
-                            let _: () = msg_send![view, setLayer: &*backing];
-                            let _: () = msg_send![view, setWantsLayer: true];
-                        }
-                    }
+                    // Clear layer contents cleanly without tearing down `wantsLayer` on a
+                    // layer-backed `NSView`; CPU fallback composites into a dedicated plain
+                    // `CALayer` sublayer (`morf.cpu_fallback`) on the view's backing layer.
+                    let _tx = DisableActionsTransaction::begin();
+                    // SAFETY: Clearing `CALayer.contents` to `None` is always valid on the main thread.
+                    unsafe { s.layer.setContents(None) };
                 }
             });
         }
@@ -5368,7 +5537,7 @@ pub(crate) mod device {
                 MTLPixelFormat::R16Float,
                 true,
             )?;
-            clear_tex_sync(&self.shared.queue, &tex)?;
+            clear_tex_async(&self.shared.queue, &tex)?;
             self.glyph_atlas = Some(tex.clone());
             Ok(tex)
         }
@@ -5967,7 +6136,6 @@ pub(crate) mod device {
             self.effect_pipes(fx.effect_shaders, &mut scratch.effects)?;
             let mut drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> = None;
             let mut drawable_guard: Option<InFlightDrawableGuard> = None;
-            let mut probed_occluded = false;
             let mut present_tex: Option<Retained<ProtocolObject<dyn MTLTexture>>> = None;
             let mut present_fmt = MTLPixelFormat::RGBA8Unorm_sRGB;
             let mut present_ext = viewport;
@@ -6008,23 +6176,16 @@ pub(crate) mod device {
                         surf.tracker.reset();
                         self.ages.reset(4, viewport);
                     }
-                    const VISIBLE_BIT: u64 = 1 << 1;
-                    let (view_hidden, has_window, occlusion_bits, _, _) =
+                    let (view_hidden, has_window, occlusion_bits, is_out_of_process, _, _) =
                         query_view_visibility(view);
-                    let occluded = (occlusion_bits & VISIBLE_BIT) == 0;
-                    let covered = view_hidden || !has_window || occluded;
-                    let now = std::time::Instant::now();
-                    let elapsed_since_probe = surf
-                        .last_occluded_probe_at
-                        .map(|t| now.saturating_duration_since(t));
-                    let request_drawable = should_probe_first_frame_drawable(
-                        surf.submissions.has_presented_once(),
+                    let hidden = metal_surface_is_hidden(
                         view_hidden,
                         has_window,
-                        occluded,
-                        elapsed_since_probe,
+                        occlusion_bits,
+                        is_out_of_process,
+                        &surf.has_been_visible,
                     );
-                    probed_occluded = request_drawable && occluded;
+                    let request_drawable = !hidden;
                     let mut drawable_pool_exhausted = false;
                     let next = if request_drawable {
                         if let Some(guard) = InFlightDrawableGuard::try_acquire(
@@ -6053,18 +6214,23 @@ pub(crate) mod device {
                     } else {
                         None
                     };
-                    if probed_occluded && !drawable_pool_exhausted {
-                        surf.last_occluded_probe_at = Some(std::time::Instant::now());
+                    if !drawable_pool_exhausted
+                        && track_nil_drawable_escalation(
+                            &mut surf.consecutive_nil_drawables,
+                            next.is_some(),
+                            hidden,
+                        )
+                    {
+                        self.ages.invalidate();
+                        drop(transaction);
+                        return Err(FfiError::Backend(
+                            "Metal nextDrawable returned nil repeatedly",
+                        ));
                     }
                     present_outcome = if drawable_pool_exhausted {
                         PresentOutcome::Busy
                     } else {
-                        classify_metal_present_outcome_with_probe(
-                            true,
-                            covered,
-                            probed_occluded,
-                            next.is_some(),
-                        )
+                        classify_metal_present_outcome(true, hidden, next.is_some())
                     };
                     if let Some(d) = next {
                         let tex = d.texture();
@@ -6154,23 +6320,25 @@ pub(crate) mod device {
                     clear_tex_in_cb(&cb, &tgt_tex)?;
                 }
             }
+            let mut pending_zero_tile: Option<Retained<ProtocolObject<dyn MTLTexture>>> = None;
             if !plan.clear_tiles.is_empty() {
-                // Transparent frames always use RGBA16F. Keep one immutable zero source per device.
-                if self.zero_tile.is_none() {
-                    let zero = make_tex(
-                        &self.shared.device,
-                        256,
-                        256,
-                        MTLPixelFormat::RGBA16Float,
-                        true,
-                    )?;
-                    clear_tex_sync(&self.shared.queue, &zero)?;
-                    self.zero_tile = Some(zero);
-                }
-                let zero = self
-                    .zero_tile
-                    .as_deref()
-                    .ok_or(FfiError::Backend("missing zero tile"))?;
+                // Transparent frames always use RGBA16F. Keep one immutable zero source per device,
+                // caching it on `self` strictly after `cb.commit()` succeeds so an early encode
+                // error before commit never leaves an uninitialized texture cached.
+                let zero: &ProtocolObject<dyn MTLTexture> =
+                    if let Some(existing) = self.zero_tile.as_deref() {
+                        existing
+                    } else {
+                        let zero = make_tex(
+                            &self.shared.device,
+                            256,
+                            256,
+                            MTLPixelFormat::RGBA16Float,
+                            true,
+                        )?;
+                        clear_tex_in_cb(&cb, &zero)?;
+                        &**pending_zero_tile.insert(zero)
+                    };
                 let blit = cb
                     .blitCommandEncoder()
                     .map(ActiveBlitEnc::new)
@@ -6358,7 +6526,7 @@ pub(crate) mod device {
             let next_frame_no = self.frames + 1;
             let error_claimed = Arc::new(FrameErrorClaim::new());
             let has_drawable = drawable_guard.is_some();
-            let counts_as_visible_present = has_drawable && !probed_occluded;
+            let counts_as_visible_present = has_drawable;
             attach_completed_handler(
                 &cb,
                 &self.completed_shared,
@@ -6388,10 +6556,7 @@ pub(crate) mod device {
                 }
                 if let Some(surface) = &mut self.surface {
                     surface.last_present_mode = mode;
-                    surface.submissions.record(probed_occluded);
-                    if !probed_occluded {
-                        surface.last_occluded_probe_at = None;
-                    }
+                    surface.presented_frames = surface.presented_frames.saturating_add(1);
                 }
             } else {
                 if config.is_some() && changed && self.surface.is_none() {
@@ -6405,6 +6570,9 @@ pub(crate) mod device {
                 }
             }
             drop(transaction);
+            if let Some(zero) = pending_zero_tile {
+                self.zero_tile = Some(zero);
+            }
             self.frames = next_frame_no;
             for (old_buf, _, _) in pending_grows {
                 self.retired_buffers.push((self.frames, old_buf));
@@ -6729,7 +6897,7 @@ pub(crate) mod device {
         ) -> Result<AtlasTextureId, FfiError> {
             autoreleasepool(|_| {
                 let target = self.scene3d.allocate_target(&self.shared.device, desc)?;
-                clear_tex_sync(&self.shared.queue, &target.resolved_color)?;
+                clear_tex_async(&self.shared.queue, &target.resolved_color)?;
                 let atlas_tex = target.resolved_color.clone();
                 if let Some(old) = self.scene3d.insert_target(target) {
                     if let Some(pos) = self.atlases.iter().position(|(tex, d)| {
@@ -6867,12 +7035,7 @@ pub(crate) mod device {
         }
 
         fn drawable_submissions(&self) -> Option<(u64, u64)> {
-            self.surface.as_ref().map(|s| {
-                (
-                    s.submissions.visible + s.submissions.probes,
-                    s.submissions.probes,
-                )
-            })
+            self.surface.as_ref().map(|s| (s.presented_frames, 0))
         }
 
         fn confirmed_present_frames(&self) -> Option<u64> {
@@ -7144,27 +7307,19 @@ mod tests {
     }
 
     #[test]
-    fn probe_then_visible_wakes_only_on_first_completion() {
-        let mut submissions = DrawableSubmissions::default();
+    fn visible_present_wakes_only_on_first_completion() {
         let count = AtomicU64::new(0);
         let mut wakes = 0;
-        submissions.record(true);
         complete_present(&count, false, || wakes += 1);
-        assert!(!submissions.has_presented_once());
-        assert_eq!(
-            (submissions.probes, wakes, count.load(Ordering::Acquire)),
-            (1, 0, 0)
-        );
+        assert_eq!((wakes, count.load(Ordering::Acquire)), (0, 0));
         for _ in 0..3 {
-            submissions.record(false);
             complete_present(&count, true, || wakes += 1);
         }
-        assert!(submissions.has_presented_once());
         assert_eq!((wakes, count.load(Ordering::Acquire)), (1, 3));
     }
 
     #[test]
-    fn async_cb_error_state_and_first_frame_occlusion_probe() {
+    fn async_cb_error_state_and_wgpu8309_occlusion_rules() {
         let state = AsyncCbErrorState::new();
         assert!(!state.has_error());
         assert!(state.take().is_none());
@@ -7189,51 +7344,100 @@ mod tests {
         assert!(!state.has_error());
         assert!(state.take().is_none());
 
-        // Pre-first-frame occlusion escape probes at bounded cadence when view is attached and not hidden.
-        assert!(should_probe_first_frame_drawable(
-            false, false, true, true, None
-        ));
-        assert!(!should_probe_first_frame_drawable(
+        // (a) Out-of-process ViewBridge host (NSServiceWindow / AUHostingService) with
+        // occlusion_bits == 0 on frames 1..N renders normally (`Shown`, not hidden).
+        assert!(is_out_of_process_macos_host(
+            true,
             false,
+            Some("NSServiceWindow"),
+            Some("AUHostingServiceXPC_arrow"),
+            "/System/Library/Frameworks/AudioToolbox.framework"
+        ));
+        let oop_visible = AtomicBool::new(false);
+        for _ in 0..5 {
+            let hidden = metal_surface_is_hidden(false, true, 0, true, &oop_visible);
+            assert!(!hidden);
+            assert_eq!(
+                classify_metal_present_outcome(true, hidden, true),
+                PresentOutcome::Shown
+            );
+            assert_ne!(
+                effective_metal_occlusion_bits(true, 0, true, oop_visible.load(Ordering::Acquire))
+                    & NS_WINDOW_OCCLUSION_STATE_VISIBLE,
+                0
+            );
+        }
+        // Even if an out-of-process host once reported VISIBLE and then reverted to 0, it stays live.
+        assert!(!metal_surface_is_hidden(
             false,
             true,
+            NS_WINDOW_OCCLUSION_STATE_VISIBLE,
             true,
-            Some(Duration::from_millis(50))
+            &oop_visible
         ));
-        assert!(should_probe_first_frame_drawable(
-            false,
-            false,
-            true,
-            true,
-            Some(FIRST_FRAME_OCCLUDED_PROBE_INTERVAL)
-        ));
-        // Never probes hidden or detached views, or occluded views after first frame already landed.
-        assert!(!should_probe_first_frame_drawable(
-            false, true, true, true, None
-        ));
-        assert!(!should_probe_first_frame_drawable(
-            false, false, false, true, None
-        ));
-        assert!(!should_probe_first_frame_drawable(
-            true, false, true, true, None
-        ));
-        // Visible attached views always request a drawable.
-        assert!(should_probe_first_frame_drawable(
-            true, false, true, false, None
-        ));
+        assert!(oop_visible.load(Ordering::Acquire));
+        assert!(!metal_surface_is_hidden(false, true, 0, true, &oop_visible));
 
+        // (b) Normal top-level window with occlusion_bits == 0 before ever being visible renders
+        // normally (`wgpu#8309`).
+        let top_visible = AtomicBool::new(false);
+        let pre_vis_hidden = metal_surface_is_hidden(false, true, 0, false, &top_visible);
+        assert!(!pre_vis_hidden);
+        assert!(!top_visible.load(Ordering::Acquire));
         assert_eq!(
-            classify_metal_present_outcome_with_probe(true, true, true, true),
+            classify_metal_present_outcome(true, pre_vis_hidden, true),
+            PresentOutcome::Shown
+        );
+        assert_ne!(
+            effective_metal_occlusion_bits(true, 0, false, false)
+                & NS_WINDOW_OCCLUSION_STATE_VISIBLE,
+            0
+        );
+
+        // (c) Normal top-level window that observed VISIBLE and then transitions to occlusion_bits == 0
+        // pauses cleanly as `Hidden`.
+        assert!(!metal_surface_is_hidden(
+            false,
+            true,
+            NS_WINDOW_OCCLUSION_STATE_VISIBLE,
+            false,
+            &top_visible
+        ));
+        assert!(top_visible.load(Ordering::Acquire));
+        let post_vis_hidden = metal_surface_is_hidden(false, true, 0, false, &top_visible);
+        assert!(post_vis_hidden);
+        assert_eq!(
+            classify_metal_present_outcome(true, post_vis_hidden, false),
             PresentOutcome::Hidden
         );
         assert_eq!(
-            classify_metal_present_outcome_with_probe(true, true, true, false),
-            PresentOutcome::Busy
+            effective_metal_occlusion_bits(true, 0, false, true)
+                & NS_WINDOW_OCCLUSION_STATE_VISIBLE,
+            0
         );
+
+        // (d) Detached (!has_window) or view_hidden skips nextDrawable() cleanly as Hidden.
+        let det_visible = AtomicBool::new(false);
+        assert!(metal_surface_is_hidden(false, false, 0, true, &det_visible));
+        assert!(metal_surface_is_hidden(true, true, 0, true, &det_visible));
         assert_eq!(
-            classify_metal_present_outcome_with_probe(true, true, false, false),
+            classify_metal_present_outcome(true, true, false),
             PresentOutcome::Hidden
         );
+
+        // (e) Bounded consecutive-nil escalation engages CPU fallback on non-hidden attached views.
+        let mut nil_streak = 0u32;
+        for _ in 1..MAX_CONSECUTIVE_NIL_DRAWABLES {
+            assert!(!track_nil_drawable_escalation(
+                &mut nil_streak,
+                false,
+                false
+            ));
+        }
+        assert!(track_nil_drawable_escalation(&mut nil_streak, false, false));
+        // A successful drawable or hidden transition resets the streak.
+        assert!(!track_nil_drawable_escalation(&mut nil_streak, true, false));
+        assert_eq!(nil_streak, 0);
     }
 
     #[test]

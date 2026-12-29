@@ -53,6 +53,8 @@ pub(crate) const TINY_VIEWPORT_MAX_PT: u32 = 2;
 pub(crate) const TINY_VIEWPORT_MIN_SNAPSHOTS: u32 = 3;
 /// Minimum eligible visible duration (ms) spanned by tiny snapshots before emitting.
 pub(crate) const TINY_VIEWPORT_MIN_MS: u64 = 3_000;
+/// Bounded wake interval (ms) while `StuckZeroOrTinyViewport` is armed on a static/timerless editor.
+pub(crate) const TINY_VIEWPORT_POLL_INTERVAL_MS: u64 = 1_000;
 
 /// Frame stall thresholds and rolling windows for `MainThreadFrameStall`.
 pub(crate) const STALL_250_MS: u64 = 250;
@@ -95,6 +97,15 @@ const EVIDENCE_FRAME_TIMING_HISTOGRAM: &str = "frame_timing_histogram";
 const STAGE_CANCEL_STUCK: &str = "ui.health.cancel_stuck";
 const REASON_CAPTURE_SURVIVED_CANCEL: &str = "capture_survived_cancel";
 const EVIDENCE_POINTER_LIFECYCLE: &str = "pointer_lifecycle";
+
+const STAGE_ATTACH_TIMEOUT: &str = "ui.health.attach_timeout";
+const EVIDENCE_ATTACH_VISIBILITY_TIMEOUT: &str = "attach_visibility_timeout";
+
+const STAGE_OPEN: &str = "ui.health.open";
+const REASON_OPEN_ERROR: &str = "open_error";
+const REASON_INITIAL_TICK_ERROR: &str = "initial_tick_error";
+const EVIDENCE_EMBEDDED_OPEN_ERROR: &str = "embedded_open_error";
+const EVIDENCE_INITIAL_TICK_ERROR: &str = "initial_tick_error";
 
 static NEXT_TOKEN_SALT: AtomicU64 = AtomicU64::new(1);
 
@@ -231,6 +242,24 @@ pub(crate) const fn route_for_parent(parent: morf_os::ParentWindow) -> UiSurface
         | morf_os::ParentWindow::AppKit(_) => UiSurfaceRoute::Embedded,
         morf_os::ParentWindow::Headless => UiSurfaceRoute::Unknown,
     }
+}
+
+/// Builds a privacy-minimized `ui_health_v1` record when embedded editor open fails before a
+/// `MorfEditor` instance can be constructed.
+#[must_use]
+pub(crate) fn build_open_error_record(
+    window_role: UiWindowRole,
+    route: UiSurfaceRoute,
+    expected_size: [u32; 2],
+) -> UiHealthRecord {
+    let mut rec = UiHealthRecord::new(UiHealthDetector::PipelineOrReplayFailure);
+    rec.stage = STAGE_OPEN.to_owned();
+    rec.reason = REASON_OPEN_ERROR.to_owned();
+    rec.evidence_class = EVIDENCE_EMBEDDED_OPEN_ERROR.to_owned();
+    rec.window_role = window_role;
+    rec.route = route;
+    rec.expected_size = expected_size;
+    rec
 }
 
 /// Maps a frame wall-clock duration (ms) to its index in the 11-bin `stall_bins` histogram:
@@ -554,11 +583,12 @@ impl UiHealthMonitor {
         click_needs_build || cancel_needs_build
     }
 
-    /// Returns the remaining duration (ms) until the earliest pending `DeadClick` (`550 ms`) or
-    /// `TouchOrPointerCancelStuck` (`250 ms`) settle deadline, or `None` when no watch is pending.
+    /// Returns the remaining duration (ms) until the earliest pending `DeadClick` (`550 ms`),
+    /// `TouchOrPointerCancelStuck` (`250 ms`), or armed `StuckZeroOrTinyViewport` (`1000 ms`)
+    /// settle/sample deadline, or `None` when no watch is pending.
     ///
     /// Wired into `MorfEditor`'s wake scheduler so completely static editors wake automatically at
-    /// the settle deadline without polling while idle (0 Hz when `None`).
+    /// the settle/sample deadline without polling while idle (0 Hz when `None`).
     #[must_use]
     pub(crate) fn next_wake_delay_ms(
         &self,
@@ -577,6 +607,20 @@ impl UiHealthMonitor {
             && let Some(watch) = self.cancel_watch
         {
             let deadline = watch.armed_at_ms.saturating_add(CANCEL_STUCK_MIN_MS);
+            let rem = deadline.saturating_sub(now_ms);
+            earliest = Some(earliest.map_or(rem, |e| e.min(rem)));
+        }
+        if self.tiny_viewport.snapshots > 0
+            && let Some(last_ms) = self.tiny_viewport.last_sample_ms
+        {
+            let step_ms = if self.tiny_viewport.snapshots + 1 >= TINY_VIEWPORT_MIN_SNAPSHOTS {
+                TINY_VIEWPORT_MIN_MS
+                    .saturating_sub(self.tiny_viewport.elapsed_ms)
+                    .clamp(1, TINY_VIEWPORT_POLL_INTERVAL_MS)
+            } else {
+                TINY_VIEWPORT_POLL_INTERVAL_MS
+            };
+            let deadline = last_ms.saturating_add(step_ms);
             let rem = deadline.saturating_sub(now_ms);
             earliest = Some(earliest.map_or(rem, |e| e.min(rem)));
         }
@@ -626,6 +670,42 @@ impl UiHealthMonitor {
     /// Records completed/shown presentation frames.
     pub(crate) fn record_frame_completions(&mut self, count: u32) {
         self.frame_completions = self.frame_completions.saturating_add(count);
+    }
+
+    /// Builds a privacy-minimized `ui_health_v1` event for a wall-clock attach/visibility timeout
+    /// (fires even when detached, hidden, occluded, or stuck at `<= 2pt` where eligible time never
+    /// advances).
+    #[must_use]
+    pub(crate) fn build_attach_visibility_timeout_record(
+        &mut self,
+        blocker: &'static str,
+        actual_size: [u32; 2],
+        occlusion_bits: u32,
+    ) -> UiHealthRecord {
+        self.actual_size = actual_size;
+        self.snapshot_occlusion_bits = occlusion_bits;
+        let detector = match blocker {
+            "tiny_viewport" => UiHealthDetector::StuckZeroOrTinyViewport,
+            "initial_tick_error" | "open_error" => UiHealthDetector::PipelineOrReplayFailure,
+            _ => UiHealthDetector::SilentBlankOrMonochromeFrame,
+        };
+        self.build_record(
+            detector,
+            STAGE_ATTACH_TIMEOUT,
+            blocker,
+            EVIDENCE_ATTACH_VISIBILITY_TIMEOUT,
+        )
+    }
+
+    /// Builds a privacy-minimized `ui_health_v1` event when the initial `tick(0.0)` fails on open.
+    #[must_use]
+    pub(crate) fn build_initial_tick_error_record(&self) -> UiHealthRecord {
+        self.build_record(
+            UiHealthDetector::PipelineOrReplayFailure,
+            STAGE_OPEN,
+            REASON_INITIAL_TICK_ERROR,
+            EVIDENCE_INITIAL_TICK_ERROR,
+        )
     }
 
     fn build_record(
