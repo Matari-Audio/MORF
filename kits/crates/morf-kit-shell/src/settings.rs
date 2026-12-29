@@ -422,6 +422,45 @@ struct CommonTab {
     diagnostics_toggled: Option<bool>,
 }
 
+fn is_shell_row(el: &El) -> bool {
+    matches!(el.kind, morf::prelude::ElKind::Row)
+        && matches!(
+            el.children.as_slice(),
+            [label, _]
+                if matches!(label.kind, morf::prelude::ElKind::Text(_))
+                    && label.rare.as_deref().and_then(|r| r.reserve.as_deref())
+                        == Some(crate::PRIVACY_LABEL)
+        )
+}
+
+fn collect_shell_rows<'a>(
+    el: &'a mut El,
+    face: &morf::Font,
+    text_size: f32,
+    widest: &mut &'a str,
+    width: &mut f32,
+    labels: &mut Vec<&'a mut String>,
+) {
+    if is_shell_row(el) {
+        if let [label, control] = el.children.as_mut_slice()
+            && let morf::prelude::ElKind::Text(text) = &label.kind
+            && let Some(reserve) = label.rare.as_mut().and_then(|r| r.reserve.as_mut())
+        {
+            let measured = face.measure(text.as_str(), text_size, &[]).w;
+            if measured > *width {
+                *width = measured;
+                *widest = text.as_str();
+            }
+            labels.push(reserve);
+            collect_shell_rows(control, face, text_size, widest, width, labels);
+        }
+    } else {
+        for child in &mut el.children {
+            collect_shell_rows(child, face, text_size, widest, width, labels);
+        }
+    }
+}
+
 /// Only rows made by `shell_row` reserve the common privacy label. Leave unrelated
 /// plugin content (including custom controls with their own reserves) alone.
 fn align_fields<'a>(t: &Tokens, rows: impl Iterator<Item = &'a mut El>) {
@@ -430,25 +469,8 @@ fn align_fields<'a>(t: &Tokens, rows: impl Iterator<Item = &'a mut El>) {
     let mut labels = Vec::new();
     let mut widest = crate::PRIVACY_LABEL;
     let mut width = face.measure(widest, t.text.label, &[]).w;
-    for row in rows {
-        let [label, _] = row.children.as_mut_slice() else {
-            continue;
-        };
-        let morf::prelude::ElKind::Text(text) = &label.kind else {
-            continue;
-        };
-        let Some(reserve) = label.rare.as_mut().and_then(|r| r.reserve.as_mut()) else {
-            continue;
-        };
-        if reserve != crate::PRIVACY_LABEL {
-            continue;
-        }
-        let measured = face.measure(text.as_str(), t.text.label, &[]).w;
-        if measured > width {
-            width = measured;
-            widest = text.as_str();
-        }
-        labels.push(reserve);
+    for el in rows {
+        collect_shell_rows(el, face, t.text.label, &mut widest, &mut width, &mut labels);
     }
     for sample in labels {
         if sample != widest {
@@ -701,7 +723,8 @@ pub fn settings_panel(
         let custom_idx = state.active_tab - usize::from(spec.show_common_tab);
         let mut custom = spec.custom_tabs;
         let tab = custom.swap_remove(custom_idx);
-        let body = (tab.build)(ui, t);
+        let mut body = (tab.build)(ui, t);
+        align_fields(t, std::iter::once(&mut body));
         (tab.id, tab.label, body)
     };
     if !open {
@@ -881,6 +904,74 @@ mod tests {
         assert!(bench.ui.rect("advanced").is_none());
         bench.click(centre(bench.rect("prefs.tab.more")), &mut view);
         assert!(bench.rect("advanced").w > 0.0);
+    }
+
+    #[test]
+    fn custom_tab_fields_align_to_widest_label_without_touching_custom_reserves() {
+        let t = Tokens::studio();
+        let mut state = SettingsState::default();
+        let mut midi_thru = false;
+        let mut bench = Bench::new((760.0, 560.0));
+        let mut view = |ui: &mut Ui| {
+            let control = |id| morf::prelude::block(t.size.control, t.size.control).id(id);
+            let spec = SettingsSpec::new("prefs").tab("audio", "Audio", |ui, t| {
+                let (thru_row, _) = settings_toggle(
+                    ui,
+                    t,
+                    "custom.midi_thru",
+                    "MIDI thru",
+                    &mut midi_thru,
+                    false,
+                );
+                let unrelated = row([
+                    ink_text(t, "Peak", Type::Label, Face::Body, t.tone(Tone::Ink))
+                        .reserve("-88.8 dB")
+                        .min_w(0.0),
+                    control("custom.unrelated"),
+                ])
+                .gap(t.space.m)
+                .align(Align::Center);
+                col([
+                    container::section(
+                        t,
+                        "Routing",
+                        [settings_row(t, "Mode", control("custom.mode")), thru_row],
+                    ),
+                    container::section(
+                        t,
+                        "Quality",
+                        [
+                            settings_row(
+                                t,
+                                "Use maximum quality for offline rendering",
+                                control("custom.quality"),
+                            ),
+                            unrelated,
+                        ],
+                    ),
+                ])
+                .gap(t.space.l)
+                .align(Align::Stretch)
+            });
+            settings_panel(ui, &t, &mut state, spec).el
+        };
+
+        bench.frame(Input::default(), &mut view);
+        bench.click(centre(bench.rect("prefs.tab.audio")), &mut view);
+
+        let widest_x = bench.rect("custom.quality").x;
+        for id in ["custom.mode", "custom.midi_thru"] {
+            assert!(
+                (bench.rect(id).x - widest_x).abs() < 0.5,
+                "{id} should align with widest custom tab label at x={widest_x}, got {:?}",
+                bench.rect(id)
+            );
+        }
+        assert!(
+            bench.rect("custom.unrelated").x < widest_x - 20.0,
+            "unrelated row with its own reserve must not be widened to {widest_x}: {:?}",
+            bench.rect("custom.unrelated")
+        );
     }
 
     /// What wraps in a tab makes the panel taller; it does not push the end under the fold.
