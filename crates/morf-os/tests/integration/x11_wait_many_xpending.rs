@@ -5,7 +5,7 @@
 #![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use morf_os::{NativeEvent, NativeWindow, ParentWindow, RawSurfaceHandle, WaitWake};
 use std::ffi::{c_char, c_int, c_ulong, c_void};
@@ -155,9 +155,9 @@ fn buffer_expose_in_xlib_userspace_queue(
 #[test]
 fn x11_wait_many_timeout_wakes_immediately_on_buffered_xpending_event() {
     // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
-    if !common::ensure_xvfb() {
+    let Some(_x11) = common::x11_session() else {
         return;
-    }
+    };
 
     let mut primary = NativeWindow::open(ParentWindow::X11(0), 200, 140, "MORF Primary X11")
         .expect("open primary X11 window");
@@ -225,9 +225,9 @@ fn x11_wait_many_timeout_wakes_immediately_on_buffered_xpending_event() {
 #[test]
 fn x11_has_pending_events_detects_buffered_xpending_and_clears_after_poll() {
     // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
-    if !common::ensure_xvfb() {
+    let Some(_x11) = common::x11_session() else {
         return;
-    }
+    };
 
     let mut child = NativeWindow::open(ParentWindow::X11(0), 160, 100, "MORF Child Pending X11")
         .expect("open child X11 window");

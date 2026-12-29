@@ -8,7 +8,7 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use morf_os::{NativeWindow, ParentWindow, RawSurfaceHandle, WindowError, WindowOpenOptions};
 use x11rb::connection::Connection;
@@ -61,9 +61,9 @@ fn encode_xsettings_le_int(name: &str, value: i32) -> Vec<u8> {
 #[test]
 fn x11_embedded_parent_destroyed_before_and_during_teardown_never_crashes() {
     // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
-    if !common::ensure_xvfb() {
+    let Some(_x11) = common::x11_session() else {
         return;
-    }
+    };
     let (host, screen_num) = RustConnection::connect(None).expect("connect x11rb");
 
     // 1. Open against a live parent, then destroy the parent BEFORE dropping `NativeWindow`.
@@ -114,9 +114,9 @@ fn x11_embedded_parent_destroyed_before_and_during_teardown_never_crashes() {
 #[test]
 fn x11_embedded_dpi_discovers_xsettings_and_xft_and_respects_host_override() {
     // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
-    if !common::ensure_xvfb() {
+    let Some(_x11) = common::x11_session() else {
         return;
-    }
+    };
     let (host, screen_num) = RustConnection::connect(None).expect("connect x11rb");
     let root = host.setup().roots[screen_num].root;
 
@@ -209,9 +209,9 @@ fn x11_embedded_dpi_discovers_xsettings_and_xft_and_respects_host_override() {
 #[test]
 fn x11_override_redirect_popup_sets_attribute_without_pointer_grab() {
     // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
-    if !common::ensure_xvfb() {
+    let Some(_x11) = common::x11_session() else {
         return;
-    }
+    };
     let opts = WindowOpenOptions {
         override_redirect: true,
         resizable: false,

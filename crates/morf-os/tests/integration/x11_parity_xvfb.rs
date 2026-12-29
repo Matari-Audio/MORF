@@ -15,7 +15,7 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use morf_os::{
     LogicalRect, NativeButton, NativeEvent, NativeKey, NativeWindow, ParentWindow, RawSurfaceHandle,
@@ -73,9 +73,9 @@ fn find_keycode_for_keysym(conn: &RustConnection, target_keysym: u32) -> Option<
 #[test]
 fn x11_set_min_size_publishes_and_clears_wm_normal_hints() {
     // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
-    if !common::ensure_xvfb() {
+    let Some(_x11) = common::x11_session() else {
         return;
-    }
+    };
     let (mut win, xid) = open_x11_window(640, 480, "MORF X11 MinSize Xvfb");
     let (conn, _) = RustConnection::connect(None).expect("connect x11rb");
 
@@ -114,9 +114,9 @@ fn x11_set_min_size_publishes_and_clears_wm_normal_hints() {
 #[test]
 fn x11_present_rgba8_succeeds_initial_and_after_resize() {
     // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
-    if !common::ensure_xvfb() {
+    let Some(_x11) = common::x11_session() else {
         return;
-    }
+    };
     let (mut win, _) = open_x11_window(64, 64, "MORF X11 Present Xvfb");
 
     let frame_a = vec![0x7F_u8; 64 * 64 * 4];
@@ -136,9 +136,9 @@ fn x11_present_rgba8_succeeds_initial_and_after_resize() {
 #[test]
 fn x11_key_events_and_ime_hooks_work_on_live_window() {
     // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
-    if !common::ensure_xvfb() {
+    let Some(_x11) = common::x11_session() else {
         return;
-    }
+    };
     let (mut win, xid) = open_x11_window(320, 200, "MORF X11 Keys IME Xvfb");
     let (conn, screen_num) = RustConnection::connect(None).expect("connect x11rb");
     let root = conn.setup().roots[screen_num].root;
@@ -221,9 +221,9 @@ fn x11_key_events_and_ime_hooks_work_on_live_window() {
 #[test]
 fn x11_focus_out_preserves_mid_click_while_unmap_emits_pointer_cancel_on_xvfb() {
     // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
-    if !common::ensure_xvfb() {
+    let Some(_x11) = common::x11_session() else {
         return;
-    }
+    };
     let (mut win, xid) = open_x11_window(320, 200, "MORF X11 FocusOut vs Unmap Xvfb");
     let (conn, screen_num) = RustConnection::connect(None).expect("connect x11rb");
     let root = conn.setup().roots[screen_num].root;

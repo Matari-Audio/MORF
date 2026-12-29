@@ -9,7 +9,7 @@
 #![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use morf_os::dnd::OutboundDragEvent;
 use morf_os::{NativeButton, NativeEvent, NativeWindow, ParentWindow, RawSurfaceHandle};
@@ -30,9 +30,9 @@ unsafe extern "C" {
 #[test]
 fn x11_outbound_drag_rejects_missing_press_and_ungrabs_xlib_pointer_before_xdnd() {
     // anti-slop:allow-silent-return X11 integration test requires Xvfb or a live DISPLAY
-    if !common::ensure_xvfb() {
+    let Some(_x11) = common::x11_session() else {
         return;
-    }
+    };
     let mut win = NativeWindow::open(ParentWindow::X11(0), 200, 120, "MORF X11 DnD Xvfb")
         .expect("open X11 window");
     let Some(RawSurfaceHandle::Xlib { display, window }) = win.raw_surface_handle() else {

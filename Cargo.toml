@@ -59,8 +59,8 @@ large_types_passed_by_value = "warn"
 
 [profile.release]
 opt-level = "z"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 # DAW plugin safety: panics at FFI boundaries must unwind into CallbackGuard, never abort the host.
 panic = "unwind"
 strip = true
