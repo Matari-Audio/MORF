@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
-//! `morf-kit-data`: components that show data — peak meters with ballistics, peak readouts, dB
-//! scales, waveforms, curves, tiles, rulers, splitters, response plots, signal plots, spectrums,
-//! and heatmaps.
+//! `morf-kit-data`: shader-backed data displays and material surfaces — peak meters with
+//! ballistics, peak readouts, dB scales, waveforms, oscilloscopes with phosphor persistence
+//! ([`signal_scope`]), curves, tiles, rulers, splitters, response plots, signal plots, spectrums,
+//! heatmaps, liquid glass backdrop surfaces ([`glass`]), and procedural brushed-metal machined
+//! surfaces ([`tactile`]).
 
 mod bipolar_meter;
+pub mod glass;
 mod keyframe_filmstrip;
 mod plot_frame;
 mod plot_overlays;
@@ -14,8 +17,13 @@ pub mod signal_plot;
 pub mod signal_scope;
 mod spectrum;
 pub mod studio_fonts;
+pub mod tactile;
 pub mod trace;
 pub use bipolar_meter::BipolarMeter;
+pub use glass::{
+    LIQUID_GLASS_EFFECT, LIQUID_GLASS_REACH, LiquidGlassOpts, LiquidGlassParams, liquid_glass,
+    liquid_glass_effect, liquid_glass_effects, liquid_glass_params, liquid_glass_with_ui,
+};
 pub use keyframe_filmstrip::{
     FilmstripAction, FilmstripOutput, KEYFRAME_FILMSTRIP_H, KeyframeThumb, SINGLE_KEYFRAME_HINT,
     filmstrip_card_rect, filmstrip_card_rect_warped, keyframe_filmstrip, keyframe_filmstrip_warped,
@@ -30,7 +38,12 @@ pub use plot_overlays::{
 pub use response_plot::{ResponsePlotCanvas, marked_ranges, response_plot_canvas};
 pub use s2_icons::{S2_ICONS_TTF, S2Icon, s2_icon_font};
 pub use scope::{GAP, Span, reduce};
+pub use signal_scope::{PhosphorConfig, PhosphorPersistence};
 pub use spectrum::SpectrumView;
+pub use tactile::{
+    TACTILE_SURFACE, TactileFinish, TactileSurfaceOpts, TactileSurfaceParams, machined_surface,
+    tactile_surface_params,
+};
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
