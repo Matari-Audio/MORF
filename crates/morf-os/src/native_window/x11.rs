@@ -8,10 +8,10 @@ use super::linux_sys::{
     x11_keysym, x11_mods,
 };
 use super::{
-    ClipboardReadResult, CpuSurfaceAlpha, NativeButton, NativeButtons, NativeCursor, NativeEvent,
-    NativeImeEvent, NativeInputQueue, NativeKey, NativeMods, RawSurfaceHandle, ResetReason,
-    ScaleState, WindowError, apply_pointer_reset, rgba8_to_bgra8_for_surface,
-    rgba8_to_bgra8_for_surface_slice, x11_button,
+    ClipboardReadResult, CpuDamagePlan, CpuSlotDamageTracker, CpuSurfaceAlpha, NativeButton,
+    NativeButtons, NativeCursor, NativeEvent, NativeImeEvent, NativeInputQueue, NativeKey,
+    NativeMods, RawSurfaceHandle, ResetReason, ScaleState, WindowError, apply_pointer_reset,
+    rgba8_to_bgra8_for_surface_plan, x11_button,
 };
 use std::ffi::{CStr, c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use std::os::fd::AsRawFd;
@@ -65,6 +65,7 @@ event_views! {
    selection_request: XSelectionRequestEvent,
    button: super::dnd_outbound::XButtonEvent,
    key: XKeyEvent,
+   shm_completion: XShmCompletionEvent,
 }
 
 const _: () =
@@ -157,6 +158,18 @@ struct XShmSegmentInfo {
     shmid: c_int,
     shmaddr: *mut c_char,
     read_only: c_int,
+}
+#[repr(C)]
+struct XShmCompletionEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Ptr,
+    drawable: c_ulong,
+    major_code: c_int,
+    minor_code: c_int,
+    shmseg: c_ulong,
+    offset: c_ulong,
 }
 #[repr(C)]
 struct XSelectionRequestEvent {
@@ -896,6 +909,10 @@ linux_symbols! {
             unsafe extern "C" fn(*mut XrrOutputInfo) = "XRRFreeOutputInfo";
         optional get_primary:
             unsafe extern "C" fn(Ptr, c_ulong) -> c_ulong = "XRRGetOutputPrimary";
+        optional query_extension:
+            unsafe extern "C" fn(Ptr, *mut c_int, *mut c_int) -> c_int = "XRRQueryExtension";
+        optional select_input:
+            unsafe extern "C" fn(Ptr, c_ulong, c_int) = "XRRSelectInput";
     }
 }
 
@@ -926,11 +943,14 @@ fn xrandr_screen_resources(fns: &XrandrFns, dpy: Ptr, root: c_ulong) -> *mut Xrr
     }
 }
 
-fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
+/// Active XRandR CRTC desktop geometry `(x, y, width, height)` paired with its refresh rate (Hz).
+type X11CrtcRefresh = ((i32, i32, u32, u32), f64);
+
+fn query_xrandr_crtcs(dpy: Ptr, root: c_ulong) -> Vec<X11CrtcRefresh> {
+    let mut out = Vec::new();
     let Some(fns) = xrandr_fns() else {
-        return 60.0;
+        return out;
     };
-    let mut hz = 60.0;
     let res = xrandr_screen_resources(fns, dpy, root);
     if !res.is_null() {
         unsafe {
@@ -944,11 +964,12 @@ fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
             } else {
                 &[]
             };
-            'outer: for &crtc in crtcs {
+            for &crtc in crtcs {
                 let ci = (fns.get_crtc)(dpy, res, crtc);
                 if !ci.is_null() {
-                    let (mode_id, active) = (
+                    let (mode_id, rect, active) = (
                         (*ci).mode,
+                        ((*ci).x, (*ci).y, (*ci).width, (*ci).height),
                         (*ci).mode != 0 && (*ci).width > 0 && (*ci).height > 0,
                     );
                     (fns.free_crtc)(ci);
@@ -967,8 +988,7 @@ fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
                             rate *= 0.5;
                         }
                         if rate.is_finite() && (20.0..=1000.0).contains(&rate) {
-                            hz = rate;
-                            break 'outer;
+                            out.push((rect, rate));
                         }
                     }
                 }
@@ -976,7 +996,69 @@ fn query_xrandr_refresh_hz(dpy: Ptr, root: c_ulong) -> f64 {
             (fns.free_res)(res);
         }
     }
-    hz
+    out
+}
+
+/// Picks the refresh rate of the CRTC with the largest overlap with `win_rect` (or the nearest
+/// CRTC center when off-screen, falling back to the first active CRTC).
+pub(super) fn pick_x11_crtc_refresh_hz(
+    crtcs: &[X11CrtcRefresh],
+    win_rect: (i32, i32, u32, u32),
+) -> Option<f64> {
+    if crtcs.is_empty() {
+        return None;
+    }
+    let wx0 = i64::from(win_rect.0);
+    let wy0 = i64::from(win_rect.1);
+    let wx1 = wx0.saturating_add(i64::from(win_rect.2.max(1)));
+    let wy1 = wy0.saturating_add(i64::from(win_rect.3.max(1)));
+    let wcx = wx0 + (wx1 - wx0) / 2;
+    let wcy = wy0 + (wy1 - wy0) / 2;
+
+    let mut best_overlap: Option<(i64, f64)> = None;
+    let mut best_dist: Option<(i128, f64)> = None;
+    for &((cx, cy, cw, ch), hz) in crtcs {
+        let cx0 = i64::from(cx);
+        let cy0 = i64::from(cy);
+        let cx1 = cx0.saturating_add(i64::from(cw));
+        let cy1 = cy0.saturating_add(i64::from(ch));
+        let ox = (wx1.min(cx1) - wx0.max(cx0)).max(0);
+        let oy = (wy1.min(cy1) - wy0.max(cy0)).max(0);
+        let area = ox.saturating_mul(oy);
+        if area > 0 && best_overlap.is_none_or(|(best_area, _)| area > best_area) {
+            best_overlap = Some((area, hz));
+        }
+        let ccx = cx0 + (cx1 - cx0) / 2;
+        let ccy = cy0 + (cy1 - cy0) / 2;
+        let dx = i128::from(wcx - ccx);
+        let dy = i128::from(wcy - ccy);
+        let dist_sq = dx * dx + dy * dy;
+        if best_dist.is_none_or(|(best_d, _)| dist_sq < best_d) {
+            best_dist = Some((dist_sq, hz));
+        }
+    }
+    best_overlap
+        .map(|(_, hz)| hz)
+        .or_else(|| best_dist.map(|(_, hz)| hz))
+        .or_else(|| crtcs.first().map(|&(_, hz)| hz))
+}
+
+fn xrandr_event_base(dpy: Ptr, root: c_ulong) -> Option<c_int> {
+    let fns = xrandr_fns()?;
+    let query = fns.query_extension?;
+    let mut ev_base: c_int = 0;
+    let mut err_base: c_int = 0;
+    // SAFETY: `dpy` is a live Xlib `Display`; output pointers are valid stack locals.
+    if unsafe { query(dpy, &mut ev_base, &mut err_base) } == 0 {
+        return None;
+    }
+    if let Some(select) = fns.select_input
+        && root != 0
+    {
+        // `RRScreenChangeNotifyMask == 1` delivers `ev_base + 0` on live display-mode/output changes.
+        unsafe { select(dpy, root, 1) };
+    }
+    Some(ev_base)
 }
 
 struct X11Monitor {
@@ -1900,6 +1982,7 @@ pub(super) fn encode_xcb_key_event(
 linux_symbols! {
     struct XShmFns {
         required query: unsafe extern "C" fn(Ptr) -> c_int = "XShmQueryExtension";
+        optional get_event_base: unsafe extern "C" fn(Ptr) -> c_int = "XShmGetEventBase";
         required create_image: unsafe extern "C" fn(
             Ptr,
             Ptr,
@@ -1945,6 +2028,20 @@ struct XShmBuffer {
     height: u32,
     size: usize,
     attached: bool,
+    /// Exact X11 request serial of the in-flight completion-bearing `XShmPutImage` on this slot,
+    /// or `None` when the slot is idle and safe for CPU writes.
+    pending_serial: Option<c_ulong>,
+}
+
+/// Returns `true` iff an `XShmCompletionEvent` with request `ev_serial` matches or supersedes
+/// `pending_serial` in X11 modular sequence-number arithmetic, rejecting stale older completion
+/// events so they can never prematurely release a newer submission on the same SHM segment.
+#[inline]
+fn x11_shm_completion_releases_slot(pending_serial: Option<c_ulong>, ev_serial: c_ulong) -> bool {
+    let Some(expected) = pending_serial else {
+        return false;
+    };
+    (ev_serial.wrapping_sub(expected) as c_long) >= 0
 }
 
 impl XShmBuffer {
@@ -2835,6 +2932,7 @@ linux_symbols! {
         optional set_error_handler:
             unsafe extern "C" fn(XErrorHandler) -> XErrorHandler = "XSetErrorHandler";
         optional sync: unsafe extern "C" fn(Ptr, c_int) -> c_int = "XSync";
+        optional next_request: unsafe extern "C" fn(Ptr) -> c_ulong = "XNextRequest";
         optional intern_atom:
             unsafe extern "C" fn(Ptr, *const c_char, c_int) -> c_ulong = "XInternAtom";
         optional set_sel_owner:
@@ -3164,10 +3262,28 @@ pub(super) struct X11Window {
     // Optional runtime-loaded XInput2 2.2 smooth scroll state
     xi2_opcode: c_int,
     xi2_scroll: Option<Xi2ScrollState>,
-    // MIT-SHM state
+    // MIT-SHM double-buffered state (`XShmCompletionEvent` completion tracking)
     shm_fns: Option<XShmFns>,
-    shm_buf: Option<XShmBuffer>,
+    shm_bufs: [Option<XShmBuffer>; 2],
+    next_shm_slot: usize,
+    shm_damage: CpuSlotDamageTracker<2>,
+    shm_completion_event_type: Option<c_int>,
     shm_disabled: bool,
+    // Non-SHM fallback persistent backing state
+    bgra_size: (u32, u32),
+    bgra_damage: CpuSlotDamageTracker<1>,
+    // Cached XRandR CRTC table for lightweight monitor refresh-rate tracking on moves
+    xrandr_crtcs: Vec<X11CrtcRefresh>,
+    xrandr_event_base: Option<c_int>,
+    // Per-present counters (inspected by Xvfb partial-present tests)
+    #[allow(dead_code)]
+    last_present_converted_pixels: usize,
+    #[allow(dead_code)]
+    last_present_blitted_pixels: usize,
+    #[allow(dead_code)]
+    last_present_rect_count: usize,
+    #[allow(dead_code)]
+    present_xsync_count: usize,
     // XIM/XIC IME state
     xim: Ptr,
     xic: Ptr,
@@ -3494,7 +3610,8 @@ impl X11Window {
             w = (f64::from(w) * scale).round().max(1.0) as u32;
             h = (f64::from(h) * scale).round().max(1.0) as u32;
         }
-        let refresh_hz = query_xrandr_refresh_hz(dpy, root_win);
+        let xrandr_crtcs = query_xrandr_crtcs(dpy, root_win);
+        let refresh_hz = xrandr_crtcs.first().map_or(60.0, |&(_, hz)| hz);
         let (
             atom_workarea,
             atom_net_wm_name,
@@ -4128,7 +4245,16 @@ impl X11Window {
                 Some((opcode, state)) => (opcode, Some(state)),
                 None => (0, None),
             };
-        let shm_fns = XShmFns::open(dpy);
+        // P1-02: Never enable MIT-SHM without `XSync` (a plain `XFlush` cannot establish server
+        // completion on backpressure or when `XShmGetEventBase` is unavailable).
+        let shm_fns = fns.sync.and_then(|_| XShmFns::open(dpy));
+        let shm_completion_event_type = shm_fns.as_ref().and_then(|f| {
+            let get_base = f.get_event_base?;
+            // SAFETY: `dpy` is a live Xlib `Display` with MIT-SHM queried true.
+            let base = unsafe { get_base(dpy) };
+            (base >= 0).then_some(base)
+        });
+        let xrandr_event_base = xrandr_event_base(dpy, root_win);
         let ime_state = Box::into_raw(Box::new(X11ImeState::new()));
         let (xim, xic) = Self::init_xim(&fns, dpy, win, ime_state, xcb.as_ref(), parent);
         let mut this = Self {
@@ -4228,8 +4354,19 @@ impl X11Window {
             xi2_opcode,
             xi2_scroll,
             shm_fns,
-            shm_buf: None,
+            shm_bufs: [None, None],
+            next_shm_slot: 0,
+            shm_damage: CpuSlotDamageTracker::new(),
+            shm_completion_event_type,
             shm_disabled: false,
+            bgra_size: (0, 0),
+            bgra_damage: CpuSlotDamageTracker::new(),
+            xrandr_crtcs,
+            xrandr_event_base,
+            last_present_converted_pixels: 0,
+            last_present_blitted_pixels: 0,
+            last_present_rect_count: 0,
+            present_xsync_count: 0,
             xim,
             xic,
             ime_state,
@@ -6472,6 +6609,16 @@ impl X11Window {
                 }
                 continue;
             }
+            if self.shm_completion_event_type == Some(ev_type) {
+                let comp = ev.shm_completion();
+                self.handle_shm_completion_event(comp.shmseg, comp.serial);
+                continue;
+            }
+            if self.xrandr_event_base == Some(ev_type) {
+                self.xrandr_crtcs = query_xrandr_crtcs(self.dpy, self.root_win);
+                self.sync_refresh_hz_for_window(None);
+                continue;
+            }
             if ev_type == 18 {
                 // SAFETY: `ev_type == 18` is `UnmapNotify`, whose layout is `XUnmapEvent`.
                 let uev = ev.unmap();
@@ -6498,6 +6645,9 @@ impl X11Window {
                 }
                 if self.parent != 0 && (ev_win == self.win || ev_win == self.parent) {
                     self.install_xdnd_proxy();
+                }
+                if self.xrandr_crtcs.len() > 1 {
+                    self.sync_refresh_hz_for_window(None);
                 }
                 continue;
             }
@@ -6579,7 +6729,17 @@ impl X11Window {
                 12 => self.queued.push(NativeEvent::Expose),
                 22 => {
                     let cfg = ev.configure();
-                    child_configure = Some((cfg.width.max(1) as u32, cfg.height.max(1) as u32));
+                    let w = cfg.width.max(1) as u32;
+                    let h = cfg.height.max(1) as u32;
+                    child_configure = Some((w, h));
+                    if self.xrandr_crtcs.len() > 1 {
+                        let root_hint = if cfg.send_event != 0 && self.parent == 0 {
+                            Some((cfg.x, cfg.y, w, h))
+                        } else {
+                            None
+                        };
+                        self.sync_refresh_hz_for_window(root_hint);
+                    }
                 }
                 30 => self.serve_selection_request(ev.selection_request()),
                 31 => self.selection_notify(ev.selection()),
@@ -6639,6 +6799,11 @@ impl X11Window {
                     .query_window_geometry(self.parent)
                     .unwrap_or(fallback_parent);
                 self.apply_observed_parent_size(parent_size, recheck);
+                // 09-01: Move-only embedded parent configures do not change size, so explicitly
+                // recompute the active CRTC refresh rate via `XTranslateCoordinates`.
+                if self.xrandr_crtcs.len() > 1 {
+                    self.sync_refresh_hz_for_window(None);
+                }
             } else if !self.pending_host_resize
                 && let Some(deferred) = self.deferred_parent_resize
             {
@@ -6692,23 +6857,68 @@ impl X11Window {
         self.queued.drain_into(out);
     }
 
-    fn ensure_shm_buffer(&mut self, w: u32, h: u32) -> bool {
+    fn sync_refresh_hz_for_window(&mut self, root_rect_hint: Option<(i32, i32, u32, u32)>) {
+        if self.xrandr_crtcs.is_empty() || self.destroyed || self.disconnected {
+            return;
+        }
+        let rect = if let Some(hint) = root_rect_hint {
+            hint
+        } else if let Some(tc) = self.fns.translate_coords
+            && self.root_win != 0
+            && self.win != 0
+        {
+            let mut rx: c_int = 0;
+            let mut ry: c_int = 0;
+            let mut child: c_ulong = 0;
+            // SAFETY: `self.dpy` is live; output pointers are valid stack locals.
+            let ok = unsafe {
+                tc(
+                    self.dpy,
+                    self.win,
+                    self.root_win,
+                    0,
+                    0,
+                    &mut rx,
+                    &mut ry,
+                    &mut child,
+                )
+            };
+            if ok != 0 {
+                (rx, ry, self.cur_w.max(1), self.cur_h.max(1))
+            } else {
+                (0, 0, self.cur_w.max(1), self.cur_h.max(1))
+            }
+        } else {
+            (0, 0, self.cur_w.max(1), self.cur_h.max(1))
+        };
+        if let Some(new_hz) = pick_x11_crtc_refresh_hz(&self.xrandr_crtcs, rect)
+            && (new_hz - self.refresh_hz).abs() > 0.05
+        {
+            self.refresh_hz = new_hz;
+            self.queued.push(NativeEvent::DisplayMetricsChanged {
+                refresh_hz: new_hz,
+                scale: self.scale_state.effective(),
+            });
+        }
+    }
+
+    fn ensure_shm_slot(&mut self, idx: usize, w: u32, h: u32) -> bool {
         if self.shm_disabled {
             return false;
         }
         let (Some(fns), Some(xcb)) = (self.shm_fns.as_ref(), self.xcb.as_ref()) else {
             return false;
         };
-        if self
-            .shm_buf
+        if self.shm_bufs[idx]
             .as_ref()
             .is_some_and(|b| b.width == w && b.height == h && b.attached)
         {
             return true;
         }
-        if let Some(old) = self.shm_buf.take() {
+        if let Some(old) = self.shm_bufs[idx].take() {
             old.destroy(self.dpy, self.fns.flush, Some(xcb));
         }
+        self.shm_damage.invalidate_slot(idx);
         let mut info = Box::new(XShmSegmentInfo {
             shmseg: 0,
             shmid: -1,
@@ -6798,33 +7008,113 @@ impl X11Window {
             self.shm_disabled = true;
             return false;
         }
-        self.shm_buf = Some(XShmBuffer {
+        self.shm_bufs[idx] = Some(XShmBuffer {
             image: img,
             info,
             width: w,
             height: h,
             size,
             attached: true,
+            pending_serial: None,
         });
         true
     }
 
+    fn handle_shm_completion_event(&mut self, shmseg: c_ulong, serial: c_ulong) {
+        for slot in self.shm_bufs.iter_mut().flatten() {
+            if slot.info.shmseg == shmseg
+                && x11_shm_completion_releases_slot(slot.pending_serial, serial)
+            {
+                slot.pending_serial = None;
+            }
+        }
+    }
+
+    fn retire_mit_shm(&mut self) {
+        self.shm_disabled = true;
+        for slot in &mut self.shm_bufs {
+            if let Some(old) = slot.take() {
+                old.destroy(self.dpy, self.fns.flush, self.xcb.as_ref());
+            }
+        }
+        self.shm_damage.invalidate_all();
+    }
+
+    fn pick_shm_slot(&mut self) -> usize {
+        let primary = self.next_shm_slot & 1;
+        let secondary = 1 - primary;
+        let is_free =
+            |buf: &Option<XShmBuffer>| buf.as_ref().is_none_or(|b| b.pending_serial.is_none());
+        if is_free(&self.shm_bufs[primary]) {
+            return primary;
+        }
+        if is_free(&self.shm_bufs[secondary]) {
+            return secondary;
+        }
+        // Non-blocking drain of any already-arrived `XShmCompletionEvent`s before falling back to sync.
+        self.pump_x11_events();
+        if is_free(&self.shm_bufs[primary]) {
+            return primary;
+        }
+        if is_free(&self.shm_bufs[secondary]) {
+            return secondary;
+        }
+        // Bounded backpressure fallback: both SHM slots are still being read by the X server.
+        // Caller guarantees `self.fns.sync` is `Some` whenever MIT-SHM is active (P1-02).
+        if let Some(xsync) = self.fns.sync {
+            // SAFETY: `self.dpy` is a live Xlib Display.
+            unsafe { xsync(self.dpy, 0) };
+            self.present_xsync_count = self.present_xsync_count.saturating_add(1);
+        }
+        // P1-01: Drain any `XShmCompletionEvent`s that arrived into Xlib's queue during `XSync`
+        // before resetting slot state so stale queued completions cannot release a newer upload.
+        self.pump_x11_events();
+        for slot in self.shm_bufs.iter_mut().flatten() {
+            slot.pending_serial = None;
+        }
+        primary
+    }
+
     #[cfg(test)]
     pub(super) fn uses_mit_shm(&self) -> bool {
-        self.shm_buf.as_ref().is_some_and(|b| b.attached)
+        self.shm_bufs
+            .iter()
+            .any(|b| b.as_ref().is_some_and(|s| s.attached))
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_present_stats(&self) -> (usize, usize, usize, usize) {
+        (
+            self.last_present_converted_pixels,
+            self.last_present_blitted_pixels,
+            self.last_present_rect_count,
+            self.present_xsync_count,
+        )
     }
 
     #[allow(dead_code)]
     pub(super) fn present_rgba8(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<(), WindowError> {
-        self.present_rgba8_with_alpha(w, h, rgba, super::CpuAlphaMode::Straight)
+        self.present_rgba8_damage_with_alpha(w, h, rgba, super::CpuAlphaMode::Straight, None)
     }
 
+    #[allow(dead_code)]
     pub(super) fn present_rgba8_with_alpha(
         &mut self,
         w: u32,
         h: u32,
         rgba: &[u8],
         alpha: super::CpuAlphaMode,
+    ) -> Result<(), WindowError> {
+        self.present_rgba8_damage_with_alpha(w, h, rgba, alpha, None)
+    }
+
+    pub(super) fn present_rgba8_damage_with_alpha(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        alpha: super::CpuAlphaMode,
+        damage: Option<&[[u32; 4]]>,
     ) -> Result<(), WindowError> {
         if self.destroyed || self.disconnected {
             return Err(WindowError::PresentFailed);
@@ -6833,35 +7123,133 @@ impl X11Window {
         // R2: issue any deferred child XResizeWindow right before blitting into the same X11
         // request batch so the window geometry updates atomically with the freshly rendered pixels.
         self.flush_pending_win_resize(false);
-        if self.ensure_shm_buffer(w, h)
-            && let (Some(fns), Some(shm)) = (self.shm_fns.as_ref(), self.shm_buf.as_mut())
-            && shm.size >= rgba.len()
+        // P1-02: Never use MIT-SHM without `XSync`; retire cleanly to `XPutImage` if unavailable.
+        if !self.shm_disabled && self.fns.sync.is_none() {
+            self.retire_mit_shm();
+        }
+        if !self.shm_disabled
+            && self.fns.sync.is_some()
+            && self.shm_fns.is_some()
+            && self.xcb.is_some()
         {
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(shm.info.shmaddr.cast::<u8>(), rgba.len())
-            };
-            rgba8_to_bgra8_for_surface_slice(rgba, alpha, surface_alpha, dst);
-            let status = unsafe {
-                (fns.put_image)(self.dpy, self.win, self.gc, shm.image, 0, 0, 0, 0, w, h, 0)
-            };
-            if shm_put_image_succeeded(status) {
-                unsafe {
-                    if let Some(xsync) = self.fns.sync {
-                        xsync(self.dpy, 0);
-                    } else {
-                        (self.fns.flush)(self.dpy);
+            let idx = self.pick_shm_slot();
+            if self.ensure_shm_slot(idx, w, h) {
+                let (copy_plan, surface_plan) = self.shm_damage.plan_slot(idx, w, h, alpha, damage);
+                if surface_plan.is_empty() {
+                    self.last_present_converted_pixels = 0;
+                    self.last_present_blitted_pixels = 0;
+                    self.last_present_rect_count = 0;
+                    return Ok(());
+                }
+                let completion_enabled =
+                    self.shm_completion_event_type.is_some() && self.fns.next_request.is_some();
+                let mut shm_ok = false;
+                let mut converted_px = 0usize;
+                let mut blitted_px = 0usize;
+                let mut rect_count = 0usize;
+                if let (Some(fns), Some(shm)) = (self.shm_fns.as_ref(), self.shm_bufs[idx].as_mut())
+                    && shm.size >= rgba.len()
+                {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(shm.info.shmaddr.cast::<u8>(), rgba.len())
+                    };
+                    let stride = (w as usize).saturating_mul(4);
+                    converted_px = rgba8_to_bgra8_for_surface_plan(
+                        rgba,
+                        (w, h),
+                        dst,
+                        stride,
+                        &copy_plan,
+                        alpha,
+                        surface_alpha,
+                    );
+                    let full_rect = [[0, 0, w, h]];
+                    let blit_rects: &[[u32; 4]] = match &surface_plan {
+                        CpuDamagePlan::Full => &full_rect,
+                        CpuDamagePlan::Rects(rects) => rects.as_slice(),
+                        CpuDamagePlan::Empty => &[],
+                    };
+                    rect_count = blit_rects.len();
+                    shm_ok = !blit_rects.is_empty();
+                    let mut completion_serial: Option<c_ulong> = None;
+                    for (ri, &[rx, ry, rw, rh]) in blit_rects.iter().enumerate() {
+                        let is_completion_rect = completion_enabled && ri + 1 == blit_rects.len();
+                        let send_event = c_int::from(is_completion_rect);
+                        if is_completion_rect && let Some(next_req) = self.fns.next_request {
+                            // SAFETY: `self.dpy` is live; `XNextRequest` returns the exact X11
+                            // sequence number assigned to the immediately following `XShmPutImage`.
+                            completion_serial = Some(unsafe { next_req(self.dpy) });
+                        }
+                        let status = unsafe {
+                            (fns.put_image)(
+                                self.dpy,
+                                self.win,
+                                self.gc,
+                                shm.image,
+                                rx as c_int,
+                                ry as c_int,
+                                rx as c_int,
+                                ry as c_int,
+                                rw,
+                                rh,
+                                send_event,
+                            )
+                        };
+                        if !shm_put_image_succeeded(status) {
+                            shm_ok = false;
+                            break;
+                        }
+                        blitted_px =
+                            blitted_px.saturating_add((rw as usize).saturating_mul(rh as usize));
+                    }
+                    if shm_ok && completion_enabled {
+                        shm.pending_serial = completion_serial;
                     }
                 }
-                return Ok(());
-            }
-            // XShmPutImage returns Status 0 on failure: retire MIT-SHM and fall back cleanly
-            // to standard XPutImage (returning `Err(PresentFailed)` if fallback also fails).
-            self.shm_disabled = true;
-            if let Some(old) = self.shm_buf.take() {
-                old.destroy(self.dpy, self.fns.flush, self.xcb.as_ref());
+                if shm_ok {
+                    if completion_enabled {
+                        // Steady-state non-blocking flush: completion is tracked asynchronously
+                        // via exact request-serial `XShmCompletionEvent` on the double-buffered slot.
+                        unsafe { (self.fns.flush)(self.dpy) };
+                    } else if let Some(xsync) = self.fns.sync {
+                        // SAFETY: `self.dpy` is live; guaranteed `Some` when MIT-SHM is active.
+                        unsafe { xsync(self.dpy, 0) };
+                        self.present_xsync_count = self.present_xsync_count.saturating_add(1);
+                    }
+                    self.shm_damage
+                        .mark_presented(idx, w, h, alpha, &surface_plan);
+                    self.next_shm_slot = 1 - idx;
+                    self.last_present_converted_pixels = converted_px;
+                    self.last_present_blitted_pixels = blitted_px;
+                    self.last_present_rect_count = rect_count;
+                    return Ok(());
+                }
+                // XShmPutImage returns Status 0 on failure: retire MIT-SHM and fall back cleanly
+                // to standard XPutImage (returning `Err(PresentFailed)` if fallback also fails).
+                self.retire_mit_shm();
             }
         }
-        rgba8_to_bgra8_for_surface(rgba, alpha, surface_alpha, &mut self.bgra);
+        if self.bgra_size != (w, h) || self.bgra.len() != rgba.len() {
+            self.bgra.resize(rgba.len(), 0);
+            self.bgra_size = (w, h);
+            self.bgra_damage.invalidate_all();
+        }
+        let (copy_plan, surface_plan) = self.bgra_damage.plan_slot(0, w, h, alpha, damage);
+        if surface_plan.is_empty() {
+            self.last_present_converted_pixels = 0;
+            self.last_present_blitted_pixels = 0;
+            self.last_present_rect_count = 0;
+            return Ok(());
+        }
+        let converted_px = rgba8_to_bgra8_for_surface_plan(
+            rgba,
+            (w, h),
+            &mut self.bgra,
+            (w as usize).saturating_mul(4),
+            &copy_plan,
+            alpha,
+            surface_alpha,
+        );
         let img = unsafe {
             (self.fns.create_image)(
                 self.dpy,
@@ -6879,14 +7267,40 @@ impl X11Window {
         if img.is_null() {
             return Err(WindowError::PresentFailed);
         }
+        let full_rect = [[0, 0, w, h]];
+        let blit_rects: &[[u32; 4]] = match &surface_plan {
+            CpuDamagePlan::Full => &full_rect,
+            CpuDamagePlan::Rects(rects) => rects.as_slice(),
+            CpuDamagePlan::Empty => &[],
+        };
+        let mut blitted_px = 0usize;
         unsafe {
-            (self.fns.put_image)(self.dpy, self.win, self.gc, img, 0, 0, 0, 0, w, h);
+            for &[rx, ry, rw, rh] in blit_rects {
+                (self.fns.put_image)(
+                    self.dpy,
+                    self.win,
+                    self.gc,
+                    img,
+                    rx as c_int,
+                    ry as c_int,
+                    rx as c_int,
+                    ry as c_int,
+                    rw,
+                    rh,
+                );
+                blitted_px = blitted_px.saturating_add((rw as usize).saturating_mul(rh as usize));
+            }
             (self.fns.flush)(self.dpy);
             (*img).data = null_mut();
             if let Some(d) = (*img).f.destroy_image {
                 d(img);
             }
         }
+        self.bgra_damage
+            .mark_presented(0, w, h, alpha, &surface_plan);
+        self.last_present_converted_pixels = converted_px;
+        self.last_present_blitted_pixels = blitted_px;
+        self.last_present_rect_count = blit_rects.len();
         Ok(())
     }
 
@@ -7276,8 +7690,10 @@ impl X11Window {
         }
         self.x11rb_conn = None;
         self.last_cursor = None;
-        if let Some(shm) = self.shm_buf.take() {
-            shm.destroy(self.dpy, self.fns.flush, self.xcb.as_ref());
+        for slot in &mut self.shm_bufs {
+            if let Some(shm) = slot.take() {
+                shm.destroy(self.dpy, self.fns.flush, self.xcb.as_ref());
+            }
         }
         if !self.xic.is_null() {
             if let Some(dic) = self.fns.destroy_ic {
@@ -9818,5 +10234,430 @@ mod tests {
         // Explicit hide resets mapped = Some(false) -> hidden.
         win.set_visible(false);
         assert_eq!(win.visibility_state(), (true, true, 0));
+    }
+
+    #[test]
+    fn x11_pick_crtc_refresh_hz_tracks_same_scale_monitor_moves() {
+        let crtcs: Vec<X11CrtcRefresh> =
+            vec![((0, 0, 1920, 1080), 60.0), ((1920, 0, 2560, 1440), 144.0)];
+        // Window on left 60 Hz monitor.
+        assert_eq!(
+            pick_x11_crtc_refresh_hz(&crtcs, (100, 100, 800, 600)),
+            Some(60.0)
+        );
+        // Window mostly on right 144 Hz monitor (same scale).
+        assert_eq!(
+            pick_x11_crtc_refresh_hz(&crtcs, (1800, 100, 800, 600)),
+            Some(144.0)
+        );
+        // Window fully on right 144 Hz monitor.
+        assert_eq!(
+            pick_x11_crtc_refresh_hz(&crtcs, (2100, 200, 800, 600)),
+            Some(144.0)
+        );
+    }
+
+    #[test]
+    fn x11_sparse_damage_present_matches_full_frame_bit_exact_with_zero_steady_xsync() {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt, ImageFormat, StackMode};
+
+        // anti-slop:allow-silent-return requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let (conn, screen_num) = x11rb::connect(None).expect("connect x11rb to DISPLAY");
+        let screen = &conn.setup().roots[screen_num];
+        let screen_w = u32::from(screen.width_in_pixels);
+        let screen_h = u32::from(screen.height_in_pixels);
+        // Keep the window strictly inside the Xvfb root geometry (default 640x480) so XGetImage
+        // never hits BadMatch on clipped rows, while remaining large enough that 32x32 < 2%.
+        let w = screen_w.min(400);
+        let h = screen_h.min(400);
+        assert!(
+            w >= 256 && h >= 256,
+            "Xvfb screen ({screen_w}x{screen_h}) too small for sparse-damage parity test"
+        );
+        let pos_x = (screen_w - w) as i32;
+        let pos_y = (screen_h - h) as i32;
+
+        let mut win =
+            X11Window::open_with_options(0, w, h, &super::super::WindowOpenOptions::default())
+                .expect("open X11 window under DISPLAY");
+        // Park at the bottom-right corner and raise above any concurrent test windows at (0, 0).
+        conn.configure_window(
+            win.win as u32,
+            &ConfigureWindowAux::new()
+                .x(pos_x)
+                .y(pos_y)
+                .stack_mode(StackMode::ABOVE),
+        )
+        .expect("position/raise X11 test window")
+        .check()
+        .expect("sync position/raise");
+
+        // Build an initial deterministic pattern across all w*h pixels.
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off] = ((x * 5 + y) & 0xFF) as u8;
+                rgba[off + 1] = ((y * 3 + 41) & 0xFF) as u8;
+                rgba[off + 2] = (((x ^ y) * 7) & 0xFF) as u8;
+                rgba[off + 3] = 255;
+            }
+        }
+        let paint_rect = |buf: &mut [u8], r: [u32; 4], color: [u8; 4]| {
+            for y in r[1]..(r[1] + r[3]) {
+                for x in r[0]..(r[0] + r[2]) {
+                    let off = ((y * w + x) * 4) as usize;
+                    buf[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        };
+
+        // Frame 1: warm slot 0 (full present).
+        win.present_rgba8_damage_with_alpha(
+            w,
+            h,
+            &rgba,
+            super::super::CpuAlphaMode::Straight,
+            None,
+        )
+        .expect("frame 1 present");
+
+        // Frame 2: small 16x16 update to warm slot 1 (second MIT-SHM buffer).
+        let warm_rect = [16, 16, 16, 16];
+        paint_rect(&mut rgba, warm_rect, [12, 220, 44, 255]);
+        win.present_rgba8_damage_with_alpha(
+            w,
+            h,
+            &rgba,
+            super::super::CpuAlphaMode::Straight,
+            Some(&[warm_rect]),
+        )
+        .expect("frame 2 present");
+
+        // Allow Xvfb to deliver XShmCompletionEvent for slot 0 before steady-state Frame 3.
+        let mut drained = Vec::new();
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while win.shm_bufs[0]
+            .as_ref()
+            .is_some_and(|s| s.pending_serial.is_some())
+            && std::time::Instant::now() < wait_deadline
+        {
+            win.poll_events(&mut drained);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // Frame 3 (steady state): sparse 32x32 px update on the large surface!
+        let sparse_rect = [200, 150, 32, 32];
+        paint_rect(&mut rgba, sparse_rect, [240, 30, 180, 255]);
+        win.present_rgba8_damage_with_alpha(
+            w,
+            h,
+            &rgba,
+            super::super::CpuAlphaMode::Straight,
+            Some(&[sparse_rect]),
+        )
+        .expect("steady-state sparse damage present");
+
+        let (converted_px, blitted_px, rect_count, xsync_count) = win.last_present_stats();
+        let total_px = (w * h) as usize;
+        assert!(
+            win.uses_mit_shm(),
+            "Xvfb test must exercise MIT-SHM double-buffered path"
+        );
+        assert_eq!(rect_count, 1, "steady-state sparse update must blit 1 rect");
+        assert_eq!(
+            blitted_px,
+            32 * 32,
+            "blitted pixels must equal exact 32x32 damage rect"
+        );
+        assert!(
+            converted_px * 100 < total_px * 2,
+            "converted pixels ({converted_px}) must be < 2% of surface ({total_px})"
+        );
+        assert_eq!(
+            xsync_count, 0,
+            "steady-state double-buffered MIT-SHM present must issue zero blocking XSync calls"
+        );
+
+        let read_window_rgb = |win: &X11Window| -> Vec<u8> {
+            unsafe {
+                if let Some(xsync) = win.fns.sync {
+                    xsync(win.dpy, 0);
+                } else {
+                    (win.fns.flush)(win.dpy);
+                }
+            }
+            let reply = conn
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    win.win as u32,
+                    0,
+                    0,
+                    w as u16,
+                    h as u16,
+                    !0u32,
+                )
+                .expect("send GetImage")
+                .reply()
+                .expect("GetImage reply");
+            assert_eq!(
+                reply.data.len(),
+                (w * h * 4) as usize,
+                "expected 32bpp ZPixmap readback"
+            );
+            let mut out = Vec::with_capacity((w * h * 3) as usize);
+            // Compare RGB channels (masking padding byte on depth-24 servers).
+            for px in reply.data.as_chunks::<4>().0 {
+                out.extend_from_slice(&px[..3]);
+            }
+            out
+        };
+
+        let partial_pixels = read_window_rgb(&win);
+        // Verify readback actually contains both the sparse 32x32 update and untouched Frame 1 pixels.
+        let check_pixel = |buf: &[u8], x: u32, y: u32, expected_rgba: [u8; 4]| {
+            let off = ((y * w + x) * 3) as usize;
+            assert_eq!(
+                &buf[off..off + 3],
+                &[expected_rgba[2], expected_rgba[1], expected_rgba[0]],
+                "readback mismatch at ({x}, {y})"
+            );
+        };
+        check_pixel(&partial_pixels, 210, 160, [240, 30, 180, 255]);
+        check_pixel(&partial_pixels, 20, 20, [12, 220, 44, 255]);
+        let corner_off = ((7 * w + 5) * 4) as usize;
+        check_pixel(
+            &partial_pixels,
+            5,
+            7,
+            [
+                rgba[corner_off],
+                rgba[corner_off + 1],
+                rgba[corner_off + 2],
+                255,
+            ],
+        );
+
+        // Present the identical final RGBA buffer as a full-frame present on the same window
+        // and verify bit-for-bit parity with the sparse-damage frame.
+        win.present_rgba8_damage_with_alpha(
+            w,
+            h,
+            &rgba,
+            super::super::CpuAlphaMode::Straight,
+            None,
+        )
+        .expect("reference full-frame present");
+        let full_pixels = read_window_rgb(&win);
+        assert_eq!(
+            partial_pixels, full_pixels,
+            "sparse 32x32 damage present on X11 must produce bit-for-bit identical displayed pixels to full-frame present"
+        );
+    }
+
+    #[test]
+    fn x11_shm_serial_rejects_stale_completion_after_backpressure_and_disables_without_xsync() {
+        // Pure serial-arithmetic assertions (including unsigned wrap-around).
+        assert!(!x11_shm_completion_releases_slot(None, 42));
+        assert!(!x11_shm_completion_releases_slot(Some(105), 100));
+        assert!(!x11_shm_completion_releases_slot(Some(105), 104));
+        assert!(x11_shm_completion_releases_slot(Some(105), 105));
+        assert!(!x11_shm_completion_releases_slot(Some(1), c_ulong::MAX));
+        assert!(x11_shm_completion_releases_slot(Some(c_ulong::MAX), 0));
+
+        // anti-slop:allow-silent-return requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let (w, h) = (64u32, 64u32);
+        let rgba = vec![128u8; (w * h * 4) as usize];
+        let mut win =
+            X11Window::open_with_options(0, w, h, &super::super::WindowOpenOptions::default())
+                .expect("open X11 window under DISPLAY");
+
+        // Warm both double-buffered MIT-SHM slots.
+        win.present_rgba8_damage_with_alpha(
+            w,
+            h,
+            &rgba,
+            super::super::CpuAlphaMode::Straight,
+            None,
+        )
+        .expect("slot 0 present");
+        win.present_rgba8_damage_with_alpha(
+            w,
+            h,
+            &rgba,
+            super::super::CpuAlphaMode::Straight,
+            None,
+        )
+        .expect("slot 1 present");
+        assert!(win.uses_mit_shm(), "MIT-SHM must be active under Xvfb");
+
+        // Simulate forced backpressure where both slots report future pending serials that have
+        // not completed yet; pick_shm_slot must issue XSync, drain queued events, and release.
+        let s0_seg = win.shm_bufs[0].as_ref().expect("slot 0").info.shmseg;
+        let stale_serial = win.shm_bufs[0]
+            .as_ref()
+            .and_then(|s| s.pending_serial)
+            .unwrap_or(10);
+        win.shm_bufs[0].as_mut().expect("slot 0").pending_serial =
+            Some(stale_serial.wrapping_add(10_000));
+        win.shm_bufs[1].as_mut().expect("slot 1").pending_serial =
+            Some(stale_serial.wrapping_add(10_001));
+        let before_xsync = win.present_xsync_count;
+        let chosen = win.pick_shm_slot();
+        assert_eq!(
+            win.present_xsync_count,
+            before_xsync + 1,
+            "forced backpressure must issue XSync and drain queued completion events"
+        );
+        assert!(
+            win.shm_bufs[chosen]
+                .as_ref()
+                .expect("chosen slot")
+                .pending_serial
+                .is_none(),
+            "chosen slot must be released after backpressure XSync"
+        );
+
+        // Submit a new upload on slot 0 and capture its fresh request serial.
+        win.next_shm_slot = 0;
+        win.present_rgba8_damage_with_alpha(
+            w,
+            h,
+            &rgba,
+            super::super::CpuAlphaMode::Straight,
+            Some(&[[0, 0, 16, 16]]),
+        )
+        .expect("new upload on slot 0");
+        let new_serial = win.shm_bufs[0]
+            .as_ref()
+            .expect("slot 0")
+            .pending_serial
+            .expect("slot 0 must record exact request serial");
+
+        // Delivering an older stale XShmCompletionEvent MUST NOT release slot 0.
+        win.handle_shm_completion_event(s0_seg, new_serial.wrapping_sub(1));
+        assert_eq!(
+            win.shm_bufs[0].as_ref().expect("slot 0").pending_serial,
+            Some(new_serial),
+            "stale completion event must never release a newer submission"
+        );
+
+        // Delivering the matching serial releases slot 0 cleanly.
+        win.handle_shm_completion_event(s0_seg, new_serial);
+        assert_eq!(
+            win.shm_bufs[0].as_ref().expect("slot 0").pending_serial,
+            None,
+            "matching completion serial must release slot 0"
+        );
+
+        // P1-02: Missing XSync symbol must retire MIT-SHM and fall back to XPutImage cleanly.
+        win.fns.sync = None;
+        win.present_rgba8_damage_with_alpha(
+            w,
+            h,
+            &rgba,
+            super::super::CpuAlphaMode::Straight,
+            Some(&[[0, 0, 16, 16]]),
+        )
+        .expect("present without XSync must succeed via XPutImage fallback");
+        assert!(
+            win.shm_disabled && !win.uses_mit_shm(),
+            "MIT-SHM must be disabled whenever XSync is unavailable"
+        );
+    }
+
+    #[test]
+    fn x11_embedded_parent_move_only_configure_syncs_crtc_refresh_hz() {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ConfigureWindowAux, ConnectionExt, CreateWindowAux, WindowClass,
+        };
+
+        // anti-slop:allow-silent-return requires a live DISPLAY (run under xvfb-run)
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let (host, screen_num) = x11rb::connect(None).expect("connect x11rb host");
+        let root = host.setup().roots[screen_num].root;
+        let parent = host.generate_id().expect("alloc parent window id");
+        host.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            parent,
+            root,
+            20,
+            20,
+            100,
+            100,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create host parent")
+        .check()
+        .expect("sync create host parent");
+        host.map_window(parent)
+            .expect("map host parent")
+            .check()
+            .expect("sync map host parent");
+
+        let mut win = X11Window::open_with_options(
+            parent,
+            100,
+            100,
+            &super::super::WindowOpenOptions::default(),
+        )
+        .expect("open embedded X11 window");
+
+        // Configure two same-scale virtual CRTCs (60 Hz left half, 144 Hz right half of 640x480).
+        win.xrandr_crtcs = vec![((0, 0, 320, 480), 60.0), ((320, 0, 320, 480), 144.0)];
+        win.refresh_hz = 60.0;
+
+        // Drain any initial startup events.
+        let mut init_events = Vec::new();
+        win.poll_events(&mut init_events);
+
+        // Move the embedded parent window onto the 144 Hz CRTC WITHOUT changing its size.
+        host.configure_window(parent, &ConfigureWindowAux::new().x(400).y(20))
+            .expect("move parent window")
+            .check()
+            .expect("sync parent move");
+
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            win.poll_events(&mut events);
+            if events
+                .iter()
+                .any(|e| matches!(e, NativeEvent::DisplayMetricsChanged { .. }))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            win.refresh_hz, 144.0,
+            "move-only embedded parent ConfigureNotify must update refresh_hz to active CRTC"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                NativeEvent::DisplayMetricsChanged { refresh_hz, .. }
+                    if (*refresh_hz - 144.0).abs() < 0.05
+            )),
+            "expected DisplayMetricsChanged(144 Hz) on embedded parent move, got: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, NativeEvent::Resize(..))),
+            "move-only parent configure must not emit a spurious Resize event: {events:?}"
+        );
     }
 }

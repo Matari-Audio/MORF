@@ -1108,6 +1108,8 @@ pub(super) struct AppKitEventQueue {
     observing_screen_params: bool,
     observing_window_resign_key: bool,
     observing_window_occlusion: bool,
+    observing_window_screen: bool,
+    last_refresh_hz: f64,
 }
 
 impl AppKitEventQueue {
@@ -1589,6 +1591,68 @@ fn observe_backing(view: &NSView, backing: f64) -> f64 {
     .unwrap_or(backing)
 }
 
+fn query_screen_refresh_hz(scr: Option<&NSScreen>) -> f64 {
+    if let Some(scr) = scr
+        && scr.respondsToSelector(sel!(maximumFramesPerSecond))
+    {
+        let fps = scr.maximumFramesPerSecond();
+        if (20..=1000).contains(&fps) {
+            return fps as f64;
+        }
+    }
+    // SAFETY: `CGMainDisplayID` is a thread-safe CoreGraphics display query.
+    let mut display_id = unsafe { CGMainDisplayID() };
+    if let Some(scr) = scr {
+        let desc = scr.deviceDescription();
+        let key = NSString::from_str("NSScreenNumber");
+        if let Some(obj) = desc.objectForKey(&key)
+            && let Some(num) = obj.downcast_ref::<NSNumber>()
+        {
+            let id = num.unsignedIntValue();
+            if id != 0 {
+                display_id = id;
+            }
+        }
+    }
+    // SAFETY: `CGDisplayCopyDisplayMode` returns an owned `CGDisplayModeRef` (or null), released below.
+    let mode = unsafe { CGDisplayCopyDisplayMode(display_id) };
+    if !mode.is_null() {
+        // SAFETY: `mode` is non-null and valid until `CGDisplayModeRelease`.
+        let hz = unsafe { CGDisplayModeGetRefreshRate(mode) };
+        // SAFETY: `mode` was returned by `CGDisplayCopyDisplayMode` and released once.
+        unsafe { CGDisplayModeRelease(mode) };
+        if hz.is_finite() && (20.0..=1000.0).contains(&hz) {
+            return hz;
+        }
+    }
+    60.0
+}
+
+fn sync_display_refresh(view: &NSView) {
+    let mtm = view.mtm();
+    let scr = view
+        .window()
+        .and_then(|w| w.screen())
+        .or_else(|| NSScreen::mainScreen(mtm));
+    let hz = query_screen_refresh_hz(scr.as_deref());
+    let waker = with_view(view, |q| {
+        if (hz - q.last_refresh_hz).abs() > 0.05 {
+            q.last_refresh_hz = hz;
+            q.events.push(NativeEvent::DisplayMetricsChanged {
+                refresh_hz: hz,
+                scale: q.scale.effective(),
+            });
+            q.event_waker.clone()
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
 extern "C-unwind" fn backing_changed_imp(view: *const NSView, _cmd: Sel) {
     // SAFETY: Guard against null receiver across FFI.
     let Some(view) = (unsafe { view.as_ref() }) else {
@@ -1598,6 +1662,7 @@ extern "C-unwind" fn backing_changed_imp(view: *const NSView, _cmd: Sel) {
     let _: () = unsafe { msg_send![super(view, NSView::class()), viewDidChangeBackingProperties] };
     let backing = query_scale(view);
     let scale = observe_backing(view, backing);
+    sync_display_refresh(view);
     let r = view.bounds();
     let (pw, ph) = (
         (r.size.width * scale).round().max(1.0) as u32,
@@ -1681,9 +1746,11 @@ extern "C-unwind" fn view_will_move_to_window_imp(
     };
     unregister_window_resign_key_observer(view);
     unregister_window_occlusion_observer(view);
+    unregister_window_screen_observer(view);
     let detached_waker = with_view(view, |q| {
         q.observing_window_resign_key = false;
         q.observing_window_occlusion = false;
+        q.observing_window_screen = false;
         if new_window.is_null() {
             let _ = q.occlusion.update(false);
             q.event_waker.clone()
@@ -1709,10 +1776,12 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
     let _: () = unsafe { msg_send![super(view, NSView::class()), viewDidMoveToWindow] };
     unregister_window_resign_key_observer(view);
     unregister_window_occlusion_observer(view);
+    unregister_window_screen_observer(view);
     let Some(win) = view.window() else {
         let detached_waker = with_view(view, |q| {
             q.observing_window_resign_key = false;
             q.observing_window_occlusion = false;
+            q.observing_window_screen = false;
             let _ = q.occlusion.update(false);
             let _ = q.reset_input(ResetReason::Unmapped);
             q.event_waker.clone()
@@ -1725,12 +1794,14 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
     };
     let observing_resign = register_window_resign_key_observer(view, &win);
     let observing_occlusion = register_window_occlusion_observer(view, &win);
+    let observing_screen = register_window_screen_observer(view, &win);
     let raw_occlusion_bits = win.occlusionState().0 as u64;
     let hosted = with_view(view, |q| q.hosted).unwrap_or(false);
     // Refresh out-of-process / `parent_window_class` detection now that `view.window()` is non-nil.
     let is_out_of_process = detect_out_of_process_for_view(view, hosted);
     let backing = query_scale(view);
     let scale = observe_backing(view, backing);
+    sync_display_refresh(view);
     let r = view.bounds();
     let (pw, ph) = (
         (r.size.width * scale).round().max(1.0) as u32,
@@ -1739,6 +1810,7 @@ extern "C-unwind" fn view_did_move_to_window_imp(view: *const NSView, _cmd: Sel)
     let move_outcome = with_view(view, |q| {
         q.observing_window_resign_key = observing_resign;
         q.observing_window_occlusion = observing_occlusion;
+        q.observing_window_screen = observing_screen;
         q.is_out_of_process = is_out_of_process;
         let is_occluded = macos_view_is_occluded(
             true,
@@ -1805,6 +1877,20 @@ extern "C-unwind" fn dealloc_imp(view: *const NSView, _cmd: Sel) {
     }
 }
 
+extern "C-unwind" fn window_did_change_screen_imp(
+    view: *const NSView,
+    _cmd: Sel,
+    _notif: *const AnyObject,
+) {
+    // SAFETY: Guard against null receiver across FFI.
+    let Some(view) = (unsafe { view.as_ref() }) else {
+        return;
+    };
+    let backing = query_scale(view);
+    let _ = observe_backing(view, backing);
+    sync_display_refresh(view);
+}
+
 extern "C-unwind" fn screen_params_changed_imp(
     view: *const NSView,
     _cmd: Sel,
@@ -1814,6 +1900,7 @@ extern "C-unwind" fn screen_params_changed_imp(
     let Some(view) = (unsafe { view.as_ref() }) else {
         return;
     };
+    sync_display_refresh(view);
     let Some((opts, panel_ptr)) =
         with_view(view, |q| Some((q.dock.clone()?, q.owned_panel?))).flatten()
     else {
@@ -2714,6 +2801,8 @@ fn ensure_view_class() -> Option<&'static AnyClass> {
             [viewWillMoveToWindow:] view_will_move_to_window_imp(*const NSWindow);
             [viewDidMoveToWindow] view_did_move_to_window_imp();
             [morfWindowDidChangeOcclusionState:] window_did_change_occlusion_state_imp(*const AnyObject);
+            [morfWindowDidChangeScreen:] window_did_change_screen_imp(*const AnyObject);
+            [windowDidChangeScreen:] window_did_change_screen_imp(*const AnyObject);
             [dealloc] dealloc_imp();
             [morfScreenParamsChanged:] screen_params_changed_imp(*const AnyObject);
             [becomeFirstResponder] gain_focus_imp() -> Bool;
@@ -2927,6 +3016,47 @@ fn unregister_window_occlusion_observer(view: &NSView) {
     }
 }
 
+fn register_window_screen_observer(view: &NSView, win: &NSWindow) -> bool {
+    let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") else {
+        return false;
+    };
+    let notif_name = NSString::from_str("NSWindowDidChangeScreenNotification");
+    // SAFETY: `NSNotificationCenter.defaultCenter` is valid on main thread; observer is removed on window change and teardown.
+    unsafe {
+        let center: *mut AnyObject = msg_send![nc_cls, defaultCenter];
+        if center.is_null() {
+            return false;
+        }
+        let _: () = msg_send![
+            center,
+            addObserver: view,
+            selector: sel!(morfWindowDidChangeScreen:),
+            name: &*notif_name,
+            object: win
+        ];
+    }
+    true
+}
+
+fn unregister_window_screen_observer(view: &NSView) {
+    let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") else {
+        return;
+    };
+    let notif_name = NSString::from_str("NSWindowDidChangeScreenNotification");
+    // SAFETY: Passing `object: nil` removes any `NSWindowDidChangeScreenNotification` observation for `view`.
+    unsafe {
+        let center: *mut AnyObject = msg_send![nc_cls, defaultCenter];
+        if !center.is_null() {
+            let _: () = msg_send![
+                center,
+                removeObserver: view,
+                name: &*notif_name,
+                object: null::<AnyObject>()
+            ];
+        }
+    }
+}
+
 fn unregister_all_notification_observers(view: &NSView) {
     let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") else {
         return;
@@ -3021,6 +3151,8 @@ fn setup_view(view: &NSView, scale: f64, family: usize, hosted: bool) {
                 observing_screen_params: false,
                 observing_window_resign_key: false,
                 observing_window_occlusion: false,
+                observing_window_screen: false,
+                last_refresh_hz: 60.0,
             })),
         );
     });
@@ -3121,21 +3253,27 @@ fn teardown_appkit_on_main(
     autoreleasepool(|_| {
         // Invalidate Rust callback state first so no nested AppKit notification during
         // close/removeFromSuperview can observe half-torn-down state.
-        let (was_observing_screen, was_observing_resign, was_observing_occlusion, old_waker) =
-            VIEWS
-                .try_with(|views| views.borrow_mut().remove(&key))
-                .ok()
-                .flatten()
-                .and_then(|queue| {
-                    let q = queue.try_borrow().ok()?;
-                    Some((
-                        q.observing_screen_params,
-                        q.observing_window_resign_key,
-                        q.observing_window_occlusion,
-                        q.event_waker.clone(),
-                    ))
-                })
-                .unwrap_or((false, false, false, None));
+        let (
+            was_observing_screen,
+            was_observing_resign,
+            was_observing_occlusion,
+            was_observing_win_screen,
+            old_waker,
+        ) = VIEWS
+            .try_with(|views| views.borrow_mut().remove(&key))
+            .ok()
+            .flatten()
+            .and_then(|queue| {
+                let q = queue.try_borrow().ok()?;
+                Some((
+                    q.observing_screen_params,
+                    q.observing_window_resign_key,
+                    q.observing_window_occlusion,
+                    q.observing_window_screen,
+                    q.event_waker.clone(),
+                ))
+            })
+            .unwrap_or((false, false, false, false, None));
         if was_observing_screen {
             unregister_screen_params_observer(&view);
         }
@@ -3144,6 +3282,9 @@ fn teardown_appkit_on_main(
         }
         if was_observing_occlusion {
             unregister_window_occlusion_observer(&view);
+        }
+        if was_observing_win_screen {
+            unregister_window_screen_observer(&view);
         }
         if let Some(waker) = old_waker {
             sync_pump_occlusion_for_waker(&waker);
@@ -3756,40 +3897,7 @@ impl AppKitWindow {
                         .and_then(|w| w.screen())
                 })
                 .or_else(|| NSScreen::mainScreen(mtm));
-            if let Some(scr) = scr.as_deref()
-                && scr.respondsToSelector(sel!(maximumFramesPerSecond))
-            {
-                let fps = scr.maximumFramesPerSecond();
-                if (20..=1000).contains(&fps) {
-                    return fps as f64;
-                }
-            }
-            // SAFETY: `CGMainDisplayID` is a thread-safe CoreGraphics display query.
-            let mut display_id = unsafe { CGMainDisplayID() };
-            if let Some(scr) = scr.as_deref() {
-                let desc = scr.deviceDescription();
-                let key = NSString::from_str("NSScreenNumber");
-                if let Some(obj) = desc.objectForKey(&key)
-                    && let Some(num) = obj.downcast_ref::<NSNumber>()
-                {
-                    let id = num.unsignedIntValue();
-                    if id != 0 {
-                        display_id = id;
-                    }
-                }
-            }
-            // SAFETY: `CGDisplayCopyDisplayMode` returns an owned `CGDisplayModeRef` (or null), released below.
-            let mode = unsafe { CGDisplayCopyDisplayMode(display_id) };
-            if !mode.is_null() {
-                // SAFETY: `mode` is non-null and valid until `CGDisplayModeRelease`.
-                let hz = unsafe { CGDisplayModeGetRefreshRate(mode) };
-                // SAFETY: `mode` was returned by `CGDisplayCopyDisplayMode` and released once.
-                unsafe { CGDisplayModeRelease(mode) };
-                if hz.is_finite() && (20.0..=1000.0).contains(&hz) {
-                    return hz;
-                }
-            }
-            60.0
+            query_screen_refresh_hz(scr.as_deref())
         })
     }
 
@@ -4221,7 +4329,30 @@ impl AppKitWindow {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), WindowError> {
-        self.present_rgba8_with_alpha(width, height, rgba, super::CpuAlphaMode::Straight)
+        self.present_rgba8_damage_with_alpha(
+            width,
+            height,
+            rgba,
+            super::CpuAlphaMode::Straight,
+            None,
+        )
+    }
+
+    pub(super) fn present_rgba8_damage_with_alpha(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        alpha: super::CpuAlphaMode,
+        damage: Option<&[[u32; 4]]>,
+    ) -> Result<(), WindowError> {
+        if matches!(
+            super::normalize_cpu_damage(width, height, damage),
+            super::CpuDamagePlan::Empty
+        ) {
+            return Ok(());
+        }
+        self.present_rgba8_with_alpha(width, height, rgba, alpha)
     }
 
     pub(super) fn present_rgba8_with_alpha(

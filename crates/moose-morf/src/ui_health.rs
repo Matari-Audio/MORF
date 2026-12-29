@@ -86,6 +86,10 @@ const REASON_CLIPBOARD_WRITE_FAILED: &str = "clipboard_write_failed";
 const REASON_CLIPBOARD_READ_FAILED: &str = "clipboard_read_failed";
 const EVIDENCE_OS_CLIPBOARD_RESULT: &str = "os_clipboard_result";
 
+const STAGE_DIALOG: &str = "ui.health.dialog";
+const REASON_DIALOG_FAILED: &str = "dialog_failed";
+const EVIDENCE_OS_DIALOG_RESULT: &str = "os_dialog_result";
+
 const STAGE_VIEWPORT: &str = "ui.health.viewport";
 const REASON_TINY_VIEWPORT: &str = "tiny_viewport_while_visible";
 const EVIDENCE_GEOMETRY_SNAPSHOT: &str = "geometry_snapshot";
@@ -1180,6 +1184,19 @@ impl UiHealthMonitor {
         }
     }
 
+    /// Observes a native file-dialog execution failure (never user cancellation), emitting a
+    /// strictly sanitized, path-free [`UiHealthRecord`] under
+    /// [`UiHealthDetector::ClipboardOrDialogSilentFailure`].
+    #[must_use]
+    pub(crate) fn record_dialog_failure(&self) -> UiHealthRecord {
+        self.build_record(
+            UiHealthDetector::ClipboardOrDialogSilentFailure,
+            STAGE_DIALOG,
+            REASON_DIALOG_FAILED,
+            EVIDENCE_OS_DIALOG_RESULT,
+        )
+    }
+
     // -------------------------------------------------------------------------
     // Detector 4: StuckZeroOrTinyViewport
     // -------------------------------------------------------------------------
@@ -2015,6 +2032,23 @@ mod tests {
         assert_eq!(rec.reason, "clipboard_read_failed");
         assert_eq!(rec.evidence_class, "os_clipboard_result");
         assert_wire_hygiene(&rec, &[]);
+
+        // Native file-dialog failure records under ClipboardOrDialogSilentFailure with zero path leakage.
+        let dialog_rec = mon.record_dialog_failure();
+        assert_eq!(
+            dialog_rec.detector,
+            UiHealthDetector::ClipboardOrDialogSilentFailure
+        );
+        assert_eq!(dialog_rec.stage, "ui.health.dialog");
+        assert_eq!(dialog_rec.reason, "dialog_failed");
+        assert_eq!(dialog_rec.evidence_class, "os_dialog_result");
+        assert_wire_hygiene(
+            &dialog_rec,
+            &[
+                "/home/alice/secret/  song  .wav ",
+                "C:\\Users\\alice\\Documents\\private.wav",
+            ],
+        );
     }
 
     // -------------------------------------------------------------------------
