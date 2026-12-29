@@ -4,8 +4,15 @@
 use std::collections::HashMap;
 
 use crate::Error;
-use crate::ir::{BinOp, Builtin, Field, Func, In, Module, Op, Stmt, Ty, Val, Value, falls_through};
+use crate::ir::{
+    BinOp, Builtin, Field, Func, In, Module, Op, Stmt, Ty, Val, Value, falls_through, live,
+};
 use crate::syntax::{Ast, Expr, ExprK, FnDecl, Stmt as S};
+
+/// Maximum total iterations across any single loop, nested loops, or sequential loops in a shader.
+const MAX_LOOP_TRIPS: u64 = 65_536;
+/// Largest power-of-two integer (`2^24`) below which every `f32` step of `+1.0` advances strictly.
+const MAX_EXACT_F32_INT: f64 = 16_777_216.0;
 
 #[derive(Debug, Clone, Copy)]
 enum Bind {
@@ -20,6 +27,8 @@ struct Lower<'a> {
     params: Vec<Field>,
     /// Lowered functions, and the index each declaration got (`None` while it is being lowered).
     funcs: Vec<Func>,
+    /// Worst-case total loop iterations of each lowered function (aligned with `funcs`).
+    func_iters: Vec<u64>,
     done: HashMap<&'a str, Option<u32>>,
     reads_time: bool,
     reads_pointer: bool,
@@ -30,11 +39,12 @@ struct Lower<'a> {
     allow_sample: bool,
 }
 
-/// One function being lowered: its IR, lexical scopes, loop depth and read-only loop counters.
+/// One function being lowered: its IR, lexical scopes, loop depth, enclosing trip product, and read-only counters.
 struct Fx {
     f: Func,
     scopes: Vec<HashMap<String, Bind>>,
     loops: usize,
+    loop_product: u64,
     counters: Vec<u32>,
 }
 
@@ -54,6 +64,7 @@ pub(crate) fn lower(ast: &Ast, allow_sample: bool) -> Result<Module, Error> {
         ast,
         params: Vec::new(),
         funcs: Vec::new(),
+        func_iters: Vec::new(),
         done: HashMap::new(),
         reads_time: false,
         reads_pointer: false,
@@ -137,6 +148,7 @@ impl<'a> Lower<'a> {
             },
             scopes: vec![HashMap::new()],
             loops: 0,
+            loop_product: 1,
             counters: Vec::new(),
         };
         for (name, ty, at) in &decl.params {
@@ -167,9 +179,20 @@ impl<'a> Lower<'a> {
                 format!("`{}` must return on every path", decl.name),
             ));
         }
+        let f_iters = block_loop_iters(&body, &fx.f.vals, &self.func_iters);
+        if f_iters > MAX_LOOP_TRIPS {
+            return Err(Error::at(
+                decl.at,
+                format!(
+                    "`{}` exceeds maximum aggregate loop budget of {MAX_LOOP_TRIPS} iterations",
+                    decl.name
+                ),
+            ));
+        }
         fx.f.body = body;
         let i = self.funcs.len() as u32;
         self.funcs.push(fx.f);
+        self.func_iters.push(f_iters);
         self.done.insert(&decl.name, Some(i));
         Ok(i)
     }
@@ -250,26 +273,106 @@ impl<'a> Lower<'a> {
                 var,
                 from,
                 to,
+                inclusive,
                 body,
                 at,
             } => {
                 let (from, to) = (self.constant(from)?, self.constant(to)?);
-                if !(to - from).is_finite() || to - from > 65_536.0 {
-                    return Err(Error::at(*at, "a loop runs at most 65,536 times"));
+                if !from.is_finite() || !to.is_finite() {
+                    return Err(Error::at(*at, "loop bounds must be finite"));
                 }
+                let (from_f32, to_f32) = (from as f32, to as f32);
+                let to_out_of_range = if *inclusive {
+                    to.abs() >= MAX_EXACT_F32_INT || f64::from(to_f32).abs() >= MAX_EXACT_F32_INT
+                } else {
+                    to.abs() > MAX_EXACT_F32_INT || f64::from(to_f32).abs() > MAX_EXACT_F32_INT
+                };
+                if !from_f32.is_finite()
+                    || !to_f32.is_finite()
+                    || from.abs() >= MAX_EXACT_F32_INT
+                    || f64::from(from_f32).abs() >= MAX_EXACT_F32_INT
+                    || to_out_of_range
+                {
+                    return Err(Error::at(
+                        *at,
+                        "loop bounds must stay within exact f32 integer range (-16777216..=16777216)",
+                    ));
+                }
+                let in_bounds = |k: u64| -> bool {
+                    let v = from_f32 + (k as f32);
+                    if *inclusive { v <= to_f32 } else { v < to_f32 }
+                };
+                let trips = if !in_bounds(0) {
+                    0u32
+                } else {
+                    let diff = f64::from(to_f32) - f64::from(from_f32);
+                    let approx = if *inclusive {
+                        diff.floor() + 1.0
+                    } else {
+                        diff.ceil()
+                    };
+                    if !approx.is_finite() || approx < 0.0 || approx > (MAX_LOOP_TRIPS + 2) as f64 {
+                        return Err(Error::at(*at, "a loop runs at most 65,536 times"));
+                    }
+                    let mut n = approx as u64;
+                    while n > 0 && !in_bounds(n - 1) {
+                        n -= 1;
+                    }
+                    while n <= MAX_LOOP_TRIPS && in_bounds(n) {
+                        n += 1;
+                    }
+                    if n > MAX_LOOP_TRIPS {
+                        return Err(Error::at(*at, "a loop runs at most 65,536 times"));
+                    }
+                    n as u32
+                };
+                if trips > 0
+                    && (f64::from(from_f32) + f64::from(trips - 1)).abs() >= MAX_EXACT_F32_INT
+                {
+                    return Err(Error::at(
+                        *at,
+                        "loop bounds must stay within exact f32 integer range (-16777216..=16777216)",
+                    ));
+                }
+                let prev_product = fx.loop_product;
+                let next_product = if trips == 0 {
+                    prev_product
+                } else {
+                    let prod = prev_product.saturating_mul(u64::from(trips));
+                    if prod > MAX_LOOP_TRIPS {
+                        return Err(Error::at(
+                            *at,
+                            "nested loops exceed maximum of 65,536 total iterations",
+                        ));
+                    }
+                    prod
+                };
                 let slot = fx.var(Ty::F32);
                 fx.scopes.push(HashMap::new());
                 fx.bind(var, Bind::Var(slot));
                 fx.counters.push(slot);
                 fx.loops += 1;
+                fx.loop_product = next_product;
                 let mut b = Vec::new();
                 self.block(fx, body, &mut b)?;
+                fx.loop_product = prev_product;
                 (fx.loops, _) = (fx.loops - 1, fx.counters.pop());
                 fx.scopes.pop();
+                let body_iters = block_loop_iters(&b, &fx.f.vals, &self.func_iters);
+                let loop_iters = u64::from(trips).saturating_mul(body_iters.max(1));
+                if body_iters > MAX_LOOP_TRIPS
+                    || loop_iters > MAX_LOOP_TRIPS
+                    || prev_product.saturating_mul(loop_iters) > MAX_LOOP_TRIPS
+                {
+                    return Err(Error::at(
+                        *at,
+                        "nested loops exceed maximum of 65,536 total iterations",
+                    ));
+                }
                 out.push(Stmt::Loop {
                     var: slot,
-                    from,
-                    to,
+                    from: from_f32,
+                    trips,
                     body: b,
                 });
             }
@@ -309,12 +412,13 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A loop bound: a number, a negated one, or a module `const` that is one.
-    fn constant(&self, e: &Expr) -> Result<f32, Error> {
+    /// A loop bound: a number, a negated one, a constant sum/difference, or a module `const` that is one.
+    fn constant(&self, e: &Expr) -> Result<f64, Error> {
         match &e.k {
-            ExprK::Num(v) => Ok(*v),
+            ExprK::Num(_, v64) => Ok(*v64),
             ExprK::Neg(x) => Ok(-self.constant(x)?),
             ExprK::Bin("+", a, b) => Ok(self.constant(a)? + self.constant(b)?),
+            ExprK::Bin("-", a, b) => Ok(self.constant(a)? - self.constant(b)?),
             ExprK::Name(n) => self
                 .ast
                 .consts
@@ -409,7 +513,7 @@ impl<'a> Lower<'a> {
 
     fn expr(&mut self, fx: &mut Fx, e: &Expr, out: &mut Vec<Stmt>) -> Result<(Val, Ty), Error> {
         Ok(match &e.k {
-            ExprK::Num(v) => (fx.def(out, Op::Const(*v), Ty::F32), Ty::F32),
+            ExprK::Num(v32, _) => (fx.def(out, Op::Const(*v32), Ty::F32), Ty::F32),
             ExprK::Bool(b) => (fx.def(out, Op::Bool(*b), Ty::Bool), Ty::Bool),
             ExprK::Name(n) => match fx.lookup(n) {
                 Some(Bind::Val(v, t)) => (v, t),
@@ -502,7 +606,13 @@ impl<'a> Lower<'a> {
         args: &[Expr],
         at: usize,
     ) -> Result<(Val, Ty), Error> {
-        if self.allow_sample && name == "sample" {
+        if name == "sample" {
+            if !self.allow_sample {
+                return Err(Error::at(
+                    at,
+                    "`sample(uv)` is only supported in effects, not fills",
+                ));
+            }
             if args.len() != 1 {
                 return Err(Error::at(at, "`sample` takes 1 argument"));
             }
@@ -512,29 +622,52 @@ impl<'a> Lower<'a> {
             }
             return Ok((fx.def(out, Op::Sample(uv), Ty::V4), Ty::V4));
         }
-        if name == "sample_data" {
-            if args.len() != 1 {
-                return Err(Error::at(at, "`sample_data(uv)` takes 1 argument"));
+        if matches!(
+            name,
+            "sample_data" | "sample_image" | "sample_image_linear" | "sample_ramp"
+        ) {
+            if self.allow_sample {
+                return Err(Error::at(
+                    at,
+                    format!("`{name}` is only supported in fill shaders, not effects"),
+                ));
             }
-            let (uv, t) = self.expr(fx, &args[0], out)?;
-            if t != Ty::V2 {
-                return Err(Error::at(at, "`sample_data(uv)` expects a vec2<f32>"));
+            if name == "sample_data" {
+                if args.len() != 1 {
+                    return Err(Error::at(at, "`sample_data(uv)` takes 1 argument"));
+                }
+                let (uv, t) = self.expr(fx, &args[0], out)?;
+                if t != Ty::V2 {
+                    return Err(Error::at(at, "`sample_data(uv)` expects a vec2<f32>"));
+                }
+                self.uses_data = true;
+                return Ok((fx.def(out, Op::SampleData(uv), Ty::F32), Ty::F32));
             }
-            self.uses_data = true;
-            return Ok((fx.def(out, Op::SampleData(uv), Ty::F32), Ty::F32));
-        }
-        if name == "sample_image" {
-            if args.len() != 1 {
-                return Err(Error::at(at, "`sample_image(uv)` takes 1 argument"));
+            if name == "sample_image" {
+                if args.len() != 1 {
+                    return Err(Error::at(at, "`sample_image(uv)` takes 1 argument"));
+                }
+                let (uv, t) = self.expr(fx, &args[0], out)?;
+                if t != Ty::V2 {
+                    return Err(Error::at(at, "`sample_image(uv)` expects a vec2<f32>"));
+                }
+                self.uses_image = true;
+                return Ok((fx.def(out, Op::SampleImage(uv), Ty::V4), Ty::V4));
             }
-            let (uv, t) = self.expr(fx, &args[0], out)?;
-            if t != Ty::V2 {
-                return Err(Error::at(at, "`sample_image(uv)` expects a vec2<f32>"));
+            if name == "sample_image_linear" {
+                if args.len() != 1 {
+                    return Err(Error::at(at, "`sample_image_linear(uv)` takes 1 argument"));
+                }
+                let (uv, t) = self.expr(fx, &args[0], out)?;
+                if t != Ty::V2 {
+                    return Err(Error::at(
+                        at,
+                        "`sample_image_linear(uv)` expects a vec2<f32>",
+                    ));
+                }
+                self.uses_image = true;
+                return Ok((fx.def(out, Op::SampleImageLinear(uv), Ty::V4), Ty::V4));
             }
-            self.uses_image = true;
-            return Ok((fx.def(out, Op::SampleImage(uv), Ty::V4), Ty::V4));
-        }
-        if name == "sample_ramp" {
             if args.len() != 1 {
                 return Err(Error::at(at, "`sample_ramp(t)` takes 1 argument"));
             }
@@ -546,9 +679,14 @@ impl<'a> Lower<'a> {
             return Ok((fx.def(out, Op::SampleRamp(tval), Ty::V4), Ty::V4));
         }
         if name.starts_with("texture") || name.starts_with("sample") {
+            let kind = if self.allow_sample {
+                "effects"
+            } else {
+                "fills"
+            };
             return Err(Error::at(
                 at,
-                format!("`{name}`: textures are not supported in fills"),
+                format!("`{name}`: textures are not supported in {kind}"),
             ));
         }
         if name == "shade" {
@@ -689,4 +827,27 @@ impl Fx {
     fn lookup(&self, name: &str) -> Option<Bind> {
         self.scopes.iter().rev().find_map(|s| s.get(name).copied())
     }
+}
+
+/// Static worst-case iteration count of `stmts`, including loops inside called helpers.
+fn block_loop_iters(stmts: &[Stmt], vals: &[Value], func_iters: &[u64]) -> u64 {
+    let mut total = 0u64;
+    for s in live(stmts) {
+        let cost = match s {
+            Stmt::Def(v) => match vals[*v as usize].op {
+                Op::Call(callee, _) => func_iters[callee as usize],
+                _ => 0,
+            },
+            Stmt::If(_, t, e) => {
+                block_loop_iters(t, vals, func_iters).max(block_loop_iters(e, vals, func_iters))
+            }
+            Stmt::Loop { trips, body, .. } => {
+                let body_cost = block_loop_iters(body, vals, func_iters);
+                u64::from(*trips).saturating_mul(body_cost.max(1))
+            }
+            Stmt::Store(..) | Stmt::Break | Stmt::Return(_) => 0,
+        };
+        total = total.saturating_add(cost);
+    }
+    total
 }

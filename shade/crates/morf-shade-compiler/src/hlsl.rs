@@ -41,6 +41,16 @@ float4 _morf_sample_image(uint hdr_base, float2 uv) {\n\
     float4 l01 = float4(_morf_srgb_lin(t01.rgb), t01.a), l11 = float4(_morf_srgb_lin(t11.rgb), t11.a);\n\
     return lerp(lerp(l00, l10, fr.x), lerp(l01, l11, fr.x), fr.y);\n\
 }\n\
+float4 _morf_sample_image_linear(uint hdr_base, float2 uv) {\n\
+    float4 r = styles[hdr_base + 3u];\n\
+    if (r.z <= 0.0f || r.w <= 0.0f) return (float4)0.0f;\n\
+    float2 p = saturate(uv) * r.zw - 0.5f;\n\
+    float2 fl = floor(p), fr = p - fl;\n\
+    int2 hi = (int2)r.zw - int2(1, 1), fli = (int2)fl, c0 = clamp(fli, int2(0, 0), hi), c1 = clamp(fli + int2(1, 1), int2(0, 0), hi), o = (int2)r.xy;\n\
+    float4 t00 = images.Load(int3(o.x + c0.x, o.y + c0.y, 0)), t10 = images.Load(int3(o.x + c1.x, o.y + c0.y, 0));\n\
+    float4 t01 = images.Load(int3(o.x + c0.x, o.y + c1.y, 0)), t11 = images.Load(int3(o.x + c1.x, o.y + c1.y, 0));\n\
+    return lerp(lerp(t00, t10, fr.x), lerp(t01, t11, fr.x), fr.y);\n\
+}\n\
 float4 _morf_sample_ramp(uint hdr_base, float t) {\n\
     float4 info = styles[hdr_base + 4u];\n\
     if (info.y < 0.5f) return (float4)0.0f;\n\
@@ -76,11 +86,11 @@ float4 _morf_sample_effect(float2 uv) {\n\
 /// Maximum constant loop trip count allowed to unroll without `[loop]`.
 /// Loops above this trip count, or containing nested loops, calls, or heavy bodies,
 /// emit `[loop]` so FXC SM 5.0/5.1 does not blow instruction or temp-register limits.
-const HLSL_UNROLL_MAX_TRIPS: f32 = 4.0;
+const HLSL_UNROLL_MAX_TRIPS: u32 = 4;
 const HLSL_UNROLL_MAX_STMTS: usize = 16;
 
-fn loop_attr(f: &Func, from: f32, to: f32, body: &[Stmt]) -> &'static str {
-    if !from.is_finite() || !to.is_finite() || (to - from) > HLSL_UNROLL_MAX_TRIPS {
+fn loop_attr(f: &Func, trips: u32, body: &[Stmt]) -> &'static str {
+    if trips > HLSL_UNROLL_MAX_TRIPS {
         return "[loop] ";
     }
     let mut stmts = 0usize;
@@ -327,8 +337,8 @@ fn shade(in: Input, p: Params) -> vec4<f32> {
         assert_eq!(
             out.matches("fli = (int2)fl, c0 = clamp(fli, int2(0, 0), hi), c1 = clamp(fli + int2(1, 1), int2(0, 0), hi)")
                 .count(),
-            2,
-            "both _morf_sample_data and _morf_sample_image must clamp fl and fl + 1 independently:\n{out}"
+            3,
+            "_morf_sample_data, _morf_sample_image, and _morf_sample_image_linear must clamp fl and fl + 1 independently:\n{out}"
         );
         assert!(
             out.contains("int fli = (int)fl, x0 = clamp(fli, 0, 255), x1 = clamp(fli + 1, 0, 255)"),

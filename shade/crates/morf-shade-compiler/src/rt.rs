@@ -126,7 +126,14 @@ pub fn sample_data(data: &[f32], w: u32, h: u32, u: f32, v: f32) -> f32 {
         ty,
     )
 }
-pub fn sample_image(rgba8: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
+fn sample_image_with(
+    rgba8: &[u8],
+    w: u32,
+    h: u32,
+    u: f32,
+    v: f32,
+    rgb_decode: fn(u8) -> f32,
+) -> [f32; 4] {
     if w == 0 || h == 0 || rgba8.len() < 4 {
         return [0.0; 4];
     }
@@ -137,14 +144,23 @@ pub fn sample_image(rgba8: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
             return [0.0; 4];
         }
         [
-            srgb_to_linear_u8(rgba8[base]),
-            srgb_to_linear_u8(rgba8[base + 1]),
-            srgb_to_linear_u8(rgba8[base + 2]),
+            rgb_decode(rgba8[base]),
+            rgb_decode(rgba8[base + 1]),
+            rgb_decode(rgba8[base + 2]),
             f32::from(rgba8[base + 3]) * (1.0 / 255.0),
         ]
     };
     let (c00, c10, c01, c11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
     [0, 1, 2, 3].map(|k| mix(mix(c00[k], c10[k], tx), mix(c01[k], c11[k], tx), ty))
+}
+fn linear_u8(b: u8) -> f32 {
+    f32::from(b) * (1.0 / 255.0)
+}
+pub fn sample_image(rgba8: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
+    sample_image_with(rgba8, w, h, u, v, srgb_to_linear_u8)
+}
+pub fn sample_image_linear(rgba8: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
+    sample_image_with(rgba8, w, h, u, v, linear_u8)
 }
 pub fn sample_ramp(ramp: &[[f32; 4]], t: f32) -> [f32; 4] {
     if ramp.is_empty() {

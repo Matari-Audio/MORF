@@ -45,6 +45,18 @@ inline float4 _morf_sample_image(thread const _MorfRes& res, float2 uv) {\n\
     float4 l01 = float4(_morf_srgb_lin(t01.rgb), t01.a), l11 = float4(_morf_srgb_lin(t11.rgb), t11.a);\n\
     return mix(mix(l00, l10, float4(fr.x)), mix(l01, l11, float4(fr.x)), float4(fr.y));\n\
 }\n\
+inline float4 _morf_sample_image_linear(thread const _MorfRes& res, float2 uv) {\n\
+    float4 r = res.styles[res.hdr_base + 3u];\n\
+    if (r.z <= 0.0f || r.w <= 0.0f) return float4(0.0f);\n\
+    float2 p = clamp(uv, float2(0.0f), float2(1.0f)) * r.zw - 0.5f;\n\
+    float2 fl = floor(p), fr = p - fl;\n\
+    int2 hi = int2(r.zw) - int2(1), fli = int2(fl), c0 = clamp(fli, int2(0), hi), c1 = clamp(fli + int2(1), int2(0), hi), o = int2(r.xy);\n\
+    float4 t00 = res.images.read(uint2(uint(o.x + c0.x), uint(o.y + c0.y)), 0);\n\
+    float4 t10 = res.images.read(uint2(uint(o.x + c1.x), uint(o.y + c0.y)), 0);\n\
+    float4 t01 = res.images.read(uint2(uint(o.x + c0.x), uint(o.y + c1.y)), 0);\n\
+    float4 t11 = res.images.read(uint2(uint(o.x + c1.x), uint(o.y + c1.y)), 0);\n\
+    return mix(mix(t00, t10, float4(fr.x)), mix(t01, t11, float4(fr.x)), float4(fr.y));\n\
+}\n\
 inline float4 _morf_sample_ramp(thread const _MorfRes& res, float t) {\n\
     float4 info = res.styles[res.hdr_base + 4u];\n\
     if (info.y < 0.5f) return float4(0.0f);\n\
@@ -213,8 +225,8 @@ fn shade(in: Input, p: Params) -> vec4<f32> {
         assert_eq!(
             out.matches("fli = int2(fl), c0 = clamp(fli, int2(0), hi), c1 = clamp(fli + int2(1), int2(0), hi)")
                 .count(),
-            2,
-            "both _morf_sample_data and _morf_sample_image must clamp fl and fl + 1 independently:\n{out}"
+            3,
+            "_morf_sample_data, _morf_sample_image, and _morf_sample_image_linear must clamp fl and fl + 1 independently:\n{out}"
         );
         assert!(
             out.contains("int fli = int(fl), x0 = clamp(fli, 0, 255), x1 = clamp(fli + 1, 0, 255)"),

@@ -53,10 +53,10 @@ pub(crate) struct Dialect {
     /// Leading context argument prefix (with trailing `", "` if non-empty) for `_morf_sample_{data,image,ramp}`.
     pub(crate) res_sample_prefix: &'static str,
     /// Prefix attribute emitted before `for (...)` (e.g. `"[loop] "` in HLSL, `""` in MSL).
-    pub(crate) loop_attr: fn(&Func, f32, f32, &[Stmt]) -> &'static str,
+    pub(crate) loop_attr: fn(&Func, u32, &[Stmt]) -> &'static str,
 }
 
-pub(crate) fn no_loop_attr(_: &Func, _: f32, _: f32, _: &[Stmt]) -> &'static str {
+pub(crate) fn no_loop_attr(_: &Func, _: u32, _: &[Stmt]) -> &'static str {
     ""
 }
 
@@ -182,15 +182,14 @@ fn block(s: &mut String, f: &Func, b: &[Stmt], d: &Dialect) {
             Stmt::Loop {
                 var,
                 from,
-                to,
+                trips,
                 body,
             } => {
-                let attr = (d.loop_attr)(f, *from, *to, body);
+                let attr = (d.loop_attr)(f, *trips, body);
                 let _ = writeln!(
                     s,
-                    "{attr}for (x{var} = {}; x{var} < {}; x{var} += 1.0f) {{",
+                    "{attr}for (uint _iter{var} = 0u; _iter{var} < {trips}u; _iter{var}++) {{\nx{var} = {} + (float)_iter{var};",
                     num(*from),
-                    num(*to)
                 );
                 block(s, f, body, d);
                 s.push_str("}\n");
@@ -278,6 +277,9 @@ fn expr(f: &Func, v: u32, d: &Dialect) -> String {
         Op::Sample(uv) => format!("_morf_sample_effect({}v{uv})", d.effect_sample_prefix),
         Op::SampleData(uv) => format!("_morf_sample_data({}v{uv})", d.res_sample_prefix),
         Op::SampleImage(uv) => format!("_morf_sample_image({}v{uv})", d.res_sample_prefix),
+        Op::SampleImageLinear(uv) => {
+            format!("_morf_sample_image_linear({}v{uv})", d.res_sample_prefix)
+        }
         Op::SampleRamp(tv) => format!("_morf_sample_ramp({}v{tv})", d.res_sample_prefix),
     }
 }
@@ -450,5 +452,17 @@ fn shade(in: Input, p: Params) -> vec4<f32> {
         let m = compile(ok).expect("compile vector normalize");
         assert!(msl(&m).contains("normalize("));
         assert!(hlsl(&m).contains("normalize("));
+    }
+
+    #[test]
+    fn rt_sample_image_linear_skips_srgb_decode() {
+        let texel = [128u8, 128, 255, 255];
+        let lin = rt::sample_image_linear(&texel, 1, 1, 0.5, 0.5);
+        let srgb = rt::sample_image(&texel, 1, 1, 0.5, 0.5);
+        assert!((lin[0] - 128.0 / 255.0).abs() <= 1e-6);
+        assert!((lin[1] - 128.0 / 255.0).abs() <= 1e-6);
+        assert!((lin[2] - 1.0).abs() <= 1e-6);
+        assert!((lin[3] - 1.0).abs() <= 1e-6);
+        assert!((srgb[0] - 0.215_860_5).abs() <= 1e-4);
     }
 }

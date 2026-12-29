@@ -201,6 +201,9 @@ pub enum Op {
     SampleData(Val),
     /// Clamped bilinear linear-light sample of the bound RGBA8 image `sample_image(uv: vec2<f32>) -> vec4<f32>`.
     SampleImage(Val),
+    /// Clamped bilinear raw linear `[0, 1]` sample of the bound RGBA8 image without sRGB decode:
+    /// `sample_image_linear(uv: vec2<f32>) -> vec4<f32>`.
+    SampleImageLinear(Val),
     /// Clamped linear sample of the bound 256-entry OKLab colour ramp `sample_ramp(t: f32) -> vec4<f32>`.
     SampleRamp(Val),
 }
@@ -216,11 +219,11 @@ pub enum Stmt {
     Def(Val),
     Store(u32, Val),
     If(Val, Vec<Stmt>, Vec<Stmt>),
-    /// `for (var = from; var < to; var += 1)`: `var` is an `F32` slot the body only reads.
+    /// `for (iter = 0..trips) { var = from + f32(iter); body }`: `var` is an `F32` slot the body only reads.
     Loop {
         var: u32,
         from: f32,
-        to: f32,
+        trips: u32,
         body: Vec<Stmt>,
     },
     Break,
@@ -261,7 +264,7 @@ pub struct Module {
     pub reads_radii: bool,
     /// The shader calls `sample_data(uv)` (binds `data_atlas`, binding 6).
     pub uses_data: bool,
-    /// The shader calls `sample_image(uv)` (binds `images`, binding 5).
+    /// The shader calls `sample_image(uv)` or `sample_image_linear(uv)` (binds `images`, binding 5).
     pub uses_image: bool,
     /// The shader calls `sample_ramp(t)` (binds `color_ramp`, binding 3).
     pub uses_ramp: bool,
