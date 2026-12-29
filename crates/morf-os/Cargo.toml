@@ -84,6 +84,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 ] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "CALayer",
+    "CAMetalLayer",
     "CATransaction",
     "objc2-core-foundation",
     "std",

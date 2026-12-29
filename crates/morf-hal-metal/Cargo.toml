@@ -36,8 +36,10 @@ objc2 = { version = "0.6", optional = true }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes", "objc2"], optional = true }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSArray",
+    "NSBundle",
     "NSError",
     "NSObject",
+    "NSProcessInfo",
     "NSRange",
     "NSString",
     "NSURL",

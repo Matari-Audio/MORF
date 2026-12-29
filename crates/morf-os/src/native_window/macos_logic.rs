@@ -500,19 +500,123 @@ pub(super) fn should_pause_pump_for_occlusion(view_occluded_states: &[bool]) -> 
     !view_occluded_states.is_empty() && view_occluded_states.iter().all(|&occluded| occluded)
 }
 
-/// Returns `true` when a `MainThreadPump` should pause for occlusion, given `(is_occluded, has_presented_once)`
-/// pairs for every attached view.
+/// `NSWindowOcclusionStateVisible` bit (`1 << 1`) from AppKit's `NSWindow.h`.
+pub(super) const NS_WINDOW_OCCLUSION_STATE_VISIBLE: u64 = 1 << 1;
+
+/// Per-view visibility state evaluated by [`should_pause_pump_for_occlusion_gated`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PumpOcclusionView {
+    pub occluded: bool,
+    pub has_presented_once: bool,
+    pub has_been_visible: bool,
+    pub is_out_of_process: bool,
+}
+
+/// Updates `has_been_visible` (`wgpu#8309`) and returns `true` iff a macOS view should be
+/// treated as occluded from `NSWindow.occlusionState`.
 ///
-/// Never pauses a view before its first visible (`Shown`) frame has landed, preventing host
-/// ViewBridge / AU / VST3 containers that transiently report `occlusionState == 0` on open from
-/// freezing the editor permanently on a black box.
+/// NEVER reports occluded when `occlusionState == 0` on an out-of-process ViewBridge host OR
+/// before `NS_WINDOW_OCCLUSION_STATE_VISIBLE` has ever been observed.
 #[inline]
 #[must_use]
-pub(super) fn should_pause_pump_for_occlusion_gated(view_states: &[(bool, bool)]) -> bool {
+pub(super) fn macos_view_is_occluded(
+    has_window: bool,
+    raw_occlusion_bits: u64,
+    is_out_of_process: bool,
+    has_been_visible: &mut bool,
+) -> bool {
+    if has_window && (raw_occlusion_bits & NS_WINDOW_OCCLUSION_STATE_VISIBLE) != 0 {
+        *has_been_visible = true;
+    }
+    has_window
+        && !is_out_of_process
+        && *has_been_visible
+        && (raw_occlusion_bits & NS_WINDOW_OCCLUSION_STATE_VISIBLE) == 0
+}
+
+/// Computes effective visibility snapshot occlusion bits matching [`macos_view_is_occluded`],
+/// so `surface_visibility_snapshot` never reports occluded when `occlusionState == 0` on an
+/// out-of-process ViewBridge host or before `has_been_visible` has ever been observed.
+#[inline]
+#[must_use]
+pub(super) const fn effective_macos_occlusion_bits(
+    has_window: bool,
+    raw_occlusion_bits: u64,
+    is_out_of_process: bool,
+    has_been_visible: bool,
+) -> u64 {
+    if !has_window {
+        0
+    } else if (raw_occlusion_bits & NS_WINDOW_OCCLUSION_STATE_VISIBLE) != 0 {
+        raw_occlusion_bits
+    } else if is_out_of_process || !has_been_visible {
+        raw_occlusion_bits | NS_WINDOW_OCCLUSION_STATE_VISIBLE
+    } else {
+        raw_occlusion_bits
+    }
+}
+
+/// Returns `true` when a `MainThreadPump` should pause for occlusion across all attached views.
+///
+/// Never pauses an out-of-process ViewBridge host view, a view that has never observed
+/// `NS_WINDOW_OCCLUSION_STATE_VISIBLE` (`wgpu#8309`), or a view before its first visible frame
+/// has landed.
+#[inline]
+#[must_use]
+pub(super) fn should_pause_pump_for_occlusion_gated(view_states: &[PumpOcclusionView]) -> bool {
     !view_states.is_empty()
-        && view_states
-            .iter()
-            .all(|&(occluded, has_presented_once)| occluded && has_presented_once)
+        && view_states.iter().all(|v| {
+            !v.is_out_of_process && v.has_been_visible && v.has_presented_once && v.occluded
+        })
+}
+
+/// Computes the initial AppKit logical point size `(width, height)` for an embedded
+/// `MorfNativeView` inside `parent_bounds_pt`.
+///
+/// When the host container already has non-empty logical bounds (`>= 1x1` pt), adopts
+/// `parent_bounds_pt` directly so callers passing logical dimensions at an uninitialized
+/// `scale == 1.0` never get double-divided by Retina or fractional display scales.
+#[inline]
+#[must_use]
+pub(super) fn embedded_initial_logical_size(
+    parent_bounds_pt: (f64, f64),
+    requested_phys: (u32, u32),
+    scale: f64,
+) -> (f64, f64) {
+    let (pw, ph) = parent_bounds_pt;
+    if pw.is_finite() && ph.is_finite() && pw >= 1.0 && ph >= 1.0 {
+        (pw, ph)
+    } else {
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        (
+            (f64::from(requested_phys.0.max(1)) / s).max(1.0),
+            (f64::from(requested_phys.1.max(1)) / s).max(1.0),
+        )
+    }
+}
+
+/// Returns `true` when a `CALayer`'s `frame` diverges from the hosting `NSView`'s `bounds`.
+#[inline]
+#[must_use]
+pub(super) fn should_sync_layer_frame(
+    layer_origin: (f64, f64),
+    layer_size: (f64, f64),
+    view_origin: (f64, f64),
+    view_size: (f64, f64),
+) -> bool {
+    let coords = [
+        (layer_origin.0, view_origin.0),
+        (layer_origin.1, view_origin.1),
+        (layer_size.0, view_size.0),
+        (layer_size.1, view_size.1),
+    ];
+    coords
+        .into_iter()
+        .any(|(cur, dst)| !cur.is_finite() || !dst.is_finite() || (cur - dst).abs() > 0.5)
 }
 
 /// Action plan computed when `MorfNSView` moves into a non-nil `NSWindow` (`viewDidMoveToWindow`).
@@ -1197,20 +1301,92 @@ mod tests {
 
     #[test]
     fn macos_occlusion_pre_first_shown_guard_and_view_did_move_to_window_expose() {
-        // Pre-first-Shown guard: NEVER pause the pump before a view has presented at least one
-        // visible (`Shown`) frame, even if AppKit / ViewBridge initially reports `occluded == true`.
+        let mk =
+            |occluded, has_presented_once, has_been_visible, is_out_of_process| PumpOcclusionView {
+                occluded,
+                has_presented_once,
+                has_been_visible,
+                is_out_of_process,
+            };
         assert!(!should_pause_pump_for_occlusion_gated(&[]));
-        assert!(!should_pause_pump_for_occlusion_gated(&[(true, false)]));
+        // Never pauses before first shown, before has_been_visible, or on out-of-process hosts.
+        assert!(!should_pause_pump_for_occlusion_gated(&[mk(
+            true, false, true, false
+        )]));
+        assert!(!should_pause_pump_for_occlusion_gated(&[mk(
+            true, true, false, false
+        )]));
+        assert!(!should_pause_pump_for_occlusion_gated(&[mk(
+            true, true, true, true
+        )]));
         assert!(!should_pause_pump_for_occlusion_gated(&[
-            (true, true),
-            (true, false),
+            mk(true, true, true, false),
+            mk(true, false, true, false),
         ]));
-        assert!(!should_pause_pump_for_occlusion_gated(&[(false, true)]));
-        assert!(should_pause_pump_for_occlusion_gated(&[(true, true)]));
+        assert!(!should_pause_pump_for_occlusion_gated(&[mk(
+            false, true, true, false
+        )]));
+        // Normal top-level window that observed VISIBLE, presented once, and is now occluded pauses.
+        assert!(should_pause_pump_for_occlusion_gated(&[mk(
+            true, true, true, false
+        )]));
         assert!(should_pause_pump_for_occlusion_gated(&[
-            (true, true),
-            (true, true),
+            mk(true, true, true, false),
+            mk(true, true, true, false),
         ]));
+
+        // wgpu#8309 + out-of-process ViewBridge occlusion rules:
+        // (a) Out-of-process host with occlusionState == 0 on frames 1..N never reports occluded.
+        let mut oop_seen = false;
+        assert!(!macos_view_is_occluded(true, 0, true, &mut oop_seen));
+        assert!(!oop_seen);
+        assert_ne!(
+            effective_macos_occlusion_bits(true, 0, true, oop_seen)
+                & NS_WINDOW_OCCLUSION_STATE_VISIBLE,
+            0
+        );
+        // Even after observing VISIBLE once, out-of-process host stays non-occluded at 0.
+        assert!(!macos_view_is_occluded(
+            true,
+            NS_WINDOW_OCCLUSION_STATE_VISIBLE,
+            true,
+            &mut oop_seen
+        ));
+        assert!(oop_seen);
+        assert!(!macos_view_is_occluded(true, 0, true, &mut oop_seen));
+        assert_ne!(
+            effective_macos_occlusion_bits(true, 0, true, oop_seen)
+                & NS_WINDOW_OCCLUSION_STATE_VISIBLE,
+            0
+        );
+
+        // (b) Normal top-level window with occlusionState == 0 before ever visible is NOT occluded.
+        let mut top_seen = false;
+        assert!(!macos_view_is_occluded(true, 0, false, &mut top_seen));
+        assert!(!top_seen);
+        assert_ne!(
+            effective_macos_occlusion_bits(true, 0, false, top_seen)
+                & NS_WINDOW_OCCLUSION_STATE_VISIBLE,
+            0
+        );
+
+        // (c) Normal top-level window that observed VISIBLE and then drops to 0 IS occluded.
+        assert!(!macos_view_is_occluded(
+            true,
+            NS_WINDOW_OCCLUSION_STATE_VISIBLE,
+            false,
+            &mut top_seen
+        ));
+        assert!(top_seen);
+        assert!(macos_view_is_occluded(true, 0, false, &mut top_seen));
+        assert_eq!(
+            effective_macos_occlusion_bits(true, 0, false, top_seen)
+                & NS_WINDOW_OCCLUSION_STATE_VISIBLE,
+            0
+        );
+
+        // (d) Detached view reports 0 effective occlusion bits.
+        assert_eq!(effective_macos_occlusion_bits(false, 0, true, false), 0);
 
         // `viewDidMoveToWindow` into a non-nil NSWindow MUST always emit Expose and wake the
         // event loop even when `OcclusionState::update(false)` returns `Unchanged`.
@@ -1229,6 +1405,62 @@ mod tests {
         assert!(moved_occluded.emit_expose);
         assert!(moved_occluded.wake_event_loop);
         assert!(moved_occluded.sync_pump_occlusion);
+    }
+
+    #[test]
+    fn embedded_initial_logical_size_avoids_retina_and_fractional_double_division() {
+        // Retina 2x host container at 920x480 pt with caller passing scale=1.0 logical guess (920, 480):
+        // must adopt parent_bounds (920x480) instead of dividing to half-size (460x240).
+        assert_eq!(
+            embedded_initial_logical_size((920.0, 480.0), (920, 480), 2.0),
+            (920.0, 480.0)
+        );
+        // Fractional 1.5x and 1.25x scales likewise adopt non-empty parent container bounds verbatim.
+        assert_eq!(
+            embedded_initial_logical_size((920.0, 480.0), (920, 480), 1.5),
+            (920.0, 480.0)
+        );
+        assert_eq!(
+            embedded_initial_logical_size((800.0, 500.0), (800, 500), 1.25),
+            (800.0, 500.0)
+        );
+        // Empty or sub-1pt parent container falls back to requested_phys / scale.
+        assert_eq!(
+            embedded_initial_logical_size((0.0, 0.0), (1840, 960), 2.0),
+            (920.0, 480.0)
+        );
+        assert_eq!(
+            embedded_initial_logical_size((0.5, 480.0), (1380, 720), 1.5),
+            (920.0, 480.0)
+        );
+        // Non-finite or zero scale safely clamps to 1.0 on fallback.
+        assert_eq!(
+            embedded_initial_logical_size((0.0, 0.0), (920, 480), 0.0),
+            (920.0, 480.0)
+        );
+        assert_eq!(
+            embedded_initial_logical_size((0.0, 0.0), (920, 480), f64::NAN),
+            (920.0, 480.0)
+        );
+
+        assert!(!should_sync_layer_frame(
+            (0.0, 0.0),
+            (920.0, 480.0),
+            (0.0, 0.0),
+            (920.2, 479.8)
+        ));
+        assert!(should_sync_layer_frame(
+            (0.0, 0.0),
+            (460.0, 240.0),
+            (0.0, 0.0),
+            (920.0, 480.0)
+        ));
+        assert!(should_sync_layer_frame(
+            (1.0, 0.0),
+            (920.0, 480.0),
+            (0.0, 0.0),
+            (920.0, 480.0)
+        ));
     }
 
     #[test]

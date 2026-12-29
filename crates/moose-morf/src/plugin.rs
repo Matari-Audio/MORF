@@ -2580,6 +2580,11 @@ impl EditorMailbox {
     }
 
     fn publish_live<V: View>(&self, ed: &MorfEditor<V>, win_count: usize) {
+        if ed.has_shown_first_frame()
+            && let Some(prefs) = &self.persisted_size
+        {
+            prefs.note_first_visible(self.fit_size(ed.logical_size()));
+        }
         let observed = self.editor_host_size_gen.load(Ordering::Acquire);
         let _ = self.publish_size_if_current(ed.logical_size(), observed);
         self.live_scale
@@ -2997,6 +3002,31 @@ pub(crate) fn build_editor_state(
     Ok((ed, mgr, win_handle, init_size))
 }
 
+fn emit_open_error_ui_health(
+    session: &moose_core::diagnostics::SessionHandle,
+    record: moose_core::diagnostics::UiHealthRecord,
+) {
+    #[cfg(test)]
+    if OPEN_ERROR_UI_HEALTH_TEST_SINK.with(|slot| {
+        if let Some(sink) = slot.borrow().as_ref() {
+            sink.borrow_mut().push(record.clone());
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
+    let _ = session.record_ui_health(record);
+}
+
+#[cfg(test)]
+thread_local! {
+    static OPEN_ERROR_UI_HEALTH_TEST_SINK: std::cell::RefCell<
+        Option<std::rc::Rc<std::cell::RefCell<Vec<moose_core::diagnostics::UiHealthRecord>>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 struct EmbeddedEditor {
     slot_key: u64,
     alive: Arc<AtomicBool>,
@@ -3032,9 +3062,22 @@ fn pump_embedded_slot_by_key(
         host.close_all(mailbox);
         return morf_os::EmbeddedWakeOutcome::Idle;
     }
+    // If a reentrant `show()`/`hide()` arrived while `host` was checked out of `EMBEDDED_TABLE`,
+    // deliver the pending visibility update immediately on unwind before reinserting `host`.
+    let pending_vis_follow_up = if mailbox.visibility_dirty.swap(false, Ordering::AcqRel) {
+        let visible = mailbox.host_visible.load(Ordering::Acquire);
+        host.ed.set_visible(visible);
+        host.mgr.set_host_visibility(visible);
+        true
+    } else {
+        false
+    };
     let _ = edit_table(|t| {
         t.windows.insert(key, host);
     });
+    if pending_vis_follow_up {
+        return morf_os::EmbeddedWakeOutcome::ActiveAfter(Duration::ZERO);
+    }
     match wake_delay {
         Some(delay) => morf_os::EmbeddedWakeOutcome::ActiveAfter(delay),
         None => morf_os::EmbeddedWakeOutcome::Idle,
@@ -3094,61 +3137,55 @@ impl EmbeddedEditor {
 
         #[cfg(target_os = "macos")]
         {
-            if self.mgr.count() > 0 || wake_delay.is_some() {
-                if !self
-                    .mac_child_pump
-                    .as_ref()
-                    .is_some_and(morf_os::MainThreadPump::is_active)
-                    && morf_os::MainThreadPump::is_supported()
-                {
-                    let key = self.slot_key;
-                    let alive = Arc::clone(&self.alive);
-                    let mb = Arc::clone(mailbox);
-                    let step_delay = self.wake_delay();
-                    self.mac_child_pump = morf_os::MainThreadPump::spawn(
-                        |_waker| (),
-                        move |()| {
-                            if !alive.load(Ordering::Acquire) {
-                                return morf_os::MainThreadStep::Close;
+            // Keep an event-driven `CFRunLoopSource` waker attached to `MorfNativeView` for the
+            // embedded editor's entire open lifetime even when `mgr.count() == 0` and
+            // `wake_delay.is_none()` (detached AUv2 open). When idle, `set_next_fire(None)` disarms
+            // the `CFRunLoopTimer` to `FAR_FUTURE_CFA` (0 Hz CPU) while guaranteeing that
+            // `viewDidMoveToWindow`, `Expose`, `Resize`, and input events ALWAYS wake the pump.
+            if !self
+                .mac_child_pump
+                .as_ref()
+                .is_some_and(morf_os::MainThreadPump::is_active)
+                && morf_os::MainThreadPump::is_supported()
+            {
+                let key = self.slot_key;
+                let alive = Arc::clone(&self.alive);
+                let mb = Arc::clone(mailbox);
+                let step_delay = self.wake_delay();
+                self.mac_child_pump = morf_os::MainThreadPump::spawn(
+                    |_waker| (),
+                    move |()| {
+                        if !alive.load(Ordering::Acquire) {
+                            return morf_os::MainThreadStep::Close;
+                        }
+                        match pump_embedded_slot_by_key(key, &alive, &mb) {
+                            morf_os::EmbeddedWakeOutcome::Active => {
+                                morf_os::MainThreadStep::After(step_delay)
                             }
-                            match pump_embedded_slot_by_key(key, &alive, &mb) {
-                                morf_os::EmbeddedWakeOutcome::Active => {
-                                    morf_os::MainThreadStep::After(step_delay)
-                                }
-                                morf_os::EmbeddedWakeOutcome::ActiveAfter(delay) => {
-                                    morf_os::MainThreadStep::After(delay)
-                                }
-                                morf_os::EmbeddedWakeOutcome::Idle => {
-                                    if mb.plugin_window_count.load(Ordering::Acquire) == 0 {
-                                        morf_os::MainThreadStep::Close
-                                    } else {
-                                        morf_os::MainThreadStep::Idle
-                                    }
-                                }
-                                morf_os::EmbeddedWakeOutcome::Reentrant => {
-                                    morf_os::MainThreadStep::Idle
-                                }
+                            morf_os::EmbeddedWakeOutcome::ActiveAfter(delay) => {
+                                morf_os::MainThreadStep::After(delay)
                             }
-                        },
-                    )
-                    .ok();
+                            morf_os::EmbeddedWakeOutcome::Idle
+                            | morf_os::EmbeddedWakeOutcome::Reentrant => {
+                                morf_os::MainThreadStep::Idle
+                            }
+                        }
+                    },
+                )
+                .ok();
+            }
+            if let Some(pump) = &self.mac_child_pump {
+                let waker = pump.waker();
+                // Attach the shared pump waker to the main embedded editor view too so
+                // `viewDidMoveToWindow` / `Expose` / `Resize` / input events always wake the pump
+                // and occlusion tracking sees the main editor's visibility.
+                self.ed
+                    .window_mut()
+                    .set_main_thread_waker(Some(waker.clone()));
+                if self.mgr.count() > 0 {
+                    self.mgr.attach_main_thread_waker(&waker);
                 }
-                if let Some(pump) = &self.mac_child_pump {
-                    let waker = pump.waker();
-                    // Attach the shared pump waker to the main embedded editor view too so
-                    // occlusion tracking sees the main editor's visibility and a covered child
-                    // popup never pauses a visible main editor's shared pump.
-                    self.ed
-                        .window_mut()
-                        .set_main_thread_waker(Some(waker.clone()));
-                    if self.mgr.count() > 0 {
-                        self.mgr.attach_main_thread_waker(&waker);
-                    }
-                    pump.set_next_fire(wake_delay);
-                }
-            } else {
-                self.ed.window_mut().set_main_thread_waker(None);
-                self.mac_child_pump = None;
+                pump.set_next_fire(wake_delay);
             }
         }
 
@@ -3288,6 +3325,12 @@ impl EmbeddedSlot {
     fn with<R>(&self, f: impl FnOnce(&mut EmbeddedEditor) -> R) -> Option<R> {
         let mut host = edit_table(|t| t.windows.remove(&self.key))??;
         let out = f(&mut host);
+        // Drain any reentrant `show()`/`hide()` latched while `host` was checked out.
+        while self.mailbox.visibility_dirty.swap(false, Ordering::AcqRel) {
+            let visible = self.mailbox.host_visible.load(Ordering::Acquire);
+            host.ed.set_visible(visible);
+            host.mgr.set_host_visibility(visible);
+        }
         let _ = edit_table(|t| {
             t.windows.insert(self.key, host);
         });
@@ -3564,6 +3607,7 @@ const PERSISTED_SIZE_DEBOUNCE: Duration = Duration::from_millis(250);
 struct PersistedSizeState {
     last_saved: Option<(u32, u32)>,
     opened_size: Option<(u32, u32)>,
+    first_visible_shown: bool,
     resized_since_open: bool,
     pending: Option<(u32, u32)>,
     flush_at: Option<Instant>,
@@ -3610,6 +3654,21 @@ impl PersistedEditorSize {
         }
         let mut state = lock_unpoison(&self.state);
         state.opened_size = Some(opened_fitted);
+        state.first_visible_shown = false;
+        state.resized_since_open = false;
+        state.pending = None;
+        state.flush_at = None;
+    }
+
+    fn note_first_visible(&self, visible_fitted: (u32, u32)) {
+        let mut state = lock_unpoison(&self.state);
+        if state.first_visible_shown {
+            return;
+        }
+        state.first_visible_shown = true;
+        if visible_fitted.0 > 0 && visible_fitted.1 > 0 {
+            state.opened_size = Some(visible_fitted);
+        }
         state.resized_since_open = false;
         state.pending = None;
         state.flush_at = None;
@@ -3620,6 +3679,11 @@ impl PersistedEditorSize {
             return false;
         }
         let mut state = lock_unpoison(&self.state);
+        // Gate pre-first-visible host-attach size echoes so transient DAW attach bounds cannot
+        // overwrite the user's persisted size before the editor has shown its first visible frame.
+        if !state.first_visible_shown {
+            return false;
+        }
         if !state.resized_since_open && state.opened_size == Some(fitted) {
             return false;
         }
@@ -3676,11 +3740,10 @@ impl PersistedEditorSize {
             let mut state = lock_unpoison(&self.state);
             state.pending = None;
             state.flush_at = None;
-            if explicit_initial_size && !state.resized_since_open {
-                false
-            } else {
-                state.last_saved != Some(final_fitted)
-            }
+            state.first_visible_shown
+                && (state.resized_since_open
+                    || (!explicit_initial_size && state.last_saved.is_none()))
+                && state.last_saved != Some(final_fitted)
         };
         if !should_write {
             return false;
@@ -4839,11 +4902,29 @@ impl PluginEditor {
             Ok(s) => s,
             Err(e) => {
                 ctx_for_dock.set_editor_waker(None);
-                crate::diagnostics::log_event(
-                    "error",
-                    "editor.embedded_open_failed",
-                    &format!("{}: {e}", self.title),
+                let detail = format!(
+                    "blocker=open_error title={} top_level={} size={}x{} err={e}",
+                    self.title, is_top_level, cfg.size.0, cfg.size.1
                 );
+                crate::diagnostics::log_event("error", "editor.embedded_open_failed", &detail);
+                if let Some(session) = &diag_session {
+                    session.record_error("ui.embedded_open_failed", &detail);
+                    if let Some(ui_health_session) = &explicit_ui_health {
+                        let route = if is_top_level {
+                            moose_core::diagnostics::UiSurfaceRoute::Standalone
+                        } else {
+                            moose_core::diagnostics::UiSurfaceRoute::Embedded
+                        };
+                        let rec = crate::ui_health::build_open_error_record(
+                            moose_core::diagnostics::UiWindowRole::Main,
+                            route,
+                            [cfg.size.0, cfg.size.1],
+                        );
+                        emit_open_error_ui_health(ui_health_session, rec);
+                    }
+                } else {
+                    moose_core::diagnostics::record_error("ui.embedded_open_failed", &detail);
+                }
                 return eprintln!("{} editor: {e}", self.title);
             }
         };
@@ -4869,7 +4950,9 @@ impl PluginEditor {
             let _ = ed.window_mut().set_wayland_activation_token(t);
         }
         let os_scale = ed.window().scale_factor();
-        let _ = ed.tick(0.0);
+        if let Err(err) = ed.tick(0.0) {
+            ed.record_initial_tick_error(&err);
+        }
         mailbox.publish_live(&ed, 0);
         let slot = EmbeddedSlot::adopt(
             EmbeddedEditor {
@@ -5310,13 +5393,19 @@ impl Editor for PluginEditor {
         match &self.active {
             Some(ActiveEditor::Embedded(slot)) => {
                 slot.mailbox.host_visible.store(visible, Ordering::Release);
-                slot.mailbox
-                    .visibility_dirty
-                    .store(false, Ordering::Release);
-                let _ = slot.with(|h| {
-                    h.ed.set_visible(visible);
-                    h.mgr.set_host_visibility(visible);
-                });
+                slot.mailbox.visibility_dirty.store(true, Ordering::Release);
+                let delivered = slot
+                    .with(|h| {
+                        slot.mailbox
+                            .visibility_dirty
+                            .store(false, Ordering::Release);
+                        h.ed.set_visible(visible);
+                        h.mgr.set_host_visibility(visible);
+                    })
+                    .is_some();
+                if !delivered {
+                    self.wake_slot.wake();
+                }
                 true
             }
             Some(ActiveEditor::Threaded { mailbox, wake, .. }) => {
@@ -10119,5 +10208,394 @@ mod child_window_tests {
         );
         ed.close();
         slot.shutdown();
+    }
+
+    #[test]
+    fn persisted_size_pre_first_visible_host_shrink_does_not_overwrite_disk_but_post_visible_does()
+    {
+        let path = unique_temp_prefs_path("pre_first_visible_guard");
+        std::fs::write(&path, "editor_width = 1000\neditor_height = 625\n")
+            .expect("seed existing prefs");
+
+        let persisted = PersistedEditorSize::at(path.clone()).expect("load prefs");
+        let t0 = Instant::now();
+        persisted.note_opened((1000, 625));
+
+        // Transient host-attach shrink before the first visible frame must NEVER dirty or overwrite.
+        persisted.note_resized((460, 240), t0);
+        assert!(
+            persisted.pending_delay(t0).is_none(),
+            "pre-first-visible host shrink must not schedule a persistence write"
+        );
+        assert!(
+            !persisted.flush_if_due(
+                t0 + PERSISTED_SIZE_DEBOUNCE + Duration::from_millis(1),
+                Some((460, 240)),
+            ),
+            "pre-first-visible host shrink must not flush on debounce"
+        );
+        persisted.flush_on_close((460, 240), false);
+        let disk_before_visible =
+            std::fs::read_to_string(&path).expect("read prefs before visible");
+        assert!(
+            disk_before_visible.contains("editor_width = 1000")
+                && disk_before_visible.contains("editor_height = 625"),
+            "pre-first-visible close must preserve existing prefs on disk: {disk_before_visible:?}"
+        );
+
+        // Once the first visible frame completes, an unchanged echo still does not dirty,
+        // while a genuine user resize persists cleanly.
+        persisted.note_first_visible((1000, 625));
+        persisted.note_resized((1000, 625), t0);
+        assert!(
+            persisted.pending_delay(t0).is_none(),
+            "unchanged size after first visible frame must not schedule a write"
+        );
+        persisted.note_resized((1180, 720), t0);
+        assert!(
+            persisted.pending_delay(t0).is_some(),
+            "genuine post-visible user resize must schedule persistence"
+        );
+        assert!(persisted.flush_if_due(
+            t0 + PERSISTED_SIZE_DEBOUNCE + Duration::from_millis(1),
+            Some((1180, 720)),
+        ));
+        let disk_after = std::fs::read_to_string(&path).expect("read prefs after user resize");
+        assert!(
+            disk_after.contains("editor_width = 1180")
+                && disk_after.contains("editor_height = 720"),
+            "post-visible user resize must persist to disk: {disk_after:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reentrant_set_visible_while_slot_checked_out_preserves_dirty_and_delivers_on_unwind() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(320.0, 200.0)
+            }
+        }
+
+        let mut editor = PluginEditor::new("ReentrantVis", (320, 200), (160, 120), |_| EmptyView);
+        let win =
+            NativeWindow::open(ParentWindow::Headless, 320, 200, "ReentrantVis").expect("win");
+        editor.open_embedded_window(Ok(win), empty_test_ctx());
+
+        // Normal hide works immediately when the slot is resident.
+        assert!(editor.set_visible(false));
+        let (key, mailbox, alive) = match &editor.active {
+            Some(ActiveEditor::Embedded(slot)) => {
+                assert!(
+                    slot.with(|h| h.ed.is_explicitly_hidden()).unwrap_or(false),
+                    "hide must reach MorfEditor when slot is resident"
+                );
+                (slot.key, Arc::clone(&slot.mailbox), Arc::clone(&slot.alive))
+            }
+            _ => panic!("expected embedded active editor"),
+        };
+
+        // Simulate reentry: check `host` out of EMBEDDED_TABLE (as during `pump()` or `slot.with()`).
+        let checked_out = edit_table(|t| t.windows.remove(&key))
+            .flatten()
+            .expect("host must be in EMBEDDED_TABLE");
+
+        // Reentrant `show()` while checked out must NOT drop `visibility_dirty`.
+        assert!(editor.set_visible(true));
+        assert!(
+            mailbox.host_visible.load(Ordering::Acquire),
+            "host_visible must record true during reentry"
+        );
+        assert!(
+            mailbox.visibility_dirty.load(Ordering::Acquire),
+            "visibility_dirty must remain latched when slot.with() returns None during reentry"
+        );
+
+        // Return `host` to EMBEDDED_TABLE and unwind via `pump_embedded_slot_by_key`:
+        // `pump` drains `mailbox.apply_to` and delivers the latched `show()` immediately.
+        let _ = edit_table(|t| {
+            t.windows.insert(key, checked_out);
+        });
+        let _ = pump_embedded_slot_by_key(key, &alive, &mailbox);
+        assert!(
+            !mailbox.visibility_dirty.load(Ordering::Acquire),
+            "visibility_dirty must clear once delivered"
+        );
+        if let Some(ActiveEditor::Embedded(slot)) = &editor.active {
+            assert!(
+                !slot.with(|h| h.ed.is_explicitly_hidden()).unwrap_or(true),
+                "reentrant show() must have cleared explicitly_hidden on unwind"
+            );
+            // Also verify synchronous reentry INSIDE `slot.with(...)` drains on unwind:
+            let reentered = slot.with(|_| {
+                mailbox.host_visible.store(false, Ordering::Release);
+                mailbox.visibility_dirty.store(true, Ordering::Release);
+            });
+            assert!(reentered.is_some());
+            assert!(
+                !mailbox.visibility_dirty.load(Ordering::Acquire),
+                "slot.with() unwind must drain reentrant visibility_dirty"
+            );
+            assert!(
+                slot.with(|h| h.ed.is_explicitly_hidden()).unwrap_or(false),
+                "slot.with() unwind must deliver reentrant hide()"
+            );
+        }
+        editor.close();
+    }
+
+    #[test]
+    fn open_embedded_window_error_and_initial_tick_error_record_diagnostics_and_ui_health() {
+        use moose_core::diagnostics::{
+            ReportKind, SessionGuard, SessionInfo, UiHealthDetector, take_pending_crash_reports_in,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let _diag_lock = lock_unpoison(&crate::editor::DIAG_SESSION_TEST_LOCK);
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(320.0, 200.0)
+            }
+        }
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "moose-morf-open-err-diag-{}-{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp diag dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let plugin_id = "com.matari.test.open_embedded_error";
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: "OpenErrTest".to_owned(),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Au,
+                host_name: "AUHostingService".to_owned(),
+            },
+        );
+        let open_sink = Rc::new(RefCell::new(Vec::new()));
+        OPEN_ERROR_UI_HEALTH_TEST_SINK.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::clone(&open_sink));
+        });
+        let mut editor = PluginEditor::new("OpenErr", (320, 200), (160, 120), |_| EmptyView);
+        editor.bind_diagnostics_session(guard.handle());
+        editor.open_embedded_window(
+            Err(morf_os::WindowError::WindowCreateFailed),
+            empty_test_ctx(),
+        );
+        OPEN_ERROR_UI_HEALTH_TEST_SINK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        assert!(
+            !editor.is_open(),
+            "failed open_embedded_window must leave editor closed"
+        );
+        {
+            let open_reports = open_sink.borrow();
+            assert_eq!(
+                open_reports.len(),
+                1,
+                "open_embedded_window failure must emit PipelineOrReplayFailure ui_health record"
+            );
+            assert_eq!(
+                open_reports[0].detector,
+                UiHealthDetector::PipelineOrReplayFailure
+            );
+            assert_eq!(open_reports[0].reason, "open_error");
+        }
+
+        // Also exercise initial tick error recording directly on MorfEditor.
+        let sink = Rc::new(RefCell::new(Vec::new()));
+        let mut ed = MorfEditor::open(ParentWindow::Headless, 320, 200, 1.0, "InitErr", EmptyView)
+            .expect("open");
+        ed.bind_diagnostics_session(guard.handle());
+        ed.set_ui_health_test_sink(Rc::clone(&sink));
+        ed.record_initial_tick_error(&morf_os::WindowError::WindowCreateFailed);
+        {
+            let reports = sink.borrow();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(
+                reports[0].detector,
+                UiHealthDetector::PipelineOrReplayFailure
+            );
+            assert_eq!(reports[0].reason, "initial_tick_error");
+        }
+        ed.close();
+        drop(guard);
+
+        let incidents = take_pending_crash_reports_in(&dir, plugin_id);
+        assert!(
+            incidents.iter().any(|r| {
+                r.report.kind == ReportKind::Error
+                    && r.report
+                        .breadcrumbs
+                        .iter()
+                        .any(|b| b.milestone.contains("ui.embedded_open_failed"))
+            }),
+            "open_embedded_window_full failure must record ui.embedded_open_failed diagnostics"
+        );
+        assert!(
+            incidents.iter().any(|r| {
+                r.report.kind == ReportKind::Error
+                    && r.report
+                        .breadcrumbs
+                        .iter()
+                        .any(|b| b.milestone.contains("ui.initial_tick_failed"))
+            }),
+            "initial tick failure must record ui.initial_tick_failed diagnostics"
+        );
+    }
+
+    #[test]
+    fn detached_or_hidden_cpu_present_does_not_unlock_persisted_size_until_attached_visible() {
+        struct EmptyView;
+        impl View for EmptyView {
+            fn build(&mut self, _ui: &mut Ui) -> El {
+                block(800.0, 500.0)
+            }
+        }
+
+        let path = unique_temp_prefs_path("dj03_cpu_detached_hidden_guard");
+        std::fs::write(&path, "editor_width = 1000\neditor_height = 625\n")
+            .expect("seed existing prefs");
+        let bounds = morf::HostBounds::new((400, 300), (1000, 625)).with_max((1600, 1000));
+
+        // 1. Detached CPU present (`has_window == false`) must NOT earn first-visible credit or
+        //    unlock `PersistedEditorSize`.
+        let mut win_detached =
+            NativeWindow::open(ParentWindow::Headless, 1000, 625, "DetachedCpu").expect("win");
+        win_detached.set_headless_visibility_snapshot(Some(morf_os::WindowVisibilitySnapshot {
+            view_hidden: false,
+            has_window: false,
+            occlusion_bits: 0,
+            view_w: 1000,
+            view_h: 625,
+            layer_w: 1000,
+            layer_h: 625,
+            drawable_w: 1000,
+            drawable_h: 625,
+        }));
+        let mut editor = PluginEditor::from_bounds("DetachedCpu", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path);
+        editor.open_embedded_window(Ok(win_detached), empty_test_ctx());
+        let first_shown_detached = match &editor.active {
+            Some(ActiveEditor::Embedded(slot)) => {
+                slot.with(|h| h.ed.has_shown_first_frame()).unwrap_or(true)
+            }
+            _ => panic!("expected embedded active editor"),
+        };
+        assert!(
+            !first_shown_detached,
+            "detached CPU present must not set first_frame_present_ok_reported"
+        );
+        assert!(editor.set_size(640, 400));
+        assert!(
+            editor
+                .pending_persisted_size_delay_at(Instant::now())
+                .is_none(),
+            "host shrink while detached must not schedule prefs write"
+        );
+        editor.close();
+        let disk_after_detached =
+            std::fs::read_to_string(&path).expect("read prefs after detached close");
+        assert!(
+            disk_after_detached.contains("editor_width = 1000")
+                && disk_after_detached.contains("editor_height = 625"),
+            "closing after detached CPU present must preserve prefs on disk: {disk_after_detached:?}"
+        );
+
+        // 2. Hidden attached CPU present (`view_hidden == true`) must ALSO not unlock persistence,
+        //    whereas transitioning to attached + visible unlocks persistence cleanly.
+        let mut win_hidden =
+            NativeWindow::open(ParentWindow::Headless, 1000, 625, "HiddenThenVis").expect("win");
+        win_hidden.set_headless_visibility_snapshot(Some(morf_os::WindowVisibilitySnapshot {
+            view_hidden: true,
+            has_window: true,
+            occlusion_bits: 0x2002,
+            view_w: 1000,
+            view_h: 625,
+            layer_w: 1000,
+            layer_h: 625,
+            drawable_w: 1000,
+            drawable_h: 625,
+        }));
+        let mut editor2 = PluginEditor::from_bounds("HiddenThenVis", bounds, |_| EmptyView)
+            .with_persisted_size_at(&path);
+        editor2.open_embedded_window(Ok(win_hidden), empty_test_ctx());
+        let (key, mailbox, alive) = match &editor2.active {
+            Some(ActiveEditor::Embedded(slot)) => {
+                assert!(
+                    !slot.with(|h| h.ed.has_shown_first_frame()).unwrap_or(true),
+                    "hidden CPU present must not earn FirstFramePresentOk"
+                );
+                (slot.key, Arc::clone(&slot.mailbox), Arc::clone(&slot.alive))
+            }
+            _ => panic!("expected embedded active editor"),
+        };
+        assert!(editor2.set_size(700, 440));
+        assert!(
+            editor2
+                .pending_persisted_size_delay_at(Instant::now())
+                .is_none(),
+            "resize while view_hidden must not unlock prefs persistence"
+        );
+
+        // Now attach & unhide the surface and trigger a visible CPU frame.
+        if let Some(ActiveEditor::Embedded(slot)) = &editor2.active {
+            let _ = slot.with(|h| {
+                h.ed.window_mut().set_headless_visibility_snapshot(Some(
+                    morf_os::WindowVisibilitySnapshot {
+                        view_hidden: false,
+                        has_window: true,
+                        occlusion_bits: 0x2002,
+                        view_w: 700,
+                        view_h: 440,
+                        layer_w: 700,
+                        layer_h: 440,
+                        drawable_w: 700,
+                        drawable_h: 440,
+                    },
+                ));
+                h.ed.window_mut().push_event(morf_os::NativeEvent::Expose);
+            });
+        }
+        let _ = pump_embedded_slot_by_key(key, &alive, &mailbox);
+        if let Some(ActiveEditor::Embedded(slot)) = &editor2.active {
+            assert!(
+                slot.with(|h| h.ed.has_shown_first_frame()).unwrap_or(false),
+                "attached visible CPU present must earn FirstFramePresentOk"
+            );
+        }
+        assert!(editor2.set_size(1140, 700));
+        let due = Instant::now() + PERSISTED_SIZE_DEBOUNCE + Duration::from_millis(1);
+        assert!(
+            editor2.flush_persisted_size_if_due_at(due),
+            "post-visible user resize after attach must persist cleanly"
+        );
+        editor2.close();
+        let disk_after_visible =
+            std::fs::read_to_string(&path).expect("read prefs after visible resize");
+        assert!(
+            disk_after_visible.contains("editor_width = 1140")
+                && disk_after_visible.contains("editor_height = 700"),
+            "post-visible resize must persist to disk: {disk_after_visible:?}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
