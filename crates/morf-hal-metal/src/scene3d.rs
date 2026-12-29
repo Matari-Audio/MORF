@@ -24,7 +24,7 @@ use core::ptr::NonNull;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use morf_hal_core::atlas::AtlasTextureDesc;
+use morf_hal_core::atlas::{AtlasTextureDesc, AtlasTextureId};
 use morf_hal_core::ffi::FfiError;
 use morf_hal_core::scene3d::{
     CompareOp, CullMode, FrontFace, IndexFormat, MAX_SCENE3D_DRAW_CONSTANTS,

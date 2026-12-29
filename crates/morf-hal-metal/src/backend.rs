@@ -552,6 +552,10 @@ impl<T> Default for AsyncClearedTex<T> {
     )
 )]
 impl<T> AsyncClearedTex<T> {
+    #[cfg(any(
+        test,
+        all(target_os = "macos", feature = "metal-ffi", feature = "scene3d")
+    ))]
     #[inline]
     #[must_use]
     pub(crate) fn is_present(&self) -> bool {
