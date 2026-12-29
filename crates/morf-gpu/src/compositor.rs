@@ -145,7 +145,7 @@ fn all_finite(vals: &[f32]) -> bool {
 }
 
 #[inline]
-fn sample_paint(paint: &Paint, x: f32, y: f32) -> [f32; 4] {
+pub(crate) fn sample_paint(paint: &Paint, x: f32, y: f32) -> [f32; 4] {
     match paint {
         Paint::Solid(c) => *c,
         Paint::Gradient(g) => g.sample(Point { x, y }),

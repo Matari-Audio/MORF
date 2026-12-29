@@ -2,8 +2,8 @@
 //! Exact-area analytic scanline rasterizer for CPU path fills (`NonZero` and `EvenOdd`),
 //! analytic arcs/wedges, and bipolar trapezoidal graph fills, matching `quad.frag`.
 
-use crate::compositor::{ClipMask, eval_clip_masks, premultiply, src_over};
-use morf_geometry::vector::{FillRule, Paint, Path};
+use crate::compositor::{ClipMask, eval_clip_masks, premultiply, sample_paint, src_over};
+use morf_geometry::vector::{FillRule, Gradient, Paint, Path};
 use morf_geometry::{Point, Rect};
 
 const FLATTEN_TOLERANCE: f32 = 0.25;
@@ -176,12 +176,7 @@ fn blend_cov_over(
     py_c: f32,
     cov: f32,
 ) {
-    let pm = solid_pm.unwrap_or_else(|| {
-        premultiply(match paint {
-            Paint::Solid(s) => *s,
-            Paint::Gradient(g) => g.sample(Point { x: px_c, y: py_c }),
-        })
-    });
+    let pm = solid_pm.unwrap_or_else(|| premultiply(sample_paint(paint, px_c, py_c)));
     *dst = src_over([pm[0] * cov, pm[1] * cov, pm[2] * cov, pm[3] * cov], *dst);
 }
 
@@ -245,26 +240,93 @@ pub(crate) fn composite_path_fill_with_scratch(
     if let Some([bx, by, bw, bh]) = edges_bounds(&edges)
         && let Some(span) = clipped_span([bx, by, bx + bw, by + bh], width, height, clip)
     {
-        let solid_pm = match paint {
+        let [x0, y0, x1, y1] = span;
+        let stride = width as usize;
+        let solid = match paint {
             Paint::Solid(c) => Some(premultiply(*c)),
             Paint::Gradient(_) => None,
         };
-        let w = width as usize;
-        scan_edges(&edges, span, rule, scratch, |px, py, cov| {
-            let cov = cov * eval_clip_masks(clip_masks, px, py);
-            if cov > 0.0 {
-                blend_cov_over(
-                    &mut pixels[py * w + px],
-                    paint,
-                    solid_pm,
-                    px as f32 + 0.5,
-                    py as f32 + 0.5,
-                    cov,
-                );
+        let vertical = matches!(paint, Paint::Gradient(
+            Gradient::Linear { start, end, .. } | Gradient::LinearEx { start, end, .. }
+        ) if start.x == end.x && start.x.is_finite());
+        let sample_row = |y| premultiply(sample_paint(paint, x0 as f32 + 0.5, y));
+        if (vertical || solid.is_some())
+            && let Some([top, bottom]) = uniform_rows(&edges, x0, x1)
+        {
+            for py in y0..y1 {
+                let y = py as f32;
+                let cov = fill_coverage(bottom.clamp(y, y + 1.0) - top.clamp(y, y + 1.0), rule);
+                if cov == 0.0 {
+                    continue;
+                }
+                let pm = solid.unwrap_or_else(|| sample_row(y + 0.5));
+                let row = &mut pixels[py * stride + x0..py * stride + x1];
+                if row_inside_clip(clip_masks, x0, x1, py) {
+                    let src = pm.map(|c| c * cov);
+                    for dst in row {
+                        *dst = src_over(src, *dst);
+                    }
+                } else {
+                    for (px, dst) in (x0..x1).zip(row) {
+                        let coverage = cov * eval_clip_masks(clip_masks, px, py);
+                        if coverage > 0.0 {
+                            *dst = src_over(pm.map(|c| c * coverage), *dst);
+                        }
+                    }
+                }
             }
-        });
+        } else {
+            // Fractional columns and arbitrary paths still share vertical paint across a row.
+            let mut row_pm = solid;
+            let mut last_y = None;
+            scan_edges(&edges, span, rule, scratch, |px, py, cov| {
+                let cov = cov * eval_clip_masks(clip_masks, px, py);
+                if cov > 0.0 {
+                    if vertical && last_y != Some(py) {
+                        row_pm = Some(sample_row(py as f32 + 0.5));
+                        last_y = Some(py);
+                    }
+                    blend_cov_over(
+                        &mut pixels[py * stride + px],
+                        paint,
+                        row_pm,
+                        px as f32 + 0.5,
+                        py as f32 + 0.5,
+                        cov,
+                    );
+                }
+            });
+        }
     }
     scratch.edges = edges;
+}
+
+// With just two opposing vertical edges spanning every column, only the
+// top and bottom can have fractional coverage. Keep the original sampler.
+fn uniform_rows(edges: &[[f32; 4]], x0: usize, x1: usize) -> Option<[f32; 2]> {
+    let [a, b] = edges else { return None };
+    if a[0] != a[2]
+        || b[0] != b[2]
+        || a[1] != b[3]
+        || a[3] != b[1]
+        || a[0].min(b[0]) > x0 as f32
+        || a[0].max(b[0]) < x1 as f32
+    {
+        return None;
+    }
+    Some([a[1].min(a[3]), a[1].max(a[3])])
+}
+
+// Full coverage at both ends implies full coverage between them for a
+// circular-corner box. Arbitrary path masks can have holes.
+fn row_inside_clip(masks: &[ClipMask], x0: usize, x1: usize, y: usize) -> bool {
+    debug_assert!(x0 < x1);
+    masks.is_empty()
+        || (masks.iter().all(|mask| {
+            matches!(mask,
+        ClipMask::Rounded { squircle_n, .. } if (*squircle_n - 2.0).abs() <= 1e-4)
+        }) && eval_clip_masks(masks, x0, y) == 1.0
+            && eval_clip_masks(masks, x1 - 1, y) == 1.0)
 }
 
 /// Calls `emit(px, py, coverage)` for every pixel of `[x0, y0, x1, y1]` that `edges` cover, row by row.
