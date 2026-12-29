@@ -3,11 +3,8 @@
 use std::f32::consts::PI;
 
 use morf_geometry::{
-    AnimatedSvg, BooleanOp, CanvasCache, ColorStop, Draw, Gradient, Join, Paint, Path, PathCmd,
-    Point, Polygon, Rect, RoundedRect, SdfFastPath, SdfShape, StrokeStyle, SvgDocument, SvgError,
-    boolean_op, classify_boolean_fast_path, classify_sdf_fast_path, expand_stroke, fillet_polygon,
-    morph_paths, offset_polygon, parse_svg_color, parse_svg_path_data, resample_contour,
-    signed_area, squircle_path,
+    CanvasCache, ColorStop, Draw, Gradient, Join, Paint, Path, PathCmd, Point, Rect, StrokeStyle,
+    SvgDocument, expand_stroke, parse_svg_color, parse_svg_path_data,
 };
 
 fn pt_to_seg_dist(p: Point, a: Point, b: Point) -> f32 {
@@ -28,59 +25,6 @@ fn collect_points(path: &Path) -> Vec<Point> {
         p
     });
     pts
-}
-
-#[test]
-fn csg_union_diff_intersect_xor_and_concentric_hole() {
-    let (a, b) = (
-        Rect::new(0.0, 0.0, 100.0, 100.0).to_polygon(),
-        Rect::new(50.0, 0.0, 100.0, 100.0).to_polygon(),
-    );
-    let area_of = |op| {
-        boolean_op(&a, &b, op)
-            .iter()
-            .map(Polygon::area)
-            .sum::<f32>()
-    };
-    let (u, d, i, x) = (
-        area_of(BooleanOp::Union),
-        area_of(BooleanOp::Difference),
-        area_of(BooleanOp::Intersection),
-        area_of(BooleanOp::Xor),
-    );
-    assert!((u - 15000.0).abs() < 1.0, "union={u}");
-    assert!((d - 5000.0).abs() < 1.0, "diff={d}");
-    assert!((i - 5000.0).abs() < 1.0, "inter={i}");
-    assert!((x - 10000.0).abs() < 1.0, "xor={x}");
-
-    let frame = boolean_op(
-        &a,
-        &Rect::new(25.0, 25.0, 50.0, 50.0).to_polygon(),
-        BooleanOp::Xor,
-    );
-    assert_eq!((frame.len(), frame[0].holes.len()), (1, 1));
-    assert!((frame[0].area() - 7500.0).abs() < 1.0);
-}
-
-#[test]
-fn fillet_offset_squircle_and_sdf_fast_path() {
-    let rect = Rect::new(0.0, 0.0, 100.0, 60.0);
-    let filleted = fillet_polygon(&rect.to_polygon().outer, 12.0, 6.0, 4);
-    assert!(filleted.len() >= 16 && signed_area(&filleted) < rect.area());
-    assert!((signed_area(&offset_polygon(&rect.to_polygon().outer, -5.0)) - 4500.0).abs() < 1.0);
-    let sq = squircle_path(rect, 4.5, 32);
-    assert!(sq.len() == 32 && signed_area(&sq) > 5000.0);
-
-    let sr = SdfShape::RoundedRect(RoundedRect::uniform(rect, 8.0));
-    assert_eq!(classify_sdf_fast_path(&sr), SdfFastPath::GpuPrimitive);
-    assert_eq!(
-        classify_boolean_fast_path(BooleanOp::Union, &sr, &sr, 8),
-        SdfFastPath::GpuBoolean { primitive_count: 2 }
-    );
-    assert_eq!(
-        classify_boolean_fast_path(BooleanOp::Xor, &sr, &sr, 8),
-        SdfFastPath::CpuTessellation
-    );
 }
 
 #[test]
@@ -594,150 +538,6 @@ fn svg_document_parse_and_target_scaling() {
         }
         _ => panic!("expected Draw::Stroke for first element"),
     }
-}
-
-#[test]
-fn morph_play_triangle_to_pause_bars() {
-    let (mut play, mut pause) = (Path::new(), Path::new());
-    play.move_to(Point::new(4.0, 2.0))
-        .line_to(Point::new(20.0, 12.0))
-        .line_to(Point::new(4.0, 22.0))
-        .close();
-    pause
-        .rect(Rect::new(4.0, 3.0, 5.0, 18.0))
-        .rect(Rect::new(15.0, 3.0, 5.0, 18.0));
-
-    let (m0, m5, m1) = (
-        morph_paths(&play, &pause, 0.0, 32),
-        morph_paths(&play, &pause, 0.5, 32),
-        morph_paths(&play, &pause, 1.0, 32),
-    );
-    assert_eq!(
-        (
-            m0.flatten(0.25).len(),
-            m5.flatten(0.25).len(),
-            m1.flatten(0.25).len()
-        ),
-        (1, 2, 2)
-    );
-    for m in [&m0, &m5, &m1] {
-        let b = m.bounds();
-        assert!(
-            b.x.is_finite()
-                && b.y.is_finite()
-                && b.w.is_finite()
-                && b.h.is_finite()
-                && b.w > 0.0
-                && b.h > 0.0
-        );
-    }
-    assert_eq!((&m0, &m1), (&play, &pause));
-    assert!(matches!(
-        AnimatedSvg::morph_between(play, pause, 0.4, [1.0, 0.5, 0.0, 1.0]).sample(0.2),
-        Draw::Fill { .. }
-    ));
-}
-
-#[test]
-fn smil_animate_d_and_transform_sampling() {
-    let xml = r##"<svg viewBox="0 0 20 20"><path d="M 0 0 L 10 0 L 10 10 Z" fill="#ffffff"><animate attributeName="d" values="M 0 0 L 10 0 L 10 10 Z; M 0 0 L 20 0 L 20 20 Z" dur="0.5s"/></path></svg>"##;
-    let anim = AnimatedSvg::parse_smil(xml).expect("valid SMIL");
-    assert!((anim.duration_s - 0.5).abs() < 1e-5 && anim.keyframes.len() == 2);
-    let bounds_at = |t: f32| match anim.sample(t) {
-        Draw::Fill { path, .. } => path.bounds(),
-        _ => panic!("expected Fill"),
-    };
-    let (b0, b25, b50) = (bounds_at(0.0), bounds_at(0.25), bounds_at(0.5));
-    assert!(
-        (b0.w - 10.0).abs() < 1e-2
-            && (b0.h - 10.0).abs() < 1e-2
-            && (b25.w - 15.0).abs() < 0.5
-            && (b25.h - 15.0).abs() < 0.5
-            && (b50.w - 20.0).abs() < 1e-2
-            && (b50.h - 20.0).abs() < 1e-2
-    );
-
-    let tx_xml = r##"<svg width="20" height="20"><path d="M 10 0 L 20 10 L 10 20 L 0 10 Z"><animateTransform type="translate" from="0 0" to="10 4" dur="1s"/></path></svg>"##;
-    let Draw::Fill { path, .. } = AnimatedSvg::parse_smil(tx_xml)
-        .expect("valid transform SMIL")
-        .sample(0.5)
-    else {
-        panic!("expected Fill")
-    };
-    let c = path.bounds().center();
-    assert!((c.x - 15.0).abs() < 1e-2 && (c.y - 12.0).abs() < 1e-2);
-}
-
-#[test]
-fn regression_morph_paths_nan_and_resample_nan() {
-    let (mut a, mut b) = (Path::new(), Path::new());
-    a.rect(Rect::new(0.0, 0.0, 10.0, 10.0));
-    b.rect(Rect::new(5.0, 5.0, 20.0, 20.0));
-    for bad_t in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert_eq!(morph_paths(&a, &b, bad_t, 16), a);
-    }
-    let resampled = resample_contour(
-        &[
-            Point::new(f32::NAN, 0.0),
-            Point::new(10.0, 0.0),
-            Point::new(10.0, 10.0),
-        ],
-        8,
-    );
-    assert!(resampled.len() == 8 && resampled.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
-}
-
-#[test]
-fn regression_parse_smil_rejects_bad_dur_and_unclosed_comment() {
-    let inf_dur = r##"<svg viewBox="0 0 20 20"><path d="M 0 0 L 10 0 L 10 10 Z"><animate attributeName="opacity" from="0" to="1" dur="inf"/></path></svg>"##;
-    let neg_dur = r##"<svg viewBox="0 0 20 20"><path d="M 0 0 L 10 0 L 10 10 Z"><animate attributeName="opacity" from="0" to="1" dur="-1s"/></path></svg>"##;
-    let unclosed_comment =
-        r##"<svg viewBox="0 0 20 20"><!-- unclosed comment <path d="M 0 0 L 10 0 Z"/></svg>"##;
-    for bad in [inf_dur, neg_dur, unclosed_comment] {
-        assert!(matches!(
-            AnimatedSvg::parse_smil(bad),
-            Err(SvgError::InvalidDocument(_))
-        ));
-    }
-
-    let quoted_gt = r##"<svg data-expr="x > 0" viewBox="0 0 20 20"><path d="M 0 0 L 10 0 L 10 10 Z" opacity="NaN"><animate attributeName="opacity" values="NaN; inf" dur="1s"/><animateTransform type="scale" values="NaN; inf" dur="1s"/><animateTransform type="rotate" values="NaN; inf" dur="1s"/><animateTransform type="translate" values="NaN inf; 1 2" dur="1s"/></path></svg>"##;
-    let parsed = AnimatedSvg::parse_smil(quoted_gt).expect("quoted '>' should parse");
-    assert!((parsed.width - 20.0).abs() < 1e-5);
-    for kf in &parsed.keyframes {
-        assert!(
-            kf.opacity.is_finite()
-                && (0.0..=1.0).contains(&kf.opacity)
-                && kf.scale.is_finite()
-                && kf.rotate_rad.is_finite()
-                && kf.translate.x.is_finite()
-                && kf.translate.y.is_finite()
-        );
-    }
-}
-
-#[test]
-fn regression_animated_svg_sample_nan() {
-    let (mut a, mut b) = (Path::new(), Path::new());
-    a.rect(Rect::new(0.0, 0.0, 10.0, 10.0));
-    b.rect(Rect::new(0.0, 0.0, 20.0, 20.0));
-    let mut anim = AnimatedSvg::morph_between(a, b, 1.0, [1.0, 0.5, 0.25, 1.0]);
-    anim.keyframes[0].opacity = f32::NAN;
-    let Draw::Fill {
-        path,
-        paint: Paint::Solid(rgba),
-        ..
-    } = anim.sample(f32::NAN)
-    else {
-        panic!("expected Fill with Solid paint")
-    };
-    let bounds = path.bounds();
-    assert!(
-        bounds.x.is_finite()
-            && bounds.y.is_finite()
-            && bounds.w.is_finite()
-            && bounds.h.is_finite()
-            && rgba.iter().all(|c| c.is_finite())
-    );
 }
 
 #[test]

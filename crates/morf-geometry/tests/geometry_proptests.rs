@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
-//! Property-based geometry invariants for Bézier stroke expansion and 2D CSG booleans.
+//! Property-based geometry invariants for Bézier stroke expansion.
 
+use morf_geometry::Point;
 use morf_geometry::vector::{Cap, Join, Path, StrokeStyle, expand_stroke};
-use morf_geometry::{BooleanOp, Point, Rect, boolean_op};
 use proptest::prelude::*;
 
 proptest! {
@@ -32,26 +32,6 @@ proptest! {
             for p in &poly.outer {
                 prop_assert!(p.x.is_finite() && p.y.is_finite());
             }
-        }
-    }
-
-    #[test]
-    fn prop_csg_xor_rects_produce_finite_non_negative_area(
-        ax in 0.0_f32..50.0,
-        ay in 0.0_f32..50.0,
-        aw in 5.0_f32..100.0,
-        ah in 5.0_f32..100.0,
-        bx in 0.0_f32..50.0,
-        by in 0.0_f32..50.0,
-        bw in 5.0_f32..100.0,
-        bh in 5.0_f32..100.0,
-    ) {
-        let a = Rect::new(ax, ay, aw, ah).to_polygon();
-        let b = Rect::new(bx, by, bw, bh).to_polygon();
-        let res = boolean_op(&a, &b, BooleanOp::Xor);
-        for poly in &res {
-            let area = poly.area();
-            prop_assert!(area.is_finite() && area >= 0.0);
         }
     }
 }

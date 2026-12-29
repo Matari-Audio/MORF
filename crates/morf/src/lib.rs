@@ -108,13 +108,12 @@ pub mod prelude {
 pub mod raw {
     pub use crate::dsl::{
         CanvasContent, CanvasKey, Focus, MemoToken, canvas, canvas_keyed, canvas_sized,
-        canvas_unit, geometry_lane, icon_morph, icon_svg,
+        canvas_unit, geometry_lane,
     };
     pub use crate::geometry_lane::{LaneDrawFn, LaneId, LaneValue};
     pub use crate::renderer::{PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer};
     pub use crate::shader::{ShaderData, ShaderResources};
     pub use crate::slot_tree::{DirtyFlags, SlotId, SlotKey, SlotStats};
-    pub use morf_geometry::morph::{AnimatedSvg, morph_paths};
     pub use morf_geometry::svg::{
         SvgDocument, SvgError, SvgShape, parse_svg_color, parse_svg_path_data,
     };
