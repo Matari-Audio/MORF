@@ -164,57 +164,6 @@ impl<Lib, Fn, RenderPso, ComputePso> SharedPipelineStore<Lib, Fn, RenderPso, Com
             + self.compute_pipes.len()
     }
 
-    /// Looks up or compiles a quad render pipeline.
-    pub fn get_or_insert_quad<E>(
-        &mut self,
-        key: QuadPipeKey,
-        build: impl FnOnce(&mut Self) -> Result<RenderPso, E>,
-    ) -> Result<RenderPso, E>
-    where
-        RenderPso: Clone,
-    {
-        if let Some(pso) = self.quad_pipes.get(&key) {
-            return Ok(pso.clone());
-        }
-        let pso = build(self)?;
-        self.quad_pipes.insert(key, pso.clone());
-        Ok(pso)
-    }
-
-    /// Looks up or compiles a stroke render pipeline.
-    pub fn get_or_insert_stroke<E>(
-        &mut self,
-        key: StrokePipeKey,
-        build: impl FnOnce(&mut Self) -> Result<RenderPso, E>,
-    ) -> Result<RenderPso, E>
-    where
-        RenderPso: Clone,
-    {
-        if let Some(pso) = self.stroke_pipes.get(&key) {
-            return Ok(pso.clone());
-        }
-        let pso = build(self)?;
-        self.stroke_pipes.insert(key, pso.clone());
-        Ok(pso)
-    }
-
-    /// Looks up or compiles a present render pipeline for `pixel_format`.
-    pub fn get_or_insert_present<E>(
-        &mut self,
-        pixel_format: u64,
-        build: impl FnOnce(&mut Self) -> Result<RenderPso, E>,
-    ) -> Result<RenderPso, E>
-    where
-        RenderPso: Clone,
-    {
-        if let Some(pso) = self.present_pipes.get(&pixel_format) {
-            return Ok(pso.clone());
-        }
-        let pso = build(self)?;
-        self.present_pipes.insert(pixel_format, pso.clone());
-        Ok(pso)
-    }
-
     /// Looks up or compiles a custom fill shader library + fragment entry function by content hash.
     pub fn get_or_insert_custom_fill_lib<E>(
         &mut self,
@@ -230,59 +179,6 @@ impl<Lib, Fn, RenderPso, ComputePso> SharedPipelineStore<Lib, Fn, RenderPso, Com
         let (lib, func) = build()?;
         let ret = func.clone();
         self.custom_fill_libs.insert(hash, (lib, func));
-        Ok(ret)
-    }
-
-    /// Looks up or compiles a blended/custom quad render pipeline.
-    pub fn get_or_insert_blended<E>(
-        &mut self,
-        key: BlendedPipeCacheKey,
-        build: impl FnOnce(&mut Self) -> Result<RenderPso, E>,
-    ) -> Result<RenderPso, E>
-    where
-        RenderPso: Clone,
-    {
-        if let Some(pso) = self.blended_pipes.get(&key) {
-            return Ok(pso.clone());
-        }
-        let pso = build(self)?;
-        self.blended_pipes.insert(key, pso.clone());
-        Ok(pso)
-    }
-
-    /// Looks up or compiles a custom fullscreen effect library + render pipeline.
-    pub fn get_or_insert_effect<E>(
-        &mut self,
-        key: EffectPipeCacheKey,
-        build: impl FnOnce(&mut Self) -> Result<(Lib, RenderPso), E>,
-    ) -> Result<RenderPso, E>
-    where
-        RenderPso: Clone,
-    {
-        if let Some((_, pso)) = self.effect_pipes.get(&key) {
-            return Ok(pso.clone());
-        }
-        let (lib, pso) = build(self)?;
-        let ret = pso.clone();
-        self.effect_pipes.insert(key, (lib, pso));
-        Ok(ret)
-    }
-
-    /// Looks up or compiles a compute library + pipeline state by `(content_hash, entry_point)`.
-    pub fn get_or_insert_compute<E>(
-        &mut self,
-        key: ComputePipeCacheKey,
-        build: impl FnOnce() -> Result<(Lib, ComputePso), E>,
-    ) -> Result<ComputePso, E>
-    where
-        ComputePso: Clone,
-    {
-        if let Some((_, pso)) = self.compute_pipes.get(&key) {
-            return Ok(pso.clone());
-        }
-        let (lib, pso) = build()?;
-        let ret = pso.clone();
-        self.compute_pipes.insert(key, (lib, pso));
         Ok(ret)
     }
 
@@ -420,35 +316,52 @@ mod tests {
 
         let mut first_quad_id = None;
         let mut first_compute_id = None;
+        let mut first_fill_fn_id = None;
         for s in &integrated_sessions {
             let mut store = s.pipelines.lock().expect("lock");
             let q = store
-                .get_or_insert_quad::<()>(quad_key, |_| Ok(make_handle(&pso_compiles, &pso_drops)))
-                .expect("quad");
+                .quad_pipes
+                .entry(quad_key)
+                .or_insert_with(|| make_handle(&pso_compiles, &pso_drops))
+                .clone();
             let p = store
-                .get_or_insert_present::<()>(81, |_| Ok(make_handle(&pso_compiles, &pso_drops)))
-                .expect("present");
+                .present_pipes
+                .entry(81)
+                .or_insert_with(|| make_handle(&pso_compiles, &pso_drops))
+                .clone();
+            let fill_fn = store
+                .get_or_insert_custom_fill_lib::<()>(fill_hash, || {
+                    Ok((
+                        make_handle(&pso_compiles, &pso_drops),
+                        make_handle(&pso_compiles, &pso_drops),
+                    ))
+                })
+                .expect("custom fill lib");
             let b = store
-                .get_or_insert_blended::<()>(blended_key, |_| {
-                    Ok(make_handle(&pso_compiles, &pso_drops))
+                .blended_pipes
+                .entry(blended_key)
+                .or_insert_with(|| make_handle(&pso_compiles, &pso_drops))
+                .clone();
+            let (_, e) = store
+                .effect_pipes
+                .entry(effect_key)
+                .or_insert_with(|| {
+                    (
+                        make_handle(&pso_compiles, &pso_drops),
+                        make_handle(&pso_compiles, &pso_drops),
+                    )
                 })
-                .expect("blended");
-            let e = store
-                .get_or_insert_effect::<()>(effect_key, |_| {
-                    Ok((
+                .clone();
+            let (_, c) = store
+                .compute_pipes
+                .entry(compute_key.clone())
+                .or_insert_with(|| {
+                    (
                         make_handle(&pso_compiles, &pso_drops),
                         make_handle(&pso_compiles, &pso_drops),
-                    ))
+                    )
                 })
-                .expect("effect");
-            let c = store
-                .get_or_insert_compute::<()>(compute_key.clone(), || {
-                    Ok((
-                        make_handle(&pso_compiles, &pso_drops),
-                        make_handle(&pso_compiles, &pso_drops),
-                    ))
-                })
-                .expect("compute");
+                .clone();
             if let Some(prev) = first_quad_id {
                 assert_eq!(q.inner.id, prev);
             } else {
@@ -458,6 +371,11 @@ mod tests {
                 assert_eq!(c.inner.id, prev);
             } else {
                 first_compute_id = Some(c.inner.id);
+            }
+            if let Some(prev) = first_fill_fn_id {
+                assert_eq!(fill_fn.inner.id, prev);
+            } else {
+                first_fill_fn_id = Some(fill_fn.inner.id);
             }
             assert!(Arc::ptr_eq(&p.inner, &store.present_pipes[&81].inner));
             assert!(Arc::ptr_eq(
@@ -469,8 +387,8 @@ mod tests {
                 &store.effect_pipes[&effect_key].1.inner
             ));
         }
-        // 1 quad + 1 present + 1 blended + (1 effect lib + 1 effect pso) + (1 compute lib + 1 compute pso) = 7 handles created ONCE.
-        assert_eq!(pso_compiles.load(Ordering::SeqCst), 7);
+        // 1 quad + 1 present + (1 fill lib + 1 fill fn) + 1 blended + (1 effect lib + 1 effect pso) + (1 compute lib + 1 compute pso) = 9 handles created ONCE.
+        assert_eq!(pso_compiles.load(Ordering::SeqCst), 9);
         assert_eq!(
             integrated_sessions[0]
                 .pipelines
@@ -514,7 +432,7 @@ mod tests {
         // Dropping all 16 integrated sessions releases the device AND every cached pipeline/library.
         drop(integrated_sessions);
         assert_eq!(dev_drops.load(Ordering::SeqCst), 1);
-        assert_eq!(pso_drops.load(Ordering::SeqCst), 7);
+        assert_eq!(pso_drops.load(Ordering::SeqCst), 9);
 
         // Dropping the last eGPU session releases it and empties the live weak count cleanly.
         drop(egpu);
@@ -587,30 +505,25 @@ mod tests {
             spec: 1,
             sample_count: 4,
         };
-        let p1 = store
-            .get_or_insert_quad::<()>(k_bgra, |_| {
-                next += 1;
-                Ok(next)
-            })
-            .expect("bgra");
-        let p2 = store
-            .get_or_insert_quad::<()>(k_rgba16, |_| {
-                next += 1;
-                Ok(next)
-            })
-            .expect("rgba16");
-        let p3 = store
-            .get_or_insert_quad::<()>(k_msaa4, |_| {
-                next += 1;
-                Ok(next)
-            })
-            .expect("msaa4");
+        let p1 = *store.quad_pipes.entry(k_bgra).or_insert_with(|| {
+            next += 1;
+            next
+        });
+        let p2 = *store.quad_pipes.entry(k_rgba16).or_insert_with(|| {
+            next += 1;
+            next
+        });
+        let p3 = *store.quad_pipes.entry(k_msaa4).or_insert_with(|| {
+            next += 1;
+            next
+        });
         assert_ne!(p1, p2);
         assert_ne!(p2, p3);
         assert_eq!(
-            store
-                .get_or_insert_quad::<()>(k_bgra, |_| panic!("must hit cache"))
-                .expect("cached"),
+            *store
+                .quad_pipes
+                .entry(k_bgra)
+                .or_insert_with(|| panic!("must hit cache")),
             p1
         );
 
@@ -630,24 +543,18 @@ mod tests {
             blend: BlendMode::Add,
             ..b_a
         };
-        let pb1 = store
-            .get_or_insert_blended::<()>(b_a, |_| {
-                next += 1;
-                Ok(next)
-            })
-            .expect("a");
-        let pb2 = store
-            .get_or_insert_blended::<()>(b_b, |_| {
-                next += 1;
-                Ok(next)
-            })
-            .expect("b");
-        let pb3 = store
-            .get_or_insert_blended::<()>(b_add, |_| {
-                next += 1;
-                Ok(next)
-            })
-            .expect("add");
+        let pb1 = *store.blended_pipes.entry(b_a).or_insert_with(|| {
+            next += 1;
+            next
+        });
+        let pb2 = *store.blended_pipes.entry(b_b).or_insert_with(|| {
+            next += 1;
+            next
+        });
+        let pb3 = *store.blended_pipes.entry(b_add).or_insert_with(|| {
+            next += 1;
+            next
+        });
         assert_ne!(pb1, pb2);
         assert_ne!(pb1, pb3);
     }

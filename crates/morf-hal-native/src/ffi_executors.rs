@@ -584,7 +584,6 @@ pub struct GpuPresenter {
     probe_error: Option<FfiError>,
     retry_gate: GpuRetryGate,
     last_failure_at: Option<std::time::Instant>,
-    last_driver_reprobe_at: Option<std::time::Instant>,
     /// Last real hardware adapter fingerprint captured before a fatal device loss dropped the backend to CPU.
     last_hw_fingerprint: Option<DriverFingerprint>,
     /// Backend snapshotted immediately before [`Self::retire_native_device`] drops a failed native
@@ -635,7 +634,6 @@ fn rebuild_presenter_backend(presenter: &mut GpuPresenter) -> Result<bool, FfiEr
                 presenter.last_error_backend = None;
                 presenter.last_error_meta = None;
                 presenter.last_failure_at = None;
-                presenter.last_driver_reprobe_at = None;
                 presenter.retry_gate = GpuRetryGate::new(fp, 3, 500, 8_000);
                 Ok(true)
             }
@@ -693,7 +691,6 @@ impl GpuPresenter {
                 8_000,
             ),
             last_failure_at: None,
-            last_driver_reprobe_at: None,
             last_hw_fingerprint: None,
             last_error_backend: None,
             last_error_meta: None,
@@ -858,35 +855,14 @@ impl GpuPresenter {
     ) -> GpuRecoveryAction {
         let fp = self.recovery_fingerprint();
         self.last_failure_at = Some(now);
-        let action = self.retry_gate.record_failure(class, fp);
-        if matches!(action, GpuRecoveryAction::RetireToCpuFallback) {
-            self.last_driver_reprobe_at = Some(now);
-        }
-        action
+        self.retry_gate.record_failure(class, fp)
     }
 
     /// Resets bounded recovery counters after a hardware-dispatched frame succeeds.
     pub fn record_submit_success(&mut self) {
         let fp = self.driver_fingerprint();
         self.last_failure_at = None;
-        self.last_driver_reprobe_at = None;
         self.retry_gate.record_success(Some(fp));
-    }
-
-    /// Throttled check (`max_cooldown_ms`, 8 s) for whether a retired GPU path should re-probe
-    /// the live platform [`DriverFingerprint`] to detect a driver update or adapter hotplug.
-    pub fn should_reprobe_driver_fingerprint(&mut self, now: std::time::Instant) -> bool {
-        if !self.retry_gate.is_retired() {
-            return false;
-        }
-        let interval_ms = self.retry_gate.max_cooldown_ms();
-        let ready = self.last_driver_reprobe_at.is_none_or(|prev| {
-            now.saturating_duration_since(prev).as_millis() as u64 >= interval_ms
-        });
-        if ready {
-            self.last_driver_reprobe_at = Some(now);
-        }
-        ready
     }
 
     /// Evaluates whether hardware presentation may be retried based on elapsed cooldown time and

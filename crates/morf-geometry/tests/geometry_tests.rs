@@ -576,22 +576,27 @@ fn fill_rule_defaults_transform_and_svg_parsing() {
 }
 
 #[test]
-fn union_rects_filleted_l_shape_concave_corner_oracle() {
+fn union_rects_filleted_if_compound_l_shape_concave_corner_oracle() {
     use morf_geometry::vector::FillRule;
-    // Equal-height touching rects merge into a single rectangle.
-    let single = Path::rects_cover_single_rect(&[
-        Rect::new(0.0, 0.0, 50.0, 40.0),
-        Rect::new(50.0, 0.0, 50.0, 40.0),
-    ]);
-    assert_eq!(single, Some(Rect::new(0.0, 0.0, 100.0, 40.0)));
+    let (convex, concave) = (4.0_f32, 10.0_f32);
+    // Equal-height touching rects merge into a single rectangle -> None.
+    assert!(
+        Path::union_rects_filleted_if_compound(
+            &[
+                Rect::new(0.0, 0.0, 50.0, 40.0),
+                Rect::new(50.0, 0.0, 50.0, 40.0),
+            ],
+            convex,
+            concave,
+        )
+        .is_none()
+    );
 
-    // Stepped L-shape (card body + shorter right '+' tab) is NOT a single rect.
+    // Stepped L-shape (card body + shorter right '+' tab) is compound -> Some(path).
     let body = Rect::new(0.0, 0.0, 100.0, 80.0);
     let tab = Rect::new(100.0, 0.0, 30.0, 32.0);
-    assert_eq!(Path::rects_cover_single_rect(&[body, tab]), None);
-
-    let (convex, concave) = (4.0_f32, 10.0_f32);
-    let path = Path::union_rects_filleted(&[body, tab], convex, concave);
+    let path = Path::union_rects_filleted_if_compound(&[body, tab], convex, concave)
+        .expect("stepped L-shape must produce a compound filleted path");
     assert!(!path.cmds.is_empty());
 
     // Interior of body and tab must be inside.
