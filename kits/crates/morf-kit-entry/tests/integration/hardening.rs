@@ -2,9 +2,7 @@
 //! - `entry` non-blinking selection highlight, Undo/Redo stack, word delete, word vs line
 //!   navigation, punctuation double-click selection, and IME preedit caret placement.
 
-mod common;
-
-use common::{NOTEHEAD, music_face};
+use crate::common::{NOTEHEAD, music_face};
 use morf::Ui;
 use morf::prelude::{
     Align, Button, Buttons, El, Ime, Input, Key, KeyPress, Len, Mods, PointerInput, Size, Vec2, col,

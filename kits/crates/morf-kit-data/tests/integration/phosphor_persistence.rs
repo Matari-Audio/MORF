@@ -2,7 +2,6 @@
 //! finite convergence to exact 0-Hz idle, live-core sharpness over decayed trails,
 //! `MotionPolicy` degradation, malformed/mismatched/NaN traces, zero/NaN intensity suppression,
 //! `before_after` state clearing, and `core_boost == 0.0` bit-identical equivalence.
-#![allow(clippy::unwrap_used)]
 
 use morf::prelude::{Color, Input, Len, MotionPolicy, stack};
 use morf_kit::testing::Bench;

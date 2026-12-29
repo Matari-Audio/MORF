@@ -2,9 +2,7 @@
 //! `w × h` view (oracle: the even fit `min(w / vw, h / vh)`), and palette inks that are not one role
 //! (oracle: ΔEok between the colours the display shows, and the colour each ink names).
 
-mod common;
-
-use common::{HEAD, NOTEHEAD, UPM, music_tokens, staff};
+use crate::common::{HEAD, NOTEHEAD, UPM, music_tokens, staff};
 use morf::prelude::{Color, Look, col};
 use morf::theme::ThemeSpec;
 use morf_kit::testing::{Bench, pixel};

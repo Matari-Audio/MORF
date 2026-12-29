@@ -420,7 +420,7 @@ fn oklch_color_picker_round_trips_drags_and_handles_wheel() {
 #[test]
 fn secret_entry_masks_ime_preedit_and_never_leaks_on_cut() {
     let mut t = Tokens::studio();
-    let font_bytes = include_bytes!("../../morf-kit-data/assets/Barlow-Regular-latin.ttf");
+    let font_bytes = include_bytes!("../../../morf-kit-data/assets/Barlow-Regular-latin.ttf");
     let font = morf::Font::from_bytes("Barlow", font_bytes).expect("font");
     t.fonts.body = Some(font);
 

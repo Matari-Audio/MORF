@@ -42,8 +42,8 @@ large_types_passed_by_value = "warn"
 # Benchmarks (tests/knobs_bench.rs) build like morf-next's: release with speed optimisation.
 [profile.release]
 opt-level = "z"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 panic = "unwind"
 
 [profile.perf]

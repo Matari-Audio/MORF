@@ -105,7 +105,7 @@ fn value_bend_is_exact_bijection_and_closest_on_curve_catches_vertical_cliffs() 
     );
 }
 
-const BARLOW_REGULAR: &[u8] = include_bytes!("../assets/Barlow-Regular-latin.ttf");
+const BARLOW_REGULAR: &[u8] = include_bytes!("../../assets/Barlow-Regular-latin.ttf");
 
 fn test_plot_style() -> SignalPlotStyle {
     let font = Font::from_bytes("Barlow", BARLOW_REGULAR).expect("bundled Barlow font parses");

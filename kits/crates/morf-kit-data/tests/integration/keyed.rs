@@ -2,11 +2,9 @@
 //! element tree painted by a fresh `Ui`, whose cache is empty, so it draws every canvas afresh. Each frame changes
 //! one input a drawing reads, or returns to the first state, and the two must paint the same commands.
 
-mod common;
-
 use std::sync::Arc;
 
-use common::{NOTEHEAD, music_face};
+use crate::common::{NOTEHEAD, music_face};
 use morf::prelude::{El, Input, IntoEl, Size, Ui, col, row};
 use morf_kit::{Face, Ink, Shape, Tokens, Tone, art, glyph, vertical_label};
 use morf_kit_data::{Ballistics, MeterStyle, curve, meter, ruler, tiles, waveform};

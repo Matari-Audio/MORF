@@ -3,9 +3,7 @@
 //! the body reads (text, caret, selection, scroll, preedit, secret, placeholder, theme) or repeats a state, and the
 //! two must paint the same commands.
 
-mod common;
-
-use common::{NOTEHEAD, music_face};
+use crate::common::{NOTEHEAD, music_face};
 use morf::prelude::{
     Button, Buttons, Ime, Input, IntoEl, Key, KeyPress, Mods, PointerInput, Size, Ui, Vec2, col,
 };

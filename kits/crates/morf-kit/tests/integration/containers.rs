@@ -1,6 +1,5 @@
 //! The surface law as painted: every family, role, emphasis and state stays legible, and the
 //! canonical containers separate by tone, distance and concentric corners alone.
-#![allow(clippy::unwrap_used)]
 
 use morf::dsl::Radius;
 use morf::prelude::*;

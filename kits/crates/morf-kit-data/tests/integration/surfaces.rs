@@ -6,7 +6,6 @@
 //! - sub-1× and HiDPI scales (`0.5×`, `1×`, `2×`, `3×`) strictly inside declared reach,
 //! - transparent-edge premultiplied alpha invariant (`0 <= r, g, b <= a <= 1`),
 //! - dark & light themes, emissive accent bounce geometry invariance, and 0-Hz idle.
-#![allow(clippy::unwrap_used)]
 
 use std::cell::Cell;
 
