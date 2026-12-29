@@ -151,7 +151,7 @@ impl<V: View> Driver<V> {
         self.last_view_wants_frame
     }
     /// Returns whether the most recent [`Self::advance`] executed a genuine full `View::build`
-    /// (as opposed to returning `None`, flushing geometry lanes only, or reusing a retained tree).
+    /// (as opposed to returning `None` or reusing a retained tree).
     #[inline]
     #[must_use]
     pub const fn last_advance_full_build(&self) -> bool {
@@ -232,12 +232,6 @@ impl<V: View> Driver<V> {
     #[inline]
     pub fn mark_dirty(&mut self) {
         self.dirty_build = true;
-    }
-    /// Updates a typed Geometry Lane without marking layout or the element tree dirty.
-    /// The next [`Self::advance`] patches only the lane's commands with zero `View::build` or layout work.
-    #[inline]
-    pub fn set_lane(&mut self, id: impl Into<crate::LaneId>, value: crate::LaneValue) {
-        self.ui.set_lane(id, value);
     }
     #[inline]
     pub fn ui_scale(&self) -> f64 {
@@ -333,15 +327,11 @@ impl<V: View> Driver<V> {
             (a, b) => a.or(b),
         }
     }
-    /// Whether the next [`Self::advance`] would render without new input: a dirty tree, dirty geometry lane, an animation, view request, or queued input.
+    /// Whether the next [`Self::advance`] would render without new input: a dirty tree, an animation, view request, or queued input.
     #[inline]
     #[must_use]
     pub fn wants_frame(&self) -> bool {
-        self.dirty_build
-            || self.dirty_layout
-            || self.ui.has_dirty_lanes()
-            || !self.pending.is_empty()
-            || self.view.wants_frame()
+        self.dirty_build || self.dirty_layout || !self.pending.is_empty() || self.view.wants_frame()
     }
     /// Whether any queued input is waiting to run on the next [`Self::advance`].
     #[inline]
@@ -511,22 +501,8 @@ impl<V: View> Driver<V> {
         let blink_due = blink_dl.is_some_and(|dl| self.ui.clock_s() + total_dt >= dl);
         let tip_due = tip_dl.is_some_and(|dl| self.ui.clock_s() + total_dt >= dl);
         let timer_due = blink_due || tip_due;
-        let lanes_dirty = self.ui.has_dirty_lanes();
         let any_dirty = self.dirty_build || self.dirty_layout;
-        if !any_dirty && !changed && !wants && !timer_due && !lanes_dirty && self.pending.is_empty()
-        {
-            if has_timer {
-                self.idle_dt = total_dt;
-            }
-            return None;
-        }
-        if !any_dirty && !changed && !wants && !timer_due && lanes_dirty && self.pending.is_empty()
-        {
-            if self.ui.flush_geometry_lanes() > 0 {
-                self.idle_dt = 0.0;
-                self.ui.tick_clock_only(total_dt);
-                return Some(self.ui.current_frame());
-            }
+        if !any_dirty && !changed && !wants && !timer_due && self.pending.is_empty() {
             if has_timer {
                 self.idle_dt = total_dt;
             }
@@ -560,11 +536,6 @@ impl<V: View> Driver<V> {
                     self.ui.set_last_pointer_silent(scaled_pos);
                 }
                 self.pending.clear();
-                if lanes_dirty && self.ui.flush_geometry_lanes() > 0 {
-                    self.idle_dt = 0.0;
-                    self.ui.tick_clock_only(total_dt);
-                    return Some(self.ui.current_frame());
-                }
                 if has_timer {
                     self.idle_dt = total_dt;
                 }

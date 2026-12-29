@@ -17,7 +17,6 @@ pub mod compute;
 pub(crate) mod draw_hash;
 pub mod dsl;
 pub mod effect;
-pub mod geometry_lane;
 pub mod grip;
 pub mod host;
 pub mod image;
@@ -35,12 +34,11 @@ pub mod viewport;
 pub use dsl::{
     A11y, A11yRole, BorderRamp, El, Fit, Font, GridTrack, Id, Image, ImageFilter, ImageFormat,
     ImageStyle, IntoOutline, MemoToken, Outline, ScrollAxis, TextAlign, TextStr, ValueToneMap,
-    draw_font, geometry_lane, plane_context, text_fmt, text_str,
+    draw_font, plane_context, text_fmt, text_str,
 };
 pub use effect::{
     BlendMode, ColorMatrix, Effect, EffectChain, EffectFn, EffectOp, EffectShaderDesc, ShaderEffect,
 };
-pub use geometry_lane::{LaneDrawFn, LaneId, LaneValue};
 pub use grip::{
     WINDOW_RESIZE_EDGE_THICKNESS, WINDOW_RESIZE_GRIP_SIZE, window_resize_grip,
     window_resize_grip_with_edges,
@@ -107,10 +105,8 @@ pub mod prelude {
 /// Component crates import this. An editor that needs it is missing a component.
 pub mod raw {
     pub use crate::dsl::{
-        CanvasContent, CanvasKey, Focus, MemoToken, canvas, canvas_keyed, canvas_sized,
-        canvas_unit, geometry_lane,
+        CanvasContent, CanvasKey, Focus, MemoToken, canvas, canvas_keyed, canvas_sized, canvas_unit,
     };
-    pub use crate::geometry_lane::{LaneDrawFn, LaneId, LaneValue};
     pub use crate::renderer::{PaintCmd, Pixmap, ResolvedScene, SoftwareRenderer};
     pub use crate::shader::{ShaderData, ShaderResources};
     pub use crate::slot_tree::{DirtyFlags, SlotId, SlotKey, SlotStats};
