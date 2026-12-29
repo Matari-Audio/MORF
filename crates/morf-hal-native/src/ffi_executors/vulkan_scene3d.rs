@@ -196,62 +196,54 @@ impl MappedVulkanBuffer {
         let buffer = vk_res("vkCreateBuffer(scene3d)", unsafe {
             d.create_buffer(&ci, None)
         })?;
-        // SAFETY: live buffer handle on `d`.
-        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
-        let memory = match dev.allocate(
-            d,
-            req,
+        let (req, wants_dedicated) =
+            super::allocator::query_buffer_memory_requirements(d, dev.shared.api_version, buffer);
+        let mem_type = match dev.memory_type(
+            req.memory_type_bits,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         ) {
-            Ok(m) => m,
+            Ok(ty) => ty,
             Err(e) => {
                 // SAFETY: freshly created buffer on `d`, destroyed once on allocation failure.
                 unsafe { d.destroy_buffer(buffer, None) };
                 return Err(e);
             }
         };
-        // SAFETY: fresh buffer and host-coherent memory sized to `req`.
-        if let Err(e) = vk_res("vkBindBufferMemory(scene3d)", unsafe {
-            d.bind_buffer_memory(buffer, memory, 0)
-        }) {
-            // SAFETY: freshly allocated handles on `d`, cleaned up on bind failure.
-            unsafe {
-                d.destroy_buffer(buffer, None);
-                d.free_memory(memory, None);
-            }
-            return Err(e);
-        }
-        // SAFETY: host-visible coherent allocation of `capacity` bytes, mapped once for its lifetime.
-        let mapped = match vk_res("vkMapMemory(scene3d)", unsafe {
-            d.map_memory(memory, 0, capacity as u64, vk::MemoryMapFlags::empty())
-        }) {
-            Ok(ptr) if !ptr.is_null() => ptr.cast::<u8>(),
-            Ok(_) => {
-                // SAFETY: freshly allocated handles on `d`, cleaned up on null map pointer.
-                unsafe {
-                    d.destroy_buffer(buffer, None);
-                    d.free_memory(memory, None);
-                }
-                return Err(FfiError::Backend("vkMapMemory(scene3d) returned null"));
-            }
+        let bound = match dev.shared.lock_allocator().allocate_and_bind_buffer(
+            d,
+            buffer,
+            req,
+            mem_type,
+            true,
+            wants_dedicated,
+        ) {
+            Ok(b) => b,
             Err(e) => {
-                // SAFETY: freshly allocated handles on `d`, cleaned up on map failure.
-                unsafe {
-                    d.destroy_buffer(buffer, None);
-                    d.free_memory(memory, None);
-                }
+                // SAFETY: freshly created buffer on `d`; allocator released memory on bind failure.
+                unsafe { d.destroy_buffer(buffer, None) };
                 return Err(e);
             }
         };
-        // SAFETY: `mapped` points to `capacity` valid writable bytes in host-coherent memory.
-        unsafe { ptr::write_bytes(mapped, 0, capacity) };
+        if bound.mapped_ptr.is_null() {
+            dev.destroy_buffer(
+                d,
+                VulkanBuffer {
+                    buffer,
+                    memory: bound.memory,
+                    capacity,
+                },
+            );
+            return Err(FfiError::Backend("vkMapMemory(scene3d) returned null"));
+        }
+        // SAFETY: `bound.mapped_ptr` points to `capacity` valid writable bytes in host-coherent memory.
+        unsafe { ptr::write_bytes(bound.mapped_ptr, 0, capacity) };
         Ok(Self {
             buf: VulkanBuffer {
                 buffer,
-                memory,
+                memory: bound.memory,
                 capacity,
             },
-            mapped,
+            mapped: bound.mapped_ptr,
         })
     }
 
@@ -1078,9 +1070,13 @@ impl Scene3dExecutor for VulkanDevice {
             None,
         )?;
 
-        let device = &d;
+        let shared = std::sync::Arc::clone(&self.shared);
         let gate = self.device_loss.clone();
-        let guard = |img| gate.guard_images(move || super::destroy_unpublished_image(device, img));
+        let guard = |img| {
+            let shared = std::sync::Arc::clone(&shared);
+            let device = d.clone();
+            gate.guard_images(move || super::destroy_unpublished_image(&shared, &device, img))
+        };
         let mut resolved_guard = guard(resolved_img);
         let mut msaa_color = None;
         let mut depth_image = None;
@@ -2090,19 +2086,29 @@ impl Scene3dExecutor for VulkanDevice {
 
             let cmds = [cmd];
             let si = vk::SubmitInfo::default().command_buffers(&cmds);
-            // SAFETY: executable command buffer and unsignaled `s3d.fence` submitted on graphics queue.
-            let submitted = unsafe { d.queue_submit(self.queue, &[si], s3d.fence) };
-            self.device_loss
-                .check_vk_result("vkQueueSubmit(scene3d)", submitted)?;
+            // Vulkan requires external synchronization on `VkQueue` across all sessions sharing `VkDevice`.
+            let submitted = {
+                let queue_guard = self.shared.lock_queue();
+                // SAFETY: executable command buffer and unsignaled `s3d.fence` submitted on synchronized graphics queue.
+                unsafe { d.queue_submit(*queue_guard, &[si], s3d.fence) }
+            };
+            self.check_vk_result("vkQueueSubmit(scene3d)", submitted)?;
             // SAFETY: `s3d.fence` was just submitted above.
             let waited = unsafe { d.wait_for_fences(&[s3d.fence], true, timeout) };
+            if let Err(r) = waited {
+                self.shared.note_vk_error(r);
+            }
             finalize_scene3d_fence_wait(
                 &self.device_loss,
                 &mut s3d.fence_timed_out,
                 waited,
                 || {
                     // SAFETY: `s3d.fence` is signaled and no longer in use after `wait_for_fences` succeeded.
-                    unsafe { d.reset_fences(&[s3d.fence]) }
+                    let reset = unsafe { d.reset_fences(&[s3d.fence]) };
+                    if let Err(r) = reset {
+                        self.shared.note_vk_error(r);
+                    }
+                    reset
                 },
             )?;
 
