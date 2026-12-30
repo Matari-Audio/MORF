@@ -69,4 +69,17 @@ fn native_x11_start_file_drag_is_rejected_when_external_denied() {
         err, "external file drag denied",
         "native start_file_drag must return external-denied error before touching OS DnD"
     );
+
+    match win.request_clipboard_image() {
+        morf_os::ClipboardImageResponse::Ready(outcome) => {
+            assert_eq!(
+                outcome,
+                morf_os::ClipboardImageOutcome::Denied,
+                "native request_clipboard_image must return Denied when external::denied() is true"
+            );
+        }
+        morf_os::ClipboardImageResponse::Pending(_) => {
+            panic!("native request_clipboard_image must not spawn a worker when denied");
+        }
+    }
 }

@@ -355,3 +355,62 @@ fn headless_set_scale_persists_clamps_and_propagates_to_top_level_children() {
     owner.set_scale(0.05);
     assert_eq!(owner.scale_factor(), 0.25);
 }
+
+#[test]
+fn headless_clipboard_image_read_respects_byte_cap_and_async_jobs() {
+    use morf_os::{
+        ClipboardImage, ClipboardImageJob, ClipboardImageOutcome, ClipboardImagePoll,
+        ClipboardImageResponse,
+    };
+
+    let mut win = NativeWindow::open(ParentWindow::Headless, 120, 80, "ClipImg").expect("open");
+
+    // 1. Default headless clipboard image is Empty (never touches text clipboard).
+    win.clipboard_set("hello text");
+    match win.request_clipboard_image() {
+        ClipboardImageResponse::Ready(outcome) => assert_eq!(outcome, ClipboardImageOutcome::Empty),
+        ClipboardImageResponse::Pending(_) => panic!("headless sync image must not pend"),
+    }
+    assert_eq!(win.clipboard_get().as_deref(), Some("hello text"));
+
+    // 2. Populated PNG returns Image within cap and Oversized when exceeding custom limit.
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    win.set_headless_clipboard_image(Some(ClipboardImage::Png(png.clone())));
+    match win.request_clipboard_image() {
+        ClipboardImageResponse::Ready(outcome) => {
+            assert_eq!(
+                outcome,
+                ClipboardImageOutcome::Image(ClipboardImage::Png(png))
+            );
+        }
+        ClipboardImageResponse::Pending(_) => panic!("expected sync ready"),
+    }
+    match win.request_clipboard_image_with_limit(4) {
+        ClipboardImageResponse::Ready(outcome) => {
+            assert_eq!(outcome, ClipboardImageOutcome::Oversized { limit_bytes: 4 });
+        }
+        ClipboardImageResponse::Pending(_) => panic!("expected sync oversized"),
+    }
+
+    // 3. Async headless job polls Pending -> Ready and reports Failed on worker disconnect.
+    let (tx, rx) = std::sync::mpsc::channel();
+    win.set_headless_pending_clipboard_image(Some(rx));
+    let job = match win.request_clipboard_image() {
+        ClipboardImageResponse::Pending(j) => j,
+        ClipboardImageResponse::Ready(o) => panic!("expected pending job, got {o:?}"),
+    };
+    assert_eq!(job.try_poll(), ClipboardImagePoll::Pending);
+    tx.send(ClipboardImageOutcome::Unsupported).expect("send");
+    assert_eq!(
+        job.try_poll(),
+        ClipboardImagePoll::Ready(ClipboardImageOutcome::Unsupported)
+    );
+
+    let (tx_drop, rx_drop) = std::sync::mpsc::channel::<ClipboardImageOutcome>();
+    let dropped_job = ClipboardImageJob::from_receiver(rx_drop);
+    drop(tx_drop);
+    assert!(matches!(
+        dropped_job.try_poll(),
+        ClipboardImagePoll::Ready(ClipboardImageOutcome::Failed(_))
+    ));
+}

@@ -26,6 +26,10 @@ use crate::slot_tree::{
 };
 use crate::ux::{DEFAULT_TOOLTIP_DELAY_SECS, TooltipController};
 
+pub use morf_core::{
+    ClipboardImage, ClipboardImageDelivery, ClipboardImageFormat, ClipboardImageOutcome,
+    ClipboardImageRequest, ClipboardImageRequestId, DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES,
+};
 pub use morf_interact::{
     Ancestry, Axis, Button, Buttons, DRAG_THRESHOLD, Edit, FINE_DRAG, FileDrag, Gesture, Ime,
     Input, InputState, Key, KeyEvent, KeyPress, Mods, OutboundDragEvent, OutboundDragOutcome,
@@ -95,6 +99,9 @@ pub struct Frame<'a> {
     /// `true` iff the view called [`Ui::request_clipboard`] during this frame and expects
     /// the host to read the OS clipboard and deliver it on the next frame.
     pub request_clipboard: bool,
+    /// Explicit, user-initiated clipboard image read request queued by [`Ui::request_clipboard_image`]
+    /// during this frame.
+    pub request_clipboard_image: Option<ClipboardImageRequest>,
     pub ime: Option<(Vec2, Size)>,
     pub file_drag: Option<(Vec<std::path::PathBuf>, Option<morf_os::dnd::DragPreview>)>,
 }
@@ -378,9 +385,15 @@ pub struct Ui {
     frame_clipboard_out: Option<String>,
     pending_clipboard_request: bool,
     frame_clipboard_request: bool,
+    clipboard_image_req_seq: u64,
+    active_clipboard_image_request: Option<ClipboardImageRequestId>,
+    pending_clipboard_image_request: Option<ClipboardImageRequest>,
+    frame_clipboard_image_request: Option<ClipboardImageRequest>,
+    pending_clipboard_image_delivery: Option<ClipboardImageDelivery>,
     paste_text: Option<String>,
     input_clipboard: Option<String>,
     input_clipboard_ready: bool,
+    input_clipboard_image: Option<ClipboardImageDelivery>,
     colors: ColorTokens,
     /// The plane and accent the element being emitted sits on.
     plane_ctx: PlaneContext,
@@ -934,9 +947,15 @@ impl Ui {
             frame_clipboard_out: None,
             pending_clipboard_request: false,
             frame_clipboard_request: false,
+            clipboard_image_req_seq: 0,
+            active_clipboard_image_request: None,
+            pending_clipboard_image_request: None,
+            frame_clipboard_image_request: None,
+            pending_clipboard_image_delivery: None,
             paste_text: None,
             input_clipboard: None,
             input_clipboard_ready: false,
+            input_clipboard_image: None,
             rects: FastMap::default(),
             surface_flags: FastMap::default(),
             disabled_ids: Vec::new(),
@@ -2579,6 +2598,91 @@ impl Ui {
     pub fn request_clipboard(&mut self) {
         self.pending_clipboard_request = true;
     }
+
+    /// Queues a completed OS clipboard image response to be surfaced on the next frame via
+    /// [`Self::clipboard_image_in`], [`Self::take_clipboard_image`], or
+    /// [`Self::take_clipboard_image_for`].
+    ///
+    /// Rejects stale, invalidated, or superseded deliveries whose `id` does not match the
+    /// currently active request (or while a newer unflushed request is pending). Returns `true`
+    /// when the delivery was accepted.
+    #[inline]
+    pub fn deliver_clipboard_image(&mut self, delivery: ClipboardImageDelivery) -> bool {
+        if !delivery.id.is_valid()
+            || self.pending_clipboard_image_request.is_some()
+            || self.active_clipboard_image_request != Some(delivery.id)
+        {
+            return false;
+        }
+        self.pending_clipboard_image_delivery = Some(delivery);
+        true
+    }
+
+    /// Invalidates all active, pending, and queued clipboard image requests and deliveries
+    /// (called on focus loss, close, cancel, or other staleness boundaries).
+    #[inline]
+    pub fn invalidate_clipboard_image_requests(&mut self) {
+        self.invalidate_clipboard_image_requests_except(None);
+    }
+
+    /// Invalidates queued/active clipboard image deliveries while optionally preserving `keep`
+    /// as the active request ID when a brand-new request was just emitted on the current frame.
+    #[inline]
+    pub fn invalidate_clipboard_image_requests_except(
+        &mut self,
+        keep: Option<ClipboardImageRequestId>,
+    ) {
+        let keep = keep.filter(|id| id.is_valid());
+        self.active_clipboard_image_request = keep;
+        if self
+            .pending_clipboard_image_request
+            .is_some_and(|req| Some(req.id) != keep)
+        {
+            self.pending_clipboard_image_request = None;
+        }
+        if self
+            .pending_clipboard_image_delivery
+            .as_ref()
+            .is_some_and(|d| Some(d.id) != keep)
+        {
+            self.pending_clipboard_image_delivery = None;
+        }
+        if self
+            .input_clipboard_image
+            .as_ref()
+            .is_some_and(|d| Some(d.id) != keep)
+        {
+            self.input_clipboard_image = None;
+        }
+    }
+
+    /// Requests an explicit, user-initiated OS clipboard image read using the default `16 MiB`
+    /// transfer limit ([`DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES`]).
+    ///
+    /// Returns a monotonic non-zero [`ClipboardImageRequestId`] that is echoed back in
+    /// [`Self::take_clipboard_image`] / [`Self::take_clipboard_image_for`] so callers can drop
+    /// stale or superseded responses deterministically.
+    #[inline]
+    pub fn request_clipboard_image(&mut self) -> ClipboardImageRequestId {
+        self.request_clipboard_image_with_limit(DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES)
+    }
+
+    /// Requests an explicit, user-initiated OS clipboard image read with a custom maximum encoded
+    /// transfer byte limit (`max_bytes`).
+    #[inline]
+    pub fn request_clipboard_image_with_limit(
+        &mut self,
+        max_bytes: usize,
+    ) -> ClipboardImageRequestId {
+        let next = self.clipboard_image_req_seq.wrapping_add(1);
+        self.clipboard_image_req_seq = if next == 0 { 1 } else { next };
+        let id = ClipboardImageRequestId::new(self.clipboard_image_req_seq);
+        self.active_clipboard_image_request = Some(id);
+        self.pending_clipboard_image_delivery = None;
+        self.input_clipboard_image = None;
+        self.pending_clipboard_image_request = Some(ClipboardImageRequest { id, max_bytes });
+        id
+    }
     /// Queue a native OS outbound file drag to the host DAW or desktop (delivered on frame end).
     #[inline]
     pub fn drag_files(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) {
@@ -2735,11 +2839,26 @@ impl Ui {
         for code in &self.last_keys_up_codes {
             self.held_physical_keys.retain(|h| h != code);
         }
+        if let Some(prev) = self.input_clipboard_image.take()
+            && self.active_clipboard_image_request == Some(prev.id)
+        {
+            self.active_clipboard_image_request = None;
+        }
+        let next_clipboard_image = self
+            .pending_clipboard_image_delivery
+            .take()
+            .filter(|d| d.id.is_valid() && self.active_clipboard_image_request == Some(d.id));
         (
             self.paste_text,
             self.input_clipboard,
             self.input_clipboard_ready,
-        ) = (input.paste, input.clipboard, input.clipboard_ready);
+            self.input_clipboard_image,
+        ) = (
+            input.paste,
+            input.clipboard,
+            input.clipboard_ready,
+            next_clipboard_image,
+        );
         (self.last_ime, self.last_outbound_drags) = (input.ime, input.outbound_drags);
         match input.files {
             Some(f) => self.files = f.is_active().then_some(f),
@@ -3591,12 +3710,14 @@ impl Ui {
             self.scratch_overlay_pool,
             self.frame_clipboard_out,
             self.frame_clipboard_request,
+            self.frame_clipboard_image_request,
             self.frame_file_drag_out,
         ) = (
             overlay,
             layer_pool,
             self.pending_clipboard.take(),
             std::mem::take(&mut self.pending_clipboard_request),
+            self.pending_clipboard_image_request.take(),
             self.pending_file_drag.take(),
         );
     }
@@ -3608,6 +3729,10 @@ impl Ui {
     #[inline]
     pub(crate) fn take_frame_clipboard_request(&mut self) -> bool {
         std::mem::take(&mut self.frame_clipboard_request)
+    }
+    #[inline]
+    pub(crate) fn take_frame_clipboard_image_request(&mut self) -> Option<ClipboardImageRequest> {
+        self.frame_clipboard_image_request.take()
     }
     #[inline]
     pub fn take_frame_file_drag(
@@ -3625,14 +3750,22 @@ impl Ui {
         edits: Vec<(Id, Edit)>,
         clipboard: Option<String>,
         request_clipboard: bool,
+        request_clipboard_image: Option<ClipboardImageRequest>,
         file_drag: Option<(Vec<std::path::PathBuf>, Option<morf_os::dnd::DragPreview>)>,
     ) {
         (
             self.edits,
             self.frame_clipboard_out,
             self.frame_clipboard_request,
+            self.frame_clipboard_image_request,
             self.frame_file_drag_out,
-        ) = (edits, clipboard, request_clipboard, file_drag);
+        ) = (
+            edits,
+            clipboard,
+            request_clipboard,
+            request_clipboard_image,
+            file_drag,
+        );
     }
 
     pub(crate) fn current_frame(&self) -> Frame<'_> {
@@ -3699,6 +3832,7 @@ impl Ui {
             edits: &self.edits,
             clipboard: self.frame_clipboard_out.clone(),
             request_clipboard: self.frame_clipboard_request,
+            request_clipboard_image: self.frame_clipboard_image_request,
             ime,
             file_drag: self.frame_file_drag_out.clone(),
         }
@@ -5240,6 +5374,7 @@ impl Ui {
         self.edits.clone()
     }
     pub fn cancel(&mut self) {
+        self.invalidate_clipboard_image_requests();
         self.gesture.cancel();
         self.held_keys.clear();
         self.held_physical_keys.clear();
@@ -5319,6 +5454,48 @@ impl Ui {
         } else {
             None
         }
+    }
+
+    /// Borrows this frame's incoming clipboard image delivery, if any.
+    #[inline]
+    #[must_use]
+    pub fn clipboard_image_in(&self) -> Option<&ClipboardImageDelivery> {
+        self.input_clipboard_image
+            .as_ref()
+            .filter(|d| d.id.is_valid() && self.active_clipboard_image_request == Some(d.id))
+    }
+
+    /// Consumes this frame's incoming clipboard image delivery, if any.
+    #[inline]
+    pub fn take_clipboard_image(&mut self) -> Option<ClipboardImageDelivery> {
+        let delivery = self
+            .input_clipboard_image
+            .take()
+            .filter(|d| d.id.is_valid() && self.active_clipboard_image_request == Some(d.id));
+        if delivery.is_some() {
+            self.active_clipboard_image_request = None;
+        }
+        delivery
+    }
+
+    /// Consumes this frame's incoming clipboard image outcome ONLY when its request identifier
+    /// matches `id` (and `id.is_valid()`). Leaves deliveries for other request IDs untouched.
+    #[inline]
+    pub fn take_clipboard_image_for(
+        &mut self,
+        id: ClipboardImageRequestId,
+    ) -> Option<ClipboardImageOutcome> {
+        if !id.is_valid()
+            || self.active_clipboard_image_request != Some(id)
+            || self
+                .input_clipboard_image
+                .as_ref()
+                .is_none_or(|d| d.id != id)
+        {
+            return None;
+        }
+        self.active_clipboard_image_request = None;
+        self.input_clipboard_image.take().map(|d| d.outcome)
     }
     /// This frame's IME events.
     #[inline]
@@ -7212,5 +7389,76 @@ mod clipboard_write_seq_tests {
         ui.begin_frame(Input::default(), vp, 0.016);
         assert_eq!(ui.take_clipboard_write_result_for(seq_a), None);
         assert_eq!(ui.take_clipboard_write_result_for(seq_b), Some(false));
+    }
+
+    #[test]
+    fn clipboard_image_request_ids_are_monotonic_and_isolated() {
+        let mut ui = Ui::default();
+        let vp = Size::new(200.0, 100.0);
+
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let id_a = ui.request_clipboard_image();
+        assert!(id_a.is_valid());
+        let frame_a = ui.end_frame(block(10.0, 10.0));
+        assert_eq!(
+            frame_a.request_clipboard_image,
+            Some(ClipboardImageRequest {
+                id: id_a,
+                max_bytes: DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES,
+            })
+        );
+
+        ui.begin_frame(Input::default(), vp, 0.016);
+        let id_b = ui.request_clipboard_image_with_limit(2048);
+        assert!(id_b > id_a);
+        let frame_b = ui.end_frame(block(10.0, 10.0));
+        assert_eq!(
+            frame_b.request_clipboard_image,
+            Some(ClipboardImageRequest {
+                id: id_b,
+                max_bytes: 2048,
+            })
+        );
+
+        // Stale delivery for superseded `id_a` must be rejected at delivery time.
+        assert!(!ui.deliver_clipboard_image(ClipboardImageDelivery {
+            id: id_a,
+            outcome: ClipboardImageOutcome::Image(ClipboardImage::Png(vec![9, 9, 9])),
+        }));
+
+        // Delivery for active `id_b` is accepted, and must NOT be consumed by stale `id_a` or 0.
+        assert!(ui.deliver_clipboard_image(ClipboardImageDelivery {
+            id: id_b,
+            outcome: ClipboardImageOutcome::Image(ClipboardImage::Png(vec![1, 2, 3])),
+        }));
+        ui.begin_frame(Input::default(), vp, 0.016);
+        assert_eq!(
+            ui.take_clipboard_image_for(ClipboardImageRequestId::new(0)),
+            None
+        );
+        assert_eq!(ui.take_clipboard_image_for(id_a), None);
+        assert_eq!(
+            ui.take_clipboard_image_for(id_b),
+            Some(ClipboardImageOutcome::Image(ClipboardImage::Png(vec![
+                1, 2, 3
+            ])))
+        );
+        assert_eq!(ui.take_clipboard_image_for(id_b), None);
+
+        // Invalidation clears an already-queued delivery before begin_frame can surface it.
+        let id_c = ui.request_clipboard_image();
+        let _ = ui.end_frame(block(10.0, 10.0));
+        assert!(ui.deliver_clipboard_image(ClipboardImageDelivery {
+            id: id_c,
+            outcome: ClipboardImageOutcome::Image(ClipboardImage::Png(vec![4, 5, 6])),
+        }));
+        ui.invalidate_clipboard_image_requests();
+        ui.begin_frame(Input::default(), vp, 0.016);
+        assert_eq!(ui.clipboard_image_in(), None);
+        assert_eq!(ui.take_clipboard_image(), None);
+        assert!(!ui.deliver_clipboard_image(ClipboardImageDelivery {
+            id: id_c,
+            outcome: ClipboardImageOutcome::Image(ClipboardImage::Png(vec![4, 5, 6])),
+        }));
     }
 }

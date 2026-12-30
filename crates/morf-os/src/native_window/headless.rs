@@ -17,6 +17,9 @@ pub(super) struct HeadlessState {
     pub(super) clipboard_set_override: Option<bool>,
     pub(super) pending_clipboard_rx:
         std::sync::Mutex<std::collections::VecDeque<super::ClipboardJob>>,
+    pub(super) clipboard_image: morf_core::ClipboardImageOutcome,
+    pub(super) pending_clipboard_image_rx:
+        std::sync::Mutex<std::collections::VecDeque<super::ClipboardImageJob>>,
     pub(super) queue: NativeInputQueue,
     pub(super) ime_cursor_rect: Option<crate::LogicalRect>,
     pub(super) outbound_drags: Vec<(Vec<std::path::PathBuf>, Option<crate::dnd::DragPreview>)>,
@@ -68,6 +71,8 @@ impl HeadlessState {
             clipboard: None,
             clipboard_set_override: None,
             pending_clipboard_rx: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            clipboard_image: morf_core::ClipboardImageOutcome::Empty,
+            pending_clipboard_image_rx: std::sync::Mutex::new(std::collections::VecDeque::new()),
             queue: NativeInputQueue::new(),
             ime_cursor_rect: None,
             outbound_drags: Vec::new(),

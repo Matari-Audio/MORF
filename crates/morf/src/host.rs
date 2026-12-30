@@ -333,6 +333,33 @@ impl<V: View> Driver<V> {
     pub fn wants_frame(&self) -> bool {
         self.dirty_build || self.dirty_layout || !self.pending.is_empty() || self.view.wants_frame()
     }
+    /// Delivers a completed OS clipboard image response to the view and schedules a build frame
+    /// when the delivery matches the currently active request.
+    #[inline]
+    pub fn deliver_clipboard_image(&mut self, delivery: crate::ClipboardImageDelivery) -> bool {
+        if self.ui.deliver_clipboard_image(delivery) {
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Invalidates all pending/queued clipboard image requests and deliveries on the hosted UI.
+    #[inline]
+    pub fn invalidate_clipboard_image_requests(&mut self) {
+        self.ui.invalidate_clipboard_image_requests();
+    }
+
+    /// Invalidates stale clipboard image deliveries while preserving `keep` as the active request.
+    #[inline]
+    pub fn invalidate_clipboard_image_requests_except(
+        &mut self,
+        keep: Option<crate::ClipboardImageRequestId>,
+    ) {
+        self.ui.invalidate_clipboard_image_requests_except(keep);
+    }
+
     /// Whether any queued input is waiting to run on the next [`Self::advance`].
     #[inline]
     #[must_use]
@@ -617,8 +644,14 @@ impl<V: View> Driver<V> {
                 self.last_advance_text_edit_consumed = self.ui.text_edit_consumed();
                 self.last_advance_multi_click = self.ui.had_multi_click();
             } else {
-                let (mut all_edits, mut last_clip, mut any_clip_req, mut last_drag, z) =
-                    (Vec::new(), None, false, None, self.zoom as f32);
+                let (
+                    mut all_edits,
+                    mut last_clip,
+                    mut any_clip_req,
+                    mut last_clip_img_req,
+                    mut last_drag,
+                    z,
+                ) = (Vec::new(), None, false, None, None, self.zoom as f32);
                 while let Some(mut input) = self.pending.pop_front() {
                     if is_pure_drag(&input) {
                         while let Some(next) = self.pending.front()
@@ -659,12 +692,20 @@ impl<V: View> Driver<V> {
                         last_clip = Some(c);
                     }
                     any_clip_req |= self.ui.take_frame_clipboard_request();
+                    if let Some(req) = self.ui.take_frame_clipboard_image_request() {
+                        last_clip_img_req = Some(req);
+                    }
                     if let Some(d) = self.ui.take_frame_file_drag() {
                         last_drag = Some(d);
                     }
                 }
-                self.ui
-                    .restore_batch_outputs(all_edits, last_clip, any_clip_req, last_drag);
+                self.ui.restore_batch_outputs(
+                    all_edits,
+                    last_clip,
+                    any_clip_req,
+                    last_clip_img_req,
+                    last_drag,
+                );
             }
         }
 

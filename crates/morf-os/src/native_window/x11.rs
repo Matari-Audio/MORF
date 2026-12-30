@@ -1309,6 +1309,125 @@ impl IncrAssembler {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct X11ClipboardImageAtoms {
+    pub(super) image_png: u32,
+    pub(super) targets: u32,
+    pub(super) atom: u32,
+    pub(super) incr: u32,
+}
+
+/// Parses an X11 `TARGETS` selection property (`ATOM` array, 32-bit format) into atom IDs.
+pub(super) fn parse_x11_targets(
+    actual_type: u32,
+    actual_fmt: u8,
+    bytes: &[u8],
+    atoms: X11ClipboardImageAtoms,
+) -> Option<Vec<u32>> {
+    if actual_fmt != 32 || actual_type == 0 || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let valid_type = (atoms.atom != 0 && actual_type == atoms.atom)
+        || (atoms.targets != 0 && actual_type == atoms.targets);
+    if !valid_type {
+        return None;
+    }
+    Some(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_ne_bytes)
+            .collect(),
+    )
+}
+
+/// Pure, bounded ICCCM `INCR` chunk assembler for binary X11 clipboard images (`image/png`).
+#[derive(Debug)]
+pub(super) struct ImageIncrAssembler {
+    buf: Vec<u8>,
+    expected_type: u32,
+    max_bytes: usize,
+}
+
+impl ImageIncrAssembler {
+    pub(super) fn new(expected_type: u32, max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            expected_type,
+            max_bytes,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub(super) fn check_size_hint(
+        &self,
+        hint_bytes: usize,
+    ) -> Result<(), morf_core::ClipboardImageOutcome> {
+        if hint_bytes > self.max_bytes {
+            Err(morf_core::ClipboardImageOutcome::Oversized {
+                limit_bytes: self.max_bytes,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn push_chunk(
+        &mut self,
+        actual_type: u32,
+        actual_fmt: u8,
+        chunk: &[u8],
+    ) -> Result<bool, morf_core::ClipboardImageOutcome> {
+        use morf_core::ClipboardImageOutcome;
+        // Validate property existence, 8-bit format, and expected target type BEFORE treating a
+        // zero-length reply as ICCCM `INCR` EOF so missing properties or wrong-type empty chunks
+        // can never silently terminate the stream and return truncated PNG bytes.
+        if actual_type == 0 {
+            return Err(ClipboardImageOutcome::Failed(
+                "X11 INCR image property missing before transfer completed".into(),
+            ));
+        }
+        if actual_fmt != 8 {
+            return Err(ClipboardImageOutcome::Failed(
+                "X11 INCR image chunk had non-8-bit format".into(),
+            ));
+        }
+        if actual_type != self.expected_type {
+            return Err(if self.buf.is_empty() {
+                ClipboardImageOutcome::Unsupported
+            } else {
+                ClipboardImageOutcome::Failed(
+                    "X11 INCR image property type changed mid-transfer".into(),
+                )
+            });
+        }
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        if self.buf.len().saturating_add(chunk.len()) > self.max_bytes {
+            return Err(ClipboardImageOutcome::Oversized {
+                limit_bytes: self.max_bytes,
+            });
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(true)
+    }
+
+    pub(super) fn finish(self) -> morf_core::ClipboardImageOutcome {
+        use morf_core::{ClipboardImage, ClipboardImageOutcome};
+        if self.buf.is_empty() {
+            ClipboardImageOutcome::Empty
+        } else {
+            ClipboardImageOutcome::Image(ClipboardImage::Png(self.buf))
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct XcbVoidCookie {
@@ -3150,6 +3269,385 @@ fn read_selection(
     ClipboardReadResult::Ready(None)
 }
 
+fn read_x11_property_bounded(
+    conn: &impl x11rb::connection::Connection,
+    win: u32,
+    prop: u32,
+    max_bytes: usize,
+    delete_after: bool,
+) -> Result<(u32, u8, Vec<u8>), morf_core::ClipboardImageOutcome> {
+    use morf_core::ClipboardImageOutcome;
+    use x11rb::errors::ReplyError;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+
+    // Peek type, format, and exact byte length BEFORE transferring or allocating property data.
+    let peek = conn
+        .get_property(false, win, prop, AtomEnum::ANY, 0, 0)
+        .map_err(ReplyError::from)
+        .and_then(|c| c.reply())
+        .map_err(|e| ClipboardImageOutcome::Failed(format!("X11 GetProperty peek failed: {e}")))?;
+    let total_bytes = peek.bytes_after as usize;
+    if total_bytes > max_bytes {
+        if delete_after {
+            let _ = conn.delete_property(win, prop);
+            let _ = conn.flush();
+        }
+        return Err(ClipboardImageOutcome::Oversized {
+            limit_bytes: max_bytes,
+        });
+    }
+    if total_bytes == 0 {
+        if delete_after && peek.type_ != 0 {
+            let _ = conn.delete_property(win, prop);
+            let _ = conn.flush();
+        }
+        return Ok((peek.type_, peek.format, Vec::new()));
+    }
+
+    let mut out = Vec::with_capacity(total_bytes);
+    let mut long_offset = 0u32;
+    const WINDOW_WORDS: u32 = 262_144; // 1 MiB per GetProperty round-trip
+    loop {
+        let reply = conn
+            .get_property(false, win, prop, AtomEnum::ANY, long_offset, WINDOW_WORDS)
+            .map_err(ReplyError::from)
+            .and_then(|c| c.reply())
+            .map_err(|e| ClipboardImageOutcome::Failed(format!("X11 GetProperty failed: {e}")))?;
+        if reply.type_ != peek.type_ || reply.format != peek.format {
+            if delete_after {
+                let _ = conn.delete_property(win, prop);
+                let _ = conn.flush();
+            }
+            return Err(ClipboardImageOutcome::Failed(
+                "X11 property mutated during transfer".into(),
+            ));
+        }
+        if out.len().saturating_add(reply.value.len()) > max_bytes {
+            if delete_after {
+                let _ = conn.delete_property(win, prop);
+                let _ = conn.flush();
+            }
+            return Err(ClipboardImageOutcome::Oversized {
+                limit_bytes: max_bytes,
+            });
+        }
+        out.extend_from_slice(&reply.value);
+        if reply.bytes_after == 0 {
+            break;
+        }
+        if reply.value.is_empty() || !reply.value.len().is_multiple_of(4) {
+            if delete_after {
+                let _ = conn.delete_property(win, prop);
+                let _ = conn.flush();
+            }
+            return Err(ClipboardImageOutcome::Failed(
+                "X11 property chunk misaligned".into(),
+            ));
+        }
+        let Some(next_offset) = long_offset.checked_add((reply.value.len() / 4) as u32) else {
+            if delete_after {
+                let _ = conn.delete_property(win, prop);
+                let _ = conn.flush();
+            }
+            return Err(ClipboardImageOutcome::Oversized {
+                limit_bytes: max_bytes,
+            });
+        };
+        long_offset = next_offset;
+    }
+    if delete_after {
+        let _ = conn.delete_property(win, prop);
+        let _ = conn.flush();
+    }
+    Ok((peek.type_, peek.format, out))
+}
+
+fn read_selection_image(
+    selection: u32,
+    prop: u32,
+    atoms: X11ClipboardImageAtoms,
+    max_bytes: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> morf_core::ClipboardImageOutcome {
+    use morf_core::{ClipboardImage, ClipboardImageOutcome};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    use x11rb::{
+        connection::Connection,
+        errors::ReplyError,
+        protocol::{Event, xproto::*},
+    };
+
+    const TARGETS_TIMEOUT: Duration = Duration::from_millis(250);
+    const INITIAL_IMAGE_TIMEOUT: Duration = Duration::from_millis(1_500);
+    const INCR_CHUNK_TIMEOUT: Duration = Duration::from_millis(1_500);
+    const INCR_TOTAL_TIMEOUT: Duration = Duration::from_millis(5_000);
+    const MAX_TARGETS_BYTES: usize = 64 * 1024;
+
+    if cancel.load(Ordering::Acquire) {
+        return ClipboardImageOutcome::Failed("clipboard image transfer cancelled".into());
+    }
+    let Ok((conn, screen)) = x11rb::connect(None) else {
+        return ClipboardImageOutcome::Failed("failed to connect to X11 display".into());
+    };
+    let Ok(win) = conn.generate_id() else {
+        return ClipboardImageOutcome::Failed("failed to allocate X11 requestor window".into());
+    };
+    if conn
+        .create_window(
+            0,
+            win,
+            conn.setup().roots[screen].root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .is_err()
+    {
+        return ClipboardImageOutcome::Failed("failed to create X11 requestor window".into());
+    }
+
+    let mut pfd = PollFd {
+        fd: conn.stream().as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+
+    let wait_selection_notify =
+        |pfd: &mut PollFd, target: u32, timeout: Duration| -> Result<u32, ClipboardImageOutcome> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(ClipboardImageOutcome::Failed(
+                        "clipboard image transfer cancelled".into(),
+                    ));
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(ClipboardImageOutcome::Timeout);
+                };
+                let Ok(ev) = conn.poll_for_event() else {
+                    return Err(ClipboardImageOutcome::Failed(
+                        "X11 clipboard connection error".into(),
+                    ));
+                };
+                match ev {
+                    Some(Event::SelectionNotify(e))
+                        if e.requestor == win && e.selection == selection && e.target == target =>
+                    {
+                        return Ok(e.property);
+                    }
+                    Some(_) => continue,
+                    None => {
+                        // SAFETY: `pfd` borrows the worker's live X11 socket descriptor.
+                        let rc = unsafe { poll(pfd, 1, rem.as_millis().clamp(1, 20) as c_int) };
+                        if rc < 0
+                            && std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        if rc < 0 {
+                            return Err(ClipboardImageOutcome::Failed(
+                                "X11 clipboard poll error".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+
+    let owner_is_gone = || {
+        conn.get_selection_owner(selection)
+            .map_err(ReplyError::from)
+            .and_then(|c| c.reply())
+            .is_ok_and(|r| r.owner == 0)
+    };
+
+    // 1. Query CLIPBOARD TARGETS first to distinguish unsupported content without forcing
+    //    unnecessary conversion or confusing empty/non-image clipboards with errors.
+    if conn
+        .convert_selection(win, selection, atoms.targets, prop, 0u32)
+        .is_err()
+        || conn.flush().is_err()
+    {
+        return ClipboardImageOutcome::Failed("failed to query X11 clipboard TARGETS".into());
+    }
+    match wait_selection_notify(&mut pfd, atoms.targets, TARGETS_TIMEOUT) {
+        Ok(0) => {
+            return if owner_is_gone() {
+                ClipboardImageOutcome::Empty
+            } else {
+                ClipboardImageOutcome::Unsupported
+            };
+        }
+        Ok(ret_prop) if ret_prop == prop => {
+            match read_x11_property_bounded(&conn, win, prop, MAX_TARGETS_BYTES, true) {
+                Ok((ty, fmt, bytes)) => {
+                    let Some(targets) = parse_x11_targets(ty, fmt, &bytes, atoms) else {
+                        return ClipboardImageOutcome::Unsupported;
+                    };
+                    if !targets.contains(&atoms.image_png) {
+                        return if targets.is_empty() && owner_is_gone() {
+                            ClipboardImageOutcome::Empty
+                        } else {
+                            ClipboardImageOutcome::Unsupported
+                        };
+                    }
+                }
+                Err(ClipboardImageOutcome::Oversized { .. }) => {
+                    return ClipboardImageOutcome::Unsupported;
+                }
+                Err(err) => return err,
+            }
+        }
+        Ok(_) => {
+            return ClipboardImageOutcome::Failed(
+                "unexpected X11 property in TARGETS reply".into(),
+            );
+        }
+        Err(err) => return err,
+    }
+
+    // 2. Request `image/png`.
+    if conn
+        .convert_selection(win, selection, atoms.image_png, prop, 0u32)
+        .is_err()
+        || conn.flush().is_err()
+    {
+        return ClipboardImageOutcome::Failed("failed to request X11 image/png selection".into());
+    }
+    match wait_selection_notify(&mut pfd, atoms.image_png, INITIAL_IMAGE_TIMEOUT) {
+        Ok(0) => {
+            return if owner_is_gone() {
+                ClipboardImageOutcome::Empty
+            } else {
+                ClipboardImageOutcome::Unsupported
+            };
+        }
+        Ok(ret_prop) if ret_prop != prop => {
+            return ClipboardImageOutcome::Failed(
+                "unexpected X11 property in image/png reply".into(),
+            );
+        }
+        Ok(_) => {}
+        Err(err) => return err,
+    }
+
+    // 3. Peek response property to handle either direct transfer or ICCCM `INCR` handshake.
+    let Ok(peek) = conn
+        .get_property(false, win, prop, AtomEnum::ANY, 0, 0)
+        .map_err(ReplyError::from)
+        .and_then(|c| c.reply())
+    else {
+        return ClipboardImageOutcome::Failed("X11 image property peek failed".into());
+    };
+    if peek.type_ == 0 {
+        let _ = conn.delete_property(win, prop);
+        let _ = conn.flush();
+        return ClipboardImageOutcome::Empty;
+    }
+
+    if atoms.incr != 0 && peek.type_ == atoms.incr {
+        // Delete the INCR property (reading its optional 32-bit lower-bound size hint) to start
+        // the chunked transfer handshake.
+        let mut assembler = ImageIncrAssembler::new(atoms.image_png, max_bytes);
+        if let Ok(hint_reply) = conn
+            .get_property(true, win, prop, AtomEnum::ANY, 0, 1)
+            .map_err(ReplyError::from)
+            .and_then(|c| c.reply())
+            && hint_reply.format == 32
+            && hint_reply.value.len() >= 4
+        {
+            let hint = u32::from_ne_bytes([
+                hint_reply.value[0],
+                hint_reply.value[1],
+                hint_reply.value[2],
+                hint_reply.value[3],
+            ]) as usize;
+            if let Err(err) = assembler.check_size_hint(hint) {
+                let _ = conn.flush();
+                return err;
+            }
+        }
+        let _ = conn.flush();
+
+        let total_deadline = Instant::now() + INCR_TOTAL_TIMEOUT;
+        let mut chunk_deadline = Instant::now() + INCR_CHUNK_TIMEOUT;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                let _ = conn.delete_property(win, prop);
+                let _ = conn.flush();
+                return ClipboardImageOutcome::Failed("clipboard image transfer cancelled".into());
+            }
+            let now = Instant::now();
+            let effective_deadline = total_deadline.min(chunk_deadline);
+            let Some(rem) = effective_deadline.checked_duration_since(now) else {
+                let _ = conn.delete_property(win, prop);
+                let _ = conn.flush();
+                return ClipboardImageOutcome::Timeout;
+            };
+            let Ok(ev) = conn.poll_for_event() else {
+                return ClipboardImageOutcome::Failed("X11 INCR connection error".into());
+            };
+            match ev {
+                Some(Event::PropertyNotify(e))
+                    if e.window == win && e.atom == prop && e.state == Property::NEW_VALUE =>
+                {
+                    let budget = max_bytes.saturating_sub(assembler.len());
+                    let (ty, fmt, chunk) =
+                        match read_x11_property_bounded(&conn, win, prop, budget, true) {
+                            Ok(data) => data,
+                            Err(ClipboardImageOutcome::Oversized { .. }) => {
+                                return ClipboardImageOutcome::Oversized {
+                                    limit_bytes: max_bytes,
+                                };
+                            }
+                            Err(err) => return err,
+                        };
+                    match assembler.push_chunk(ty, fmt, &chunk) {
+                        Ok(false) => return assembler.finish(),
+                        Ok(true) => {
+                            chunk_deadline = Instant::now() + INCR_CHUNK_TIMEOUT;
+                        }
+                        Err(err) => return err,
+                    }
+                }
+                Some(_) => continue,
+                None => {
+                    // SAFETY: `pfd` borrows the worker's live X11 socket descriptor.
+                    let rc = unsafe { poll(&mut pfd, 1, rem.as_millis().clamp(1, 20) as c_int) };
+                    if rc < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    if rc < 0 {
+                        let _ = conn.delete_property(win, prop);
+                        let _ = conn.flush();
+                        return ClipboardImageOutcome::Failed("X11 INCR poll error".into());
+                    }
+                }
+            }
+        }
+    }
+
+    if peek.type_ != atoms.image_png || peek.format != 8 {
+        let _ = conn.delete_property(win, prop);
+        let _ = conn.flush();
+        return ClipboardImageOutcome::Unsupported;
+    }
+    match read_x11_property_bounded(&conn, win, prop, max_bytes, true) {
+        Ok((_, _, bytes)) if bytes.is_empty() => ClipboardImageOutcome::Empty,
+        Ok((_, _, bytes)) => ClipboardImageOutcome::Image(ClipboardImage::Png(bytes)),
+        Err(err) => err,
+    }
+}
+
 struct PendingDrop {
     source: c_ulong,
     reply: c_ulong,
@@ -3202,6 +3700,7 @@ pub(super) struct X11Window {
     atom_clipboard: c_ulong,
     atom_utf8: c_ulong,
     atom_text_plain_utf8: c_ulong,
+    atom_image_png: c_ulong,
     atom_incr: c_ulong,
     atom_targets: c_ulong,
     atom_atom: c_ulong,
@@ -3582,6 +4081,7 @@ impl X11Window {
             atom_clipboard,
             atom_utf8,
             atom_text_plain_utf8,
+            atom_image_png,
             atom_incr,
             atom_targets,
             atom_atom,
@@ -3591,6 +4091,7 @@ impl X11Window {
             intern(b"CLIPBOARD\0"),
             intern(b"UTF8_STRING\0"),
             intern(b"text/plain;charset=utf-8\0"),
+            intern(b"image/png\0"),
             intern(b"INCR\0"),
             intern(b"TARGETS\0"),
             intern(b"ATOM\0"),
@@ -4294,6 +4795,7 @@ impl X11Window {
             atom_clipboard,
             atom_utf8,
             atom_text_plain_utf8,
+            atom_image_png,
             atom_incr,
             atom_targets,
             atom_atom,
@@ -5060,6 +5562,18 @@ impl X11Window {
             incr: self.atom_incr,
         }
     }
+    fn clipboard_image_atoms(&self) -> X11ClipboardImageAtoms {
+        X11ClipboardImageAtoms {
+            image_png: self.atom_image_png as u32,
+            targets: self.atom_targets as u32,
+            atom: if self.atom_atom != 0 {
+                self.atom_atom as u32
+            } else {
+                4
+            },
+            incr: self.atom_incr as u32,
+        }
+    }
     pub(super) fn scale_factor(&self) -> f64 {
         self.scale_state.effective()
     }
@@ -5243,6 +5757,36 @@ impl X11Window {
             self.clipboard_atoms(),
         );
         super::ClipboardRead::Remote(Box::new(move || read_selection(selection, prop, atoms)))
+    }
+
+    pub(super) fn clipboard_image_read(&self, max_bytes: usize) -> super::ClipboardImageRead {
+        use morf_core::ClipboardImageOutcome;
+        if self.destroyed || self.disconnected {
+            return super::ClipboardImageRead::Ready(ClipboardImageOutcome::Failed(
+                "X11 display disconnected".into(),
+            ));
+        }
+        if self.atom_clipboard == 0 || self.atom_image_png == 0 || self.atom_targets == 0 {
+            return super::ClipboardImageRead::Ready(ClipboardImageOutcome::Unsupported);
+        }
+        if let Some(owner) = self.fns.get_sel_owner {
+            // SAFETY: the display is live and used on its owning thread.
+            match unsafe { owner(self.dpy, self.atom_clipboard) } {
+                0 => return super::ClipboardImageRead::Ready(ClipboardImageOutcome::Empty),
+                id if id == self.win => {
+                    return super::ClipboardImageRead::Ready(ClipboardImageOutcome::Unsupported);
+                }
+                _ => {}
+            }
+        }
+        let (selection, prop, atoms) = (
+            self.atom_clipboard as u32,
+            self.atom_prop as u32,
+            self.clipboard_image_atoms(),
+        );
+        super::ClipboardImageRead::Remote(Box::new(move |cancel| {
+            read_selection_image(selection, prop, atoms, max_bytes, &cancel)
+        }))
     }
 
     pub(super) fn clipboard_set(&mut self, text: &str) -> bool {
@@ -7893,6 +8437,97 @@ mod tests {
             Err(()),
             "INCR > 1 MiB must be rejected"
         );
+    }
+
+    #[test]
+    fn x11_clipboard_image_targets_and_incr_state_machine() {
+        use morf_core::{ClipboardImage, ClipboardImageOutcome};
+
+        let atoms = X11ClipboardImageAtoms {
+            image_png: 500,
+            targets: 501,
+            atom: 4,
+            incr: 502,
+        };
+
+        // 1. TARGETS parsing validates ATOM/TARGETS type, 32-bit format, and alignment.
+        let mut raw_targets = Vec::new();
+        for a in [501u32, 100u32, 500u32] {
+            raw_targets.extend_from_slice(&a.to_ne_bytes());
+        }
+        assert_eq!(
+            parse_x11_targets(4, 32, &raw_targets, atoms),
+            Some(vec![501, 100, 500])
+        );
+        assert_eq!(
+            parse_x11_targets(501, 32, &raw_targets, atoms),
+            Some(vec![501, 100, 500])
+        );
+        assert_eq!(parse_x11_targets(4, 8, &raw_targets, atoms), None);
+        assert_eq!(parse_x11_targets(999, 32, &raw_targets, atoms), None);
+        assert_eq!(parse_x11_targets(4, 32, &[1, 2, 3], atoms), None);
+
+        // 2. INCR multi-chunk binary PNG assembly succeeds with non-UTF-8 bytes.
+        let mut incr = ImageIncrAssembler::new(500, 1024);
+        assert!(incr.check_size_hint(512).is_ok());
+        assert_eq!(
+            incr.check_size_hint(1025),
+            Err(ClipboardImageOutcome::Oversized { limit_bytes: 1024 })
+        );
+        assert_eq!(incr.push_chunk(500, 8, &[0x89, b'P', b'N', b'G']), Ok(true));
+        assert_eq!(incr.push_chunk(500, 8, &[0xFF, 0xFE, 0x00, 0x01]), Ok(true));
+        assert_eq!(incr.push_chunk(500, 8, &[]), Ok(false));
+        assert_eq!(
+            incr.finish(),
+            ClipboardImageOutcome::Image(ClipboardImage::Png(vec![
+                0x89, b'P', b'N', b'G', 0xFF, 0xFE, 0x00, 0x01
+            ]))
+        );
+
+        // 3. Oversized chunk returns Oversized with configured limit.
+        let mut capped = ImageIncrAssembler::new(500, 6);
+        assert_eq!(capped.push_chunk(500, 8, &[1, 2, 3, 4]), Ok(true));
+        assert_eq!(
+            capped.push_chunk(500, 8, &[5, 6, 7]),
+            Err(ClipboardImageOutcome::Oversized { limit_bytes: 6 })
+        );
+
+        // 4. Wrong type -> Unsupported; non-8-bit format -> Failed; empty EOF -> Empty.
+        let mut wrong_ty = ImageIncrAssembler::new(500, 64);
+        assert_eq!(
+            wrong_ty.push_chunk(999, 8, b"hello"),
+            Err(ClipboardImageOutcome::Unsupported)
+        );
+        let mut wrong_fmt = ImageIncrAssembler::new(500, 64);
+        assert!(matches!(
+            wrong_fmt.push_chunk(500, 32, &[0, 0, 0, 1]),
+            Err(ClipboardImageOutcome::Failed(_))
+        ));
+        let empty = ImageIncrAssembler::new(500, 64);
+        assert_eq!(empty.finish(), ClipboardImageOutcome::Empty);
+
+        // 5. Missing property (type=0, fmt=0, len=0), wrong-type empty chunk, or wrong-format
+        //    empty chunk after partial data must NEVER be accepted as clean INCR EOF.
+        let mut missing_eof = ImageIncrAssembler::new(500, 64);
+        assert_eq!(missing_eof.push_chunk(500, 8, &[0x89, b'P']), Ok(true));
+        assert!(matches!(
+            missing_eof.push_chunk(0, 0, &[]),
+            Err(ClipboardImageOutcome::Failed(_))
+        ));
+
+        let mut wrong_ty_eof = ImageIncrAssembler::new(500, 64);
+        assert_eq!(wrong_ty_eof.push_chunk(500, 8, &[0x89, b'P']), Ok(true));
+        assert!(matches!(
+            wrong_ty_eof.push_chunk(999, 8, &[]),
+            Err(ClipboardImageOutcome::Failed(_))
+        ));
+
+        let mut wrong_fmt_eof = ImageIncrAssembler::new(500, 64);
+        assert_eq!(wrong_fmt_eof.push_chunk(500, 8, &[0x89, b'P']), Ok(true));
+        assert!(matches!(
+            wrong_fmt_eof.push_chunk(500, 32, &[]),
+            Err(ClipboardImageOutcome::Failed(_))
+        ));
     }
 
     #[test]
