@@ -508,17 +508,31 @@ impl PathTiles {
             if self.cut.is_empty() {
                 continue;
             }
+            // The left-of-tile set only grows within one row. Reuse its sorted
+            // winding events until the next edge crosses the left boundary.
+            let mut next_edge = f32::NEG_INFINITY;
             for tx in (x0..x1).step_by(PATH_TILE as usize) {
                 let (fx0, fx1) = (tx as f32, (tx + PATH_TILE).min(x1) as f32);
                 let (cx0, cx1) = (fx0 - 0.5, fx1 + 0.5);
                 let first = self.records.len();
-                self.events.clear();
+                let rebuild = cx0 >= next_edge;
+                if rebuild {
+                    self.events.clear();
+                    next_edge = f32::INFINITY;
+                }
                 for &(lo, hi, c) in &self.cut {
                     if hi <= cx0 {
-                        let s = if c[3] > c[1] { 1.0 } else { -1.0 };
-                        self.events
-                            .extend([(c[1].min(c[3]), s), (c[1].max(c[3]), -s)]);
-                    } else if lo < cx1 {
+                        if rebuild {
+                            let s = if c[3] > c[1] { 1.0 } else { -1.0 };
+                            self.events
+                                .extend([(c[1].min(c[3]), s), (c[1].max(c[3]), -s)]);
+                        }
+                        continue;
+                    }
+                    if rebuild {
+                        next_edge = next_edge.min(hi);
+                    }
+                    if lo < cx1 {
                         self.records.push(GpuStyle {
                             fill_linear: c,
                             border_linear: [0.0; 4],
@@ -527,7 +541,9 @@ impl PathTiles {
                     }
                 }
                 let edges = self.records.len() - first;
-                self.events.sort_by(|a, b| a.0.total_cmp(&b.0));
+                if rebuild {
+                    self.events.sort_by(|a, b| a.0.total_cmp(&b.0));
+                }
                 let (mut w, mut at) = (0.0f32, cy0);
                 for &(y, dw) in &self.events {
                     if y > at {

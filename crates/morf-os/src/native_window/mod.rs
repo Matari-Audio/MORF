@@ -5607,7 +5607,11 @@ impl NativeWindow {
     }
 
     pub fn set_min_size(&mut self, min: Option<(u32, u32)>) {
-        self.min_size = min.filter(|&(w, h)| w > 0 && h > 0);
+        let next = min.filter(|&(w, h)| w > 0 && h > 0);
+        if self.min_size == next {
+            return;
+        }
+        self.min_size = next;
         dispatch!(&mut self.backend, _h => {}, w => w.set_min_size(self.min_size));
     }
 
