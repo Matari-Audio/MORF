@@ -386,6 +386,7 @@ fn map_event(scale_factor: f64, ev: NativeEvent) -> Option<StandaloneWindowEvent
                 modifiers: map_mods(mods),
             }))
         }
+        NativeEvent::FocusChanged(focused) => Some(StandaloneWindowEvent::FocusChanged(focused)),
         NativeEvent::CloseRequested => Some(StandaloneWindowEvent::CloseRequested),
         _ => None,
     }
@@ -681,6 +682,178 @@ mod tests {
             session.ctx.borrow().win.content_logical_size(),
             (900, 700),
             "[Resize, ScaleChanged] must resync backing buffer to preserve 900x700 logical at 2x"
+        );
+    }
+
+    #[test]
+    fn map_event_forwards_focus_and_preserves_window_events() {
+        assert_eq!(
+            map_event(1.5, NativeEvent::FocusChanged(false)),
+            Some(StandaloneWindowEvent::FocusChanged(false)),
+            "FocusChanged(false) must forward to StandaloneWindowEvent::FocusChanged(false)"
+        );
+        assert_eq!(
+            map_event(1.5, NativeEvent::FocusChanged(true)),
+            Some(StandaloneWindowEvent::FocusChanged(true)),
+            "FocusChanged(true) must forward to StandaloneWindowEvent::FocusChanged(true)"
+        );
+
+        let mods = NativeMods {
+            shift: true,
+            ctrl: false,
+            alt: true,
+            meta: false,
+        };
+        assert_eq!(
+            map_event(
+                2.0,
+                NativeEvent::KeyDown {
+                    key: NativeKey::Char('a'),
+                    code: Some(PhysicalKey::KeyA),
+                    text: "A".to_owned(),
+                    mods,
+                    repeat: true,
+                },
+            ),
+            Some(StandaloneWindowEvent::Key(StandaloneKeyEvent {
+                code: StandaloneKeyCode::KeyA,
+                pressed: true,
+                repeat: true,
+                modifiers: HostKeyModifiers {
+                    shift: true,
+                    ctrl: false,
+                    alt: true,
+                    command: false,
+                },
+            })),
+            "KeyDown translation must remain intact"
+        );
+        assert_eq!(
+            map_event(
+                2.0,
+                NativeEvent::KeyUp {
+                    key: NativeKey::Char('a'),
+                    code: Some(PhysicalKey::KeyA),
+                    mods: NativeMods::default(),
+                },
+            ),
+            Some(StandaloneWindowEvent::Key(StandaloneKeyEvent {
+                code: StandaloneKeyCode::KeyA,
+                pressed: false,
+                repeat: false,
+                modifiers: HostKeyModifiers::default(),
+            })),
+            "KeyUp translation must remain intact"
+        );
+        assert_eq!(
+            map_event(2.0, NativeEvent::Resize(1600, 1200)),
+            Some(StandaloneWindowEvent::Resized {
+                physical_width: 1600,
+                physical_height: 1200,
+                scale_factor: 2.0,
+            }),
+            "Resize translation must remain intact"
+        );
+        assert_eq!(
+            map_event(1.0, NativeEvent::ScaleChanged(1.5)),
+            Some(StandaloneWindowEvent::ScaleChanged(1.5)),
+            "ScaleChanged translation must remain intact"
+        );
+        assert_eq!(
+            map_event(1.0, NativeEvent::CloseRequested),
+            Some(StandaloneWindowEvent::CloseRequested),
+            "CloseRequested translation must remain intact"
+        );
+        assert_eq!(
+            map_event(1.0, NativeEvent::PointerLeave),
+            None,
+            "Unmapped pointer events must still return None"
+        );
+    }
+
+    #[test]
+    fn standalone_tick_delivers_focus_changed_events_to_handler() {
+        struct RecordingEventsHandler {
+            received: Rc<RefCell<Vec<StandaloneWindowEvent>>>,
+        }
+        impl StandaloneWindowHandler for RecordingEventsHandler {
+            fn on_event(
+                &mut self,
+                _ctx: &mut dyn StandaloneWindowContext,
+                event: StandaloneWindowEvent,
+            ) -> bool {
+                self.received.borrow_mut().push(event);
+                false
+            }
+            fn on_frame(&mut self, _ctx: &mut dyn StandaloneWindowContext) {}
+        }
+
+        let win = NativeWindow::open_with_options(
+            ParentWindow::Headless,
+            800,
+            600,
+            "standalone-focus-forwarding",
+            WindowOpenOptions {
+                kind: TopLevelKind::Standalone,
+                ..WindowOpenOptions::default()
+            },
+        )
+        .expect("open headless window");
+        let initial_scale = win.scale_factor();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let session = Rc::new(StandaloneSession {
+            ctx: RefCell::new(MorfWindowContext {
+                win,
+                logical_size: Cell::new((800, 600)),
+                last_scale: Cell::new(initial_scale),
+            }),
+            handler: RefCell::new(Some(Box::new(RecordingEventsHandler {
+                received: Rc::clone(&received),
+            }))),
+            running: Cell::new(true),
+            events: RefCell::new(Vec::new()),
+        });
+
+        {
+            let mut ctx = session.ctx.borrow_mut();
+            ctx.win.push_event(NativeEvent::KeyDown {
+                key: NativeKey::Char('z'),
+                code: Some(PhysicalKey::KeyZ),
+                text: "z".to_owned(),
+                mods: NativeMods::default(),
+                repeat: false,
+            });
+            ctx.win.push_event(NativeEvent::FocusChanged(false));
+            ctx.win.push_event(NativeEvent::FocusChanged(true));
+            ctx.win.push_event(NativeEvent::Resize(1024, 768));
+            ctx.win.push_event(NativeEvent::CloseRequested);
+        }
+
+        let outcome = drive_standalone_tick(&session);
+        assert_eq!(outcome, EmbeddedWakeOutcome::Idle);
+        assert!(
+            !session.running.get(),
+            "CloseRequested must stop the standalone loop"
+        );
+        assert_eq!(
+            *received.borrow(),
+            vec![
+                StandaloneWindowEvent::Key(StandaloneKeyEvent {
+                    code: StandaloneKeyCode::KeyZ,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: HostKeyModifiers::default(),
+                }),
+                StandaloneWindowEvent::FocusChanged(false),
+                StandaloneWindowEvent::FocusChanged(true),
+                StandaloneWindowEvent::Resized {
+                    physical_width: 1024,
+                    physical_height: 768,
+                    scale_factor: initial_scale,
+                },
+                StandaloneWindowEvent::CloseRequested,
+            ],
+            "standalone tick must forward FocusChanged alongside key, resize, and close events in arrival order"
         );
     }
 }
