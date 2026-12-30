@@ -67,6 +67,9 @@ fn gpu_backend_label(backend: GpuActiveBackend) -> &'static str {
     }
 }
 
+/// Threshold in ms above which a HAL teardown phase logs at `warn` level instead of `info`.
+const TEARDOWN_WARN_THRESHOLD_MS: u64 = 50;
+
 /// Bridges fine-grained HAL watchdog stages onto `moose_core::diagnostics::HangProbe` without
 /// coupling HAL crates to `moose-core`.
 struct WatchdogStageHook(moose_core::diagnostics::HangProbe);
@@ -84,6 +87,15 @@ impl HalStageHook for WatchdogStageHook {
         };
         let _scope = self.0.enter_static_stage(ws);
         f();
+    }
+
+    fn record_teardown(&self, phase: &'static str, elapsed_ms: u64, detail: &str) {
+        let level = if elapsed_ms >= TEARDOWN_WARN_THRESHOLD_MS {
+            "warn"
+        } else {
+            "info"
+        };
+        diagnostics::log_event(level, phase, detail);
     }
 }
 
@@ -617,6 +629,13 @@ pub enum GpuInitStatus {
 
 /// Pause between frames while the window is hidden.
 const UNSEEN_RETRY: Duration = Duration::from_millis(100);
+/// Low-frequency attach/visibility probe while an opened view is detached or placeholder-sized
+/// before its first visible frame, keeping recovery alive without 10 Hz render spin.
+const DETACHED_ATTACH_RETRY: Duration = Duration::from_millis(500);
+/// Post-submission grace window for asynchronous GPU presentation backends (e.g. Metal
+/// `addCompletedHandler:`) so `ui_never_visible` never fires immediately after first submission
+/// while the initial command buffer is still in flight.
+const ASYNC_FIRST_PRESENT_CONFIRM_GRACE: Duration = Duration::from_secs(2);
 /// Wall-clock timeout after editor open before emitting a rate-limited attach/visibility diagnostic
 /// if `FirstFramePresentOk` has still not completed (even when eligible time never advances).
 const WALL_CLOCK_ATTACH_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1111,11 +1130,16 @@ impl PresentRetry {
             _ => false,
         }
     }
-    fn wake_delay(self, now: Instant, refresh: Duration, detached: bool) -> Option<Duration> {
+    fn wake_delay(
+        self,
+        now: Instant,
+        refresh: Duration,
+        suppress_unseen_backoff: bool,
+    ) -> Option<Duration> {
         let dl = match self {
             Self::BusyImmediate { .. } => return Some(refresh),
             Self::BusyBackoff { until, .. } => until,
-            Self::UnseenBackoff { until } if !detached => until,
+            Self::UnseenBackoff { until } if !suppress_unseen_backoff => until,
             _ => return None,
         };
         Some(if now < dl {
@@ -1353,12 +1377,30 @@ impl PresentationState {
         self.mark_needs_full();
         self.last_present_was_cpu = false;
     }
+    #[cfg(test)]
     fn record_gpu_present_outcome(
         &mut self,
         drawn: bool,
         outcome: PresentOutcome,
         refresh: f64,
         now: Instant,
+    ) -> bool {
+        self.record_gpu_present_outcome_with_unseen_retry(
+            drawn,
+            outcome,
+            refresh,
+            now,
+            UNSEEN_RETRY,
+        )
+    }
+
+    fn record_gpu_present_outcome_with_unseen_retry(
+        &mut self,
+        drawn: bool,
+        outcome: PresentOutcome,
+        refresh: f64,
+        now: Instant,
+        unseen_retry: Duration,
     ) -> bool {
         match classify_present_retry(drawn, outcome) {
             PresentRetryKind::None => {
@@ -1381,7 +1423,7 @@ impl PresentationState {
             PresentRetryKind::UnseenBackoff => {
                 self.mark_needs_full();
                 self.retry = PresentRetry::UnseenBackoff {
-                    until: now + UNSEEN_RETRY,
+                    until: now + unseen_retry,
                 };
                 true
             }
@@ -1903,11 +1945,13 @@ pub struct MorfEditor<V: View> {
     pub(crate) window_role: WindowRole,
     pointer_events: u64,
     first_frame_submitted_reported: bool,
+    first_frame_submitted_at: Option<Instant>,
     first_frame_present_ok_reported: bool,
     first_visible_recheck: Option<Instant>,
     eligible_elapsed: Duration,
     last_blocker: Option<&'static str>,
     eligible_since: Option<Instant>,
+    was_startup_blocked: bool,
     last_transition: &'static str,
     submitted_frames: u64,
     shown_frames: u32,
@@ -1917,6 +1961,9 @@ pub struct MorfEditor<V: View> {
     retry_frames: u32,
     /// Last observed `GpuPresenter::confirmed_present_frames()` count on async-present backends.
     last_confirmed_gpu_presents: u64,
+    // Headless tests inject async present counts that Metal normally updates via completion handlers.
+    #[cfg(test)]
+    test_confirmed_gpu_presents: Option<u64>,
     // Headless tests inject the error that the native HAL normally latches.
     #[cfg(test)]
     async_gpu_error_pending: AtomicBool,
@@ -2251,7 +2298,7 @@ fn is_transient_initial_surface_attach_error(err: &FfiError) -> bool {
                 | DXGI_ERROR_DEVICE_RESET
                 | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
             ..
-        }
+        } | FfiError::D3d11DeviceRemoved { .. }
     )
 }
 
@@ -3261,11 +3308,13 @@ impl<V: View> MorfEditor<V> {
                 window_role: WindowRole::Main,
                 pointer_events: 0,
                 first_frame_submitted_reported: false,
+                first_frame_submitted_at: None,
                 first_frame_present_ok_reported: false,
                 first_visible_recheck: None,
                 eligible_elapsed: Duration::ZERO,
                 last_blocker: None,
                 eligible_since: None,
+                was_startup_blocked: false,
                 last_transition: "opened",
                 submitted_frames: 0,
                 shown_frames: 0,
@@ -3274,6 +3323,8 @@ impl<V: View> MorfEditor<V> {
                 hidden_frames: 0,
                 retry_frames: 0,
                 last_confirmed_gpu_presents: 0,
+                #[cfg(test)]
+                test_confirmed_gpu_presents: None,
                 #[cfg(test)]
                 async_gpu_error_pending: AtomicBool::new(false),
                 never_visible_reported: false,
@@ -3299,6 +3350,7 @@ impl<V: View> MorfEditor<V> {
                 hot_reload: ShaderHotReloader::new(),
             };
             editor.sample_startup_visibility(editor.opened_at);
+            editor.was_startup_blocked = editor.current_startup_blocker().is_some();
             Ok(editor)
         })
     }
@@ -4597,23 +4649,38 @@ impl<V: View> MorfEditor<V> {
             self.pump_with(poll)?
         };
         let surface_ready = self.window.surface_ready();
+        let startup_blocked_now =
+            self.first_visible_pending() && self.current_startup_blocker().is_some();
+        let newly_unblocked =
+            self.first_visible_pending() && self.was_startup_blocked && !startup_blocked_now;
+        self.was_startup_blocked = startup_blocked_now;
+        if self.first_visible_pending() {
+            self.sample_startup_visibility(frame_start);
+        }
         let cpu_occluded_or_hidden =
             !surface_ready || self.explicitly_hidden || self.reported_surface_occluded();
         let newly_ready =
             surface_ready && self.presentation.deferred == DeferredPresent::UntilSurfaceReady;
         let newly_revealed_cpu =
             self.presentation.deferred == DeferredPresent::CpuOccluded && !cpu_occluded_or_hidden;
-        if newly_ready {
-            self.presentation.deferred = DeferredPresent::None;
-            self.ui_health.bump_surface_epoch();
+        if newly_ready || newly_unblocked {
+            if newly_ready
+                || (newly_unblocked && self.presentation.deferred == DeferredPresent::CpuOccluded)
+            {
+                self.presentation.deferred = DeferredPresent::None;
+            }
+            if newly_ready {
+                self.ui_health.bump_surface_epoch();
+            }
             self.presentation.mark_needs_full();
+            self.presentation.retry.clear_wait_deadlines();
             if self.window.raw_surface_handle().is_some()
                 && self.gpu.capabilities().backend != GpuActiveBackend::ParallelCpu
             {
                 self.presentation.schedule_reattach();
             }
         }
-        if needs_expose || newly_ready {
+        if needs_expose || newly_ready || newly_unblocked {
             self.maybe_retry_keyboard_focus();
         }
         self.sync_confirmed_gpu_presents();
@@ -4624,6 +4691,7 @@ impl<V: View> MorfEditor<V> {
             self.pace.deferred_expose |= needs_expose
                 || newly_ready
                 || newly_revealed_cpu
+                || newly_unblocked
                 || self.has_async_gpu_error_pending();
             return Ok(false);
         }
@@ -4644,7 +4712,7 @@ impl<V: View> MorfEditor<V> {
         if first_visible_due || async_gpu_error {
             self.first_visible_recheck = None;
         }
-        if (needs_expose || newly_ready || self.pace.deferred_expose)
+        if (needs_expose || newly_ready || newly_unblocked || self.pace.deferred_expose)
             && self.first_visible_pending()
             && !self.reported_surface_occluded()
         {
@@ -4659,6 +4727,7 @@ impl<V: View> MorfEditor<V> {
             || needs_expose
             || newly_ready
             || newly_revealed_cpu
+            || newly_unblocked
             || first_visible_due
             || async_gpu_error
             || retry_due;
@@ -5183,6 +5252,49 @@ impl<V: View> MorfEditor<V> {
         })
     }
 
+    fn current_startup_blocker(&self) -> Option<&'static str> {
+        self.reported_surface_visibility()
+            .as_ref()
+            .and_then(|vis| self.startup_blocker(vis))
+            .or_else(|| (!self.window.surface_ready()).then_some("surface_not_ready"))
+            .or_else(|| (self.phys_width == 0 || self.phys_height == 0).then_some("placeholder"))
+    }
+
+    fn startup_first_present_blocked(&self) -> bool {
+        self.first_visible_pending()
+            && (self.explicitly_hidden
+                || self.reported_surface_occluded()
+                || self.current_startup_blocker().is_some()
+                || self.has_async_gpu_error_pending())
+    }
+
+    fn startup_detached_or_placeholder(&self) -> bool {
+        self.first_visible_pending()
+            && matches!(
+                self.current_startup_blocker(),
+                Some("detached" | "placeholder")
+            )
+    }
+
+    #[inline]
+    fn confirmed_gpu_presents(&self) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(c) = self.test_confirmed_gpu_presents {
+            return Some(c);
+        }
+        self.gpu.confirmed_present_frames()
+    }
+
+    #[inline]
+    fn awaiting_async_first_present(&self, now: Instant) -> bool {
+        self.shown_frames == 0
+            && self.confirmed_gpu_presents().is_some()
+            && !self.startup_first_present_blocked()
+            && self.first_frame_submitted_at.is_some_and(|t| {
+                now.saturating_duration_since(t) < ASYNC_FIRST_PRESENT_CONFIRM_GRACE
+            })
+    }
+
     pub(crate) fn set_present_counter(&mut self, counter: Option<Arc<AtomicU64>>) {
         self.present_counter = counter;
     }
@@ -5198,6 +5310,7 @@ impl<V: View> MorfEditor<V> {
         }
         if !self.first_frame_present_ok_reported {
             self.first_visible_recheck = None;
+            self.was_startup_blocked = false;
             self.first_frame_present_ok_reported = true;
             self.window.mark_first_frame_shown();
             self.record_milestone(
@@ -5209,15 +5322,24 @@ impl<V: View> MorfEditor<V> {
 
     /// Synchronizes completed non-occluded GPU presents from async-present backends (such as
     /// Metal `addCompletedHandler:`) so `shown_frames` / `FirstFramePresentOk` reflects actual
-    /// completed presentation without falsely counting failed command buffers or occluded probes.
+    /// completed presentation without falsely counting failed command buffers, occluded probes,
+    /// or frames whose completion arrived after the view detached or shrank to a `<= 1 px`
+    /// placeholder.
     fn sync_confirmed_gpu_presents(&mut self) {
-        let Some(confirmed) = self.gpu.confirmed_present_frames() else {
+        let Some(confirmed) = self.confirmed_gpu_presents() else {
             return;
         };
         if confirmed > self.last_confirmed_gpu_presents {
             let delta =
                 u32::try_from(confirmed - self.last_confirmed_gpu_presents).unwrap_or(u32::MAX);
             self.last_confirmed_gpu_presents = confirmed;
+            if self.startup_first_present_blocked() {
+                // Consume the stale async completion without marking FirstFramePresentOk so a
+                // frame submitted before detach/placeholder shrink cannot disarm recovery.
+                self.was_startup_blocked = true;
+                self.presentation.mark_needs_full();
+                return;
+            }
             self.mark_visible_frame_shown(true, delta);
         }
     }
@@ -5227,19 +5349,33 @@ impl<V: View> MorfEditor<V> {
         gpu_presented: bool,
         outcome: Option<PresentOutcome>,
     ) {
+        let now = Instant::now();
         let occluded = self.reported_surface_occluded();
+        let startup_blocked = self.startup_first_present_blocked();
         let async_confirmed = gpu_presented
-            .then(|| self.gpu.confirmed_present_frames())
+            .then(|| self.confirmed_gpu_presents())
             .flatten();
         let visible_now = if gpu_presented {
             !occluded
+                && !startup_blocked
                 && !self.has_async_gpu_error_pending()
                 && async_confirmed.map_or(outcome == Some(PresentOutcome::Shown), |c| {
                     c > self.last_confirmed_gpu_presents
                 })
         } else {
-            !self.window.cpu_present_deferred() && !occluded && !self.explicitly_hidden
+            !self.window.cpu_present_deferred()
+                && !occluded
+                && !startup_blocked
+                && !self.explicitly_hidden
         };
+        if gpu_presented
+            && !visible_now
+            && startup_blocked
+            && let Some(c) = async_confirmed
+            && c > self.last_confirmed_gpu_presents
+        {
+            self.last_confirmed_gpu_presents = c;
+        }
         if gpu_presented {
             match outcome {
                 Some(PresentOutcome::Busy) => self.busy_frames = self.busy_frames.saturating_add(1),
@@ -5257,7 +5393,12 @@ impl<V: View> MorfEditor<V> {
                 self.submitted_frames += 1;
             }
             if gpu_presented && !visible_now {
-                self.first_visible_recheck = Some(Instant::now() + UNSEEN_RETRY);
+                let delay = if self.startup_detached_or_placeholder() {
+                    DETACHED_ATTACH_RETRY
+                } else {
+                    UNSEEN_RETRY
+                };
+                self.first_visible_recheck = Some(now + delay);
             }
             self.last_transition = match (gpu_presented, outcome) {
                 (true, Some(PresentOutcome::Shown)) if occluded => "gpu:occluded_probe",
@@ -5276,6 +5417,7 @@ impl<V: View> MorfEditor<V> {
                 .is_some_and(|r| !r.executed_gpu_work());
         if !self.first_frame_submitted_reported && !preflight_skipped {
             self.first_frame_submitted_reported = true;
+            self.first_frame_submitted_at = Some(now);
             self.record_milestone(
                 moose_core::diagnostics::Milestone::FirstFrameSubmitted,
                 self.last_transition,
@@ -5320,11 +5462,7 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn sample_startup_visibility(&mut self, now: Instant) {
-        let blocker = self
-            .reported_surface_visibility()
-            .as_ref()
-            .and_then(|vis| self.startup_blocker(vis))
-            .or_else(|| (!self.window.surface_ready()).then_some("surface_not_ready"));
+        let blocker = self.current_startup_blocker();
         // An attachment or occlusion transition can occur anywhere between samples.
         // Only count intervals bracketed by eligible samples.
         if let Some(reason) = blocker {
@@ -5421,11 +5559,24 @@ impl<V: View> MorfEditor<V> {
 
     fn maybe_report_ui_never_visible(&mut self, now: Instant) {
         self.sync_confirmed_gpu_presents();
+        // Sample visibility BEFORE checking wall-clock timeout so `eligible_ms` is always
+        // synchronized with `now` and never reports a stale 0 ms jump 1 ms later.
+        if self.shown_frames == 0 {
+            self.sample_startup_visibility(now);
+        }
+        // Do not falsely fire attach-timeout or `ui_never_visible` right after first submission
+        // while an async presentation backend (such as Metal `addCompletedHandler:`) still has its
+        // initial command buffer in flight; keep a recheck scheduled until confirmation or grace expiry.
+        if self.awaiting_async_first_present(now) {
+            if self.first_visible_recheck.is_none() {
+                self.first_visible_recheck = Some(now + UNSEEN_RETRY);
+            }
+            return;
+        }
         self.maybe_report_wall_clock_attach_visibility_timeout(now);
         if self.shown_frames > 0 || self.never_visible_reported {
             return;
         }
-        self.sample_startup_visibility(now);
         if self.eligible_since.is_none() || self.eligible_elapsed < UI_NEVER_VISIBLE_THRESHOLD {
             return;
         }
@@ -5436,15 +5587,20 @@ impl<V: View> MorfEditor<V> {
             .gpu
             .drawable_submissions()
             .unwrap_or((self.submitted_frames, 0));
+        let since_submit = self.first_frame_submitted_at.map_or_else(
+            || "none".to_owned(),
+            |t| now.saturating_duration_since(t).as_millis().to_string(),
+        );
         let reason = format!(
-            "role={} {} eligible_ms={} submitted={} occluded_probes={} last={} last_blocker={}",
+            "role={} {} eligible_ms={} submitted={} occluded_probes={} last={} last_blocker={} since_submit_ms={}",
             self.window_role.label(),
             self.never_visible_reason(),
             self.eligible_elapsed.as_millis(),
             submitted,
             probes,
             self.last_transition,
-            self.last_blocker.unwrap_or("none")
+            self.last_blocker.unwrap_or("none"),
+            since_submit
         );
         let (_, scale_pct) = display_metrics(&self.window, self.scale);
         let detail = UiNeverVisibleDetail {
@@ -5666,6 +5822,8 @@ impl<V: View> MorfEditor<V> {
         }
         let fail_rebuild = |ed: &mut Self, detail: String| {
             if ed.record_device_loss(Instant::now()) == GpuRecoveryAction::RetireToCpuFallback {
+                diagnostics::log_event("warn", "gpu.rebuild_retired_to_cpu", &detail);
+                ed.record_software_render("rebuild.retired", &detail);
                 ed.retire_gpu_to_cpu(None);
             } else {
                 if ed.raw_surface_handle().is_some() {
@@ -5687,6 +5845,16 @@ impl<V: View> MorfEditor<V> {
                     self.last_gpu_receipt = None;
                     self.last_confirmed_gpu_presents = 0;
                     self.driver.mark_dirty();
+                    let ok_detail = format!(
+                        "rebuild_succeeded backend={} consecutive_losses={}",
+                        gpu_backend_label(self.gpu.capabilities().backend),
+                        self.presentation.device_loss.consecutive
+                    );
+                    diagnostics::log_event("info", "gpu.rebuild_succeeded", &ok_detail);
+                    self.record_milestone(
+                        moose_core::diagnostics::Milestone::GpuDeviceOk,
+                        &ok_detail,
+                    );
                     return true;
                 }
                 Err((atlas_id, e)) => {
@@ -6256,14 +6424,11 @@ impl<V: View> MorfEditor<V> {
         if self.has_async_gpu_error_pending() {
             return Some(refresh_delay);
         }
-        let detached = self.first_visible_pending()
-            && self
-                .reported_surface_visibility()
-                .is_some_and(|v| !v.has_window);
-        if let Some(delay) = self
-            .presentation
-            .retry
-            .wake_delay(now, refresh_delay, detached)
+        let suppress_unseen_spin = self.startup_detached_or_placeholder();
+        if let Some(delay) =
+            self.presentation
+                .retry
+                .wake_delay(now, refresh_delay, suppress_unseen_spin)
         {
             return Some(delay);
         }
@@ -6292,19 +6457,35 @@ impl<V: View> MorfEditor<V> {
         });
         let first = self
             .first_visible_recheck
-            .filter(|_| !detached)
+            .filter(|_| !suppress_unseen_spin)
             .map(|at| at.saturating_duration_since(now));
         let ui_health = self.ui_health_wake_delay(refresh_delay);
+        let awaiting_async = self.awaiting_async_first_present(now);
         let wall_clock = (self.first_visible_pending()
-            && !self.wall_clock_visibility_timeout_reported)
+            && !self.wall_clock_visibility_timeout_reported
+            && !awaiting_async)
             .then(|| {
                 (self.opened_at + WALL_CLOCK_ATTACH_VISIBILITY_TIMEOUT)
                     .saturating_duration_since(now)
             });
-        [blink, first, ui_health, wall_clock]
-            .into_iter()
-            .flatten()
-            .min()
+        // Keep a low-frequency attach/visibility retry alive while the first visible frame is
+        // blocked by a detached, placeholder, or covered host view (e.g. deferred AU hosting) so
+        // the editor never goes permanently dormant before rendering its first visible frame.
+        let blocked_attach_retry = (self.first_visible_pending()
+            && self.current_startup_blocker().is_some())
+        .then_some(DETACHED_ATTACH_RETRY);
+        let async_confirm = awaiting_async.then_some(UNSEEN_RETRY);
+        [
+            blink,
+            first,
+            ui_health,
+            wall_clock,
+            blocked_attach_retry,
+            async_confirm,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub fn wants_frame(&self) -> bool {
@@ -6696,9 +6877,20 @@ impl<V: View> MorfEditor<V> {
 
     fn apply_gpu_present_retry(&mut self, drawn: bool, outcome: morf_hal_native::PresentOutcome) {
         let interval = self.refresh_interval();
+        let unseen_retry = if self.startup_detached_or_placeholder() {
+            DETACHED_ATTACH_RETRY
+        } else {
+            UNSEEN_RETRY
+        };
         if self
             .presentation
-            .record_gpu_present_outcome(drawn, outcome, interval, Instant::now())
+            .record_gpu_present_outcome_with_unseen_retry(
+                drawn,
+                outcome,
+                interval,
+                Instant::now(),
+                unseen_retry,
+            )
         {
             self.gpu.trim_fx_pools();
         }
@@ -7110,11 +7302,29 @@ impl<V: View> MorfEditor<V> {
                 self.last_gpu_receipt = Some(receipt);
                 if receipt.hardware_dispatched {
                     if receipt.confirms_gpu_recovery() && !self.has_async_gpu_error_pending() {
+                        let recovering_from_loss = self.presentation.device_loss.consecutive > 0
+                            && self.presentation.device_loss.stable_frames == 0;
                         let shown_sz =
                             (receipt.draw_calls > 0 || receipt.damage_px > 0).then_some((pw, ph));
                         self.presentation.on_gpu_confirmed_recovery(shown_sz);
                         self.gpu.record_submit_success();
                         self.release_cpu_buffers_if_gpu_active();
+                        if recovering_from_loss {
+                            let ok_detail = format!(
+                                "rebuild_first_frame_ok backend={} mode={}",
+                                gpu_backend_label(self.gpu.capabilities().backend),
+                                self.gpu.swapchain_mode_name(),
+                            );
+                            diagnostics::log_event(
+                                "info",
+                                "gpu.rebuild_first_frame_ok",
+                                &ok_detail,
+                            );
+                            self.record_milestone(
+                                moose_core::diagnostics::Milestone::FirstFramePresentOk,
+                                &ok_detail,
+                            );
+                        }
                     }
                     if receipt.executed_gpu_work() {
                         if matches!(damage, FrameDamage::Full) {
@@ -7197,8 +7407,17 @@ impl<V: View> MorfEditor<V> {
             .take_last_error_domain_and_frame()
             .unwrap_or((default_domain, None));
         let frame_tag = frame_no.map_or_else(String::new, |f| format!(", frame={f}"));
+        let removed_tag = e
+            .d3d11_device_removed_reason()
+            .map_or_else(String::new, |r| {
+                format!(
+                    ", removed_reason=0x{:08X} ({})",
+                    r.cast_unsigned(),
+                    morf_hal_native::resilience::d3d11_hresult_name(r)
+                )
+            });
         let detail = format!(
-            "{reporting_backend:?}: submit_frame failed ({error_class:?} -> {action:?}{frame_tag}): {e}"
+            "{reporting_backend:?}: submit_frame failed ({error_class:?} -> {action:?}{frame_tag}{removed_tag}): {e}"
         );
         let pipeline_id = match e {
             GpuSubmitError::Ffi(FfiError::PipelineCreationFailed { backend, .. }) => *backend,
@@ -7244,7 +7463,9 @@ impl<V: View> MorfEditor<V> {
                 }
             }
             GpuRecoveryAction::RebuildDevice => {
-                self.detach_gpu_surface(&format!("device lost (bounded rebuild scheduled): {e}"));
+                self.detach_gpu_surface(&format!(
+                    "device lost (bounded rebuild scheduled{removed_tag}): {e}"
+                ));
                 self.simulate_device_loss_if_hw();
                 if self.raw_surface_handle().is_some() {
                     self.presentation.schedule_reattach();

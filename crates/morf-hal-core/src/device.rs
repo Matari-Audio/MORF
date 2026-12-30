@@ -33,6 +33,22 @@ pub enum HalWatchdogStage {
 pub trait HalStageHook: Send + Sync {
     /// Invokes `f` while marking `stage` active on the caller's watchdog probe.
     fn run_in_stage(&self, stage: HalWatchdogStage, f: &mut dyn FnMut());
+
+    /// Records timing and stage metadata for a HAL teardown phase (no-op by default).
+    fn record_teardown(&self, _phase: &'static str, _elapsed_ms: u64, _detail: &str) {}
+}
+
+/// Emits a teardown timing/stage breadcrumb through `hook` when installed.
+#[inline]
+pub fn record_hal_teardown(
+    hook: Option<&dyn HalStageHook>,
+    phase: &'static str,
+    elapsed_ms: u64,
+    detail: &str,
+) {
+    if let Some(hook) = hook {
+        hook.record_teardown(phase, elapsed_ms, detail);
+    }
 }
 
 /// Runs `f` inside `stage` when `hook` is installed, or calls `f` directly otherwise.

@@ -97,6 +97,13 @@ pub enum FfiError {
         call: &'static str,
         hresult: i32,
     },
+    /// D3D11 device-loss error enriched with `ID3D11Device::GetDeviceRemovedReason()` captured
+    /// before the failed device is discarded.
+    D3d11DeviceRemoved {
+        call: &'static str,
+        hresult: i32,
+        reason: i32,
+    },
     Metal {
         call: &'static str,
         code: isize,
@@ -125,6 +132,7 @@ impl FfiError {
         match *self {
             Self::Vulkan { result, .. } => classify_vulkan_result(result),
             Self::D3d11 { hresult, .. } => classify_d3d11_hresult(hresult),
+            Self::D3d11DeviceRemoved { .. } => GpuErrorClass::DeviceLost,
             Self::Metal { code, .. } => classify_metal_cb_error(code),
             Self::PipelineCreationFailed { .. } => GpuErrorClass::Permanent,
             Self::NoHardwareAdapter(_) => GpuErrorClass::DeviceLost,
@@ -169,7 +177,9 @@ impl FfiError {
     pub fn structured_parts(&self) -> (&'static str, &'static str, i64) {
         match *self {
             Self::Vulkan { call, result } => (call, "VkResult", i64::from(result)),
-            Self::D3d11 { call, hresult } => (call, "HRESULT", i64::from(hresult)),
+            Self::D3d11 { call, hresult } | Self::D3d11DeviceRemoved { call, hresult, .. } => {
+                (call, "HRESULT", i64::from(hresult))
+            }
             Self::Metal { call, code } => (call, "MTLCommandBufferErrorDomain", code as i64),
             Self::PipelineCreationFailed { domain, code, .. } => {
                 ("pipeline_create", domain, code as i64)
@@ -184,11 +194,36 @@ impl FfiError {
             _ => ("hal", "FfiError", 0),
         }
     }
+
+    /// Returns the captured `ID3D11Device::GetDeviceRemovedReason()` `HRESULT` when this error is
+    /// [`Self::D3d11DeviceRemoved`].
+    #[inline]
+    #[must_use]
+    pub const fn d3d11_device_removed_reason(&self) -> Option<i32> {
+        match *self {
+            Self::D3d11DeviceRemoved { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for FfiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match *self {
+            Self::D3d11DeviceRemoved {
+                call,
+                hresult,
+                reason,
+            } => write!(
+                f,
+                "D3d11DeviceRemoved {{ call: {call:?}, hresult: 0x{:08X} ({}), reason: 0x{:08X} ({}) }}",
+                hresult.cast_unsigned(),
+                crate::resilience::d3d11_hresult_name(hresult),
+                reason.cast_unsigned(),
+                crate::resilience::d3d11_hresult_name(reason),
+            ),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 impl core::error::Error for FfiError {}
@@ -1260,6 +1295,17 @@ impl GpuSubmitError {
             Self::Hal(_) => ("hal_submit", "HalError", 0),
         }
     }
+
+    /// Returns the captured `ID3D11Device::GetDeviceRemovedReason()` `HRESULT` if this error
+    /// carries a D3D11 device-removed diagnostic payload.
+    #[inline]
+    #[must_use]
+    pub const fn d3d11_device_removed_reason(&self) -> Option<i32> {
+        match self {
+            Self::Ffi(err) => err.d3d11_device_removed_reason(),
+            Self::Hal(_) => None,
+        }
+    }
 }
 impl From<HalError> for GpuSubmitError {
     fn from(e: HalError) -> Self {
@@ -1339,6 +1385,45 @@ mod ffi_error_classify_tests {
             }
             .classify(),
             GpuErrorClass::DeviceLost
+        );
+        let removed_err = FfiError::D3d11DeviceRemoved {
+            call: "IDXGISwapChain::Present",
+            hresult: 0x887A_0005_u32 as i32,
+            reason: 0x887A_0006_u32 as i32,
+        };
+        assert_eq!(removed_err.classify(), GpuErrorClass::DeviceLost);
+        assert_eq!(
+            removed_err.structured_parts(),
+            (
+                "IDXGISwapChain::Present",
+                "HRESULT",
+                i64::from(0x887A_0005_u32 as i32)
+            )
+        );
+        assert_eq!(
+            removed_err.d3d11_device_removed_reason(),
+            Some(0x887A_0006_u32 as i32)
+        );
+        assert_eq!(
+            GpuSubmitError::Ffi(removed_err).d3d11_device_removed_reason(),
+            Some(0x887A_0006_u32 as i32)
+        );
+        let display = removed_err.to_string();
+        assert!(
+            display.contains("0x887A0005")
+                && display.contains("DXGI_ERROR_DEVICE_REMOVED")
+                && display.contains("0x887A0006")
+                && display.contains("DXGI_ERROR_DEVICE_HUNG"),
+            "unexpected Display output for D3d11DeviceRemoved: {display}"
+        );
+        assert_eq!(crate::resilience::d3d11_hresult_name(0), "S_OK");
+        assert_eq!(
+            crate::resilience::d3d11_hresult_name(0x887A_0007_u32 as i32),
+            "DXGI_ERROR_DEVICE_RESET"
+        );
+        assert_eq!(
+            crate::resilience::d3d11_hresult_name(0x887A_0020_u32 as i32),
+            "DXGI_ERROR_DRIVER_INTERNAL_ERROR"
         );
         assert_eq!(
             FfiError::Metal {

@@ -916,6 +916,51 @@ pub fn metal_surface_is_hidden(
             && (occlusion_bits & NS_WINDOW_OCCLUSION_STATE_VISIBLE) == 0)
 }
 
+/// Returns `true` when an AppKit view's logical bounds are still a `0×0` or `1×1` placeholder
+/// (common during deferred AU host view construction before layout settles).
+#[inline]
+#[must_use]
+pub const fn is_placeholder_view_extent(view_w: u32, view_h: u32) -> bool {
+    view_w <= 1 || view_h <= 1
+}
+
+/// Extends [`metal_surface_is_hidden`] to treat `<= 1 pt` placeholder views as not yet
+/// presentable without prematurely latching `has_been_visible` or consuming `nextDrawable()`
+/// failure budget before the host completes initial layout.
+#[inline]
+#[must_use]
+pub fn metal_surface_is_hidden_or_placeholder(
+    view_hidden: bool,
+    has_window: bool,
+    occlusion_bits: u64,
+    is_out_of_process: bool,
+    view_w: u32,
+    view_h: u32,
+    has_been_visible: &AtomicBool,
+) -> bool {
+    if is_placeholder_view_extent(view_w, view_h) {
+        return true;
+    }
+    metal_surface_is_hidden(
+        view_hidden,
+        has_window,
+        occlusion_bits,
+        is_out_of_process,
+        has_been_visible,
+    )
+}
+
+/// Computes which of the three `post_pipes` slots (`[replace, additive_bloom, src_over_fx]`) must
+/// be compiled for a frame.
+///
+/// Defers the bloom-only additive blend pipeline (`slot 1`) until a frame actually uses bloom so
+/// effect-only frames do not pay an unnecessary cold Metal PSO compile.
+#[inline]
+#[must_use]
+pub const fn post_pipe_needed_mask(bloom: bool, has_fx: bool) -> [bool; 3] {
+    [bloom || has_fx, bloom, has_fx]
+}
+
 /// Computes effective visibility snapshot occlusion bits matching [`metal_surface_is_hidden`],
 /// so callers never report occluded when `occlusionState == 0` on an out-of-process ViewBridge
 /// host or before `has_been_visible` has ever been observed.
@@ -5185,10 +5230,11 @@ pub(crate) mod device {
 
         fn post_pipes(
             &self,
+            need_additive: bool,
             need_over: bool,
             stage_hook: Option<&dyn HalStageHook>,
         ) -> Result<[Option<MtlPso>; 3], FfiError> {
-            let need = [true, true, need_over];
+            let need = post_pipe_needed_mask(need_additive, need_over);
             let mut st = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
             if !(0..3).all(|i| !need[i] || st.store.post_pipes[i].is_some()) {
                 let (_, vs, fs) = self.ensure_post_lib_locked(&mut st, stage_hook)?;
@@ -5997,11 +6043,13 @@ pub(crate) mod device {
                     view_w,
                     view_h,
                 ) = query_view_visibility(view);
-                let hidden = metal_surface_is_hidden(
+                let hidden = metal_surface_is_hidden_or_placeholder(
                     view_hidden,
                     has_window,
                     raw_occlusion_bits,
                     is_out_of_process,
+                    view_w,
+                    view_h,
                     &surf.has_been_visible,
                 );
                 if hidden && let Some(pf) = surf.drawable_prefetch.as_ref() {
@@ -6847,9 +6895,13 @@ pub(crate) mod device {
             self.shared.glyph_bake_pipe(self.stage_hook.0.as_deref())
         }
 
-        fn post_pipes(&mut self, need_over: bool) -> Result<[Option<MtlPso>; 3], FfiError> {
+        fn post_pipes(
+            &mut self,
+            need_additive: bool,
+            need_over: bool,
+        ) -> Result<[Option<MtlPso>; 3], FfiError> {
             self.shared
-                .post_pipes(need_over, self.stage_hook.0.as_deref())
+                .post_pipes(need_additive, need_over, self.stage_hook.0.as_deref())
         }
 
         fn present_pipe(&mut self, fmt: MTLPixelFormat) -> Result<MtlPso, FfiError> {
@@ -6962,6 +7014,34 @@ pub(crate) mod device {
                     ..DispatchStats::default()
                 });
             }
+            if self.config.is_some()
+                && can_defer_busy
+                && let Some(surf) = self.surface.as_ref()
+            {
+                // SAFETY: `surf.ns_view` was attached as a live `NSView` and stays valid until `detach_surface`.
+                let view = unsafe { surf.ns_view.as_ref() };
+                let (view_hidden, has_window, occlusion_bits, is_out_of_process, view_w, view_h) =
+                    query_view_visibility(view);
+                if metal_surface_is_hidden_or_placeholder(
+                    view_hidden,
+                    has_window,
+                    occlusion_bits,
+                    is_out_of_process,
+                    view_w,
+                    view_h,
+                    &surf.has_been_visible,
+                ) {
+                    if let Some(pf) = surf.drawable_prefetch.as_ref() {
+                        pf.on_visibility_changed(false);
+                    }
+                    self.ages.invalidate();
+                    self.skipped_covered_draw.mark_skipped();
+                    return Ok(DispatchStats {
+                        present_outcome: PresentOutcome::Hidden,
+                        ..DispatchStats::default()
+                    });
+                }
+            }
             let (reads, max_records) = frame.upload_bounds()?;
             let max_ring = reads.end();
             let max_buffer_len = self.shared.device.maxBufferLength();
@@ -7031,7 +7111,7 @@ pub(crate) mod device {
                 None
             };
             let post_pipes = if bloom || has_fx {
-                self.post_pipes(has_fx)?
+                self.post_pipes(bloom, has_fx)?
             } else {
                 [None, None, None]
             };
@@ -7099,13 +7179,21 @@ pub(crate) mod device {
                             drawable_async_busy = true;
                         }
                     }
-                    let (view_hidden, has_window, occlusion_bits, is_out_of_process, _, _) =
-                        query_view_visibility(view);
-                    let hidden = metal_surface_is_hidden(
+                    let (
                         view_hidden,
                         has_window,
                         occlusion_bits,
                         is_out_of_process,
+                        view_w,
+                        view_h,
+                    ) = query_view_visibility(view);
+                    let hidden = metal_surface_is_hidden_or_placeholder(
+                        view_hidden,
+                        has_window,
+                        occlusion_bits,
+                        is_out_of_process,
+                        view_w,
+                        view_h,
                         &surf.has_been_visible,
                     );
                     if hidden && let Some(pf) = surf.drawable_prefetch.as_ref() {
@@ -9507,5 +9595,60 @@ mod tests {
         );
         assert!(cached.invalidate_if_failed());
         assert!(!cached.is_present());
+    }
+
+    #[test]
+    fn placeholder_view_stays_hidden_without_poisoning_has_been_visible_and_recovers_on_resize() {
+        let has_been_visible = AtomicBool::new(false);
+        // 0×0 and 1×1 placeholder AU views must stay hidden without latching `has_been_visible`.
+        assert!(is_placeholder_view_extent(0, 0));
+        assert!(is_placeholder_view_extent(1, 480));
+        assert!(is_placeholder_view_extent(920, 1));
+        assert!(!is_placeholder_view_extent(2, 2));
+        assert!(metal_surface_is_hidden_or_placeholder(
+            false,
+            true,
+            NS_WINDOW_OCCLUSION_STATE_VISIBLE,
+            true,
+            1,
+            1,
+            &has_been_visible,
+        ));
+        assert!(
+            !has_been_visible.load(Ordering::Acquire),
+            "placeholder view must not latch has_been_visible"
+        );
+        // Detached remote AU view (`has_window == false`) stays hidden.
+        assert!(metal_surface_is_hidden_or_placeholder(
+            false,
+            false,
+            0,
+            true,
+            920,
+            480,
+            &has_been_visible,
+        ));
+        // Once attached at real bounds inside an out-of-process AU host (even with occlusionState == 0),
+        // presentation unlocks immediately.
+        assert!(!metal_surface_is_hidden_or_placeholder(
+            false,
+            true,
+            0,
+            true,
+            920,
+            480,
+            &has_been_visible,
+        ));
+    }
+
+    #[test]
+    fn post_pipe_needed_mask_defers_bloom_additive_pso_on_effect_only_frames() {
+        assert_eq!(post_pipe_needed_mask(false, false), [false, false, false]);
+        // Effect-only frame: needs replace (0) and src-over (2), skips bloom additive (1).
+        assert_eq!(post_pipe_needed_mask(false, true), [true, false, true]);
+        // Bloom-only frame: needs replace (0) and bloom additive (1), skips src-over (2).
+        assert_eq!(post_pipe_needed_mask(true, false), [true, true, false]);
+        // Both active: compiles all three.
+        assert_eq!(post_pipe_needed_mask(true, true), [true, true, true]);
     }
 }

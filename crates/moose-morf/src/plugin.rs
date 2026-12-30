@@ -5475,6 +5475,7 @@ impl Editor for PluginEditor {
     }
 
     fn close(&mut self) {
+        let close_start = Instant::now();
         self.is_top_level = false;
         let _ = self.lifecycle.mark_destroyed();
         let Some(active) = self.active.take() else {
@@ -5495,6 +5496,12 @@ impl Editor for PluginEditor {
         if let Some(hook) = &self.on_wake {
             hook(None);
         }
+        let mut mode_label = "embedded";
+        let mut children_close_ms = 0u64;
+        let mut slot_drop_ms = 0u64;
+        let mut thread_wait_ms = 0u64;
+        let mut thread_join_ms = 0u64;
+        let mut thread_timed_out = false;
         let final_size = match active {
             ActiveEditor::Threaded {
                 mailbox,
@@ -5502,12 +5509,21 @@ impl Editor for PluginEditor {
                 thread,
                 done,
             } => {
+                mode_label = "threaded";
                 mailbox.stop.store(true, Ordering::Release);
                 mailbox.cancel_pending_host_keys();
                 wake.wake();
-                if wait_thread_done(&done, EDITOR_THREAD_SHUTDOWN_TIMEOUT) {
+                let wait_start = Instant::now();
+                let signaled = wait_thread_done(&done, EDITOR_THREAD_SHUTDOWN_TIMEOUT);
+                thread_wait_ms =
+                    u64::try_from(wait_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if signaled {
+                    let join_start = Instant::now();
                     let _ = thread.join();
+                    thread_join_ms =
+                        u64::try_from(join_start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 } else {
+                    thread_timed_out = true;
                     crate::diagnostics::log_event(
                         "warn",
                         "editor.thread_shutdown_timeout",
@@ -5519,6 +5535,7 @@ impl Editor for PluginEditor {
             }
             ActiveEditor::Embedded(slot) => {
                 let observed_gen = slot.mailbox.editor_host_size_gen.load(Ordering::Acquire);
+                let children_start = Instant::now();
                 let sz = slot
                     .with(|h| {
                         let s = h.final_size();
@@ -5527,14 +5544,42 @@ impl Editor for PluginEditor {
                         slot.mailbox.live_size().unwrap_or(s)
                     })
                     .unwrap_or_else(|| slot.mailbox.live_size().unwrap_or(self.size));
+                children_close_ms =
+                    u64::try_from(children_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let drop_start = Instant::now();
                 drop(slot);
+                slot_drop_ms = u64::try_from(drop_start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 sz
             }
         };
         let final_size = self.fit_size(final_size);
         self.size = final_size;
+        let prefs_start = Instant::now();
         if let Some(prefs) = &self.persisted_size {
             prefs.flush_on_close(final_size, self.explicit_initial_size);
+        }
+        let prefs_flush_ms = u64::try_from(prefs_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let total_ms = u64::try_from(close_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let teardown_detail = if mode_label == "threaded" {
+            format!(
+                "mode=threaded total_ms={total_ms} thread_wait_ms={thread_wait_ms} thread_join_ms={thread_join_ms} timed_out={thread_timed_out} prefs_flush_ms={prefs_flush_ms}"
+            )
+        } else {
+            format!(
+                "mode=embedded total_ms={total_ms} children_close_ms={children_close_ms} slot_drop_ms={slot_drop_ms} prefs_flush_ms={prefs_flush_ms}"
+            )
+        };
+        let level = if thread_timed_out || total_ms >= 50 {
+            "warn"
+        } else {
+            "info"
+        };
+        crate::diagnostics::log_event(level, "editor.close_teardown", &teardown_detail);
+        if let Some(session) = &self.diag_session {
+            session.record_milestone(
+                moose_core::diagnostics::Milestone::EditorCloseOk,
+                &teardown_detail,
+            );
         }
         if let Some(hook) = &self.on_close_size {
             hook(final_size);
