@@ -12,8 +12,9 @@ use core::ffi::{CStr, c_void};
 use core::ptr::{null, null_mut};
 use std::ffi::CString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use morf_hal_core::atlas::AtlasFormat;
 use morf_hal_core::compute::ComputePipelineDesc;
@@ -944,16 +945,31 @@ impl SharedState {
         self.builtins.iter().filter(|s| s.is_some()).count() + self.custom_ps.len()
     }
 
-    /// Flushes the immediate context and drops every COM object held by `SharedState` before
+    /// Unbinds pipeline slots and drops every COM object held by `SharedState` before
     /// `ID3D11Debug::ReportLiveDeviceObjects` runs. Backing DLL handles drop afterward.
-    fn shutdown_com(&mut self, report_live_objects: bool) {
-        if let Some(dc) = self.dc.as_ref() {
-            // SAFETY: clear pipeline bindings and flush before releasing all child objects.
+    ///
+    /// Synchronous `ID3D11DeviceContext::Flush()` is skipped in production builds
+    /// (`!report_live_objects`) and whenever `device_lost` is true so closing an editor does not
+    /// stall the host UI thread inside the driver right before destroying the device.
+    ///
+    /// Returns `(clear_flush_ms, child_release_ms)` for teardown diagnostics.
+    fn shutdown_com(&mut self, report_live_objects: bool, device_lost: bool) -> (u64, u64) {
+        let flush = crate::should_flush_on_shared_shutdown(report_live_objects, device_lost);
+        let clear_start = Instant::now();
+        if let Some(dc) = self.dc.as_ref()
+            && crate::should_clear_state_on_shared_shutdown(device_lost)
+        {
+            // SAFETY: clear CPU-side pipeline bindings before releasing child objects;
+            // only flush synchronously when debug live-object reporting is active.
             unsafe {
                 dc.ClearState();
-                dc.Flush();
+                if flush {
+                    dc.Flush();
+                }
             }
         }
+        let clear_flush_ms = crate::elapsed_ms_u64(clear_start.elapsed());
+        let release_start = Instant::now();
         self.custom_ps.clear();
         self.fallback_effect_ps = None;
         self.failed_custom_shaders.clear();
@@ -968,11 +984,26 @@ impl SharedState {
         self.rasterizer = None;
         self.dcomp_dev = None;
         if let Some(dc) = self.dc.take()
-            && report_live_objects
+            && flush
         {
             // SAFETY: second flush drains deferred destruction queue before `ReportLiveDeviceObjects`.
             unsafe { dc.Flush() };
         }
+        let child_release_ms = crate::elapsed_ms_u64(release_start.elapsed());
+        (clear_flush_ms, child_release_ms)
+    }
+}
+
+#[derive(Clone, Default)]
+struct DebugTeardownHook(Option<Arc<dyn morf_hal_core::HalStageHook>>);
+
+impl core::fmt::Debug for DebugTeardownHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(<teardown_hook>)"
+        } else {
+            "None"
+        })
     }
 }
 
@@ -1009,6 +1040,10 @@ pub(crate) struct SharedD3d11 {
     pub adapter_name: String,
     pub adapter_telemetry: D3d11AdapterTelemetry,
     pub device_lost: AtomicBool,
+    /// First non-zero `HRESULT` observed from `ID3D11Device::GetDeviceRemovedReason()`, captured
+    /// before the failed device is dropped (`0` while healthy or when `S_OK` was returned).
+    device_removed_reason: AtomicI32,
+    teardown_hook: Mutex<DebugTeardownHook>,
     // Backing System32 DLLs MUST stay LAST so all COM objects above release before `FreeLibrary`.
     _dll_dxgi: OwnedHModule,
     _dll_d3d11: OwnedHModule,
@@ -1395,6 +1430,38 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
         )
     }
 
+    pub(crate) fn set_teardown_hook(&self, hook: Option<Arc<dyn morf_hal_core::HalStageHook>>) {
+        let mut slot = self.teardown_hook.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = DebugTeardownHook(hook);
+    }
+
+    /// Queries and latches `ID3D11Device::GetDeviceRemovedReason()` before the failed device is
+    /// discarded, returning the raw `HRESULT` (`0` / `S_OK` if none reported).
+    pub(crate) fn capture_device_removed_reason(&self) -> i32 {
+        let cached = self.device_removed_reason.load(Ordering::Acquire);
+        if cached != 0 {
+            return cached;
+        }
+        let Some(dev) = self.device.as_ref() else {
+            return 0;
+        };
+        // SAFETY: `GetDeviceRemovedReason` is thread-safe on a live `ID3D11Device`.
+        match unsafe { dev.GetDeviceRemovedReason() } {
+            Ok(()) => 0,
+            Err(err) => {
+                let code = err.code().0;
+                self.device_lost.store(true, Ordering::Relaxed);
+                let _ = self.device_removed_reason.compare_exchange(
+                    0,
+                    code,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                self.device_removed_reason.load(Ordering::Acquire)
+            }
+        }
+    }
+
     pub(crate) fn is_device_lost(&self) -> bool {
         if self.device_lost.load(Ordering::Relaxed) {
             return true;
@@ -1403,7 +1470,14 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
             return true;
         };
         // SAFETY: `GetDeviceRemovedReason` is thread-safe on a live `ID3D11Device`.
-        if unsafe { dev.GetDeviceRemovedReason() }.is_err() {
+        if let Err(err) = unsafe { dev.GetDeviceRemovedReason() } {
+            let code = err.code().0;
+            let _ = self.device_removed_reason.compare_exchange(
+                0,
+                code,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             self.device_lost.store(true, Ordering::Relaxed);
             true
         } else {
@@ -1736,6 +1810,8 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
             adapter_name,
             adapter_telemetry,
             device_lost: AtomicBool::new(false),
+            device_removed_reason: AtomicI32::new(0),
+            teardown_hook: Mutex::new(DebugTeardownHook::default()),
             _dll_dxgi: dll_dxgi,
             _dll_d3d11: dll_d3d11,
         })
@@ -1942,19 +2018,32 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
 
 impl Drop for SharedD3d11 {
     fn drop(&mut self) {
+        let total_start = Instant::now();
+        let hook = core::mem::take(
+            self.teardown_hook
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let cache_start = Instant::now();
         self.save_cache_blocking();
-        self.state
+        let cache_persist_ms = crate::elapsed_ms_u64(cache_start.elapsed());
+        let lost = self.device_lost.load(Ordering::Relaxed);
+        let had_debug = self.debug.is_some();
+        let (clear_flush_ms, child_release_ms) = self
+            .state
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
-            .shutdown_com(crate::flush_for_report(self.debug.as_ref()));
+            .shutdown_com(crate::flush_for_report(self.debug.as_ref()), lost);
         let _ = self.drain_debug_messages();
         // Hold `DXGI_LIFECYCLE_LOCK` across `ReportLiveDeviceObjects`, final COM release, and
         // `report_dxgi_live_objects_locked` so teardown never races a concurrent
         // `D3D11CreateDevice`, `CreateDXGIFactory1`, or sibling `dxgidebug.dll` call.
+        let lock_start = Instant::now();
         let dxgi_guard = DXGI_LIFECYCLE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let had_debug = self.debug.is_some();
+        let dxgi_lock_ms = crate::elapsed_ms_u64(lock_start.elapsed());
+        let com_start = Instant::now();
         if let Some(dbg) = self.debug.as_ref() {
             // SAFETY: all child objects released and immediate context flushed above.
             let _ = unsafe {
@@ -1970,6 +2059,15 @@ impl Drop for SharedD3d11 {
         self.factory1 = None;
         if had_debug {
             report_dxgi_live_objects_locked(&dxgi_guard);
+        }
+        let com_release_ms = crate::elapsed_ms_u64(com_start.elapsed());
+        drop(dxgi_guard);
+        let total_ms = crate::elapsed_ms_u64(total_start.elapsed());
+        if let Some(h) = hook.0.as_deref() {
+            let detail = format!(
+                "total_ms={total_ms} cache_persist_ms={cache_persist_ms} clear_flush_ms={clear_flush_ms} child_release_ms={child_release_ms} dxgi_lock_ms={dxgi_lock_ms} com_release_ms={com_release_ms} device_lost={lost} debug={had_debug}"
+            );
+            morf_hal_core::record_hal_teardown(Some(h), "d3d11.shared_teardown", total_ms, &detail);
         }
     }
 }

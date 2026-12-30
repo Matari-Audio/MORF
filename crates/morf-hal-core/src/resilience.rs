@@ -699,6 +699,27 @@ pub const fn classify_d3d11_hresult(hr: i32) -> GpuErrorClass {
     }
 }
 
+/// Human-readable symbolic name for common DXGI / D3D11 `HRESULT` values, including
+/// `ID3D11Device::GetDeviceRemovedReason()` return codes.
+#[inline]
+#[must_use]
+pub const fn d3d11_hresult_name(hr: i32) -> &'static str {
+    match hr.cast_unsigned() {
+        0x0000_0000 => "S_OK",
+        0x8007_000E => "E_OUTOFMEMORY",
+        0x887A_0001 => "DXGI_ERROR_INVALID_CALL",
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887A_000A => "DXGI_ERROR_WAS_STILL_DRAWING",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        0x887A_0022 => "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE",
+        0x887A_0026 => "DXGI_ERROR_ACCESS_DENIED",
+        0x887A_002B => "DXGI_ERROR_ACCESS_LOST",
+        _ => "UNKNOWN_HRESULT",
+    }
+}
+
 /// Classifies an `NSError.code` from `MTLCommandBuffer.error` into a [`GpuErrorClass`].
 #[inline]
 #[must_use]

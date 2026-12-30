@@ -241,6 +241,7 @@ pub struct D3d11Device {
     frames: u64,
     direct: bool,
     stage_hook: DebugStageHook,
+    last_error_meta: Option<(&'static str, Option<u64>)>,
     // Keep LAST so every COM smart pointer on `D3d11Device` drops before `SharedD3d11`
     // (and its backing System32 `HMODULE`s) can unload.
     pub(crate) shared: Arc<SharedD3d11>,
@@ -286,6 +287,7 @@ impl D3d11Device {
             frames: 0,
             direct: false,
             stage_hook: DebugStageHook::default(),
+            last_error_meta: None,
         })
     }
 
@@ -480,19 +482,32 @@ impl D3d11Device {
     pub fn switches_target(&self, hdr_peak: f32, effects: bool, damage: Option<[u32; 4]>) -> bool {
         self.target_state().switches(hdr_peak, effects, damage)
     }
-    fn check_hr(&mut self, call: &'static str, code: HRESULT) -> Result<(), FfiError> {
-        if code.is_ok() {
-            return Ok(());
-        }
-        if morf_hal_core::resilience::classify_d3d11_hresult(code.0)
-            == morf_hal_core::resilience::GpuErrorClass::DeviceLost
+    /// Enriches any D3D11 device-loss error with `ID3D11Device::GetDeviceRemovedReason()`
+    /// captured while the failed `ID3D11Device` is still live.
+    fn enrich_device_lost(&mut self, err: FfiError) -> FfiError {
+        if let FfiError::D3d11 { call, hresult } = err
+            && morf_hal_core::resilience::classify_d3d11_hresult(hresult)
+                == morf_hal_core::resilience::GpuErrorClass::DeviceLost
         {
             self.device_lost = true;
             self.shared
                 .device_lost
                 .store(true, core::sync::atomic::Ordering::Relaxed);
+            let reason = self.shared.capture_device_removed_reason();
+            self.last_error_meta = Some(("HRESULT", Some(self.frames)));
+            return crate::d3d11_device_lost_error(call, hresult, reason);
         }
-        hr(call, code)
+        err
+    }
+
+    fn check_hr(&mut self, call: &'static str, code: HRESULT) -> Result<(), FfiError> {
+        if code.is_ok() {
+            return Ok(());
+        }
+        match hr(call, code) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(self.enrich_device_lost(err)),
+        }
     }
 
     pub fn ring_slot_mut(&mut self, len: usize, _slot: usize) -> Result<&mut [u8], FfiError> {
@@ -793,7 +808,9 @@ impl D3d11Device {
         let is_child = Self::is_child_hwnd(hwnd);
         // Create swapchain strictly outside `SharedD3d11::state` so DXGI window/HWND calls
         // (`CreateSwapChainForHwnd` / `MakeWindowAssociation`) never deadlock sibling instances.
-        let (created, dcomp) = self.create_swapchain(hwnd, is_child, width, height, transparent)?;
+        let (created, dcomp) = self
+            .create_swapchain(hwnd, is_child, width, height, transparent)
+            .map_err(|e| self.enrich_device_lost(e))?;
         let CreatedSwapchain {
             mode,
             swapchain,
@@ -808,7 +825,7 @@ impl D3d11Device {
             Ok(pair) => pair,
             Err(e) => {
                 Self::release_dcomp_objects(dcomp.as_ref(), dcomp_target, dcomp_visual);
-                return Err(e);
+                return Err(self.enrich_device_lost(e));
             }
         };
         let actual_transparent = effective_transparent(transparent, mode);
@@ -870,9 +887,15 @@ impl D3d11Device {
         if !crate::needs_drain(self.swapchain.is_some(), self.pending_gpu_work) {
             return;
         }
+        let total_start = std::time::Instant::now();
+        let mode_name = self.swapchain.as_ref().map_or("None", |s| s.mode.as_str());
         // Detach consumes the drain attempt even on timeout. Drop must not wait another 2 s.
+        let drain_start = std::time::Instant::now();
         let result = self.finish();
+        let drain_ok = result.is_ok();
+        let drain_ms = crate::elapsed_ms_u64(drain_start.elapsed());
         crate::complete_detach_drain(&mut self.pending_gpu_work, result);
+        let swapchain_start = std::time::Instant::now();
         if let Some(sc) = self.swapchain.take() {
             let dcomp = self
                 .shared
@@ -882,7 +905,20 @@ impl D3d11Device {
                 .and_then(|s| s.dcomp_dev.clone());
             Self::drop_swapchain(dcomp.as_ref(), sc);
         }
+        let swapchain_release_ms = crate::elapsed_ms_u64(swapchain_start.elapsed());
         self.present.on_surface_changed();
+        let total_ms = crate::elapsed_ms_u64(total_start.elapsed());
+        if let Some(hook) = self.stage_hook.0.as_deref() {
+            let detail = format!(
+                "mode={mode_name} total_ms={total_ms} drain_ms={drain_ms} drain_ok={drain_ok} swapchain_release_ms={swapchain_release_ms}"
+            );
+            morf_hal_core::record_hal_teardown(
+                Some(hook),
+                "d3d11.detach_surface",
+                total_ms,
+                &detail,
+            );
+        }
     }
 
     fn create_swapchain(
@@ -921,6 +957,7 @@ impl D3d11Device {
                     if matches!(
                         err,
                         FfiError::D3d11 { hresult, .. }
+                            | FfiError::D3d11DeviceRemoved { hresult, .. }
                             if morf_hal_core::resilience::classify_d3d11_hresult(hresult)
                                 == morf_hal_core::resilience::GpuErrorClass::DeviceLost
                     ) {
@@ -2506,37 +2543,45 @@ impl D3d11Device {
                 dc.Flush();
             }
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut spins = 8;
-        loop {
-            // The windows binding maps both S_FALSE and S_OK to Ok. Read the event BOOL.
-            let mut done = BOOL(0);
-            {
-                let st = self.shared.lock_state()?;
-                // SAFETY: event returns a BOOL. The context is serialized only during GetData.
-                unsafe {
-                    st.dc()?.GetData(
-                        &event,
-                        Some(core::ptr::from_mut(&mut done).cast()),
-                        size_of::<BOOL>() as u32,
-                        D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-                    )
+        let hook = self.stage_hook.0.clone();
+        morf_hal_core::with_hal_stage(
+            hook.as_deref(),
+            morf_hal_core::HalWatchdogStage::FenceWait,
+            || -> Result<(), FfiError> {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut spins = 8;
+                loop {
+                    // The windows binding maps both S_FALSE and S_OK to Ok. Read the event BOOL.
+                    let mut done = BOOL(0);
+                    {
+                        let st = self.shared.lock_state()?;
+                        // SAFETY: event returns a BOOL. The context is serialized only during GetData.
+                        unsafe {
+                            st.dc()?.GetData(
+                                &event,
+                                Some(core::ptr::from_mut(&mut done).cast()),
+                                size_of::<BOOL>() as u32,
+                                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                            )
+                        }
+                        .map_err(|e| hr_err("GetData(EVENT)", e))?;
+                    }
+                    if done.as_bool() {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(FfiError::Backend("D3D11 event wait timed out"));
+                    }
+                    if spins > 0 {
+                        spins -= 1;
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(250));
+                    }
                 }
-                .map_err(|e| hr_err("GetData(EVENT)", e))?;
-            }
-            if done.as_bool() {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(FfiError::Backend("D3D11 event wait timed out"));
-            }
-            if spins > 0 {
-                spins -= 1;
-                std::hint::spin_loop();
-            } else {
-                std::thread::sleep(std::time::Duration::from_micros(250));
-            }
-        }
+                Ok(())
+            },
+        )?;
         self.pending_gpu_work = false;
         self.shared.drain_debug_messages()
     }
@@ -2630,7 +2675,12 @@ impl morf_hal_core::GpuDevice for D3d11Device {
     }
 
     fn set_stage_hook(&mut self, hook: Option<Arc<dyn morf_hal_core::HalStageHook>>) {
+        self.shared.set_teardown_hook(hook.clone());
         self.stage_hook = DebugStageHook(hook);
+    }
+
+    fn take_last_error_domain_and_frame(&mut self) -> Option<(&'static str, Option<u64>)> {
+        self.last_error_meta.take()
     }
 
     fn ring_slot_mut(
@@ -2650,13 +2700,17 @@ impl morf_hal_core::GpuDevice for D3d11Device {
         &mut self,
         frame: &morf_hal_core::FrameExecDesc<'_, '_>,
     ) -> Result<DispatchStats, FfiError> {
+        self.last_error_meta = None;
         let mut scratch = core::mem::take(&mut self.frame_pipes);
         let result = self.execute_inner(frame, &mut scratch);
         self.frame_pipes = scratch;
-        if result.is_err() {
-            self.ages.invalidate();
+        match result {
+            Ok(stats) => Ok(stats),
+            Err(err) => {
+                self.ages.invalidate();
+                Err(self.enrich_device_lost(err))
+            }
         }
-        result
     }
 
     fn read_target_linear(&mut self, viewport: [u32; 2]) -> Result<Vec<[f32; 4]>, FfiError> {
@@ -2678,7 +2732,12 @@ impl morf_hal_core::GpuDevice for D3d11Device {
 
 impl Drop for D3d11Device {
     fn drop(&mut self) {
+        let total_start = std::time::Instant::now();
+        let detach_start = std::time::Instant::now();
         self.detach_surface();
+        let detach_ms = crate::elapsed_ms_u64(detach_start.elapsed());
+
+        let release_start = std::time::Instant::now();
         self.compute.destroy();
         #[cfg(feature = "scene3d")]
         self.scene3d.destroy();
@@ -2695,17 +2754,41 @@ impl Drop for D3d11Device {
         self.styles_buf = None;
         self.records_buf = None;
         self.frame_pipes = Default::default();
+        let resource_release_ms = crate::elapsed_ms_u64(release_start.elapsed());
 
-        if let Ok(st) = self.shared.state.lock()
+        let shared_refs = Arc::strong_count(&self.shared);
+        let lost = self.device_lost
+            || self
+                .shared
+                .device_lost
+                .load(core::sync::atomic::Ordering::Relaxed);
+        let flush_start = std::time::Instant::now();
+        let did_clear_flush = crate::should_flush_on_device_drop(shared_refs, lost);
+        if did_clear_flush
+            && let Ok(st) = self.shared.state.lock()
             && let Ok(dc) = st.dc()
         {
-            // SAFETY: `dc` is live under `SharedState` lock; clear bindings and flush so
-            // released per-instance textures/buffers reclaim VRAM immediately.
+            // SAFETY: `dc` is live under `SharedState` lock and sibling editors still share this
+            // device; clear bindings and flush so released per-instance resources reclaim VRAM
+            // immediately. When `shared_refs == 1`, `SharedD3d11::drop` tears down the device
+            // right after this without a redundant flush.
             unsafe {
                 dc.ClearState();
                 dc.Flush();
             }
         }
+        let clear_flush_ms = crate::elapsed_ms_u64(flush_start.elapsed());
+
+        let cache_start = std::time::Instant::now();
         self.shared.save_cache();
+        let cache_persist_ms = crate::elapsed_ms_u64(cache_start.elapsed());
+
+        let total_ms = crate::elapsed_ms_u64(total_start.elapsed());
+        if let Some(hook) = self.stage_hook.0.as_deref() {
+            let detail = format!(
+                "total_ms={total_ms} detach_ms={detach_ms} resource_release_ms={resource_release_ms} clear_flush_ms={clear_flush_ms} did_clear_flush={did_clear_flush} cache_persist_ms={cache_persist_ms} shared_refs={shared_refs} device_lost={lost}"
+            );
+            morf_hal_core::record_hal_teardown(Some(hook), "d3d11.device_drop", total_ms, &detail);
+        }
     }
 }

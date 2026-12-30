@@ -76,6 +76,55 @@ fn flush_for_report<T>(debug: Option<&T>) -> bool {
     debug.is_some()
 }
 
+/// Whether `D3d11Device::drop` should call `ClearState()` + `Flush()` on the shared immediate
+/// context after dropping per-instance GPU resources.
+///
+/// Only needed when another live editor still shares `SharedD3d11` (`shared_strong_count > 1`)
+/// and the device is not lost; when `shared_strong_count == 1`, `SharedD3d11::drop` immediately
+/// tears down the whole device without a redundant flush.
+#[cfg(any(test, all(target_os = "windows", feature = "d3d11-ffi")))]
+const fn should_flush_on_device_drop(shared_strong_count: usize, device_lost: bool) -> bool {
+    shared_strong_count > 1 && !device_lost
+}
+
+/// Whether `SharedState::shutdown_com` should call `ClearState()` before releasing shared COM
+/// objects (skipped when the D3D11 device is already lost/removed).
+#[cfg(any(test, all(target_os = "windows", feature = "d3d11-ffi")))]
+const fn should_clear_state_on_shared_shutdown(device_lost: bool) -> bool {
+    !device_lost
+}
+
+/// Whether `SharedState::shutdown_com` should invoke synchronous `ID3D11DeviceContext::Flush()`
+/// before releasing shared COM objects.
+///
+/// Production builds (`report_live_objects == false`) skip synchronous `Flush()` on a dying
+/// device to avoid host UI-thread driver stalls during close; debug validation builds
+/// (`ID3D11Debug` attached) keep both flushes so `ReportLiveDeviceObjects` stays accurate.
+#[cfg(any(test, all(target_os = "windows", feature = "d3d11-ffi")))]
+const fn should_flush_on_shared_shutdown(report_live_objects: bool, device_lost: bool) -> bool {
+    report_live_objects && !device_lost
+}
+
+/// Builds a typed D3D11 device-loss error carrying the `ID3D11Device::GetDeviceRemovedReason()`
+/// `HRESULT` captured before the failed device is discarded.
+#[cfg(any(test, all(target_os = "windows", feature = "d3d11-ffi")))]
+const fn d3d11_device_lost_error(
+    call: &'static str,
+    hresult: i32,
+    removed_reason: i32,
+) -> morf_hal_core::ffi::FfiError {
+    morf_hal_core::ffi::FfiError::D3d11DeviceRemoved {
+        call,
+        hresult,
+        reason: removed_reason,
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "d3d11-ffi"))]
+fn elapsed_ms_u64(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 #[cfg(any(test, all(target_os = "windows", feature = "d3d11-ffi")))]
 fn complete_detach_drain(pending: &mut bool, result: Result<(), morf_hal_core::ffi::FfiError>) {
     *pending = false;
@@ -104,6 +153,42 @@ fn teardown_only_drains_live_work_and_flushes_again_for_debug_reports() {
     assert!(!needs_drain(false, false));
     assert!(needs_drain(false, true));
     assert!(needs_drain(true, false));
+}
+
+#[test]
+fn teardown_flush_policy_avoids_redundant_and_lost_device_flushes() {
+    // Sibling editor still alive on healthy shared device: flush to reclaim VRAM immediately.
+    assert!(should_flush_on_device_drop(2, false));
+    // Last owner of SharedD3d11: SharedD3d11::drop tears down the whole device directly.
+    assert!(!should_flush_on_device_drop(1, false));
+    // Lost device: never issue synchronous Flush() on a removed/hung D3D11 device.
+    assert!(!should_flush_on_device_drop(2, true));
+    assert!(!should_flush_on_device_drop(1, true));
+
+    // Production SharedD3d11::drop (`report_live_objects == false`) clears CPU bindings without
+    // forcing a synchronous KMD Flush(); debug live-object reporting keeps both flushes.
+    assert!(should_clear_state_on_shared_shutdown(false));
+    assert!(!should_clear_state_on_shared_shutdown(true));
+    assert!(!should_flush_on_shared_shutdown(false, false));
+    assert!(should_flush_on_shared_shutdown(true, false));
+    assert!(!should_flush_on_shared_shutdown(true, true));
+    assert!(!should_flush_on_shared_shutdown(false, true));
+}
+
+#[test]
+fn d3d11_device_lost_error_preserves_removed_reason_and_classification() {
+    let removed = 0x887A_0005_u32 as i32;
+    let hung = 0x887A_0006_u32 as i32;
+    let err = d3d11_device_lost_error("IDXGISwapChain::Present", removed, hung);
+    assert_eq!(
+        err.classify(),
+        morf_hal_core::resilience::GpuErrorClass::DeviceLost
+    );
+    assert_eq!(err.d3d11_device_removed_reason(), Some(hung));
+    assert_eq!(
+        err.structured_parts(),
+        ("IDXGISwapChain::Present", "HRESULT", i64::from(removed))
+    );
 }
 
 pub mod abi;

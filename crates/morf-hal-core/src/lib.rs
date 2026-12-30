@@ -37,7 +37,7 @@ pub use compute::{
 };
 pub use device::{
     BlendEntry, FrameExecDesc, GpuDevice, HalAsyncErrorWake, HalStageHook, HalWatchdogStage,
-    atlas_uploads_bytes, prepare_blends, with_hal_stage,
+    atlas_uploads_bytes, prepare_blends, record_hal_teardown, with_hal_stage,
 };
 pub use effects::{GpuBackdrop, GpuEffectOp, GpuFrameEffects, GpuLayer, intersect_parent_area};
 pub use ffi::{

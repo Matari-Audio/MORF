@@ -836,6 +836,7 @@ fn cpu_fallback_breaks_encode_storm_and_resumes_gpu_when_cause_clears() {
 
 #[test]
 fn gpu_fallback_never_latches_blank_and_recovers_with_bounded_backoff() {
+    let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
     struct SimpleView {
         bridge: Bridge,
     }
@@ -5536,17 +5537,22 @@ fn covered_startup_then_dirty_expose_retires_first_visible_deadline() {
         ed.startup_blocker(&ed.current_surface_visibility()),
         Some("detached")
     );
-    // Rendering retry (`UNSEEN_RETRY`) is suppressed while detached; only the bounded one-shot
-    // wall-clock attach timeout deadline remains scheduled until reported or first-visible.
+    // While detached, fast 100 ms `UNSEEN_RETRY` render spin is suppressed, while the slower
+    // `DETACHED_ATTACH_RETRY` probe keeps attach/first-frame recovery alive even after the
+    // one-shot 5 s attach-timeout diagnostic fires.
     let detached_wake = ed
         .autonomous_wake_delay(now, refresh)
-        .expect("one-shot wall-clock attach timeout wake must be scheduled while detached");
+        .expect("detached editor must keep bounded attach retry alive");
     assert!(
         detached_wake > UNSEEN_RETRY && detached_wake <= WALL_CLOCK_ATTACH_VISIBILITY_TIMEOUT,
-        "detached wake must reflect the one-shot 5s attach timeout, not UNSEEN_RETRY: {detached_wake:?}"
+        "detached wake must be slower than UNSEEN_RETRY and <= 5s, got {detached_wake:?}"
     );
     ed.wall_clock_visibility_timeout_reported = true;
-    assert_eq!(ed.autonomous_wake_delay(now, refresh), None);
+    assert_eq!(
+        ed.autonomous_wake_delay(now, refresh),
+        Some(DETACHED_ATTACH_RETRY),
+        "detached editor must keep low-frequency attach retry alive instead of going dormant"
+    );
     ed.wall_clock_visibility_timeout_reported = false;
     vis.has_window = true;
     vis.view_w = 1;
@@ -9047,15 +9053,42 @@ fn detached_static_editor_schedules_oneshot_attach_timeout_wake_and_settles_idle
     );
     assert_eq!(sink.borrow()[0].reason, "detached");
 
-    // Once reported, a detached static editor settles cleanly back to 0 Hz idle (`None`)
-    // and does not emit a duplicate timeout on subsequent ticks.
+    // Once reported, a detached static editor does NOT emit a duplicate timeout on subsequent
+    // ticks, keeps the low-frequency `DETACHED_ATTACH_RETRY` probe alive, and renders immediately
+    // once the host attaches the view, then settles cleanly to 0 Hz (`None`).
     assert_eq!(
         ed.autonomous_wake_delay(Instant::now(), refresh),
-        None,
-        "detached static editor must return None (0 Hz) after one-shot timeout fires"
+        Some(DETACHED_ATTACH_RETRY),
+        "detached static editor must keep low-frequency attach retry alive after one-shot timeout"
     );
     let _ = ed.tick(0.016).expect("post-timeout tick");
     assert_eq!(sink.borrow().len(), 1);
+
+    ed.window
+        .set_headless_visibility_snapshot(Some(morf_os::WindowVisibilitySnapshot {
+            view_hidden: false,
+            has_window: true,
+            occlusion_bits: 2,
+            view_w: 320,
+            view_h: 200,
+            layer_w: 320,
+            layer_h: 200,
+            drawable_w: 320,
+            drawable_h: 200,
+        }));
+    assert!(
+        ed.tick(0.016).expect("attached recovery tick"),
+        "attaching after detached timeout must render immediately on the next wake"
+    );
+    assert!(
+        ed.has_shown_first_frame(),
+        "attaching after detached timeout must reach FirstFramePresentOk"
+    );
+    assert_eq!(
+        ed.autonomous_wake_delay(Instant::now(), refresh),
+        None,
+        "static editor must settle to 0 Hz (None) once first visible frame completes"
+    );
 
     ed.close();
     drop(guard);
@@ -11354,5 +11387,505 @@ fn register_atlas_images_clears_slots_bumps_generation_and_invalidates_frame() {
     ed.register_atlas(custom_scene3d)
         .expect("custom scene3d atlas must remain unrestricted");
     assert!(ed.gpu.has_registered_atlas(scene3d_id));
+    ed.close();
+}
+
+#[test]
+fn async_first_present_grace_prevents_false_ui_never_visible_and_syncs_eligible_time() {
+    use moose_core::diagnostics::{
+        ReportKind, SessionGuard, SessionInfo, take_pending_crash_reports_in,
+    };
+
+    let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
+    struct StaticView;
+    impl View for StaticView {
+        fn build(&mut self, _ui: &mut Ui) -> morf::El {
+            block(320.0, 200.0).fill(Color::from_rgb8(60, 120, 200))
+        }
+    }
+
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "moose-morf-async-first-present-grace-{}-{}",
+        std::process::id(),
+        NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp diag dir");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let plugin_id = "com.matari.test.async_first_present_grace";
+    let guard = SessionGuard::begin_in(
+        &dir,
+        SessionInfo {
+            plugin_id: plugin_id.to_owned(),
+            plugin_name: "AsyncGrace".to_owned(),
+            plugin_version: "0.1.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Vst3,
+            host_name: "TestHost".to_owned(),
+        },
+    );
+    let mut ed = MorfEditor::open(
+        ParentWindow::Headless,
+        320,
+        200,
+        1.0,
+        "AsyncGrace",
+        StaticView,
+    )
+    .expect("open");
+    let health_sink = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    ed.bind_diagnostics_session(guard.handle());
+    ed.set_ui_health_test_sink(std::rc::Rc::clone(&health_sink));
+    // Build once so the initial scene is clean (simulating a cold first frame that just finished
+    // building and submitted to an async Metal backend with `confirmed_present_frames == Some(0)`).
+    assert!(ed.tick(0.016).unwrap());
+    ed.shown_frames = 0;
+    ed.first_frame_present_ok_reported = false;
+    ed.first_visible_recheck = None;
+    ed.eligible_since = Some(ed.opened_at);
+    ed.eligible_elapsed = Duration::ZERO;
+    ed.test_confirmed_gpu_presents = Some(0);
+    ed.window
+        .set_headless_visibility_snapshot(Some(morf_os::WindowVisibilitySnapshot {
+            view_hidden: false,
+            has_window: true,
+            occlusion_bits: 2,
+            view_w: 320,
+            view_h: 200,
+            layer_w: 320,
+            layer_h: 200,
+            drawable_w: 320,
+            drawable_h: 200,
+        }));
+
+    // Simulate a slow cold first frame (10 s) that just submitted to an async Metal backend
+    // (`confirmed_present_frames == Some(0)`). Checking 1 ms after first submission MUST NOT
+    // falsely fire `ui_never_visible` or `ui.attach_visibility_timeout`.
+    let submit_at = ed.opened_at + Duration::from_secs(10);
+    ed.first_frame_submitted_reported = true;
+    ed.first_frame_submitted_at = Some(submit_at);
+    ed.maybe_report_ui_never_visible(submit_at + Duration::from_millis(1));
+    assert!(
+        !ed.never_visible_reported,
+        "ui_never_visible must not fire 1 ms after first async submission"
+    );
+    assert!(
+        !ed.wall_clock_visibility_timeout_reported,
+        "attach timeout must not fire 1 ms after first async submission"
+    );
+    assert!(
+        ed.eligible_elapsed >= Duration::from_secs(10),
+        "eligible_elapsed must be sampled cleanly before timeout checks"
+    );
+    assert_eq!(
+        ed.autonomous_wake_delay(
+            submit_at + Duration::from_millis(1),
+            Duration::from_millis(16)
+        ),
+        Some(UNSEEN_RETRY),
+        "editor must stay awake at UNSEEN_RETRY during async first-present confirmation grace without spinning at 0 ms"
+    );
+
+    // If Metal completes 10 ms later, FirstFramePresentOk fires and ui_never_visible never triggers.
+    ed.test_confirmed_gpu_presents = Some(1);
+    ed.maybe_report_ui_never_visible(submit_at + Duration::from_millis(10));
+    assert!(ed.has_shown_first_frame());
+    assert!(!ed.never_visible_reported);
+    ed.close();
+    drop(guard);
+
+    let reports = take_pending_crash_reports_in(&dir, plugin_id);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.report.kind != ReportKind::UiNeverVisible),
+        "async confirmation inside grace must never emit UiNeverVisible"
+    );
+
+    // Now verify that if async completion truly never arrives past grace expiry, ui_never_visible
+    // DOES fire and includes both `eligible_ms=` and `since_submit_ms=`.
+    let plugin_id2 = "com.matari.test.async_first_present_stuck";
+    let guard2 = SessionGuard::begin_in(
+        &dir,
+        SessionInfo {
+            plugin_id: plugin_id2.to_owned(),
+            plugin_name: "AsyncStuck".to_owned(),
+            plugin_version: "0.1.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Vst3,
+            host_name: "TestHost".to_owned(),
+        },
+    );
+    let mut ed2 = MorfEditor::open(
+        ParentWindow::Headless,
+        320,
+        200,
+        1.0,
+        "AsyncStuck",
+        StaticView,
+    )
+    .expect("open");
+    ed2.bind_diagnostics_session(guard2.handle());
+    ed2.set_ui_health_test_sink(health_sink);
+    ed2.test_confirmed_gpu_presents = Some(0);
+    let submit_at2 = ed2.opened_at + Duration::from_secs(6);
+    ed2.first_frame_submitted_reported = true;
+    ed2.first_frame_submitted_at = Some(submit_at2);
+    ed2.maybe_report_ui_never_visible(
+        submit_at2 + ASYNC_FIRST_PRESENT_CONFIRM_GRACE + Duration::from_millis(50),
+    );
+    assert!(
+        ed2.never_visible_reported,
+        "stuck async first frame past grace expiry must still emit ui_never_visible"
+    );
+    ed2.close();
+    drop(guard2);
+    let reports2 = take_pending_crash_reports_in(&dir, plugin_id2);
+    let nv = reports2
+        .iter()
+        .find(|r| r.report.kind == ReportKind::UiNeverVisible)
+        .and_then(|r| r.report.ui_never_visible.as_ref())
+        .expect("UiNeverVisible crash report recorded");
+    assert!(
+        nv.reason.contains("since_submit_ms="),
+        "ui_never_visible reason must separate post-submit wait: {}",
+        nv.reason
+    );
+}
+
+#[test]
+fn placeholder_au_view_stays_alive_and_renders_immediately_when_sized() {
+    struct StaticView;
+    impl View for StaticView {
+        fn build(&mut self, _ui: &mut Ui) -> morf::El {
+            block(320.0, 200.0).fill(Color::from_rgb8(90, 180, 120))
+        }
+    }
+
+    let mut ed = MorfEditor::open(
+        ParentWindow::Headless,
+        320,
+        200,
+        1.0,
+        "PlaceholderAU",
+        StaticView,
+    )
+    .expect("open");
+    // Host opens with a 1×1 placeholder view attached to a window.
+    ed.window
+        .set_headless_visibility_snapshot(Some(morf_os::WindowVisibilitySnapshot {
+            view_hidden: false,
+            has_window: true,
+            occlusion_bits: 2,
+            view_w: 1,
+            view_h: 1,
+            layer_w: 1,
+            layer_h: 1,
+            drawable_w: 1,
+            drawable_h: 1,
+        }));
+
+    let _ = ed.tick(0.0).expect("placeholder tick");
+    assert!(
+        !ed.has_shown_first_frame(),
+        "1×1 placeholder view must not earn FirstFramePresentOk"
+    );
+    // Even after a hidden GPU present arms `PresentRetry::UnseenBackoff` and
+    // `first_visible_recheck`, an attached 1×1 placeholder MUST use the 500 ms
+    // `DETACHED_ATTACH_RETRY` cadence instead of early-returning the 100 ms `UNSEEN_RETRY`.
+    ed.record_frame_present_milestones(true, Some(PresentOutcome::Hidden));
+    ed.apply_gpu_present_retry(true, PresentOutcome::Hidden);
+    let now = Instant::now();
+    assert_eq!(
+        ed.autonomous_wake_delay(now, Duration::from_millis(16)),
+        Some(DETACHED_ATTACH_RETRY),
+        "attached 1×1 placeholder must pace wakes at 500 ms before 5 s timeout"
+    );
+    ed.wall_clock_visibility_timeout_reported = true;
+    assert_eq!(
+        ed.autonomous_wake_delay(now, Duration::from_millis(16)),
+        Some(DETACHED_ATTACH_RETRY),
+        "placeholder view must stay awake on 500 ms retry even past 5 s timeout"
+    );
+
+    // Host finishes layout and resizes view to 320×200 without sending Expose.
+    ed.window
+        .set_headless_visibility_snapshot(Some(morf_os::WindowVisibilitySnapshot {
+            view_hidden: false,
+            has_window: true,
+            occlusion_bits: 2,
+            view_w: 320,
+            view_h: 200,
+            layer_w: 320,
+            layer_h: 200,
+            drawable_w: 320,
+            drawable_h: 200,
+        }));
+    assert!(
+        ed.tick(0.016).expect("sized recovery tick"),
+        "placeholder transitioning to real size must render immediately"
+    );
+    assert!(
+        ed.has_shown_first_frame(),
+        "sized view must complete FirstFramePresentOk"
+    );
+    assert_eq!(
+        ed.autonomous_wake_delay(Instant::now(), Duration::from_millis(16)),
+        None,
+        "editor must return to 0 Hz idle once visible"
+    );
+    ed.close();
+}
+
+#[test]
+fn async_first_present_completion_while_detached_or_placeholder_preserves_recovery() {
+    use moose_core::diagnostics::{SessionGuard, SessionInfo};
+
+    let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
+    struct StaticView;
+    impl View for StaticView {
+        fn build(&mut self, _ui: &mut Ui) -> morf::El {
+            block(320.0, 200.0).fill(Color::from_rgb8(70, 140, 210))
+        }
+    }
+
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "moose-morf-async-blocked-recovery-{}-{}",
+        std::process::id(),
+        NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp diag dir");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let visible_snap = morf_os::WindowVisibilitySnapshot {
+        view_hidden: false,
+        has_window: true,
+        occlusion_bits: 2,
+        view_w: 320,
+        view_h: 200,
+        layer_w: 320,
+        layer_h: 200,
+        drawable_w: 320,
+        drawable_h: 200,
+    };
+    let cases = [
+        (
+            "detached",
+            morf_os::WindowVisibilitySnapshot {
+                has_window: false,
+                ..visible_snap
+            },
+        ),
+        (
+            "placeholder_1x1",
+            morf_os::WindowVisibilitySnapshot {
+                view_w: 1,
+                view_h: 1,
+                layer_w: 1,
+                layer_h: 1,
+                drawable_w: 1,
+                drawable_h: 1,
+                ..visible_snap
+            },
+        ),
+    ];
+
+    for (label, blocked_snap) in cases {
+        let plugin_id = format!("com.matari.test.async_blocked_{label}");
+        let guard = SessionGuard::begin_in(
+            &dir,
+            SessionInfo {
+                plugin_id,
+                plugin_name: format!("AsyncBlocked_{label}"),
+                plugin_version: "0.1.0".to_owned(),
+                git_sha: "0000000".to_owned(),
+                format: moose_core::HostFormat::Vst3,
+                host_name: "TestHost".to_owned(),
+            },
+        );
+        let mut ed = MorfEditor::open(
+            ParentWindow::Headless,
+            320,
+            200,
+            1.0,
+            "AsyncBlocked",
+            StaticView,
+        )
+        .expect("open");
+        let health_sink = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        ed.bind_diagnostics_session(guard.handle());
+        ed.set_ui_health_test_sink(health_sink);
+
+        // Initial frame builds and submits while attached/visible, with async GPU completion still in flight.
+        ed.window
+            .set_headless_visibility_snapshot(Some(visible_snap));
+        assert!(ed.tick(0.016).expect("initial build"));
+        let submit_at = Instant::now();
+        ed.shown_frames = 0;
+        ed.first_frame_present_ok_reported = false;
+        ed.first_frame_submitted_reported = true;
+        ed.first_frame_submitted_at = Some(submit_at);
+        ed.first_visible_recheck = None;
+        ed.last_confirmed_gpu_presents = 0;
+        ed.test_confirmed_gpu_presents = Some(0);
+
+        // Host detaches or shrinks the view to 1×1 before the async completion arrives.
+        ed.window
+            .set_headless_visibility_snapshot(Some(blocked_snap));
+        ed.test_confirmed_gpu_presents = Some(1);
+        ed.sync_confirmed_gpu_presents();
+
+        assert!(
+            !ed.has_shown_first_frame(),
+            "{label}: async completion while blocked must not prematurely mark FirstFramePresentOk"
+        );
+        assert_eq!(
+            ed.shown_frames, 0,
+            "{label}: shown_frames must stay 0 while blocked"
+        );
+        assert_eq!(
+            ed.last_confirmed_gpu_presents, 1,
+            "{label}: stale async completion must be consumed so reattach cannot accept it before a fresh frame"
+        );
+        assert_eq!(
+            ed.autonomous_wake_delay(
+                submit_at + Duration::from_millis(10),
+                Duration::from_millis(16)
+            ),
+            Some(DETACHED_ATTACH_RETRY),
+            "{label}: recovery must remain active at 500 ms after blocked async completion"
+        );
+
+        // Once the host reattaches / resizes back to 320×200, syncing alone still does NOT accept
+        // the already-consumed stale completion; a fresh render/completion completes first-present.
+        ed.window
+            .set_headless_visibility_snapshot(Some(visible_snap));
+        ed.sync_confirmed_gpu_presents();
+        assert!(
+            !ed.has_shown_first_frame(),
+            "{label}: reattaching alone must not accept consumed pre-block completion"
+        );
+
+        // Simulate the fresh post-recovery frame completing asynchronously on the visible view.
+        ed.test_confirmed_gpu_presents = Some(2);
+        ed.sync_confirmed_gpu_presents();
+        assert!(
+            ed.has_shown_first_frame(),
+            "{label}: post-recovery async completion on visible view must complete FirstFramePresentOk"
+        );
+        assert_eq!(
+            ed.autonomous_wake_delay(
+                submit_at + Duration::from_millis(20),
+                Duration::from_millis(16)
+            ),
+            None,
+            "{label}: editor must settle back to 0 Hz idle after recovery succeeds"
+        );
+
+        // Also confirm real tick-driven unblock immediately renders when starting from blocked state.
+        ed.shown_frames = 0;
+        ed.first_frame_present_ok_reported = false;
+        ed.was_startup_blocked = true;
+        ed.test_confirmed_gpu_presents = None;
+        assert!(
+            ed.tick(0.016).expect("post-recovery tick"),
+            "{label}: unblock transition must render immediately on next tick"
+        );
+        assert!(ed.has_shown_first_frame());
+
+        ed.close();
+        drop(guard);
+    }
+}
+
+#[test]
+fn d3d11_device_removed_reason_and_rebuild_retirement_are_surfaced_in_diagnostics() {
+    use moose_core::diagnostics::{SessionGuard, SessionInfo};
+
+    let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
+    struct StaticView;
+    impl View for StaticView {
+        fn build(&mut self, _ui: &mut Ui) -> morf::El {
+            block(320.0, 200.0)
+        }
+    }
+
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "moose-morf-d3d11-removed-reason-{}-{}",
+        std::process::id(),
+        NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp diag dir");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let plugin_id = "com.matari.test.d3d11_removed_reason";
+    let guard = SessionGuard::begin_in(
+        &dir,
+        SessionInfo {
+            plugin_id: plugin_id.to_owned(),
+            plugin_name: "D3d11Removed".to_owned(),
+            plugin_version: "0.1.0".to_owned(),
+            git_sha: "0000000".to_owned(),
+            format: moose_core::HostFormat::Standalone,
+            host_name: "Standalone".to_owned(),
+        },
+    );
+    let mut ed = MorfEditor::open(
+        ParentWindow::Headless,
+        320,
+        200,
+        1.0,
+        "D3d11Removed",
+        StaticView,
+    )
+    .expect("open");
+    let health_sink = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    ed.bind_diagnostics_session(guard.handle());
+    ed.set_ui_health_test_sink(std::rc::Rc::clone(&health_sink));
+    ed.presentation.surface = GpuSurfaceState::Attached;
+    ed.presentation.gpu_state = GpuState::Active;
+
+    let err = GpuSubmitError::Ffi(FfiError::D3d11DeviceRemoved {
+        call: "IDXGISwapChain::Present",
+        hresult: 0x887A_0005_u32 as i32,
+        reason: 0x887A_0006_u32 as i32,
+    });
+    let action = ed.handle_gpu_submit_error(&err, Instant::now());
+    assert_eq!(action, GpuRecoveryAction::RebuildDevice);
+
+    let snap = guard.handle().snapshot();
+    assert!(
+        snap.breadcrumbs.iter().any(|b| {
+            b.detail
+                .contains("removed_reason=0x887A0006 (DXGI_ERROR_DEVICE_HUNG)")
+                && b.detail.contains("IDXGISwapChain::Present")
+        }),
+        "diagnostics must record captured GetDeviceRemovedReason(): {:?}",
+        snap.breadcrumbs
+    );
     ed.close();
 }
