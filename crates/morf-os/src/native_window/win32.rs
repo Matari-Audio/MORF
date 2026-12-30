@@ -15,7 +15,7 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type Ptr = *mut c_void;
 
@@ -33,8 +33,8 @@ use windows_sys::Win32::{
     },
     System::{
         DataExchange::{
-            CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
-            OpenClipboard, SetClipboardData,
+            CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+            IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
         },
         LibraryLoader::{
             GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -1788,6 +1788,19 @@ impl Clipboard {
     fn open(hwnd: Ptr) -> Option<Self> {
         (unsafe { OpenClipboard(hwnd) } != 0).then(|| Self)
     }
+
+    fn open_with_retries(hwnd: Ptr) -> Option<Self> {
+        const MAX_ATTEMPTS: usize = 5;
+        for attempt in 0..MAX_ATTEMPTS {
+            if let Some(guard) = Self::open(hwnd) {
+                return Some(guard);
+            }
+            if attempt + 1 < MAX_ATTEMPTS {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        None
+    }
 }
 impl Drop for Clipboard {
     fn drop(&mut self) {
@@ -1811,6 +1824,68 @@ impl Drop for GlobalLockGuard {
     fn drop(&mut self) {
         unsafe { GlobalUnlock(self.0) };
     }
+}
+
+/// RAII lock guard for read-only Win32 clipboard `HGLOBAL` handles (`GlobalLock` / `GlobalUnlock`).
+/// Never calls `GlobalFree`, because the OS clipboard retains ownership of the handle.
+struct GlobalBytesLockGuard(Ptr, *const u8);
+impl GlobalBytesLockGuard {
+    fn lock(handle: Ptr) -> Option<Self> {
+        // SAFETY: `handle` is a non-null `HGLOBAL` returned by `GetClipboardData` while the
+        // clipboard is open.
+        let ptr = unsafe { GlobalLock(handle) }.cast::<u8>();
+        (!ptr.is_null()).then(|| Self(handle, ptr))
+    }
+}
+impl Drop for GlobalBytesLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: paired with the successful `GlobalLock` in `Self::lock`; never frees `self.0`.
+        unsafe { GlobalUnlock(self.0) };
+    }
+}
+
+const CF_DIB: u32 = 8;
+const CF_DIBV5: u32 = 17;
+
+fn win32_png_clipboard_format() -> u32 {
+    static CF_PNG: OnceLock<u32> = OnceLock::new();
+    *CF_PNG.get_or_init(|| {
+        const PNG_WIDE: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+        // SAFETY: `PNG_WIDE` is a valid NUL-terminated UTF-16 string.
+        unsafe { RegisterClipboardFormatW(PNG_WIDE.as_ptr()) }
+    })
+}
+
+/// Reads bounded raw bytes from an open Win32 clipboard format without freeing the OS handle.
+fn read_open_win32_clipboard_bytes(
+    fmt: u32,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, morf_core::ClipboardImageOutcome> {
+    use morf_core::ClipboardImageOutcome;
+    // SAFETY: caller holds an open `Clipboard` RAII guard on this thread.
+    let h = unsafe { GetClipboardData(fmt) };
+    if h.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `h` is a valid clipboard global memory handle while the clipboard is open.
+    let size = unsafe { GlobalSize(h) };
+    if size == 0 {
+        return Ok(None);
+    }
+    if size > max_bytes {
+        return Err(ClipboardImageOutcome::Oversized {
+            limit_bytes: max_bytes,
+        });
+    }
+    let Some(lock) = GlobalBytesLockGuard::lock(h) else {
+        return Err(ClipboardImageOutcome::Failed(
+            "Win32 GlobalLock failed on clipboard image handle".into(),
+        ));
+    };
+    // SAFETY: `lock.1` is valid for `size` readable bytes until `lock` drops (`GlobalUnlock`).
+    let bytes = unsafe { std::slice::from_raw_parts(lock.1, size) }.to_vec();
+    drop(lock);
+    Ok(Some(bytes))
 }
 
 fn try_dpi_for_window(hwnd: Ptr) -> Option<u32> {
@@ -3815,6 +3890,46 @@ impl Win32Window {
         let lock = GlobalLockGuard::lock(h)?;
         let words = (unsafe { GlobalSize(h) } / 2).min(524_288);
         decode_win32_unicode_clipboard(unsafe { std::slice::from_raw_parts(lock.1, words) })
+    }
+
+    pub(super) fn clipboard_image_get(&self, max_bytes: usize) -> morf_core::ClipboardImageOutcome {
+        use morf_core::{ClipboardImage, ClipboardImageOutcome};
+        let Some(_clipboard) = Clipboard::open_with_retries(self.hwnd) else {
+            return ClipboardImageOutcome::Failed("Win32 clipboard busy".into());
+        };
+
+        let cf_png = win32_png_clipboard_format();
+        // 1. Prefer registered "PNG" format when offered.
+        // SAFETY: `_clipboard` holds the Win32 clipboard lock for the scope of this function.
+        if cf_png != 0 && unsafe { IsClipboardFormatAvailable(cf_png) } != 0 {
+            match read_open_win32_clipboard_bytes(cf_png, max_bytes) {
+                Ok(Some(bytes)) => return ClipboardImageOutcome::Image(ClipboardImage::Png(bytes)),
+                Ok(None) => {}
+                Err(err) => return err,
+            }
+        }
+
+        // 2. Fallback to CF_DIBV5 then CF_DIB, decoded via our pure-Rust checked DIB decoder.
+        for dib_fmt in [CF_DIBV5, CF_DIB] {
+            // SAFETY: `_clipboard` holds the Win32 clipboard lock.
+            if unsafe { IsClipboardFormatAvailable(dib_fmt) } != 0 {
+                match read_open_win32_clipboard_bytes(dib_fmt, max_bytes) {
+                    Ok(Some(bytes)) => {
+                        return super::dib::decode_dib_to_rgba8(&bytes, max_bytes);
+                    }
+                    Ok(None) => {}
+                    Err(err) => return err,
+                }
+            }
+        }
+
+        // 3. Distinguish genuinely empty clipboard from non-image content (e.g. text/files).
+        // SAFETY: `_clipboard` holds the Win32 clipboard lock.
+        if unsafe { EnumClipboardFormats(0) } == 0 {
+            ClipboardImageOutcome::Empty
+        } else {
+            ClipboardImageOutcome::Unsupported
+        }
     }
     pub(super) fn clipboard_set(&mut self, text: &str) -> bool {
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();

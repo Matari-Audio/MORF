@@ -4192,6 +4192,64 @@ impl AppKitWindow {
         })
     }
 
+    pub(super) fn clipboard_image_get(&self, max_bytes: usize) -> morf_core::ClipboardImageOutcome {
+        use morf_core::{ClipboardImage, ClipboardImageOutcome};
+        const MAX_ATTEMPTS: usize = 3;
+
+        if require_main_thread("clipboard_image_get").is_none() {
+            return ClipboardImageOutcome::Failed("AppKit clipboard requires main thread".into());
+        }
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let png_ty = NSString::from_str("public.png");
+            let tiff_ty = NSString::from_str("public.tiff");
+
+            for _attempt in 0..MAX_ATTEMPTS {
+                let change_before = pb.changeCount();
+                let has_any_types = pb.types().is_some_and(|t| !t.is_empty());
+                if !has_any_types {
+                    if pb.changeCount() != change_before {
+                        continue;
+                    }
+                    return ClipboardImageOutcome::Empty;
+                }
+
+                let mut candidate: Option<ClipboardImageOutcome> = None;
+                for (ty, is_png) in [(&png_ty, true), (&tiff_ty, false)] {
+                    if let Some(data) = pb.dataForType(ty) {
+                        let len = data.len();
+                        if len == 0 {
+                            continue;
+                        }
+                        if len > max_bytes {
+                            candidate = Some(ClipboardImageOutcome::Oversized {
+                                limit_bytes: max_bytes,
+                            });
+                            break;
+                        }
+                        let bytes = data.to_vec();
+                        candidate = Some(ClipboardImageOutcome::Image(if is_png {
+                            ClipboardImage::Png(bytes)
+                        } else {
+                            ClipboardImage::Tiff(bytes)
+                        }));
+                        break;
+                    }
+                }
+
+                // Re-verify `changeCount` after reading/copying so a mid-read pasteboard mutation
+                // cannot return torn or mismatched data; retry up to `MAX_ATTEMPTS`.
+                if pb.changeCount() != change_before {
+                    continue;
+                }
+                return candidate.unwrap_or(ClipboardImageOutcome::Unsupported);
+            }
+            ClipboardImageOutcome::Failed(
+                "macOS pasteboard changed concurrently during image read".into(),
+            )
+        })
+    }
+
     pub(super) fn clipboard_set(&mut self, text: &str) -> bool {
         if require_main_thread("clipboard_set").is_none() {
             return false;

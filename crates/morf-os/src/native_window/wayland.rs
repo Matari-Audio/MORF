@@ -6,7 +6,8 @@ use super::linux_sys::{
 };
 use super::wayland_input::{
     self, CLIPBOARD_MIMES, FileDrops, KeyRepeatState, Keyboard, PointerCursor, TextInputState,
-    WlClipboardSource, clipboard_source_listener, read_clipboard_pipe, sweep_clipboard_sources,
+    WAYLAND_IMAGE_TIMEOUT, WlClipboardSource, clipboard_source_listener, read_clipboard_image_pipe,
+    read_clipboard_pipe, sweep_clipboard_sources,
 };
 use super::{
     CpuDamagePlan, CpuSlotDamageTracker, CpuSurfaceAlpha, NativeButton, NativeButtons,
@@ -4374,6 +4375,60 @@ impl WaylandWindow {
         drop(tx);
         super::ClipboardRead::Remote(Box::new(move || {
             read_clipboard_pipe(rx, Duration::from_millis(120))
+        }))
+    }
+
+    /// Reads an `image/png` payload from the focused seat's live `wl_data_offer` on explicit user
+    /// request. Negotiates on the owning Wayland queue, closes the write end immediately, and
+    /// streams binary bytes asynchronously with `max_bytes` ceiling, cancellation, and timeout.
+    pub(super) fn clipboard_image_read(&self, max_bytes: usize) -> super::ClipboardImageRead {
+        use morf_core::ClipboardImageOutcome;
+        if self.input.is_null() || self.disconnected || self.dpy.is_null() {
+            return super::ClipboardImageRead::Ready(ClipboardImageOutcome::Failed(
+                "Wayland display unavailable".into(),
+            ));
+        }
+        // SAFETY: `self.input` is owned by this window on the UI thread for its full lifetime.
+        let st = unsafe { &*self.input };
+        // If we own the active selection source (text only), report Unsupported without
+        // self-deadlocking on our own Wayland queue.
+        if st.clipboard_sources.iter().rev().any(|&p| {
+            (!p.is_null())
+                .then(|| unsafe { &*p })
+                .is_some_and(|src| !src.is_cancelled())
+        }) {
+            return super::ClipboardImageRead::Ready(ClipboardImageOutcome::Unsupported);
+        }
+        let Some((offer, mime)) = st.drops.clipboard_image_offer_and_mime() else {
+            return super::ClipboardImageRead::Ready(if st.drops.clipboard_has_selection() {
+                ClipboardImageOutcome::Unsupported
+            } else {
+                ClipboardImageOutcome::Empty
+            });
+        };
+        let Ok((rx, tx)) = UnixStream::pair() else {
+            return super::ClipboardImageRead::Ready(ClipboardImageOutcome::Failed(
+                "failed to create Wayland clipboard image pipe".into(),
+            ));
+        };
+        // SAFETY: `offer` is the live focused seat selection offer on `self.dpy`; `mime` is a
+        // `'static` NUL-terminated `image/png` CStr; `tx` fd is valid until dropped below.
+        unsafe {
+            // wl_data_offer::receive (opcode 1) transfers dup'd write-end fd to the selection owner.
+            (self.fns.marshal_flags)(
+                offer,
+                1,
+                null(),
+                st.drops.version,
+                0,
+                mime.as_ptr(),
+                tx.as_raw_fd(),
+            );
+            let _ = (self.fns.flush)(self.dpy);
+        }
+        drop(tx);
+        super::ClipboardImageRead::Remote(Box::new(move |cancel| {
+            read_clipboard_image_pipe(rx, max_bytes, WAYLAND_IMAGE_TIMEOUT, &cancel)
         }))
     }
 

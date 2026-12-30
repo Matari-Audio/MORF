@@ -11889,3 +11889,342 @@ fn d3d11_device_removed_reason_and_rebuild_retirement_are_surfaced_in_diagnostic
     );
     ed.close();
 }
+
+#[test]
+fn clipboard_image_request_delivery_staleness_cap_and_popup_isolation() {
+    let _diag_lock = lock_unpoison(&DIAG_SESSION_TEST_LOCK);
+    use morf::{
+        ClipboardImage, ClipboardImageDelivery, ClipboardImageOutcome, ClipboardImageRequestId,
+    };
+
+    #[derive(Default)]
+    struct ImagePasteView {
+        request_next: Option<usize>,
+        pending_id: Option<ClipboardImageRequestId>,
+        deliveries: Vec<ClipboardImageDelivery>,
+        ctrl_v_triggers_image: bool,
+    }
+
+    impl View for ImagePasteView {
+        fn claims_key(&self, key: &morf::Key, mods: morf::Mods) -> bool {
+            (self.ctrl_v_triggers_image
+                && matches!(key, morf::Key::Char('v' | 'V'))
+                && mods.command())
+                || matches!(key, morf::Key::Escape)
+        }
+
+        fn build(&mut self, ui: &mut Ui) -> morf::El {
+            if let Some(delivery) = ui.take_clipboard_image() {
+                self.deliveries.push(delivery);
+            }
+            if let Some(limit) = self.request_next.take() {
+                self.pending_id = Some(ui.request_clipboard_image_with_limit(limit));
+            }
+            if self.ctrl_v_triggers_image
+                && ui
+                    .key_events()
+                    .iter()
+                    .any(|e| matches!(e.key, morf::Key::Char('v' | 'V')) && e.mods.command())
+            {
+                self.pending_id = Some(ui.request_clipboard_image());
+            }
+            block(120.0, 60.0)
+        }
+    }
+
+    let mut ed = MorfEditor::open(
+        ParentWindow::Headless,
+        240,
+        140,
+        1.0,
+        "ClipImgMain",
+        ImagePasteView {
+            ctrl_v_triggers_image: true,
+            ..ImagePasteView::default()
+        },
+    )
+    .expect("open");
+    let _ = ed.tick(1.0 / 60.0).expect("initial tick");
+
+    // 1. Zero background polling: idle frames never touch or deliver clipboard images.
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 42, 43];
+    ed.window_mut()
+        .set_headless_clipboard_image(Some(ClipboardImage::Png(png.clone())));
+    let _ = ed.tick(1.0 / 60.0).expect("idle tick");
+    assert!(
+        ed.driver().view().deliveries.is_empty(),
+        "clipboard image must never be polled without an explicit request"
+    );
+
+    // 2. Explicit Ctrl/Cmd+V triggers typed image delivery with matching request ID.
+    let mut cmd = NativeMods::default();
+    if cfg!(target_os = "macos") {
+        cmd.meta = true;
+    } else {
+        cmd.ctrl = true;
+    }
+    ed.handle_event(NativeEvent::KeyDown {
+        key: NativeKey::Char('v'),
+        code: Some(morf_os::PhysicalKey::KeyV),
+        text: String::new(),
+        mods: cmd,
+        repeat: false,
+    })
+    .expect("key down");
+    let _ = ed.tick(1.0 / 60.0).expect("request frame");
+    let req_id_1 = ed
+        .driver()
+        .view()
+        .pending_id
+        .expect("Ctrl/Cmd+V must issue ClipboardImageRequestId");
+    let _ = ed.tick(1.0 / 60.0).expect("delivery frame");
+    assert_eq!(
+        ed.driver().view().deliveries,
+        vec![ClipboardImageDelivery {
+            id: req_id_1,
+            outcome: ClipboardImageOutcome::Image(ClipboardImage::Png(png.clone())),
+        }]
+    );
+
+    // 3. Explicit limit enforces Oversized deterministically.
+    ed.driver_mut().view_mut().deliveries.clear();
+    ed.driver_mut().view_mut().request_next = Some(4);
+    ed.driver_mut().mark_dirty();
+    let _ = ed.tick(1.0 / 60.0).expect("capped request");
+    let req_id_cap = ed.driver().view().pending_id.expect("id");
+    let _ = ed.tick(1.0 / 60.0).expect("capped delivery");
+    assert_eq!(
+        ed.driver().view().deliveries,
+        vec![ClipboardImageDelivery {
+            id: req_id_cap,
+            outcome: ClipboardImageOutcome::Oversized { limit_bytes: 4 },
+        }]
+    );
+
+    // 4. Async staleness dropping on FocusChanged(false) and PointerCancel.
+    ed.driver_mut().view_mut().deliveries.clear();
+    let (tx_stale, rx_stale) = std::sync::mpsc::channel();
+    ed.window_mut()
+        .set_headless_pending_clipboard_image(Some(rx_stale));
+    ed.driver_mut().view_mut().request_next = Some(morf::DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES);
+    ed.driver_mut().mark_dirty();
+    let _ = ed.tick(1.0 / 60.0).expect("arm async image job");
+    // Focus loss before completion invalidates the in-flight image read.
+    ed.handle_event(NativeEvent::FocusChanged(false))
+        .expect("focus lost");
+    tx_stale
+        .send(ClipboardImageOutcome::Image(ClipboardImage::Png(vec![
+            9, 9,
+        ])))
+        .expect("send late image");
+    let _ = ed.tick(1.0 / 60.0).expect("post-focus-loss tick");
+    assert!(
+        ed.driver().view().deliveries.is_empty(),
+        "stale async clipboard image after FocusChanged(false) must be dropped"
+    );
+
+    // Same for PointerCancel.
+    let (tx_cancel, rx_cancel) = std::sync::mpsc::channel();
+    ed.window_mut()
+        .set_headless_pending_clipboard_image(Some(rx_cancel));
+    ed.driver_mut().view_mut().request_next = Some(morf::DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES);
+    ed.driver_mut().mark_dirty();
+    let _ = ed.tick(1.0 / 60.0).expect("arm async image job 2");
+    ed.handle_event(NativeEvent::PointerCancel)
+        .expect("pointer cancel");
+    tx_cancel
+        .send(ClipboardImageOutcome::Image(ClipboardImage::Png(vec![
+            8, 8,
+        ])))
+        .expect("send cancelled image");
+    let _ = ed.tick(1.0 / 60.0).expect("post-cancel tick");
+    assert!(
+        ed.driver().view().deliveries.is_empty(),
+        "stale async clipboard image after PointerCancel must be dropped"
+    );
+
+    // 4b. Synchronous delivery queued before FocusChanged(false) must be cleared and never
+    //     surface on the next frame.
+    ed.window_mut()
+        .set_headless_clipboard_image(Some(ClipboardImage::Png(png.clone())));
+    ed.driver_mut().view_mut().request_next = Some(morf::DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES);
+    ed.driver_mut().mark_dirty();
+    let _ = ed.tick(1.0 / 60.0).expect("queue synchronous delivery");
+    // Focus loss lands before the next frame renders the queued synchronous delivery.
+    ed.handle_event(NativeEvent::FocusChanged(false))
+        .expect("focus lost after sync queue");
+    let _ = ed.tick(1.0 / 60.0).expect("post-focus-loss sync tick");
+    assert!(
+        ed.driver().view().deliveries.is_empty(),
+        "queued synchronous clipboard image delivery must be dropped on FocusChanged(false)"
+    );
+
+    // 4c. Superseded async delivery completing right before a replacement request is processed
+    //     (e.g., old job becomes ready right as user presses Ctrl/Cmd+V again) must be dropped
+    //     and never surface instead of the replacement request.
+    let (tx_old, rx_old) = std::sync::mpsc::channel();
+    ed.window_mut()
+        .set_headless_pending_clipboard_image(Some(rx_old));
+    ed.driver_mut().view_mut().request_next = Some(morf::DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES);
+    ed.driver_mut().mark_dirty();
+    let _ = ed.tick(1.0 / 60.0).expect("arm old async image job");
+    let old_id = ed.driver().view().pending_id.expect("old id");
+
+    // Old async job finishes right as the user triggers a new Ctrl/Cmd+V replacement request
+    // (queued input defers pump_with delivery until after advance, right before the replacement
+    // request is processed in advance_and_present).
+    tx_old
+        .send(ClipboardImageOutcome::Image(ClipboardImage::Png(vec![
+            0xDE, 0xAD,
+        ])))
+        .expect("complete superseded async job");
+    let (tx_new, rx_new) = std::sync::mpsc::channel();
+    ed.window_mut()
+        .set_headless_pending_clipboard_image(Some(rx_new));
+    ed.handle_event(NativeEvent::KeyDown {
+        key: NativeKey::Char('v'),
+        code: Some(morf_os::PhysicalKey::KeyV),
+        text: String::new(),
+        mods: cmd,
+        repeat: false,
+    })
+    .expect("replacement Ctrl/Cmd+V");
+    let _ = ed
+        .tick(1.0 / 60.0)
+        .expect("frame issuing replacement async request");
+    let replacement_id = ed.driver().view().pending_id.expect("replacement id");
+    assert!(replacement_id > old_id);
+    // Late manual delivery for the superseded ID must also be rejected at delivery time.
+    assert!(
+        !ed.driver_mut()
+            .deliver_clipboard_image(ClipboardImageDelivery {
+                id: old_id,
+                outcome: ClipboardImageOutcome::Image(ClipboardImage::Png(vec![0xBA, 0xAD])),
+            })
+    );
+    // Another tick while replacement is still pending must NOT surface the superseded old image.
+    let _ = ed.tick(1.0 / 60.0).expect("pending replacement tick");
+    assert!(
+        ed.driver().view().deliveries.is_empty(),
+        "superseded async delivery must not surface while replacement request is in flight"
+    );
+    // Completing the replacement delivers ONLY the replacement with matching ID.
+    let replacement_png = vec![0x89, b'P', b'N', b'G', 0x55, 0x66];
+    tx_new
+        .send(ClipboardImageOutcome::Image(ClipboardImage::Png(
+            replacement_png.clone(),
+        )))
+        .expect("complete replacement async job");
+    let _ = ed.tick(1.0 / 60.0).expect("deliver replacement");
+    let _ = ed.tick(1.0 / 60.0).expect("consume replacement");
+    assert_eq!(
+        ed.driver().view().deliveries,
+        vec![ClipboardImageDelivery {
+            id: replacement_id,
+            outcome: ClipboardImageOutcome::Image(ClipboardImage::Png(replacement_png)),
+        }]
+    );
+    ed.driver_mut().view_mut().deliveries.clear();
+
+    // 4d. Same-batch invalidation: Ctrl/Cmd+V followed by Escape in a single tick must NOT
+    //     resurrect the canceled clipboard image request or deliver a synchronous image.
+    ed.window_mut()
+        .set_headless_clipboard_image(Some(ClipboardImage::Png(png.clone())));
+    ed.handle_event(NativeEvent::KeyDown {
+        key: NativeKey::Char('v'),
+        code: Some(morf_os::PhysicalKey::KeyV),
+        text: String::new(),
+        mods: cmd,
+        repeat: false,
+    })
+    .expect("batch Ctrl/Cmd+V");
+    ed.handle_event(NativeEvent::KeyDown {
+        key: NativeKey::Escape,
+        code: Some(morf_os::PhysicalKey::Escape),
+        text: String::new(),
+        mods: NativeMods::default(),
+        repeat: false,
+    })
+    .expect("batch Escape");
+    let _ = ed
+        .tick(1.0 / 60.0)
+        .expect("same-batch request + escape tick");
+    let _ = ed
+        .tick(1.0 / 60.0)
+        .expect("follow-up tick after same-batch escape");
+    assert!(
+        ed.driver().view().deliveries.is_empty(),
+        "clipboard image request canceled by Escape in the same batch must never be executed or delivered"
+    );
+
+    // 5. Popup child window opened via PluginWindowManager routes clipboard image strictly to popup.
+    let popup_deliveries = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let popup_req_flag = std::rc::Rc::new(std::cell::Cell::new(true));
+
+    struct PopupImgView {
+        request_once: std::rc::Rc<std::cell::Cell<bool>>,
+        deliveries: std::rc::Rc<std::cell::RefCell<Vec<ClipboardImageDelivery>>>,
+    }
+    impl View for PopupImgView {
+        fn build(&mut self, ui: &mut Ui) -> morf::El {
+            if let Some(d) = ui.take_clipboard_image() {
+                self.deliveries.borrow_mut().push(d);
+            }
+            if self.request_once.replace(false) {
+                let _ = ui.request_clipboard_image();
+            }
+            block(100.0, 60.0)
+        }
+    }
+
+    let mut mgr = crate::PluginWindowManager::new(morf_os::WindowCaps {
+        windows: true,
+        ..morf_os::WindowCaps::default()
+    });
+    let popup_req = morf_os::WindowRequest {
+        title: "PopupImg".into(),
+        size: (180, 120),
+        min_size: (100, 80),
+        resizable: false,
+        backdrop: morf_os::Backdrop::Opaque,
+        placement: morf_os::Placement::Centered,
+        focus: true,
+    };
+    let opened = mgr
+        .open_with_view(
+            ed.window(),
+            popup_req,
+            morf_os::UserIntent::from_input(1, 100),
+            PopupImgView {
+                request_once: std::rc::Rc::clone(&popup_req_flag),
+                deliveries: std::rc::Rc::clone(&popup_deliveries),
+            },
+        )
+        .expect("open popup");
+    let popup_png = vec![0x89, b'P', b'N', b'G', 7, 7, 7];
+    mgr.window_mut(opened.id)
+        .expect("popup window")
+        .set_headless_clipboard_image(Some(ClipboardImage::Png(popup_png.clone())));
+    // First tick issues request_clipboard_image; second tick delivers to popup only.
+    assert!(
+        mgr.tick_all(1.0 / 60.0),
+        "popup request tick must wake next frame"
+    );
+    let _ = mgr.tick_all(1.0 / 60.0);
+    assert_eq!(
+        popup_deliveries.borrow().len(),
+        1,
+        "popup window must receive its own clipboard image delivery"
+    );
+    assert_eq!(
+        popup_deliveries.borrow()[0].outcome,
+        ClipboardImageOutcome::Image(ClipboardImage::Png(popup_png))
+    );
+    assert!(
+        ed.driver().view().deliveries.is_empty(),
+        "popup clipboard image must never leak into main editor"
+    );
+
+    mgr.close_all();
+    ed.close();
+}

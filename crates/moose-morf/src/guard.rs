@@ -111,8 +111,16 @@ mod tests {
         let reports = take_pending_crash_reports_in(&dir, plugin_id);
         let panic_report = reports
             .iter()
-            .find(|r| r.report.kind == ReportKind::Panic)
-            .expect("CallbackGuard panic must emit a DiagnosticsReport::Panic");
+            .find(|r| {
+                r.report.kind == ReportKind::Panic
+                    && r.report
+                        .panic
+                        .as_ref()
+                        .is_some_and(|p| p.action == "ui.test_callback")
+            })
+            .expect(
+                "CallbackGuard panic must emit a DiagnosticsReport::Panic for ui.test_callback",
+            );
         let detail = panic_report
             .report
             .panic

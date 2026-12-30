@@ -177,6 +177,9 @@ macro_rules! linux_symbols {
     };
 }
 
+#[forbid(unsafe_code)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) mod dib;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
@@ -3981,6 +3984,86 @@ impl Drop for ClipboardJob {
     }
 }
 
+enum ClipboardImageRead {
+    Ready(morf_core::ClipboardImageOutcome),
+    #[cfg(target_os = "linux")]
+    Remote(Box<dyn FnOnce(Arc<AtomicBool>) -> morf_core::ClipboardImageOutcome + Send>),
+}
+
+/// Immediate or asynchronous response to an explicit [`NativeWindow::request_clipboard_image`] call.
+#[derive(Debug)]
+pub enum ClipboardImageResponse {
+    /// Image read completed synchronously on the calling thread.
+    Ready(morf_core::ClipboardImageOutcome),
+    /// Remote selection transfer is in flight; poll after wake.
+    Pending(ClipboardImageJob),
+}
+
+/// Non-blocking poll result for an asynchronous [`ClipboardImageJob`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardImagePoll {
+    /// Worker has not completed yet.
+    Pending,
+    /// Worker completed with a typed [`morf_core::ClipboardImageOutcome`].
+    Ready(morf_core::ClipboardImageOutcome),
+}
+
+/// An in-flight asynchronous OS clipboard image read. Poll after wake, cancel on focus/close.
+///
+/// Dropping cancels the worker and only joins if it has already finished so stalled remote
+/// selection owners can never block the UI thread.
+#[derive(Debug)]
+pub struct ClipboardImageJob {
+    result: std::sync::mpsc::Receiver<morf_core::ClipboardImageOutcome>,
+    cancel: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ClipboardImageJob {
+    /// Creates a pending clipboard image job backed by a caller-supplied channel (for deterministic
+    /// headless and integration tests).
+    #[must_use]
+    pub fn from_receiver(
+        result: std::sync::mpsc::Receiver<morf_core::ClipboardImageOutcome>,
+    ) -> Self {
+        Self {
+            result,
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        }
+    }
+
+    /// Signals the background worker (if any) to abort promptly on staleness or cancellation.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    /// Polls this clipboard image job without blocking.
+    #[must_use]
+    pub fn try_poll(&self) -> ClipboardImagePoll {
+        match self.result.try_recv() {
+            Ok(outcome) => ClipboardImagePoll::Ready(outcome),
+            Err(std::sync::mpsc::TryRecvError::Empty) => ClipboardImagePoll::Pending,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                ClipboardImagePoll::Ready(morf_core::ClipboardImageOutcome::Failed(
+                    "clipboard image worker disconnected".into(),
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for ClipboardImageJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take()
+            && worker.is_finished()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl NativeWindow {
     fn wrap(width: u32, height: u32, backend: Backend) -> Self {
         Self {
@@ -4970,6 +5053,70 @@ impl NativeWindow {
         }
     }
 
+    fn clipboard_image_read(&self, max_bytes: usize) -> ClipboardImageRead {
+        match &self.backend {
+            Backend::Headless(h) => {
+                let outcome = match &h.clipboard_image {
+                    morf_core::ClipboardImageOutcome::Image(img) if img.byte_len() > max_bytes => {
+                        morf_core::ClipboardImageOutcome::Oversized {
+                            limit_bytes: max_bytes,
+                        }
+                    }
+                    other => other.clone(),
+                };
+                ClipboardImageRead::Ready(outcome)
+            }
+            #[cfg(target_os = "linux")]
+            Backend::X11(w) => w.clipboard_image_read(max_bytes),
+            #[cfg(target_os = "linux")]
+            Backend::Wayland(w) => w.clipboard_image_read(max_bytes),
+            #[cfg(target_os = "windows")]
+            Backend::Win32(w) => ClipboardImageRead::Ready(w.clipboard_image_get(max_bytes)),
+            #[cfg(target_os = "macos")]
+            Backend::AppKit(w) => ClipboardImageRead::Ready(w.clipboard_image_get(max_bytes)),
+        }
+    }
+
+    /// Sets the synchronous clipboard image returned by [`Self::request_clipboard_image`] on a
+    /// headless test window (`None` sets [`morf_core::ClipboardImageOutcome::Empty`]).
+    pub fn set_headless_clipboard_image(&mut self, image: Option<morf_core::ClipboardImage>) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.clipboard_image = match image {
+                Some(img) => morf_core::ClipboardImageOutcome::Image(img),
+                None => morf_core::ClipboardImageOutcome::Empty,
+            };
+        }
+    }
+
+    /// Sets an explicit [`morf_core::ClipboardImageOutcome`] returned by
+    /// [`Self::request_clipboard_image`] on a headless test window (for testing `Empty`,
+    /// `Unsupported`, `Oversized`, `Denied`, `Timeout`, and `Failed` paths deterministically).
+    pub fn set_headless_clipboard_image_outcome(
+        &mut self,
+        outcome: morf_core::ClipboardImageOutcome,
+    ) {
+        if let Backend::Headless(h) = &mut self.backend {
+            h.clipboard_image = outcome;
+        }
+    }
+
+    /// Scripts a pending asynchronous clipboard image response on a headless test window.
+    /// Passing `Some(rx)` appends to the FIFO queue of pending headless jobs; passing `None`
+    /// clears all scripted pending clipboard image jobs.
+    pub fn set_headless_pending_clipboard_image(
+        &mut self,
+        rx: Option<std::sync::mpsc::Receiver<morf_core::ClipboardImageOutcome>>,
+    ) {
+        if let Backend::Headless(h) = &mut self.backend
+            && let Ok(mut guard) = h.pending_clipboard_image_rx.lock()
+        {
+            match rx {
+                Some(rx) => guard.push_back(ClipboardImageJob::from_receiver(rx)),
+                None => guard.clear(),
+            }
+        }
+    }
+
     /// Scripts a pending asynchronous clipboard response on a headless test window.
     /// Passing `Some(rx)` appends to the FIFO queue of pending headless clipboard jobs;
     /// passing `None` clears all scripted pending clipboard jobs.
@@ -5076,6 +5223,65 @@ impl NativeWindow {
                 };
                 ClipboardResponse::Pending(ClipboardJob {
                     result: ClipboardJobReceiver::Typed(result),
+                    worker: Some(worker),
+                })
+            }
+        }
+    }
+
+    /// Starts an explicit, user-initiated OS clipboard image read using the default
+    /// `16 MiB` transfer ceiling ([`morf_core::DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES`]).
+    #[must_use]
+    pub fn request_clipboard_image(&self) -> ClipboardImageResponse {
+        self.request_clipboard_image_with_limit(morf_core::DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES)
+    }
+
+    /// Starts an explicit, user-initiated OS clipboard image read with a custom transfer ceiling
+    /// in bytes (`max_bytes`), enforced before copying or allocating unbounded OS buffers.
+    #[must_use]
+    pub fn request_clipboard_image_with_limit(&self, max_bytes: usize) -> ClipboardImageResponse {
+        if let Backend::Headless(h) = &self.backend {
+            if let Ok(mut guard) = h.pending_clipboard_image_rx.lock()
+                && let Some(job) = guard.pop_front()
+            {
+                return ClipboardImageResponse::Pending(job);
+            }
+            return match self.clipboard_image_read(max_bytes) {
+                ClipboardImageRead::Ready(outcome) => ClipboardImageResponse::Ready(outcome),
+                #[cfg(target_os = "linux")]
+                ClipboardImageRead::Remote(_) => {
+                    ClipboardImageResponse::Ready(morf_core::ClipboardImageOutcome::Empty)
+                }
+            };
+        }
+        if crate::external::denied() {
+            return ClipboardImageResponse::Ready(morf_core::ClipboardImageOutcome::Denied);
+        }
+        match self.clipboard_image_read(max_bytes) {
+            ClipboardImageRead::Ready(outcome) => ClipboardImageResponse::Ready(outcome),
+            #[cfg(target_os = "linux")]
+            ClipboardImageRead::Remote(read) => {
+                let wake = self.wake_handle();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let cancel_worker = Arc::clone(&cancel);
+                let (tx, result) = std::sync::mpsc::channel();
+                let Ok(worker) = std::thread::Builder::new()
+                    .name("morf-clip-img".into())
+                    .spawn(move || {
+                        let outcome = read(cancel_worker);
+                        let _ = tx.send(outcome);
+                        wake.wake();
+                    })
+                else {
+                    return ClipboardImageResponse::Ready(
+                        morf_core::ClipboardImageOutcome::Failed(
+                            "failed to spawn clipboard image worker".into(),
+                        ),
+                    );
+                };
+                ClipboardImageResponse::Pending(ClipboardImageJob {
+                    result,
+                    cancel,
                     worker: Some(worker),
                 })
             }

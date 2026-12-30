@@ -333,6 +333,33 @@ impl<V: View> Driver<V> {
     pub fn wants_frame(&self) -> bool {
         self.dirty_build || self.dirty_layout || !self.pending.is_empty() || self.view.wants_frame()
     }
+    /// Delivers a completed OS clipboard image response to the view and schedules a build frame
+    /// when the delivery matches the currently active request.
+    #[inline]
+    pub fn deliver_clipboard_image(&mut self, delivery: crate::ClipboardImageDelivery) -> bool {
+        if self.ui.deliver_clipboard_image(delivery) {
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Invalidates all pending/queued clipboard image requests and deliveries on the hosted UI.
+    #[inline]
+    pub fn invalidate_clipboard_image_requests(&mut self) {
+        self.ui.invalidate_clipboard_image_requests();
+    }
+
+    /// Invalidates stale clipboard image deliveries while preserving `keep` as the active request.
+    #[inline]
+    pub fn invalidate_clipboard_image_requests_except(
+        &mut self,
+        keep: Option<crate::ClipboardImageRequestId>,
+    ) {
+        self.ui.invalidate_clipboard_image_requests_except(keep);
+    }
+
     /// Whether any queued input is waiting to run on the next [`Self::advance`].
     #[inline]
     #[must_use]
@@ -617,8 +644,14 @@ impl<V: View> Driver<V> {
                 self.last_advance_text_edit_consumed = self.ui.text_edit_consumed();
                 self.last_advance_multi_click = self.ui.had_multi_click();
             } else {
-                let (mut all_edits, mut last_clip, mut any_clip_req, mut last_drag, z) =
-                    (Vec::new(), None, false, None, self.zoom as f32);
+                let (
+                    mut all_edits,
+                    mut last_clip,
+                    mut any_clip_req,
+                    mut last_clip_img_req,
+                    mut last_drag,
+                    z,
+                ) = (Vec::new(), None, false, None, None, self.zoom as f32);
                 while let Some(mut input) = self.pending.pop_front() {
                     if is_pure_drag(&input) {
                         while let Some(next) = self.pending.front()
@@ -659,12 +692,24 @@ impl<V: View> Driver<V> {
                         last_clip = Some(c);
                     }
                     any_clip_req |= self.ui.take_frame_clipboard_request();
+                    if let Some(req) = self.ui.take_frame_clipboard_image_request() {
+                        last_clip_img_req = Some(req);
+                    }
+                    let active_img_req = self.ui.active_clipboard_image_request();
+                    if last_clip_img_req.is_some_and(|req| Some(req.id) != active_img_req) {
+                        last_clip_img_req = None;
+                    }
                     if let Some(d) = self.ui.take_frame_file_drag() {
                         last_drag = Some(d);
                     }
                 }
-                self.ui
-                    .restore_batch_outputs(all_edits, last_clip, any_clip_req, last_drag);
+                self.ui.restore_batch_outputs(
+                    all_edits,
+                    last_clip,
+                    any_clip_req,
+                    last_clip_img_req,
+                    last_drag,
+                );
             }
         }
 
@@ -1619,6 +1664,88 @@ mod tests {
         assert!(
             fired_on_tick.is_some_and(|n| (15..=40).contains(&n)),
             "caret blink must fire after ~32x16 ms idle ticks, got {fired_on_tick:?}"
+        );
+    }
+
+    #[test]
+    fn same_batch_escape_clears_clipboard_image_request_instead_of_resurrecting_it() {
+        #[derive(Default)]
+        struct BatchPasteView {
+            requested_ids: Vec<crate::ClipboardImageRequestId>,
+            deliveries: Vec<crate::ClipboardImageDelivery>,
+        }
+
+        impl View for BatchPasteView {
+            fn claims_key(&self, key: &crate::Key, mods: crate::Mods) -> bool {
+                matches!(key, crate::Key::Char('v' | 'V')) && mods.command()
+            }
+
+            fn build(&mut self, ui: &mut Ui) -> El {
+                if let Some(d) = ui.take_clipboard_image() {
+                    self.deliveries.push(d);
+                }
+                if ui
+                    .key_events()
+                    .iter()
+                    .any(|e| matches!(e.key, crate::Key::Char('v' | 'V')) && e.mods.command())
+                {
+                    self.requested_ids.push(ui.request_clipboard_image());
+                }
+                crate::dsl::block(120.0, 40.0)
+            }
+        }
+
+        let mut drv = Driver::new(
+            BatchPasteView::default(),
+            Ui::new(Look::StudioDark),
+            Size::new(320.0, 120.0),
+            1.0,
+        );
+        assert!(drv.advance(0.0).is_some(), "initial build");
+
+        let mut input = crate::InputState::default();
+        let cmd = crate::Mods {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            ..crate::Mods::default()
+        };
+
+        // Queue Ctrl/Cmd+V (issues clipboard image request) followed by Escape (cancels) in ONE
+        // single Driver::advance batch.
+        drv.push_input(input.key(Some(crate::Key::Char('v')), String::new(), cmd, None));
+        drv.push_input(input.key(
+            Some(crate::Key::Escape),
+            String::new(),
+            crate::Mods::default(),
+            None,
+        ));
+        let req_out = drv
+            .advance(1.0 / 60.0)
+            .expect("batch frame")
+            .request_clipboard_image;
+        assert_eq!(
+            req_out, None,
+            "Escape in the same batch must clear request_clipboard_image on the returned Frame"
+        );
+        assert_eq!(
+            drv.view().requested_ids.len(),
+            1,
+            "first batch step must have issued a clipboard image request"
+        );
+        let canceled_id = drv.view().requested_ids[0];
+        assert!(
+            !drv.deliver_clipboard_image(crate::ClipboardImageDelivery {
+                id: canceled_id,
+                outcome: crate::ClipboardImageOutcome::Image(crate::ClipboardImage::Png(vec![
+                    0x89, b'P', b'N', b'G'
+                ])),
+            }),
+            "canceled same-batch request ID must not accept any subsequent delivery"
+        );
+        let _ = drv.advance(1.0 / 60.0);
+        assert!(
+            drv.view().deliveries.is_empty(),
+            "canceled same-batch clipboard image request must never deliver"
         );
     }
 }

@@ -1842,6 +1842,16 @@ struct ActiveClipboardSlot {
     job: morf_os::native_window::ClipboardJob,
 }
 
+#[derive(Debug)]
+struct ActiveClipboardImageSlot {
+    id: morf::ClipboardImageRequestId,
+    focus_epoch: u64,
+    target_focus: Option<morf::Id>,
+    started_at_ms: u64,
+    timeout_reported: bool,
+    job: morf_os::ClipboardImageJob,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct PumpSummary {
     needs_expose: bool,
@@ -1892,7 +1902,10 @@ pub struct MorfEditor<V: View> {
     input: morf::InputState,
     pending_paste_slot: Option<ActiveClipboardSlot>,
     pending_read_slot: Option<ActiveClipboardSlot>,
+    pending_image_slot: Option<ActiveClipboardImageSlot>,
+    active_clipboard_image_id: Option<morf::ClipboardImageRequestId>,
     stale_clipboard_jobs: VecDeque<morf_os::native_window::ClipboardJob>,
+    stale_clipboard_image_jobs: VecDeque<morf_os::ClipboardImageJob>,
     next_clipboard_token: u64,
     focus_epoch: u64,
     last_logical_focus: Option<morf::Id>,
@@ -3267,7 +3280,10 @@ impl<V: View> MorfEditor<V> {
                 input: morf::InputState::default(),
                 pending_paste_slot: None,
                 pending_read_slot: None,
+                pending_image_slot: None,
+                active_clipboard_image_id: None,
                 stale_clipboard_jobs: VecDeque::new(),
+                stale_clipboard_image_jobs: VecDeque::new(),
                 next_clipboard_token: 0,
                 focus_epoch: 0,
                 last_logical_focus: None,
@@ -3806,7 +3822,47 @@ impl<V: View> MorfEditor<V> {
         self.stale_clipboard_jobs.push_back(job);
     }
 
+    fn push_stale_clipboard_image_job(&mut self, job: morf_os::ClipboardImageJob) {
+        job.cancel();
+        self.stale_clipboard_image_jobs
+            .retain(|existing| matches!(existing.try_poll(), morf_os::ClipboardImagePoll::Pending));
+        while self.stale_clipboard_image_jobs.len() >= MAX_STALE_CLIPBOARD_JOBS {
+            let _ = self.stale_clipboard_image_jobs.pop_front();
+        }
+        self.stale_clipboard_image_jobs.push_back(job);
+    }
+
+    fn invalidate_pending_clipboard_image_except(
+        &mut self,
+        keep: Option<morf::ClipboardImageRequestId>,
+    ) {
+        let keep = keep.filter(|id| id.is_valid());
+        if self.active_clipboard_image_id != keep {
+            self.active_clipboard_image_id = keep;
+        }
+        self.driver.invalidate_clipboard_image_requests_except(keep);
+        if self
+            .pending_image_slot
+            .as_ref()
+            .is_some_and(|slot| Some(slot.id) != keep)
+            && let Some(slot) = self.pending_image_slot.take()
+        {
+            if matches!(slot.job.try_poll(), morf_os::ClipboardImagePoll::Pending) {
+                self.push_stale_clipboard_image_job(slot.job);
+            } else {
+                slot.job.cancel();
+            }
+        }
+    }
+
     fn invalidate_pending_clipboard(&mut self) {
+        self.invalidate_pending_clipboard_preserving(None);
+    }
+
+    fn invalidate_pending_clipboard_preserving(
+        &mut self,
+        keep_image: Option<morf::ClipboardImageRequestId>,
+    ) {
         for slot in [
             self.pending_paste_slot.take(),
             self.pending_read_slot.take(),
@@ -3818,6 +3874,7 @@ impl<V: View> MorfEditor<V> {
                 self.push_stale_clipboard_job(slot.job);
             }
         }
+        self.invalidate_pending_clipboard_image_except(keep_image);
     }
 
     fn bump_focus_epoch(&mut self) {
@@ -3826,12 +3883,19 @@ impl<V: View> MorfEditor<V> {
     }
 
     fn sync_logical_focus_epoch(&mut self) {
+        self.sync_logical_focus_epoch_preserving(None);
+    }
+
+    fn sync_logical_focus_epoch_preserving(
+        &mut self,
+        keep_image: Option<morf::ClipboardImageRequestId>,
+    ) {
         let current = self.driver.ui().focused_id();
         if current != self.last_logical_focus {
             self.last_logical_focus = current;
             self.focus_epoch = self.focus_epoch.wrapping_add(1);
             self.focus_requested = false;
-            self.invalidate_pending_clipboard();
+            self.invalidate_pending_clipboard_preserving(keep_image);
             self.ui_health
                 .on_logical_focus_changed(current, self.driver.ui().focus_is_text());
         }
@@ -3987,6 +4051,53 @@ impl<V: View> MorfEditor<V> {
         }
     }
 
+    /// Starts an explicit, user-initiated OS clipboard image read for `req`.
+    ///
+    /// Returns `Some(delivery)` immediately on synchronous OS backends (macOS/Win32/Headless) or
+    /// `None` when an asynchronous transfer (Wayland/X11) has been armed in `pending_image_slot`.
+    /// Any previously pending image job is cancelled and superseded deterministically.
+    fn request_clipboard_image(
+        &mut self,
+        req: morf::ClipboardImageRequest,
+    ) -> Option<morf::ClipboardImageDelivery> {
+        self.sync_logical_focus_epoch_preserving(Some(req.id));
+        let target_focus = self.driver.ui().focused_id();
+        let focus_epoch = self.focus_epoch;
+        self.invalidate_pending_clipboard_image_except(Some(req.id));
+        self.active_clipboard_image_id = Some(req.id);
+        match self
+            .window
+            .request_clipboard_image_with_limit(req.max_bytes)
+        {
+            morf_os::ClipboardImageResponse::Ready(outcome) => {
+                if matches!(
+                    outcome,
+                    morf::ClipboardImageOutcome::Timeout | morf::ClipboardImageOutcome::Failed(_)
+                ) {
+                    let now_ms = self.ui_health_now_ms();
+                    if let Some(rec) = self.ui_health.on_clipboard_read_error(now_ms) {
+                        self.emit_ui_health(rec);
+                    }
+                }
+                Some(morf::ClipboardImageDelivery {
+                    id: req.id,
+                    outcome,
+                })
+            }
+            morf_os::ClipboardImageResponse::Pending(job) => {
+                self.pending_image_slot = Some(ActiveClipboardImageSlot {
+                    id: req.id,
+                    focus_epoch,
+                    target_focus,
+                    started_at_ms: self.ui_health_now_ms(),
+                    timeout_reported: false,
+                    job,
+                });
+                None
+            }
+        }
+    }
+
     /// Delivers completed asynchronous clipboard jobs only when no unexecuted driver inputs are
     /// pending (preventing a queued `Tab`/click/`Enter` in the same drain from shifting focus
     /// before delivery) and only when the monotonic token's `(focus_epoch, target_focus)` still match.
@@ -3997,6 +4108,8 @@ impl<V: View> MorfEditor<V> {
     fn deliver_ready_clipboard_jobs(&mut self) -> bool {
         self.stale_clipboard_jobs
             .retain(|job| matches!(job.try_poll(), morf_os::ClipboardPoll::Pending));
+        self.stale_clipboard_image_jobs
+            .retain(|job| matches!(job.try_poll(), morf_os::ClipboardImagePoll::Pending));
         if self.driver.has_pending_inputs() {
             return false;
         }
@@ -4079,6 +4192,53 @@ impl<V: View> MorfEditor<V> {
                             }
                         }
                         self.pending_read_slot = Some(slot);
+                    }
+                }
+            }
+        }
+        if let Some(mut slot) = self.pending_image_slot.take() {
+            let valid = slot.id.is_valid()
+                && self.active_clipboard_image_id == Some(slot.id)
+                && slot.focus_epoch == self.focus_epoch
+                && slot.target_focus == current_focus
+                && !self.close_requested;
+            match slot.job.try_poll() {
+                morf_os::ClipboardImagePoll::Ready(outcome) => {
+                    if valid {
+                        if matches!(
+                            outcome,
+                            morf::ClipboardImageOutcome::Timeout
+                                | morf::ClipboardImageOutcome::Failed(_)
+                        ) && !slot.timeout_reported
+                            && let Some(rec) = self.ui_health.on_clipboard_read_error(now_ms)
+                        {
+                            self.emit_ui_health(rec);
+                        }
+                        if self
+                            .driver
+                            .deliver_clipboard_image(morf::ClipboardImageDelivery {
+                                id: slot.id,
+                                outcome,
+                            })
+                        {
+                            delivered = true;
+                        }
+                    }
+                }
+                morf_os::ClipboardImagePoll::Pending => {
+                    if !valid {
+                        self.push_stale_clipboard_image_job(slot.job);
+                    } else {
+                        if !slot.timeout_reported
+                            && now_ms.saturating_sub(slot.started_at_ms)
+                                >= crate::ui_health::ASYNC_CLIPBOARD_READ_TIMEOUT_MS
+                        {
+                            slot.timeout_reported = true;
+                            if let Some(rec) = self.ui_health.on_clipboard_read_error(now_ms) {
+                                self.emit_ui_health(rec);
+                            }
+                        }
+                        self.pending_image_slot = Some(slot);
                     }
                 }
             }
@@ -4284,6 +4444,7 @@ impl<V: View> MorfEditor<V> {
                 self.driver.push_input(self.input.left());
             }
             NativeEvent::PointerCancel => {
+                self.invalidate_pending_clipboard();
                 let now_ms = self.ui_health_now_ms();
                 self.ui_health.on_cancel_or_buttons_clear(now_ms);
                 self.driver.push_input(self.input.cancel_pointer());
@@ -4776,10 +4937,18 @@ impl<V: View> MorfEditor<V> {
                 let _stage = probe.enter_static_stage(WatchdogStage::UiRender);
                 push_bounded_frame_edits(frame_edits, frame.edits);
                 #[allow(unused_mut)]
-                let (mut animating, clipboard, request_clipboard, ime, has_file_drag) = (
+                let (
+                    mut animating,
+                    clipboard,
+                    request_clipboard,
+                    request_clipboard_image,
+                    ime,
+                    has_file_drag,
+                ) = (
                     frame.animating,
                     frame.clipboard,
                     frame.request_clipboard,
+                    frame.request_clipboard_image,
                     frame.ime,
                     frame.file_drag.is_some(),
                 );
@@ -4809,6 +4978,7 @@ impl<V: View> MorfEditor<V> {
                     animating,
                     clipboard,
                     request_clipboard,
+                    request_clipboard_image,
                     ime,
                     eff_f32,
                     has_file_drag,
@@ -4820,8 +4990,15 @@ impl<V: View> MorfEditor<V> {
             self.presentation.invalidate_gpu_frame();
         }
         let now_ms = self.ui_health_now_ms();
-        if let Some((animating, clipboard, request_clipboard, ime, eff_scale, has_file_drag)) =
-            advanced
+        if let Some((
+            animating,
+            clipboard,
+            request_clipboard,
+            request_clipboard_image,
+            ime,
+            eff_scale,
+            has_file_drag,
+        )) = advanced
         {
             let mut cpu_rasterized = !skip_cpu_raster;
             let mut resized_in_frame = false;
@@ -4838,7 +5015,11 @@ impl<V: View> MorfEditor<V> {
                 }
             }
             self.last_animating = animating;
-            self.sync_logical_focus_epoch();
+            let preserve_image_req = request_clipboard_image.map(|req| req.id);
+            if preserve_image_req.is_some() {
+                self.invalidate_pending_clipboard_image_except(preserve_image_req);
+            }
+            self.sync_logical_focus_epoch_preserving(preserve_image_req);
             let _ = self.deliver_ready_clipboard_jobs();
             if let Some(clip) = &clipboard {
                 self.write_clipboard(clip, NativeWindow::clipboard_set);
@@ -4847,6 +5028,11 @@ impl<V: View> MorfEditor<V> {
                 && let Some(clip) = self.request_clipboard(ClipboardPurpose::ClipboardRead)
             {
                 self.driver.push_input(self.input.clipboard(clip));
+            }
+            if let Some(img_req) = request_clipboard_image
+                && let Some(delivery) = self.request_clipboard_image(img_req)
+            {
+                let _ = self.driver.deliver_clipboard_image(delivery);
             }
             self.sync_key_claims();
             self.sync_keyboard_focus(Some(!self.key_claims.shortcuts.is_empty()));
@@ -4863,7 +5049,9 @@ impl<V: View> MorfEditor<V> {
                 full_build,
                 multi_click: self.driver.last_advance_multi_click(),
                 view_changed: self.driver.last_view_changed(),
-                clipboard_intent: clipboard.is_some() || request_clipboard,
+                clipboard_intent: clipboard.is_some()
+                    || request_clipboard
+                    || request_clipboard_image.is_some(),
                 file_drag_intent: has_file_drag,
                 close_requested: self.close_requested,
                 resize_requested: resized_in_frame,

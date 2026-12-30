@@ -239,11 +239,13 @@ const URI_LIST_UTF8: &CStr = c"text/uri-list;charset=utf-8";
 const TEXT_PLAIN_UTF8: &CStr = c"text/plain;charset=utf-8";
 const UTF8_STRING: &CStr = c"UTF8_STRING";
 const TEXT_PLAIN: &CStr = c"text/plain";
+const IMAGE_PNG: &CStr = c"image/png";
 const MAX_DROP_BYTES: u64 = 1024 * 1024;
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const COPY: u32 = 1;
 
 pub(super) const CLIPBOARD_MIMES: [&CStr; 3] = [TEXT_PLAIN_UTF8, UTF8_STRING, TEXT_PLAIN];
+pub(super) const WAYLAND_IMAGE_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 fn match_uri_mime(mime: &CStr) -> Option<&'static CStr> {
     if mime == URI_LIST {
@@ -267,11 +269,16 @@ fn match_text_mime(mime: &CStr) -> Option<(&'static CStr, u8)> {
     }
 }
 
+fn match_image_mime(mime: &CStr) -> Option<&'static CStr> {
+    (mime == IMAGE_PNG).then_some(IMAGE_PNG)
+}
+
 #[derive(Default)]
 struct Offer {
     uri_mime: Option<&'static CStr>,
     text_mime: Option<&'static CStr>,
     text_priority: u8,
+    image_mime: Option<&'static CStr>,
     action: u32,
 }
 type Transfer = (Ptr, io::Take<UnixStream>, Vec<u8>);
@@ -431,6 +438,85 @@ pub(super) fn read_clipboard_pipe(
     }
 }
 
+/// Reads binary `image/png` bytes from a nonblocking Wayland clipboard transfer pipe with an
+/// explicit byte ceiling, cooperative cancellation, and bounded deadline.
+///
+/// Never runs binary image data through UTF-8 validation or the 1 MiB text clipboard cap.
+pub(super) fn read_clipboard_image_pipe(
+    mut rx: UnixStream,
+    max_bytes: usize,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> morf_core::ClipboardImageOutcome {
+    use morf_core::{ClipboardImage, ClipboardImageOutcome};
+    use std::sync::atomic::Ordering;
+
+    if cancel.load(Ordering::Acquire) {
+        return ClipboardImageOutcome::Failed("clipboard image transfer cancelled".into());
+    }
+    if rx.set_nonblocking(true).is_err() {
+        return ClipboardImageOutcome::Failed("failed to configure Wayland clipboard pipe".into());
+    }
+    let fd = rx.as_raw_fd();
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return ClipboardImageOutcome::Failed("clipboard image transfer cancelled".into());
+        }
+        if Instant::now() >= deadline {
+            return ClipboardImageOutcome::Timeout;
+        }
+        match rx.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > max_bytes {
+                    return ClipboardImageOutcome::Oversized {
+                        limit_bytes: max_bytes,
+                    };
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if Instant::now() >= deadline {
+                    return ClipboardImageOutcome::Timeout;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return ClipboardImageOutcome::Timeout;
+                }
+                let mut pfd = PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` borrows the live `rx` file descriptor for this poll call.
+                let rc = unsafe { poll(&mut pfd, 1, rem.as_millis().min(20) as c_int) };
+                if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return ClipboardImageOutcome::Failed(
+                        "Wayland clipboard pipe poll error".into(),
+                    );
+                }
+                if rc <= 0 && Instant::now() >= deadline {
+                    return ClipboardImageOutcome::Timeout;
+                }
+            }
+            Err(e) => {
+                return ClipboardImageOutcome::Failed(format!(
+                    "Wayland clipboard pipe read error: {e}"
+                ));
+            }
+        }
+    }
+    if buf.is_empty() {
+        ClipboardImageOutcome::Empty
+    } else {
+        ClipboardImageOutcome::Image(ClipboardImage::Png(buf))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FileDrops {
     pub(super) device: Ptr,
@@ -440,6 +526,7 @@ pub(super) struct FileDrops {
     active: Option<Ptr>,
     foreign: Option<Ptr>,
     pub(super) clipboard_offer: Option<Ptr>,
+    clipboard_has_selection: bool,
     transfer: Option<Transfer>,
     pub(super) events: Vec<InboundDropEvent>,
 }
@@ -460,20 +547,28 @@ impl FileDrops {
             entry.text_mime = Some(matched);
             entry.text_priority = prio;
         }
+        if let Some(matched) = match_image_mime(mime) {
+            entry.image_mime = Some(matched);
+        }
     }
 
     pub(super) fn set_selection_with(&mut self, offer: Ptr, mut on_destroy: impl FnMut(Ptr)) {
         let next = (!offer.is_null()).then_some(offer);
+        self.clipboard_has_selection = next.is_some();
         if let Some(old) = self.clipboard_offer.take()
             && Some(old) != next
         {
             self.release_with(old, &mut on_destroy);
         }
         if let Some(o) = next {
-            if self.offers.get(&o).and_then(|e| e.text_mime).is_some() {
+            let keep = self
+                .offers
+                .get(&o)
+                .is_some_and(|e| e.text_mime.is_some() || e.image_mime.is_some());
+            if keep {
                 self.clipboard_offer = Some(o);
             } else {
-                // Non-text selection offer (e.g. image only): release cleanly.
+                // Selection offers neither supported text nor image/png MIME: release cleanly.
                 self.release_with(o, &mut on_destroy);
             }
         }
@@ -483,6 +578,16 @@ impl FileDrops {
         let offer = self.clipboard_offer?;
         let mime = self.offers.get(&offer)?.text_mime?;
         Some((offer, mime))
+    }
+
+    pub(super) fn clipboard_image_offer_and_mime(&self) -> Option<(Ptr, &'static CStr)> {
+        let offer = self.clipboard_offer?;
+        let mime = self.offers.get(&offer)?.image_mime?;
+        Some((offer, mime))
+    }
+
+    pub(super) fn clipboard_has_selection(&self) -> bool {
+        self.clipboard_has_selection
     }
 
     fn release(&mut self, mf: WlMarshalFlagsFn, offer: Ptr) {
@@ -1454,15 +1559,21 @@ mod tests {
 
     #[test]
     fn wayland_selection_offer_retains_best_text_mime_and_replaces_old_offer() {
-        let (o1, o2, o3) = (21usize as Ptr, 22usize as Ptr, 23usize as Ptr);
+        let (o1, o2, o3, o4) = (
+            21usize as Ptr,
+            22usize as Ptr,
+            23usize as Ptr,
+            24usize as Ptr,
+        );
         let (mut d, mut destroyed) = (FileDrops::default(), Vec::new());
-        for o in [o1, o2, o3] {
+        for o in [o1, o2, o3, o4] {
             d.offers.insert(o, Offer::default());
         }
         d.record_mime(o1, c"text/plain");
         d.record_mime(o1, c"text/plain;charset=utf-8");
         d.record_mime(o2, c"UTF8_STRING");
         d.record_mime(o3, c"image/png");
+        d.record_mime(o4, c"application/x-unsupported");
 
         d.set_selection_with(o1, |o| destroyed.push(o));
         assert!(
@@ -1470,6 +1581,7 @@ mod tests {
             "selection must NOT destroy live text offer"
         );
         assert_eq!(d.clipboard_offer_and_mime(), Some((o1, TEXT_PLAIN_UTF8)));
+        assert_eq!(d.clipboard_image_offer_and_mime(), None);
 
         d.set_selection_with(o2, |o| destroyed.push(o));
         assert_eq!(
@@ -1482,10 +1594,25 @@ mod tests {
         d.set_selection_with(o3, |o| destroyed.push(o));
         assert_eq!(
             destroyed,
-            vec![o1, o2, o3],
-            "non-text selection offer is released cleanly"
+            vec![o1, o2],
+            "image/png selection offer must be retained for clipboard image reads"
         );
         assert_eq!(d.clipboard_offer_and_mime(), None);
+        assert_eq!(d.clipboard_image_offer_and_mime(), Some((o3, IMAGE_PNG)));
+        assert!(d.clipboard_has_selection());
+
+        d.set_selection_with(o4, |o| destroyed.push(o));
+        assert_eq!(
+            destroyed,
+            vec![o1, o2, o3, o4],
+            "unsupported non-text/non-image selection offer is released cleanly"
+        );
+        assert_eq!(d.clipboard_offer_and_mime(), None);
+        assert_eq!(d.clipboard_image_offer_and_mime(), None);
+        assert!(d.clipboard_has_selection());
+
+        d.set_selection_with(null_mut(), |o| destroyed.push(o));
+        assert!(!d.clipboard_has_selection());
     }
 
     #[test]
@@ -1515,6 +1642,110 @@ mod tests {
             read_clipboard_pipe(rx_bad, Duration::from_millis(200)),
             super::super::ClipboardReadResult::Failed
         );
+    }
+
+    #[test]
+    fn wayland_clipboard_image_pipe_streams_binary_png_past_text_cap_and_enforces_limits() {
+        use morf_core::{ClipboardImage, ClipboardImageOutcome};
+        use std::io::Write as _;
+        use std::sync::atomic::AtomicBool;
+
+        // 1. Binary non-UTF-8 PNG payload larger than the 1 MiB text clipboard cap succeeds cleanly.
+        let mut big_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE];
+        big_png.resize(MAX_CLIPBOARD_BYTES + 64 * 1024, 0xC3);
+        let expected = big_png.clone();
+        let (rx, mut tx) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let _ = tx.write_all(&big_png);
+        });
+        let cancel = AtomicBool::new(false);
+        let out = read_clipboard_image_pipe(
+            rx,
+            morf_core::DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES,
+            Duration::from_secs(2),
+            &cancel,
+        );
+        writer.join().unwrap();
+        assert_eq!(
+            out,
+            ClipboardImageOutcome::Image(ClipboardImage::Png(expected))
+        );
+
+        // 2. Payload exceeding the configured image byte cap returns Oversized immediately.
+        let (rx_over, mut tx_over) = UnixStream::pair().unwrap();
+        let writer_over = std::thread::spawn(move || {
+            let _ = tx_over.write_all(&vec![0x89; 2048]);
+        });
+        let out_over = read_clipboard_image_pipe(rx_over, 512, Duration::from_secs(1), &cancel);
+        let _ = writer_over.join();
+        assert_eq!(
+            out_over,
+            ClipboardImageOutcome::Oversized { limit_bytes: 512 }
+        );
+
+        // 3. Stalled writer hits bounded timeout -> Timeout (never Empty).
+        let (rx_stall, _tx_stall) = UnixStream::pair().unwrap();
+        assert_eq!(
+            read_clipboard_image_pipe(rx_stall, 4096, Duration::from_millis(15), &cancel),
+            ClipboardImageOutcome::Timeout
+        );
+
+        // 4. Cooperative cancellation aborts cleanly.
+        let (rx_cancel, _tx_cancel) = UnixStream::pair().unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            read_clipboard_image_pipe(rx_cancel, 4096, Duration::from_secs(1), &cancelled),
+            ClipboardImageOutcome::Failed(_)
+        ));
+
+        // 5. Clean zero-byte EOF returns Empty.
+        let (rx_empty, tx_empty) = UnixStream::pair().unwrap();
+        drop(tx_empty);
+        assert_eq!(
+            read_clipboard_image_pipe(rx_empty, 4096, Duration::from_millis(100), &cancel),
+            ClipboardImageOutcome::Empty
+        );
+
+        // 6. Slow continuous trickle producer must still hit Timeout when deadline elapses,
+        //    even if bytes keep arriving before individual poll sleeps expire.
+        let (rx_trickle, mut tx_trickle) = UnixStream::pair().unwrap();
+        let stop_trickle = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_worker = std::sync::Arc::clone(&stop_trickle);
+        let trickle_writer = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if stop_worker.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                if tx_trickle.write_all(&[0x42]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let started = Instant::now();
+        let trickle_out =
+            read_clipboard_image_pipe(rx_trickle, 4096, Duration::from_millis(25), &cancel);
+        let elapsed = started.elapsed();
+        stop_trickle.store(true, std::sync::atomic::Ordering::Release);
+        let _ = trickle_writer.join();
+        assert_eq!(trickle_out, ClipboardImageOutcome::Timeout);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "continuous trickle must abort promptly at deadline, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn wayland_selection_offer_tracks_text_and_image_png_simultaneously() {
+        let offer = 99usize as Ptr;
+        let (mut d, mut destroyed) = (FileDrops::default(), Vec::new());
+        d.offers.insert(offer, Offer::default());
+        d.record_mime(offer, c"text/plain;charset=utf-8");
+        d.record_mime(offer, c"image/png");
+        d.set_selection_with(offer, |o| destroyed.push(o));
+        assert!(destroyed.is_empty());
+        assert_eq!(d.clipboard_offer_and_mime(), Some((offer, TEXT_PLAIN_UTF8)));
+        assert_eq!(d.clipboard_image_offer_and_mime(), Some((offer, IMAGE_PNG)));
     }
 
     #[test]
