@@ -581,7 +581,7 @@ dependencies = [
 [[package]]
 name = "moose-core"
 version = "7.2.3"
-source = "git+https://github.com/Matari-Audio/moose#8720ed3b09d95a13e02f5f12369edc13d8132f74"
+source = "git+https://github.com/Matari-Audio/moose#52765a2c532fe6145b9bedaf9be434fce114e9ed"
 dependencies = [
  "bitflags",
  "crossbeam-queue",
@@ -596,7 +596,7 @@ dependencies = [
 [[package]]
 name = "moose-install"
 version = "7.2.3"
-source = "git+https://github.com/Matari-Audio/moose#8720ed3b09d95a13e02f5f12369edc13d8132f74"
+source = "git+https://github.com/Matari-Audio/moose#52765a2c532fe6145b9bedaf9be434fce114e9ed"
 dependencies = [
  "ed25519-dalek",
  "moose-core",
@@ -608,7 +608,7 @@ dependencies = [
 [[package]]
 name = "moose-morf"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 dependencies = [
  "moose-core",
  "moose-install",
@@ -621,7 +621,7 @@ dependencies = [
 [[package]]
 name = "moose-params"
 version = "7.2.3"
-source = "git+https://github.com/Matari-Audio/moose#8720ed3b09d95a13e02f5f12369edc13d8132f74"
+source = "git+https://github.com/Matari-Audio/moose#52765a2c532fe6145b9bedaf9be434fce114e9ed"
 dependencies = [
  "bitflags",
 ]
@@ -629,12 +629,12 @@ dependencies = [
 [[package]]
 name = "moose-utils"
 version = "7.2.3"
-source = "git+https://github.com/Matari-Audio/moose#8720ed3b09d95a13e02f5f12369edc13d8132f74"
+source = "git+https://github.com/Matari-Audio/moose#52765a2c532fe6145b9bedaf9be434fce114e9ed"
 
 [[package]]
 name = "morf"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 dependencies = [
  "morf-core",
  "morf-font",
@@ -651,12 +651,12 @@ dependencies = [
 [[package]]
 name = "morf-core"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 
 [[package]]
 name = "morf-font"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 dependencies = [
  "morf-text",
  "skrifa",
@@ -665,7 +665,7 @@ dependencies = [
 [[package]]
 name = "morf-geometry"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 dependencies = [
  "png",
 ]
@@ -673,7 +673,7 @@ dependencies = [
 [[package]]
 name = "morf-gpu"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 dependencies = [
  "morf-core",
  "morf-geometry",
@@ -683,7 +683,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-core"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -692,7 +692,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-d3d11"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -704,7 +704,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-metal"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -719,7 +719,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-native"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 dependencies = [
  "ash",
  "morf-core",
@@ -732,12 +732,12 @@ dependencies = [
 [[package]]
 name = "morf-interact"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 
 [[package]]
 name = "morf-layout"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 dependencies = [
  "morf-core",
 ]
@@ -745,7 +745,7 @@ dependencies = [
 [[package]]
 name = "morf-os"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -783,12 +783,12 @@ version = "2.3.2"
 [[package]]
 name = "morf-text"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 
 [[package]]
 name = "morf-theme"
 version = "2.3.2"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#2e2b27dd5815466238b13a692b159ff1d7c7daaa"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#ab7b5eea7d538197b1f0d2e51dd79a49e85e678a"
 
 [[package]]
 name = "nix"
