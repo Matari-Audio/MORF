@@ -8039,6 +8039,54 @@ pub(crate) mod device {
             }
             self.readback_tex(&out, self.post.extent, 4)
         }
+
+        /// Reads back a tight rectangle `[x, y, width, height]` from the internal linear
+        /// premultiplied `RGBA16Float` render target directly into `dst` (8 bytes/pixel).
+        pub fn read_target_rgba16f_rect(
+            &mut self,
+            rect: [u32; 4],
+            dst: &mut Vec<u8>,
+        ) -> Result<(), FfiError> {
+            let (extent, fmt, tex) = self
+                .target
+                .as_ref()
+                .map(|(e, f, t)| (*e, *f, t.clone()))
+                .ok_or(FfiError::Backend("no Metal render target"))?;
+            if self.fresh_target {
+                return Err(FfiError::Backend(
+                    "Metal render target has not been rendered yet",
+                ));
+            }
+            if fmt != MTLPixelFormat::RGBA16Float {
+                return Err(FfiError::Backend("Metal target is not RGBA16Float"));
+            }
+            if rect[2] == 0 || rect[3] == 0 {
+                return morf_hal_core::crop_packed_rect(&[], extent, rect, 8, dst);
+            }
+            let raw = self.readback_tex(&tex, extent, 8)?;
+            morf_hal_core::crop_packed_rect(&raw, extent, rect, 8, dst)
+        }
+
+        /// Reads back a tight rectangle `[x, y, width, height]` from the offscreen `RGBA8`
+        /// present image directly into `dst` (4 bytes/pixel).
+        pub fn read_present_rgba8_rect(
+            &mut self,
+            rect: [u32; 4],
+            dst: &mut Vec<u8>,
+        ) -> Result<(), FfiError> {
+            let Some(out) = self.post.output.clone() else {
+                return Err(FfiError::Backend("no Metal offscreen present output"));
+            };
+            if !self.post.presented {
+                return Err(FfiError::Backend("no Metal offscreen present output"));
+            }
+            let extent = self.post.extent;
+            if rect[2] == 0 || rect[3] == 0 {
+                return morf_hal_core::crop_packed_rect(&[], extent, rect, 4, dst);
+            }
+            let raw = self.readback_tex(&out, extent, 4)?;
+            morf_hal_core::crop_packed_rect(&raw, extent, rect, 4, dst)
+        }
     }
 
     #[cfg(feature = "scene3d")]

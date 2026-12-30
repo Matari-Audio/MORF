@@ -353,6 +353,13 @@ impl EmitRanges {
         self.ranges[STREAM_CMDS].start
     }
 
+    /// The slot's commands, moved by the shifts its ancestors have not pushed down yet.
+    #[cfg(feature = "surface-tree")]
+    pub(crate) fn cmds(&self, shift: &EmitShift) -> Range<usize> {
+        let at = |v: u32| (i64::from(v) + shift.0[STREAM_CMDS]).max(0) as usize;
+        at(self.ranges[STREAM_CMDS].start)..at(self.ranges[STREAM_CMDS].end)
+    }
+
     #[inline]
     pub(crate) const fn memo_spans_start(&self) -> u32 {
         self.ranges[STREAM_MEMO_SPANS].start
@@ -582,6 +589,9 @@ pub(crate) struct Slot {
     pub emit: SlotEmitSpan,
     #[cfg(feature = "surface-tree")]
     pub surface: SlotSurface,
+    /// Its commands in an overlay, counted from [`SlotTree::overlay_base`].
+    #[cfg(feature = "surface-tree")]
+    pub overlay_cmds: Option<Range<u32>>,
     pub child_shift: EmitShift,
     pub propagated_frame: Option<u64>,
 }
@@ -623,6 +633,8 @@ impl Slot {
             emit: SlotEmitSpan::default(),
             #[cfg(feature = "surface-tree")]
             surface: SlotSurface::default(),
+            #[cfg(feature = "surface-tree")]
+            overlay_cmds: None,
             child_shift: EmitShift::default(),
             propagated_frame: None,
         }
@@ -717,6 +729,9 @@ pub(crate) struct SlotTree {
     id_index: FastMap<Id, SlotId>,
     /// Reusable scratch stack for `push_down_shift` (zero per-frame heap allocations).
     shift_scratch: Vec<SlotId>,
+    /// Where the overlays' commands begin in the scene.
+    #[cfg(feature = "surface-tree")]
+    pub(crate) overlay_base: usize,
 }
 
 impl SlotTree {
@@ -913,6 +928,10 @@ impl SlotTree {
     /// Shifts the root emit command span by `by` (O(1) adjustment for `clip_scene_to`).
     pub(crate) fn shift_root_cmds(&mut self, by: usize) {
         let delta = by as i64;
+        #[cfg(feature = "surface-tree")]
+        {
+            self.overlay_base += by;
+        }
         for ms in &mut self.prev_emit.memo_spans {
             ms.start = (i64::from(ms.start) + delta).max(0) as u32;
         }

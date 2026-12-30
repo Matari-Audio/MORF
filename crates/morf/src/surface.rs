@@ -9,9 +9,9 @@ use morf_theme::{Color, Plane, PlaneRole};
 use crate::dsl::{A11yRole, El, TextStr};
 use crate::renderer::intersect_core;
 use crate::slot_tree::{
-    SF_CLIP, SF_DISABLED, SF_FOCUSABLE, SF_IN_OVERLAY, SF_OVERLAY_ROOT, SF_SURFACE, Slot, SlotId,
-    SlotTree, TAG_BLOCK, TAG_CANVAS, TAG_COL, TAG_FITS, TAG_GRID, TAG_ICON, TAG_IMAGE, TAG_ROW,
-    TAG_SPACER, TAG_STACK, TAG_TEXT, el_kind_tag,
+    EmitShift, SF_CLIP, SF_DISABLED, SF_FOCUSABLE, SF_IN_OVERLAY, SF_OVERLAY_ROOT, SF_SURFACE,
+    Slot, SlotId, SlotTree, TAG_BLOCK, TAG_CANVAS, TAG_COL, TAG_FITS, TAG_GRID, TAG_ICON,
+    TAG_IMAGE, TAG_ROW, TAG_SPACER, TAG_STACK, TAG_TEXT, el_kind_tag,
 };
 
 /// One resolved surface or container node in the live retained UI hierarchy, returned in
@@ -57,6 +57,10 @@ pub struct SurfaceNode {
     pub disabled: bool,
     /// Stable generational retained slot handle (tracks both named and anonymous nodes across frames).
     pub slot: SlotId,
+    /// This node's commands, children included, in the frame's [`crate::ResolvedScene::commands`].
+    /// Every node's range lies inside its parent's, except an overlay's: those follow the root's
+    /// range, each popup by itself.
+    pub commands: Option<std::ops::Range<usize>>,
 }
 
 /// Scratch capture populated during `emit_slot_resolved` when feature `surface-tree` is enabled.
@@ -234,8 +238,16 @@ pub(crate) fn collect_surface_tree(slots: &SlotTree) -> Vec<SurfaceNode> {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(slots.live_slots());
-    collect_slot(slots, root_id, None, None, 1.0, &mut out);
+    collect_slot(slots, root_id, None, None, 1.0, &Span::default(), &mut out);
     out
+}
+
+/// Where a slot's commands may lie, and how far its ancestors have moved them since it was emitted.
+#[derive(Clone, Default)]
+struct Span {
+    shift: EmitShift,
+    inside: Option<std::ops::Range<usize>>,
+    lost: bool,
 }
 
 fn collect_slot(
@@ -244,6 +256,7 @@ fn collect_slot(
     parent: Option<usize>,
     clip_rect: Option<Rect>,
     parent_opacity: f32,
+    span: &Span,
     out: &mut Vec<SurfaceNode>,
 ) {
     let Some(slot) = slots.get(slot_id) else {
@@ -258,13 +271,33 @@ fn collect_slot(
     let eff_clip = if is_overlay_root { None } else { clip_rect };
     let raw = slot.layout.rect;
     let clipped = eff_clip.map_or(raw, |c| intersect_core(raw, c));
+    let range = slot.emit.ranges.cmds(&span.shift);
+    let in_overlay = (sf.flags & SF_IN_OVERLAY) != 0;
+    let commands = if in_overlay {
+        let at = |v: u32| slots.overlay_base + v as usize;
+        slot.overlay_cmds.as_ref().map(|r| at(r.start)..at(r.end))
+    } else {
+        (!span.lost
+            && span
+                .inside
+                .as_ref()
+                .is_none_or(|p| range.start >= p.start && range.end <= p.end))
+        .then_some(range)
+    };
+    let mut shift = span.shift;
+    shift.add_assign(slot.child_shift);
+    let child_span = Span {
+        shift,
+        lost: !in_overlay && commands.is_none(),
+        inside: commands.clone().filter(|_| !in_overlay),
+    };
     let clipped_out = eff_clip.is_some() && (clipped.w <= 0.0 || clipped.h <= 0.0);
     let eff_opacity = (parent_opacity * sf.opacity).clamp(0.0, 1.0);
 
     if clipped_out {
         if sf.flags & SF_CLIP == 0 {
             // An overflowing child can still intersect the inherited clip.
-            visit_children(slots, slot, parent, eff_clip, eff_opacity, out);
+            visit_children(slots, slot, parent, eff_clip, eff_opacity, &child_span, out);
         } else if slot.has_overlay_descendant {
             let empty_clip = Some(Rect {
                 x: 0.0,
@@ -272,7 +305,15 @@ fn collect_slot(
                 w: 0.0,
                 h: 0.0,
             });
-            visit_children(slots, slot, parent, empty_clip, eff_opacity, out);
+            visit_children(
+                slots,
+                slot,
+                parent,
+                empty_clip,
+                eff_opacity,
+                &child_span,
+                out,
+            );
         }
         return;
     }
@@ -374,6 +415,7 @@ fn collect_slot(
         interactive,
         disabled: (sf.flags & SF_DISABLED) != 0,
         slot: slot_id,
+        commands,
     });
 
     let child_clip = if clips_children {
@@ -381,7 +423,15 @@ fn collect_slot(
     } else {
         eff_clip
     };
-    visit_children(slots, slot, Some(node_idx), child_clip, eff_opacity, out);
+    visit_children(
+        slots,
+        slot,
+        Some(node_idx),
+        child_clip,
+        eff_opacity,
+        &child_span,
+        out,
+    );
 }
 
 fn visit_children(
@@ -390,17 +440,18 @@ fn visit_children(
     parent: Option<usize>,
     child_clip: Option<Rect>,
     parent_opacity: f32,
+    span: &Span,
     out: &mut Vec<SurfaceNode>,
 ) {
     if slot.is_fits {
         if let Some(idx) = slot.layout.fits_chosen
             && let Some(&cid) = slot.children.get(idx)
         {
-            collect_slot(slots, cid, parent, child_clip, parent_opacity, out);
+            collect_slot(slots, cid, parent, child_clip, parent_opacity, span, out);
         }
     } else {
         for &cid in &slot.children {
-            collect_slot(slots, cid, parent, child_clip, parent_opacity, out);
+            collect_slot(slots, cid, parent, child_clip, parent_opacity, span, out);
         }
     }
 }

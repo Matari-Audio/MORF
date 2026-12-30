@@ -15,7 +15,7 @@ pub mod ffi_executors;
 
 pub use ffi_executors::{
     GpuActiveBackend, GpuCapabilities, GpuPresenter, GpuSubmitReceipt, POST_HLSL_SRC, POST_MSL_SRC,
-    QUAD_HLSL_SRC, QUAD_MSL_SRC, RecordingFfiExecutor, SPIRV_SHADERS, STROKE_HLSL_SRC,
-    STROKE_MSL_SRC, assemble_spirv, gpu_required,
+    QUAD_HLSL_SRC, QUAD_MSL_SRC, ReadbackRegion, ReadbackSource, RecordingFfiExecutor,
+    SPIRV_SHADERS, STROKE_HLSL_SRC, STROKE_MSL_SRC, assemble_spirv, gpu_required,
 };
 pub use morf_hal_core::*;

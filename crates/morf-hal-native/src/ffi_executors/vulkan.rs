@@ -1792,6 +1792,43 @@ struct ExtAtlasSetPool {
     sets: Vec<vk::DescriptorSet>,
 }
 
+/// One persistently-mapped `HOST_CACHED` staging slot for GPU->CPU readback.
+/// Allocated once and grown geometrically; never created/destroyed per frame.
+struct ReadbackSlot {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ptr: *mut u8,
+    capacity: usize,
+    coherent: bool,
+}
+
+impl Default for ReadbackSlot {
+    fn default() -> Self {
+        Self {
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            ptr: core::ptr::null_mut(),
+            capacity: 0,
+            coherent: true,
+        }
+    }
+}
+
+/// Persistent 2-slot `HOST_CACHED` readback ring matching [`FRAMES_IN_FLIGHT`].
+#[derive(Default)]
+struct ReadbackRing {
+    slots: [ReadbackSlot; FRAMES_IN_FLIGHT],
+    alloc_count: u64,
+}
+
+/// One queued tight-rect copy fused into the next offscreen `execute_inner` submission.
+#[derive(Clone, Copy, Debug)]
+struct QueuedReadback {
+    source: crate::ReadbackSource,
+    rect: [u32; 4],
+    buf_offset: usize,
+}
+
 /// Offscreen Vulkan 1.1+ session sharing a process-local `SharedVulkan` instance,
 /// logical device, serialized queue, pipeline cache, compiled pipelines, and block memory
 /// suballocator. All per-session resources are released on drop without calling `vkDeviceWaitIdle`.
@@ -1923,6 +1960,14 @@ pub struct VulkanDevice {
     max_image_dimension2_d: u32,
     /// Optional fine-grained HAL watchdog stage hook.
     stage_hook: Option<Arc<dyn morf_hal_core::HalStageHook>>,
+    /// Persistent 2-slot `HOST_CACHED` readback ring eliminating per-frame `vkCreateBuffer`/`vkFreeMemory`.
+    readback_ring: ReadbackRing,
+    /// Tight-rect readback regions queued to fuse into the next offscreen frame submission.
+    pending_readback: Vec<QueuedReadback>,
+    /// Total byte length across `pending_readback`.
+    pending_readback_bytes: usize,
+    /// Reusable buffer filled on completion of a fused offscreen readback submission.
+    last_readback: Vec<u8>,
 }
 
 impl core::fmt::Debug for VulkanDevice {
@@ -2224,6 +2269,10 @@ impl VulkanDevice {
             shared_mem_bytes: shared.shared_mem_bytes,
             max_image_dimension2_d: shared.max_image_dimension2_d,
             stage_hook: None,
+            readback_ring: ReadbackRing::default(),
+            pending_readback: Vec::new(),
+            pending_readback_bytes: 0,
+            last_readback: Vec::new(),
             shared,
         };
 
@@ -4169,6 +4218,16 @@ impl VulkanDevice {
         });
         let copy_tiles = region.as_ref().map_or(&[][..], |r| r.tiles());
         let (pool, q) = (self.timer.0, 2 * k as u32);
+        let queued_readback = core::mem::take(&mut self.pending_readback);
+        let queued_readback_bytes = core::mem::take(&mut self.pending_readback_bytes);
+        if queued_readback_bytes > 0
+            && let Err(e) = self.ensure_readback_slot(k, queued_readback_bytes)
+        {
+            drop(acquire_guard);
+            self.reconcile_aborted_acquire();
+            return Err(e);
+        }
+        let rb_buf = self.readback_ring.slots[k].buffer;
         let mut fx_pool = core::mem::take(&mut self.fx_pools[k]);
         let mut pending_grows = core::mem::take(&mut self.pending_record_grows);
         let wait_stage = swapchain_wait_stage_mask(ldr);
@@ -4554,6 +4613,121 @@ impl VulkanDevice {
                     (Some(cfg), Some(out)) => dev.record_post(d, cmd, cfg, bloom, out, &post)?,
                     _ => {}
                 }
+                if !queued_readback.is_empty() {
+                    let mut copied_any = false;
+                    for qr in &queued_readback {
+                        let [rx, ry, rw, rh] = qr.rect;
+                        if rw == 0 || rh == 0 {
+                            continue;
+                        }
+                        let (src_img, src_ext) = match qr.source {
+                            crate::ReadbackSource::TargetRgba16f => {
+                                if dev.target_format != TARGET_FORMAT {
+                                    return Err(FfiError::Backend(
+                                        "TargetRgba16f readback requires RGBA16F render target",
+                                    ));
+                                }
+                                (img.image, extent)
+                            }
+                            crate::ReadbackSource::PresentRgba8 => {
+                                if out.as_ref().is_some_and(|o| o.swap.is_some())
+                                    || (out.is_none() && !dev.post.presented)
+                                    || dev.post.output.image == vk::Image::null()
+                                {
+                                    return Err(FfiError::Backend(
+                                        "PresentRgba8 readback requires an offscreen present pass",
+                                    ));
+                                }
+                                (dev.post.output.image, dev.post.extent)
+                            }
+                        };
+                        if rx.saturating_add(rw) > src_ext[0] || ry.saturating_add(rh) > src_ext[1]
+                        {
+                            return Err(FfiError::InvalidDimensions {
+                                width: rx.saturating_add(rw),
+                                height: ry.saturating_add(rh),
+                            });
+                        }
+                        image_barrier(
+                            d,
+                            cmd,
+                            src_img,
+                            [
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            ],
+                            [
+                                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                                    | vk::AccessFlags::TRANSFER_WRITE,
+                                vk::AccessFlags::TRANSFER_READ,
+                            ],
+                            [
+                                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                                    | vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::TRANSFER,
+                            ],
+                        );
+                        let copy_region = vk::BufferImageCopy::default()
+                            .buffer_offset(qr.buf_offset as u64)
+                            .image_subresource(COLOR_LAYERS)
+                            .image_offset(vk::Offset3D {
+                                x: rx as i32,
+                                y: ry as i32,
+                                z: 0,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: rw,
+                                height: rh,
+                                depth: 1,
+                            });
+                        // SAFETY: recording buffer; `src_img` is in `TRANSFER_SRC_OPTIMAL`; `rb_buf` was sized to at least `queued_readback_bytes`.
+                        unsafe {
+                            d.cmd_copy_image_to_buffer(
+                                cmd,
+                                src_img,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                rb_buf,
+                                &[copy_region],
+                            );
+                        }
+                        image_barrier(
+                            d,
+                            cmd,
+                            src_img,
+                            [
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            ],
+                            [
+                                vk::AccessFlags::TRANSFER_READ,
+                                vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                            ],
+                            [
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                            ],
+                        );
+                        copied_any = true;
+                    }
+                    if copied_any {
+                        let host = vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::HOST_READ);
+                        // SAFETY: recording buffer; single memory barrier making all copied regions host-visible.
+                        unsafe {
+                            d.cmd_pipeline_barrier(
+                                cmd,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::HOST,
+                                vk::DependencyFlags::empty(),
+                                &[host],
+                                &[],
+                                &[],
+                            );
+                        }
+                    }
+                }
                 if !pool.is_null() {
                     // SAFETY: as above.
                     unsafe {
@@ -4583,6 +4757,30 @@ impl VulkanDevice {
                     self.fresh_target,
                     self.direct,
                 ) = (self.frames, reads, false, ldr);
+                if !queued_readback.is_empty() {
+                    self.wait_slot(k)?;
+                    let d = self.dev()?.clone();
+                    let slot = &self.readback_ring.slots[k];
+                    if queued_readback_bytes > 0 {
+                        if !slot.coherent {
+                            let range = vk::MappedMemoryRange::default()
+                                .memory(slot.memory)
+                                .offset(0)
+                                .size(vk::WHOLE_SIZE);
+                            // SAFETY: `slot.memory` is persistently mapped and slot `k`'s fence has signaled.
+                            vk_res("vkInvalidateMappedMemoryRanges", unsafe {
+                                d.invalidate_mapped_memory_ranges(&[range])
+                            })?;
+                        }
+                        self.last_readback.clear();
+                        // SAFETY: `slot.ptr` maps `slot.capacity >= queued_readback_bytes` bytes and slot `k` is idle.
+                        let bytes =
+                            unsafe { core::slice::from_raw_parts(slot.ptr, queued_readback_bytes) };
+                        self.last_readback.extend_from_slice(bytes);
+                    } else {
+                        self.last_readback.clear();
+                    }
+                }
             }
             Err(_) => {
                 if !pending_grows.is_empty() {
@@ -7171,23 +7369,246 @@ impl VulkanDevice {
         outcome
     }
 
-    /// Copies `image` (resting in `COLOR_ATTACHMENT_OPTIMAL`) back as `bpp`-byte texels, row-major.
-    fn read_image(
+    /// Destroys a single persistent readback slot's Vulkan buffer and memory.
+    fn destroy_readback_slot(d: &ash::Device, slot: &mut ReadbackSlot) {
+        if !slot.memory.is_null() {
+            // SAFETY: `slot.memory` is persistently mapped for the lifetime of `slot` and idle before destroy.
+            unsafe {
+                if !slot.ptr.is_null() {
+                    d.unmap_memory(slot.memory);
+                }
+                if !slot.buffer.is_null() {
+                    d.destroy_buffer(slot.buffer, None);
+                }
+                d.free_memory(slot.memory, None);
+            }
+        } else if !slot.buffer.is_null() {
+            // SAFETY: `slot.buffer` belongs to `d` and is idle.
+            unsafe {
+                d.destroy_buffer(slot.buffer, None);
+            }
+        }
+        *slot = ReadbackSlot::default();
+    }
+
+    /// Ensures persistent `HOST_CACHED` readback slot `slot_idx` can hold at least `needed` bytes.
+    /// Caller must ensure `slots[slot_idx]` is not in flight on the GPU.
+    fn ensure_readback_slot(&mut self, slot_idx: usize, needed: usize) -> Result<(), FfiError> {
+        if needed == 0 || self.readback_ring.slots[slot_idx].capacity >= needed {
+            return Ok(());
+        }
+        let d = self.dev()?.clone();
+        let old_cap = self.readback_ring.slots[slot_idx].capacity;
+        Self::destroy_readback_slot(&d, &mut self.readback_ring.slots[slot_idx]);
+        let cap = needed.max(old_cap.saturating_mul(2)).max(256 * 1024);
+        let bci = vk::BufferCreateInfo::default()
+            .size(cap as u64)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: stack create-info on live `d`.
+        let buffer = vk_res("vkCreateBuffer", unsafe { d.create_buffer(&bci, None) })?;
+        // SAFETY: `buffer` belongs to `d`.
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let cached_coherent = vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | vk::MemoryPropertyFlags::HOST_CACHED;
+        let cached_only =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED;
+        let coherent_only =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let (mem_idx, coherent) =
+            if let Ok(i) = self.memory_type(req.memory_type_bits, cached_coherent) {
+                (i, true)
+            } else if let Ok(i) = self.memory_type(req.memory_type_bits, cached_only) {
+                (i, false)
+            } else {
+                let i = match self.memory_type(req.memory_type_bits, coherent_only) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        // SAFETY: `buffer` was just created on `d` and not bound.
+                        unsafe { d.destroy_buffer(buffer, None) };
+                        return Err(e);
+                    }
+                };
+                (i, true)
+            };
+        let mai = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_idx);
+        // SAFETY: stack allocate-info on live `d`.
+        let memory = match vk_res("vkAllocateMemory", unsafe { d.allocate_memory(&mai, None) }) {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: `buffer` was just created on `d` and not bound.
+                unsafe { d.destroy_buffer(buffer, None) };
+                return Err(e);
+            }
+        };
+        // SAFETY: `buffer` and `memory` were created on `d` with matching requirements.
+        if let Err(e) = vk_res("vkBindBufferMemory", unsafe {
+            d.bind_buffer_memory(buffer, memory, 0)
+        }) {
+            // SAFETY: both handles belong to `d` and are unused.
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+            return Err(e);
+        }
+        // SAFETY: `memory` is `HOST_VISIBLE` with size `req.size >= cap`.
+        let ptr = match vk_res("vkMapMemory", unsafe {
+            d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        }) {
+            Ok(p) => p.cast::<u8>(),
+            Err(e) => {
+                // SAFETY: both handles belong to `d` and are unmapped.
+                unsafe {
+                    d.destroy_buffer(buffer, None);
+                    d.free_memory(memory, None);
+                }
+                return Err(e);
+            }
+        };
+        self.readback_ring.slots[slot_idx] = ReadbackSlot {
+            buffer,
+            memory,
+            ptr,
+            capacity: cap,
+            coherent,
+        };
+        self.readback_ring.alloc_count = self.readback_ring.alloc_count.saturating_add(1);
+        Ok(())
+    }
+
+    /// Number of allocations made by the persistent `HOST_CACHED` readback ring (stays constant once warm).
+    #[must_use]
+    pub const fn readback_ring_alloc_count(&self) -> u64 {
+        self.readback_ring.alloc_count
+    }
+
+    /// Clears any armed offscreen readback state so failed submissions never leak readback
+    /// regions onto subsequent normal frames.
+    pub fn clear_pending_readback(&mut self) {
+        self.pending_readback.clear();
+        self.pending_readback_bytes = 0;
+    }
+
+    /// Queues tight-rect offscreen readbacks to fuse into the next `execute_inner` submission
+    /// (single command buffer, single fence wait, zero per-frame allocations).
+    pub fn arm_readback(&mut self, regions: &[crate::ReadbackRegion]) -> Result<(), FfiError> {
+        self.clear_pending_readback();
+        let mut staged = Vec::with_capacity(regions.len());
+        let mut offset = 0usize;
+        for &r in regions {
+            let bpp = match r.source {
+                crate::ReadbackSource::TargetRgba16f => 8usize,
+                crate::ReadbackSource::PresentRgba8 => 4usize,
+            };
+            let byte_len = (r.rect[2] as usize)
+                .checked_mul(r.rect[3] as usize)
+                .and_then(|px| px.checked_mul(bpp))
+                .ok_or(FfiError::InvalidDimensions {
+                    width: r.rect[2],
+                    height: r.rect[3],
+                })?;
+            offset = offset
+                .checked_next_multiple_of(16)
+                .ok_or(FfiError::InvalidDimensions {
+                    width: r.rect[2],
+                    height: r.rect[3],
+                })?;
+            staged.push(QueuedReadback {
+                source: r.source,
+                rect: r.rect,
+                buf_offset: offset,
+            });
+            offset = offset
+                .checked_add(byte_len)
+                .ok_or(FfiError::InvalidDimensions {
+                    width: r.rect[2],
+                    height: r.rect[3],
+                })?;
+        }
+        self.pending_readback = staged;
+        self.pending_readback_bytes = offset;
+        Ok(())
+    }
+
+    /// Copies the bytes captured by the most recent fused `arm_readback` + `execute` into `out`
+    /// tightly packed (removing internal 16-byte alignment padding between regions).
+    pub fn copy_last_readback_packed(
+        &self,
+        regions: &[crate::ReadbackRegion],
+        out: &mut Vec<u8>,
+    ) -> Result<(), FfiError> {
+        out.clear();
+        let mut offset = 0usize;
+        for &r in regions {
+            let bpp = match r.source {
+                crate::ReadbackSource::TargetRgba16f => 8usize,
+                crate::ReadbackSource::PresentRgba8 => 4usize,
+            };
+            let byte_len = (r.rect[2] as usize)
+                .checked_mul(r.rect[3] as usize)
+                .and_then(|px| px.checked_mul(bpp))
+                .ok_or(FfiError::InvalidDimensions {
+                    width: r.rect[2],
+                    height: r.rect[3],
+                })?;
+            offset = offset
+                .checked_next_multiple_of(16)
+                .ok_or(FfiError::InvalidDimensions {
+                    width: r.rect[2],
+                    height: r.rect[3],
+                })?;
+            let end = offset
+                .checked_add(byte_len)
+                .ok_or(FfiError::InvalidDimensions {
+                    width: r.rect[2],
+                    height: r.rect[3],
+                })?;
+            if end > self.last_readback.len() {
+                return Err(FfiError::Backend(
+                    "fused readback buffer shorter than expected",
+                ));
+            }
+            out.extend_from_slice(&self.last_readback[offset..end]);
+            offset = end;
+        }
+        Ok(())
+    }
+
+    /// Copies a tight rectangle `[x, y, width, height]` from `image` (resting in `COLOR_ATTACHMENT_OPTIMAL`)
+    /// into `dst` using the persistent `HOST_CACHED` readback ring (zero per-frame Vulkan allocations).
+    fn read_image_rect(
         &mut self,
         image: vk::Image,
-        [w, h]: [u32; 2],
+        extent: [u32; 2],
+        rect: [u32; 4],
         bpp: usize,
-    ) -> Result<Vec<u8>, FfiError> {
-        self.finish()?;
-        let len = (w as usize).saturating_mul(h as usize).saturating_mul(bpp);
-        self.ensure_staging(0, len.div_ceil(FRAMES_IN_FLIGHT))?;
-        let st = self.staging;
-        if len > st.capacity - st.atlas_offset {
-            return Err(FfiError::AtlasStagingFull {
-                required: len,
-                capacity: st.capacity - st.atlas_offset,
+        dst: &mut Vec<u8>,
+    ) -> Result<(), FfiError> {
+        let [rx, ry, rw, rh] = rect;
+        if rx.saturating_add(rw) > extent[0] || ry.saturating_add(rh) > extent[1] {
+            return Err(FfiError::InvalidDimensions {
+                width: rx.saturating_add(rw),
+                height: ry.saturating_add(rh),
             });
         }
+        dst.clear();
+        if rw == 0 || rh == 0 {
+            return Ok(());
+        }
+        let len = (rw as usize)
+            .checked_mul(rh as usize)
+            .and_then(|px| px.checked_mul(bpp))
+            .ok_or(FfiError::InvalidDimensions {
+                width: rw,
+                height: rh,
+            })?;
+        self.finish()?;
+        self.ensure_readback_slot(0, len)?;
+        let rb_buf = self.readback_ring.slots[0].buffer;
         self.submit([vk::Semaphore::null(); 2], |_, d, cmd| {
             image_barrier(
                 d,
@@ -7207,20 +7628,25 @@ impl VulkanDevice {
                 ],
             );
             let region = vk::BufferImageCopy::default()
-                .buffer_offset(st.atlas_offset as u64)
+                .buffer_offset(0)
                 .image_subresource(COLOR_LAYERS)
+                .image_offset(vk::Offset3D {
+                    x: rx as i32,
+                    y: ry as i32,
+                    z: 0,
+                })
                 .image_extent(vk::Extent3D {
-                    width: w,
-                    height: h,
+                    width: rw,
+                    height: rh,
                     depth: 1,
                 });
-            // SAFETY: recording buffer; image in TRANSFER_SRC layout; `len` bytes fit after `atlas_offset` (checked).
+            // SAFETY: recording buffer; `image` is in `TRANSFER_SRC_OPTIMAL`; `rb_buf` capacity >= `len`.
             unsafe {
                 d.cmd_copy_image_to_buffer(
                     cmd,
                     image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    st.buffer,
+                    rb_buf,
                     &[region],
                 );
             }
@@ -7259,9 +7685,74 @@ impl VulkanDevice {
             );
             Ok(())
         })?;
-        // SAFETY: the mapping spans `capacity` bytes, `atlas_offset + len <= capacity` was checked, and the
-        // fence wait plus host barrier made the copy visible; no GPU work is pending on this range.
-        Ok(unsafe { core::slice::from_raw_parts(st.ptr.add(st.atlas_offset), len) }.to_vec())
+        let slot = &self.readback_ring.slots[0];
+        if !slot.coherent {
+            let d = self.dev()?.clone();
+            let range = vk::MappedMemoryRange::default()
+                .memory(slot.memory)
+                .offset(0)
+                .size(vk::WHOLE_SIZE);
+            // SAFETY: `slot.memory` is persistently mapped and `self.submit` waited on `self.fence`.
+            vk_res("vkInvalidateMappedMemoryRanges", unsafe {
+                d.invalidate_mapped_memory_ranges(&[range])
+            })?;
+        }
+        // SAFETY: `slot.ptr` maps `slot.capacity >= len` bytes and no GPU work is pending on slot 0.
+        let bytes = unsafe { core::slice::from_raw_parts(slot.ptr, len) };
+        dst.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Copies `image` (resting in `COLOR_ATTACHMENT_OPTIMAL`) back as `bpp`-byte texels, row-major,
+    /// using the persistent `HOST_CACHED` readback ring.
+    fn read_image(
+        &mut self,
+        image: vk::Image,
+        [w, h]: [u32; 2],
+        bpp: usize,
+    ) -> Result<Vec<u8>, FfiError> {
+        let mut out =
+            Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(bpp));
+        self.read_image_rect(image, [w, h], [0, 0, w, h], bpp, &mut out)?;
+        Ok(out)
+    }
+
+    /// Copies a tight rectangle `[x, y, width, height]` from the internal linear premultiplied
+    /// `R16G16B16A16_SFLOAT` scene target directly into `dst` (8 bytes/pixel, little-endian IEEE 754 f16).
+    pub fn read_target_rgba16f_rect(
+        &mut self,
+        rect: [u32; 4],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), FfiError> {
+        let Some((extent, img)) = self.target else {
+            return Err(FfiError::Backend("no render target yet"));
+        };
+        if self.fresh_target {
+            return Err(FfiError::Backend("render target has not been rendered yet"));
+        }
+        if self.target_format != TARGET_FORMAT {
+            return Err(FfiError::Backend(
+                "render target is not RGBA16F (set PresentConfig { direct: false, .. })",
+            ));
+        }
+        self.read_image_rect(img.image, extent, rect, 8, dst)
+    }
+
+    /// Copies a tight rectangle `[x, y, width, height]` from the offscreen present `R8G8B8A8_UNORM`
+    /// output directly into `dst` (4 bytes/pixel, sRGB straight alpha).
+    pub fn read_present_rgba8_rect(
+        &mut self,
+        rect: [u32; 4],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), FfiError> {
+        if !self.post.presented {
+            return Err(FfiError::Backend(
+                "no offscreen present since the last resize",
+            ));
+        }
+        let image = self.post.output.image;
+        let extent = self.post.extent;
+        self.read_image_rect(image, extent, rect, 4, dst)
     }
 
     /// Copies back the scene target the last frame drew into, as linear premultiplied RGBA (row-major): the
@@ -7485,6 +7976,9 @@ impl Drop for VulkanDevice {
             }
             let recs = core::mem::take(&mut self.records_buf);
             self.destroy_buffer(&d, recs);
+            for slot in &mut self.readback_ring.slots {
+                Self::destroy_readback_slot(&d, slot);
+            }
             // SAFETY: all session-owned fences, query pools, and command pools are idle and
             // destroyed once; shared handles (`VkDevice`, `VkInstance`, `VkPipelineCache`,
             // pipelines, layouts, sampler, and allocator slabs) are owned by `Arc<SharedVulkan>`
@@ -12335,5 +12829,353 @@ OpFunctionEnd
             );
             assert_eq!(dev.retired_swapchain_count(), 0);
         }
+    }
+
+    #[test]
+    fn persistent_readback_ring_tight_rect_and_rgba16f_reassembly_identity() {
+        let _scope = shared::TestSingletonScope::isolated();
+        let mut gpu = crate::GpuPresenter::probe();
+        if gpu.capabilities().backend != crate::GpuActiveBackend::Vulkan {
+            return;
+        }
+        gpu.set_require_gpu(true);
+        gpu.set_present_config(Some(PresentConfig {
+            direct: false,
+            dither: false,
+            ..PresentConfig::default()
+        }));
+
+        let viewport = [128u32, 96u32];
+        let clear = [0.06f32, 0.07, 0.09, 1.0];
+        let ground_quad = morf_gpu::GpuPrimitive {
+            rect_px: [8.0, 8.0, 112.0, 80.0],
+            kind_flags_radius: (6 << 8) << 16,
+            style_id: 0,
+            clip_id: 0,
+            payload: 0.0,
+        };
+        let part_quad = morf_gpu::GpuPrimitive {
+            rect_px: [36.0, 24.0, 56.0, 44.0],
+            kind_flags_radius: (12 << 8) << 16,
+            style_id: 1,
+            clip_id: 0,
+            payload: 0.0,
+        };
+        let styles = [
+            morf_gpu::GpuStyle {
+                fill_linear: [0.22, 0.18, 0.30, 1.0],
+                border_linear: [0.0; 4],
+                specular_linear: [0.0; 4],
+            },
+            morf_gpu::GpuStyle {
+                fill_linear: [0.92, 0.42, 0.18, 0.65],
+                border_linear: [0.0; 4],
+                specular_linear: [0.0; 4],
+            },
+        ];
+
+        let whole_prims = [ground_quad, part_quad];
+        let ground_prims = [ground_quad];
+        let part_prims = [part_quad];
+        let full_rect = [0u32, 0, viewport[0], viewport[1]];
+        let tight_rect = [32u32, 20, 64, 52];
+
+        // 1. Render whole scene and read full linear RGBA16F + present RGBA8 in one fused submit.
+        let whole_frame = crate::GpuFrame {
+            damage: crate::FrameDamage::Full,
+            prims: &whole_prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport,
+            clear_color: Some(clear),
+            shaders: &[],
+        };
+        let mut whole_16f = Vec::new();
+        gpu.submit_frame_readback(
+            &whole_frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+            &[crate::ReadbackRegion {
+                source: crate::ReadbackSource::TargetRgba16f,
+                rect: full_rect,
+            }],
+            &mut whole_16f,
+        )
+        .expect("whole RGBA16F fused readback");
+        assert_eq!(whole_16f.len(), (viewport[0] * viewport[1] * 8) as usize);
+
+        // Verify standalone tight-rect RGBA8 readback matches full present RGBA8 slice.
+        gpu.submit_frame_full(&whole_frame, &[], &crate::GpuFrameEffects::EMPTY)
+            .expect("whole present frame");
+        let full_rgba8 = gpu.read_present_rgba8().expect("full RGBA8 readback");
+        let mut rect_rgba8 = Vec::new();
+        gpu.read_present_rgba8_rect(tight_rect, &mut rect_rgba8)
+            .expect("rect RGBA8 readback");
+        for y in 0..tight_rect[3] as usize {
+            let src_row =
+                ((tight_rect[1] as usize + y) * viewport[0] as usize + tight_rect[0] as usize) * 4;
+            let dst_row = y * tight_rect[2] as usize * 4;
+            assert_eq!(
+                &rect_rgba8[dst_row..dst_row + tight_rect[2] as usize * 4],
+                &full_rgba8[src_row..src_row + tight_rect[2] as usize * 4],
+                "tight RGBA8 rect row {y} must match full present"
+            );
+        }
+
+        // 2. Render ground alone (RGBA16F) and part alone over transparent (tight-rect RGBA16F).
+        let ground_frame = crate::GpuFrame {
+            damage: crate::FrameDamage::Full,
+            prims: &ground_prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport,
+            clear_color: Some(clear),
+            shaders: &[],
+        };
+        let mut ground_16f = Vec::new();
+        gpu.submit_frame_readback(
+            &ground_frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+            &[crate::ReadbackRegion {
+                source: crate::ReadbackSource::TargetRgba16f,
+                rect: full_rect,
+            }],
+            &mut ground_16f,
+        )
+        .expect("ground RGBA16F fused readback");
+
+        let part_frame = crate::GpuFrame {
+            damage: crate::FrameDamage::Full,
+            prims: &part_prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport,
+            clear_color: Some([0.0, 0.0, 0.0, 0.0]),
+            shaders: &[],
+        };
+        let mut part_16f = Vec::new();
+        gpu.submit_frame_readback(
+            &part_frame,
+            &[],
+            &crate::GpuFrameEffects::EMPTY,
+            &[crate::ReadbackRegion {
+                source: crate::ReadbackSource::TargetRgba16f,
+                rect: tight_rect,
+            }],
+            &mut part_16f,
+        )
+        .expect("part tight-rect RGBA16F fused readback");
+
+        // 3. Verify persistent ReadbackRing does ZERO allocations across steady-state frames.
+        let allocs_warm = gpu
+            .vulkan_device_mut()
+            .expect("vulkan device")
+            .readback_ring_alloc_count();
+        for _ in 0..6 {
+            gpu.submit_frame_readback(
+                &part_frame,
+                &[],
+                &crate::GpuFrameEffects::EMPTY,
+                &[crate::ReadbackRegion {
+                    source: crate::ReadbackSource::TargetRgba16f,
+                    rect: tight_rect,
+                }],
+                &mut part_16f,
+            )
+            .expect("steady-state fused readback");
+        }
+        let allocs_after = gpu
+            .vulkan_device_mut()
+            .expect("vulkan device")
+            .readback_ring_alloc_count();
+        assert_eq!(
+            allocs_warm, allocs_after,
+            "persistent HOST_CACHED ReadbackRing must perform zero allocations after warmup"
+        );
+
+        // 4. Reassemble ground + part in premultiplied linear light and verify 0/255 sRGB error!
+        let decode_px = |buf: &[u8], idx: usize| -> [f32; 4] {
+            let b = &buf[idx * 8..(idx + 1) * 8];
+            [0, 1, 2, 3].map(|c| f16_to_f32(u16::from_le_bytes([b[c * 2], b[c * 2 + 1]])))
+        };
+        let to_srgb_u8 = |v: f32| -> u8 {
+            let c = v.clamp(0.0, 1.0);
+            let s = if c <= 0.003_130_8 {
+                c * 12.92
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            (s * 255.0 + 0.5) as u8
+        };
+        let mut max_diff = 0u8;
+        let mut max_lin_diff = 0.0f32;
+        let mut diff_over_1 = 0usize;
+        for y in 0..viewport[1] as usize {
+            for x in 0..viewport[0] as usize {
+                let idx = y * viewport[0] as usize + x;
+                let w_lin = decode_px(&whole_16f, idx);
+                let mut r_lin = decode_px(&ground_16f, idx);
+                if x >= tight_rect[0] as usize
+                    && x < (tight_rect[0] + tight_rect[2]) as usize
+                    && y >= tight_rect[1] as usize
+                    && y < (tight_rect[1] + tight_rect[3]) as usize
+                {
+                    let px = x - tight_rect[0] as usize;
+                    let py = y - tight_rect[1] as usize;
+                    let p_lin = decode_px(&part_16f, py * tight_rect[2] as usize + px);
+                    let inv_a = 1.0 - p_lin[3];
+                    for c in 0..4 {
+                        r_lin[c] = p_lin[c] + r_lin[c] * inv_a;
+                    }
+                }
+                for c in 0..4 {
+                    max_lin_diff = max_lin_diff.max((w_lin[c] - r_lin[c]).abs());
+                }
+                let mut px_diff = 0u8;
+                for c in 0..3 {
+                    let wa = w_lin[3].max(1e-6);
+                    let ra = r_lin[3].max(1e-6);
+                    let d = to_srgb_u8(w_lin[c] / wa).abs_diff(to_srgb_u8(r_lin[c] / ra));
+                    px_diff = px_diff.max(d);
+                }
+                max_diff = max_diff.max(px_diff);
+                if px_diff > 1 {
+                    diff_over_1 += 1;
+                }
+            }
+        }
+        assert!(
+            max_lin_diff <= 1.0e-3,
+            "RGBA16F linear premultiplied reassembly must match within 1 FP16 ULP (got {max_lin_diff})"
+        );
+        assert_eq!(
+            diff_over_1, 0,
+            "RGBA16F linear reassembly must have 0 pixels differing by >1/255 (max_diff={max_diff}, max_lin_diff={max_lin_diff})"
+        );
+    }
+
+    #[test]
+    fn arm_readback_partial_error_leaves_pending_empty_and_next_submit_succeeds() {
+        let _scope = shared::TestSingletonScope::isolated();
+        let mut gpu = crate::GpuPresenter::probe();
+        if gpu.capabilities().backend != crate::GpuActiveBackend::Vulkan {
+            return;
+        }
+        gpu.set_require_gpu(true);
+        gpu.set_present_config(Some(PresentConfig {
+            direct: false,
+            dither: false,
+            ..PresentConfig::default()
+        }));
+
+        let viewport = [128u32, 96u32];
+        let prims = [morf_gpu::GpuPrimitive {
+            rect_px: [8.0, 8.0, 64.0, 48.0],
+            kind_flags_radius: (6 << 8) << 16,
+            style_id: 0,
+            clip_id: 0,
+            payload: 0.0,
+        }];
+        let styles = [morf_gpu::GpuStyle {
+            fill_linear: [0.3, 0.5, 0.7, 1.0],
+            border_linear: [0.0; 4],
+            specular_linear: [0.0; 4],
+        }];
+        let frame = crate::GpuFrame {
+            damage: crate::FrameDamage::Full,
+            prims: &prims,
+            styles: &styles,
+            atlas_uploads: &[],
+            viewport,
+            clear_color: Some([0.05, 0.05, 0.05, 1.0]),
+            shaders: &[],
+        };
+
+        // 1. Direct arm_readback failure on region 1 (byte_len overflow) must leave pending_readback empty.
+        let valid_r0 = crate::ReadbackRegion {
+            source: crate::ReadbackSource::TargetRgba16f,
+            rect: [0, 0, 16, 16],
+        };
+        let overflow_r1 = crate::ReadbackRegion {
+            source: crate::ReadbackSource::TargetRgba16f,
+            rect: [0, 0, u32::MAX, u32::MAX],
+        };
+        {
+            let dev = gpu.vulkan_device_mut().expect("vulkan device");
+            assert!(
+                dev.arm_readback(&[valid_r0, overflow_r1]).is_err(),
+                "overflow on region 1 must return Err"
+            );
+            assert!(
+                dev.pending_readback.is_empty(),
+                "failed arm_readback must not leave region 0 staged in pending_readback"
+            );
+            assert_eq!(dev.pending_readback_bytes, 0);
+        }
+
+        // 2. Direct arm_readback alignment overflow on checked_next_multiple_of(16) must return Err without panicking.
+        let near_max_r0 = crate::ReadbackRegion {
+            source: crate::ReadbackSource::PresentRgba8,
+            rect: [0, 0, (1u32 << 31) - 1, (1u32 << 31) + 1],
+        };
+        let tiny_r1 = crate::ReadbackRegion {
+            source: crate::ReadbackSource::PresentRgba8,
+            rect: [0, 0, 1, 1],
+        };
+        {
+            let dev = gpu.vulkan_device_mut().expect("vulkan device");
+            assert!(
+                dev.arm_readback(&[near_max_r0, tiny_r1]).is_err(),
+                "16-byte alignment overflow on region 1 must return Err without panicking"
+            );
+            assert!(dev.pending_readback.is_empty());
+            assert_eq!(dev.pending_readback_bytes, 0);
+        }
+
+        // 3. submit_frame_readback failure on region 1 (overflow and OOB) must leave pending_readback empty
+        //    so a subsequent normal submit_frame succeeds cleanly without touching a null readback buffer.
+        let mut out = Vec::new();
+        assert!(
+            gpu.submit_frame_readback(
+                &frame,
+                &[],
+                &crate::GpuFrameEffects::EMPTY,
+                &[valid_r0, overflow_r1],
+                &mut out,
+            )
+            .is_err()
+        );
+        {
+            let dev = gpu.vulkan_device_mut().expect("vulkan device");
+            assert!(dev.pending_readback.is_empty());
+            assert_eq!(dev.pending_readback_bytes, 0);
+        }
+
+        let oob_r1 = crate::ReadbackRegion {
+            source: crate::ReadbackSource::TargetRgba16f,
+            rect: [100, 0, 64, 16],
+        };
+        assert!(
+            gpu.submit_frame_readback(
+                &frame,
+                &[],
+                &crate::GpuFrameEffects::EMPTY,
+                &[valid_r0, oob_r1],
+                &mut out,
+            )
+            .is_err()
+        );
+        {
+            let dev = gpu.vulkan_device_mut().expect("vulkan device");
+            assert!(dev.pending_readback.is_empty());
+            assert_eq!(dev.pending_readback_bytes, 0);
+        }
+
+        // Following normal frame submission must succeed cleanly.
+        let receipt = gpu
+            .submit_frame_full(&frame, &[], &crate::GpuFrameEffects::EMPTY)
+            .expect("normal submit_frame after failed arm_readback must succeed");
+        assert!(receipt.hardware_dispatched);
     }
 }

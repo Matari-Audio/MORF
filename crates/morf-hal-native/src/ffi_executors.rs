@@ -65,6 +65,22 @@ pub fn assemble_spirv(text: &str) -> Result<Vec<u32>, FfiError> {
 /// Metal Shading Language (MSL 2.1+) built-in shaders (from `morf-hal-metal`, parity with Vulkan GLSL).
 pub use morf_hal_metal::{POST_MSL_SRC, QUAD_MSL_SRC, STROKE_MSL_SRC};
 
+/// Which offscreen image a GPU readback targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadbackSource {
+    /// Internal linear premultiplied `R16G16B16A16_SFLOAT` scene target (8 bytes/pixel, IEEE 754 f16).
+    TargetRgba16f,
+    /// Post-processed sRGB straight-alpha `R8G8B8A8_UNORM` offscreen present output (4 bytes/pixel).
+    PresentRgba8,
+}
+
+/// Tight pixel rectangle `[x, y, width, height]` to read back into the persistent `HOST_CACHED` ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadbackRegion {
+    pub source: ReadbackSource,
+    pub rect: [u32; 4],
+}
+
 /// Direct3D 11 HLSL SM 5.0 built-in shaders (from `morf-hal-d3d11`, parity with Vulkan GLSL, validated via FXC/DXC).
 pub use morf_hal_d3d11::{POST_HLSL_SRC, QUAD_HLSL_SRC, STROKE_HLSL_SRC};
 
@@ -1060,6 +1076,91 @@ impl GpuPresenter {
                 "no hardware GPU device for present readback",
             ))?
             .read_present_rgba8()
+    }
+
+    /// Reads back a tight rectangle `[x, y, width, height]` from the internal linear premultiplied
+    /// `RGBA16F` render target directly into `dst` (8 bytes/pixel, IEEE 754 f16).
+    pub fn read_target_rgba16f_rect(
+        &mut self,
+        rect: [u32; 4],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), FfiError> {
+        self.gpu_device_mut()
+            .ok_or(FfiError::Backend(
+                "no hardware GPU device for RGBA16F rect readback",
+            ))?
+            .read_target_rgba16f_rect(rect, dst)
+    }
+
+    /// Reads back a tight rectangle `[x, y, width, height]` from the offscreen `RGBA8` present
+    /// output directly into `dst` (4 bytes/pixel, sRGB straight alpha).
+    pub fn read_present_rgba8_rect(
+        &mut self,
+        rect: [u32; 4],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), FfiError> {
+        self.gpu_device_mut()
+            .ok_or(FfiError::Backend(
+                "no hardware GPU device for RGBA8 rect readback",
+            ))?
+            .read_present_rgba8_rect(rect, dst)
+    }
+
+    /// Submits an offscreen frame and fuses tight-rect GPU->CPU readbacks into the exact same command
+    /// buffer submission (single `vkQueueSubmit`, single slot fence wait, persistent `HOST_CACHED` ring).
+    ///
+    /// When every region requests [`ReadbackSource::TargetRgba16f`], the offscreen post-pass is
+    /// skipped automatically for maximum throughput.
+    pub fn submit_frame_readback(
+        &mut self,
+        frame: &GpuFrame<'_>,
+        records: &[crate::RecordUpload<'_>],
+        fx: &crate::GpuFrameEffects<'_>,
+        regions: &[ReadbackRegion],
+        out: &mut Vec<u8>,
+    ) -> Result<GpuSubmitReceipt, GpuSubmitError> {
+        #[cfg(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi")))]
+        {
+            let target_only = !regions.is_empty()
+                && regions
+                    .iter()
+                    .all(|r| r.source == ReadbackSource::TargetRgba16f);
+            let saved_cfg = self.present_config;
+            if target_only && let Some(dev) = self.device.as_deref_mut() {
+                dev.set_present_config(None);
+            }
+            if let Some(dev) = self.device.as_deref_mut()
+                && let Err(e) = dev.arm_readback(regions)
+            {
+                if target_only {
+                    dev.set_present_config(saved_cfg);
+                }
+                dev.clear_pending_readback();
+                return Err(e.into());
+            }
+            let res = self.submit_frame_full(frame, records, fx);
+            if let Some(dev) = self.device.as_deref_mut() {
+                if target_only {
+                    dev.set_present_config(saved_cfg);
+                }
+                // Always clear any unconsumed armed readback state (e.g., if `submit_frame_full`
+                // returned an error or skipped submission before reaching `execute_inner`).
+                dev.clear_pending_readback();
+            }
+            let receipt = res?;
+            if let Some(dev) = self.device.as_deref_mut() {
+                dev.copy_last_readback_packed(regions, out)?;
+            }
+            Ok(receipt)
+        }
+        #[cfg(not(all(target_os = "linux", any(feature = "vulkan", feature = "vulkan-ffi"))))]
+        {
+            let _ = (frame, records, fx, regions, out);
+            Err(FfiError::Backend(
+                "fused offscreen readback is currently implemented on the Linux Vulkan backend",
+            )
+            .into())
+        }
     }
 
     /// Whether a `viewport` frame draws over the pixels the native device already holds, so partial damage
@@ -2501,6 +2602,22 @@ mod backdrop_merge_tests {
             fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
                 Ok(Vec::new())
             }
+            fn read_target_rgba16f_rect(
+                &mut self,
+                _rect: [u32; 4],
+                dst: &mut Vec<u8>,
+            ) -> Result<(), FfiError> {
+                dst.clear();
+                Ok(())
+            }
+            fn read_present_rgba8_rect(
+                &mut self,
+                _rect: [u32; 4],
+                dst: &mut Vec<u8>,
+            ) -> Result<(), FfiError> {
+                dst.clear();
+                Ok(())
+            }
             fn compute_capability(&self) -> ComputeCapability {
                 ComputeCapability::default()
             }
@@ -2846,6 +2963,22 @@ mod backdrop_merge_tests {
         }
         fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError> {
             Ok(Vec::new())
+        }
+        fn read_target_rgba16f_rect(
+            &mut self,
+            _rect: [u32; 4],
+            dst: &mut Vec<u8>,
+        ) -> Result<(), FfiError> {
+            dst.clear();
+            Ok(())
+        }
+        fn read_present_rgba8_rect(
+            &mut self,
+            _rect: [u32; 4],
+            dst: &mut Vec<u8>,
+        ) -> Result<(), FfiError> {
+            dst.clear();
+            Ok(())
         }
         fn compute_capability(&self) -> morf_hal_core::compute::ComputeCapability {
             morf_hal_core::compute::ComputeCapability::default()

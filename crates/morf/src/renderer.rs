@@ -1701,7 +1701,7 @@ pub(crate) fn hash_cmd(cmd: &PaintCmd) -> u64 {
             effects,
             tint,
         } => {
-            hsh.u32(12);
+            hsh.u32(17);
             hsh.rect(*rect);
             hsh.f32s(radius);
             hsh.effects(effects);
@@ -1991,6 +1991,156 @@ fn shape_cached(
     glyphs
 }
 
+impl ResolvedScene {
+    /// Deterministic content hash of every paint command in this scene.
+    ///
+    /// Hashes command payloads by value (never by heap pointer address) so identical commands in
+    /// distinct allocations hash identically and different commands at recycled allocator
+    /// addresses do not collide.
+    #[must_use]
+    pub fn content_hash(&self) -> u64 {
+        let mut hsh = Mix64::new();
+        hsh.u64(self.commands.len() as u64);
+        for cmd in &self.commands {
+            hsh.u64(hash_cmd(cmd));
+        }
+        hsh.finish()
+    }
+}
+
+#[cfg(feature = "surface-tree")]
+impl ResolvedScene {
+    fn of(commands: Vec<PaintCmd>) -> Self {
+        Self {
+            commands,
+            ..Self::default()
+        }
+    }
+
+    /// A copy of this scene without the commands in `ranges`.
+    #[must_use]
+    pub fn without(&self, ranges: &[std::ops::Range<usize>]) -> Self {
+        let kept = self
+            .commands
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !ranges.iter().any(|r| r.contains(i)));
+        Self::of(kept.map(|(_, c)| c.clone()).collect())
+    }
+
+    /// This scene followed by `other` painted over it as one scene.
+    #[must_use]
+    pub fn then(&self, other: &Self) -> Self {
+        Self::of(
+            self.commands
+                .iter()
+                .chain(&other.commands)
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// Only the commands of `parts`, each under the clips, layers and blend mode it has in the full scene, and
+    /// without the commands of `holes`. For drawing over transparency.
+    #[must_use]
+    pub fn only(&self, parts: &[std::ops::Range<usize>], holes: &[std::ops::Range<usize>]) -> Self {
+        let mut out = Vec::new();
+        for part in parts {
+            let mut open: Vec<&PaintCmd> = Vec::new();
+            let mut blend = None;
+            for cmd in &self.commands[..part.start] {
+                match cmd {
+                    PaintCmd::PopClip | PaintCmd::PopLayer => drop(open.pop()),
+                    PaintCmd::SetBlend(_) => blend = Some(cmd),
+                    _ if is_push(cmd) => open.push(cmd),
+                    _ => {}
+                }
+            }
+            out.extend(open.iter().copied().cloned());
+            out.extend(blend.cloned());
+            let inner: Vec<_> = holes
+                .iter()
+                .filter(|h| *h != part && h.start >= part.start && h.end <= part.end)
+                .collect();
+            out.extend(
+                part.clone()
+                    .filter(|i| !inner.iter().any(|h| h.contains(i)))
+                    .map(|i| self.commands[i].clone()),
+            );
+            out.extend(blend.map(|_| PaintCmd::SetBlend(morf_gpu::BlendMode::default())));
+            out.extend(open.iter().rev().map(|c| match c {
+                PaintCmd::PushLayer { .. } => PaintCmd::PopLayer,
+                _ => PaintCmd::PopClip,
+            }));
+        }
+        Self::of(out)
+    }
+
+    /// Conservative device-px bounds of what `only` draws at `scale`. `None` when it draws nothing.
+    #[must_use]
+    pub fn ink(&self, scale: f32) -> Option<Rect> {
+        let mut clips: Vec<Option<Rect>> = Vec::new();
+        let mut all: Option<Rect> = None;
+        let meet = |a: Rect, b: Rect| {
+            let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+            let (r, d) = ((a.x + a.w).min(b.x + b.w), (a.y + a.h).min(b.y + b.h));
+            Rect {
+                x,
+                y,
+                w: (r - x).max(0.0),
+                h: (d - y).max(0.0),
+            }
+        };
+        let device = |r: &Rect| Rect {
+            x: r.x * scale - 1.0,
+            y: r.y * scale - 1.0,
+            w: r.w * scale + 2.0,
+            h: r.h * scale + 2.0,
+        };
+        for cmd in &self.commands {
+            let outer = clips.last().copied().flatten();
+            let ink = match cmd {
+                PaintCmd::PushClip(rect) | PaintCmd::PushRoundedClip { rect, .. } => {
+                    clips.push(Some(outer.map_or(device(rect), |o| meet(o, device(rect)))));
+                    continue;
+                }
+                PaintCmd::PushPathClip { .. } => {
+                    clips.push(outer);
+                    continue;
+                }
+                PaintCmd::PopClip => {
+                    clips.pop();
+                    continue;
+                }
+                PaintCmd::PushLayer { effects, .. } if effects.is_empty() => continue,
+                PaintCmd::PopLayer | PaintCmd::SetBlend(_) => continue,
+                // Text over several lines stays in its box.
+                PaintCmd::Text { rect, .. } => cmd_bounds(cmd, scale).unwrap_or(device(rect)),
+                _ => match cmd_bounds(cmd, scale) {
+                    Some(r) => r,
+                    None => continue,
+                },
+            };
+            let ink = outer.map_or(ink, |o| meet(o, ink));
+            if ink.w > 0.0 && ink.h > 0.0 {
+                all = Some(all.map_or(ink, |a| union_rect(a, ink)));
+            }
+        }
+        all
+    }
+}
+
+#[cfg(feature = "surface-tree")]
+const fn is_push(cmd: &PaintCmd) -> bool {
+    matches!(
+        cmd,
+        PaintCmd::PushClip(_)
+            | PaintCmd::PushRoundedClip { .. }
+            | PaintCmd::PushPathClip { .. }
+            | PaintCmd::PushLayer { .. }
+    )
+}
+
 fn cmd_bounds(cmd: &PaintCmd, s: f32) -> Option<Rect> {
     let exp = |r: Rect, pad: f32| Rect {
         x: r.x * s - pad,
@@ -2246,7 +2396,7 @@ fn is_stack_balanced(recs: &[CmdRec]) -> bool {
 
 fn hash_draws_local(draws: &[Draw]) -> u64 {
     let mut hsh = Mix64::new();
-    hsh.u32(12);
+    hsh.u32(18);
     hsh.draws(draws);
     hsh.finish()
 }
