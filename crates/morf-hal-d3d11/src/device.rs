@@ -2663,6 +2663,48 @@ impl D3d11Device {
         let tex = out.tex.clone();
         self.read_tex(&tex, self.post.extent, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4)
     }
+
+    pub fn read_target_rgba16f_rect(
+        &mut self,
+        rect: [u32; 4],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), FfiError> {
+        let (extent, fmt, tex) = self
+            .target
+            .as_ref()
+            .map(|(e, f, t)| (*e, *f, t.tex.clone()))
+            .ok_or(FfiError::Backend("no D3D11 render target"))?;
+        if self.fresh_target {
+            return Err(FfiError::Backend(
+                "D3D11 render target has not been rendered yet",
+            ));
+        }
+        if fmt != DXGI_FORMAT_R16G16B16A16_FLOAT {
+            return Err(FfiError::Backend("D3D11 target is not RGBA16F"));
+        }
+        if rect[2] == 0 || rect[3] == 0 {
+            return morf_hal_core::crop_packed_rect(&[], extent, rect, 8, dst);
+        }
+        let raw = self.read_tex(&tex, extent, fmt, 8)?;
+        morf_hal_core::crop_packed_rect(&raw, extent, rect, 8, dst)
+    }
+
+    pub fn read_present_rgba8_rect(
+        &mut self,
+        rect: [u32; 4],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), FfiError> {
+        let Some(out) = self.post.output.as_ref().filter(|_| self.post.presented) else {
+            return Err(FfiError::Backend("no D3D11 offscreen present output"));
+        };
+        let extent = self.post.extent;
+        if rect[2] == 0 || rect[3] == 0 {
+            return morf_hal_core::crop_packed_rect(&[], extent, rect, 4, dst);
+        }
+        let tex = out.tex.clone();
+        let raw = self.read_tex(&tex, extent, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4)?;
+        morf_hal_core::crop_packed_rect(&raw, extent, rect, 4, dst)
+    }
 }
 
 impl morf_hal_core::GpuDevice for D3d11Device {

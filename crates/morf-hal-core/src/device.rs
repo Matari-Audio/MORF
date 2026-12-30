@@ -441,6 +441,22 @@ pub trait GpuDevice {
     /// Reads back the RGBA8 offscreen present output for test/oracle verification.
     fn read_present_rgba8(&mut self) -> Result<Vec<u8>, FfiError>;
 
+    /// Reads back a tight rectangle `[x, y, width, height]` from the internal linear premultiplied
+    /// `RGBA16F` render target directly into `dst` (8 bytes/pixel, little-endian IEEE 754 f16).
+    fn read_target_rgba16f_rect(
+        &mut self,
+        rect: [u32; 4],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), FfiError>;
+
+    /// Reads back a tight rectangle `[x, y, width, height]` from the offscreen `RGBA8` present
+    /// output directly into `dst` (4 bytes/pixel, sRGB straight alpha).
+    fn read_present_rgba8_rect(
+        &mut self,
+        rect: [u32; 4],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), FfiError>;
+
     // ---- Generic zero-readback GPU compute ----
 
     /// Hardware compute capability reported by this device.
@@ -571,6 +587,8 @@ macro_rules! forward_device_methods {
             has_pending_compute(&self) -> bool;
             finish(&mut self) -> Result<(), $crate::ffi::FfiError>;
             read_present_rgba8(&mut self) -> Result<Vec<u8>, $crate::ffi::FfiError>;
+            read_target_rgba16f_rect(&mut self, rect: [u32; 4], dst: &mut Vec<u8>) -> Result<(), $crate::ffi::FfiError>;
+            read_present_rgba8_rect(&mut self, rect: [u32; 4], dst: &mut Vec<u8>) -> Result<(), $crate::ffi::FfiError>;
             compute_capability(&self) -> $crate::compute::ComputeCapability;
             destroy_compute_pipeline(&mut self, id: $crate::compute::ComputePipelineId) -> Result<(), $crate::ffi::FfiError>;
             create_compute_buffer(&mut self, desc: $crate::compute::ComputeBufferDesc) -> Result<(), $crate::ffi::FfiError>;
@@ -601,6 +619,51 @@ pub fn slot_range(len: usize, slot: usize) -> Result<core::ops::Range<usize>, Ff
         return Err(FfiError::Backend("invalid staging slot"));
     }
     Ok(slot * size..(slot + 1) * size)
+}
+
+/// Crops a tightly packed rectangle `[x, y, width, height]` (in pixels, `bpp` bytes per pixel)
+/// from a row-major full-extent image buffer into `dst`.
+pub fn crop_packed_rect(
+    full: &[u8],
+    extent: [u32; 2],
+    rect: [u32; 4],
+    bpp: usize,
+    dst: &mut Vec<u8>,
+) -> Result<(), FfiError> {
+    let [x, y, rw, rh] = rect;
+    if x.checked_add(rw).is_none_or(|end| end > extent[0])
+        || y.checked_add(rh).is_none_or(|end| end > extent[1])
+    {
+        return Err(FfiError::Backend("readback rect out of bounds"));
+    }
+    dst.clear();
+    if rw == 0 || rh == 0 {
+        return Ok(());
+    }
+    let src_row_bytes = (extent[0] as usize)
+        .checked_mul(bpp)
+        .ok_or(FfiError::Backend("readback row size overflow"))?;
+    let required_src = src_row_bytes
+        .checked_mul(extent[1] as usize)
+        .ok_or(FfiError::Backend("readback image size overflow"))?;
+    if full.len() < required_src {
+        return Err(FfiError::Backend("short readback image buffer"));
+    }
+    let dst_row_bytes = (rw as usize)
+        .checked_mul(bpp)
+        .ok_or(FfiError::Backend("readback rect row size overflow"))?;
+    let dst_total = dst_row_bytes
+        .checked_mul(rh as usize)
+        .ok_or(FfiError::Backend("readback rect byte size overflow"))?;
+    dst.reserve(dst_total);
+    let x_bytes = (x as usize)
+        .checked_mul(bpp)
+        .ok_or(FfiError::Backend("readback rect x offset overflow"))?;
+    for row in 0..rh as usize {
+        let start = (y as usize + row) * src_row_bytes + x_bytes;
+        dst.extend_from_slice(&full[start..start + dst_row_bytes]);
+    }
+    Ok(())
 }
 
 #[test]

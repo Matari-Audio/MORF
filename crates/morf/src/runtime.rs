@@ -3592,6 +3592,13 @@ impl Ui {
                 len: ms.len as usize,
             });
         }
+        #[cfg(feature = "surface-tree")]
+        {
+            self.slots.overlay_base = base_cmd_len;
+            for (slot, range) in overlay.drawn.drain(..) {
+                self.slots.slot_mut(slot).overlay_cmds = Some(range);
+            }
+        }
         curr.cmds.append(&mut overlay.cmds);
         curr.hits.append(&mut overlay.hits);
 
@@ -4088,6 +4095,8 @@ impl Ui {
             overlay_order
         };
         let deferred_mark = ctx.deferred_overlays.len();
+        #[cfg(feature = "surface-tree")]
+        let overlay_start = ctx.active_overlay_mut().cmds.len() as u32;
         let (is_overlay, is_disabled, is_text, rect) = (
             order > 0,
             parent_disabled || el.disabled,
@@ -5150,6 +5159,13 @@ impl Ui {
             ctx.cmds(is_overlay).push(PaintCmd::PopLayer);
         }
 
+        #[cfg(feature = "surface-tree")]
+        if is_overlay {
+            let layer = ctx.active_overlay_mut();
+            let end = layer.cmds.len() as u32;
+            layer.drawn.push((slot_id, overlay_start..end));
+        }
+
         if el.overlay {
             ctx.finish_overlay_context(is_nested_overlay, deferred_mark);
         }
@@ -5247,6 +5263,10 @@ impl Ui {
             s.emit.inside_memo = inside_memo;
             #[cfg(feature = "surface-tree")]
             surface_cap.write_to_slot(s, el, owned, is_disabled, is_overlay, surface_plane, rads);
+            #[cfg(feature = "surface-tree")]
+            {
+                s.overlay_cmds = None;
+            }
             s.child_shift = EmitShift::default();
             s.propagated_frame = None;
             s.dirty = DirtyFlags::NONE;
@@ -5612,6 +5632,8 @@ struct OverlayLayer {
     cmds: Vec<PaintCmd>,
     hits: Vec<HitEntry>,
     keyed: Vec<MemoKeyedSpan>,
+    #[cfg(feature = "surface-tree")]
+    drawn: Vec<(SlotId, std::ops::Range<u32>)>,
 }
 impl OverlayLayer {
     #[inline]
@@ -5619,6 +5641,8 @@ impl OverlayLayer {
         self.cmds.clear();
         self.hits.clear();
         self.keyed.clear();
+        #[cfg(feature = "surface-tree")]
+        self.drawn.clear();
     }
     #[inline]
     fn is_empty(&self) -> bool {
@@ -5633,6 +5657,13 @@ impl OverlayLayer {
             ms.start = ms.start.saturating_add(base);
             self.keyed.push(ms);
         }
+        #[cfg(feature = "surface-tree")]
+        self.drawn.extend(
+            child
+                .drawn
+                .drain(..)
+                .map(|(slot, r)| (slot, r.start + base..r.end + base)),
+        );
         self.cmds.append(&mut child.cmds);
         self.hits.append(&mut child.hits);
     }
