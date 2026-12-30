@@ -6439,14 +6439,15 @@ impl<V: View> MorfEditor<V> {
             if stop.load(Ordering::Acquire) || self.close_requested {
                 break;
             }
-            if !(extra_active
+            let interactive_active = extra_active
                 || self.last_animating
                 || self.pace.owed
                 || self.pace.deferred_expose
                 || self.redraw_owed()
-                || self.driver.ui().is_animating()
-                || self.with_diag_session(|this| this.driver.wants_frame()))
-            {
+                || self.driver.ui().is_animating();
+            let wants_meter_frame =
+                !interactive_active && self.with_diag_session(|this| this.driver.wants_frame());
+            if !interactive_active && !wants_meter_frame {
                 // Coalesce high-polling-rate pointer moves to one frame per display refresh while preserving
                 // 0 ms wake latency on discrete clicks/keys and true 0 Hz OS sleep once input settles.
                 if let Some(frame_at) = last_frame_at {
@@ -6491,15 +6492,29 @@ impl<V: View> MorfEditor<V> {
                 self.window.wait_many_timeout(&fds, wait_ms);
                 continue;
             }
+            // Passive audio meters (`wants_frame()` without active input or animations) do not need
+            // 144-240 Hz redraws: cap passive meter cadence to 60 Hz while waking immediately at full
+            // display refresh (0 ms on discrete clicks/keys) as soon as user input arrives.
+            const PASSIVE_METER_PERIOD: Duration = Duration::from_nanos(16_666_667);
+            let target_deadline = if wants_meter_frame {
+                now + period.max(PASSIVE_METER_PERIOD)
+            } else {
+                now + period
+            };
+            let interactive_deadline = now + period;
             self.wait_until_deadline(
                 stop,
                 &fds,
-                now + period,
-                |ed, _did_wake, extra_ready, needs_expose, resize_pending| {
+                target_deadline,
+                |ed, did_wake, extra_ready, needs_expose, resize_pending| {
                     let pace_ready = resize_pending
                         && ed.window.surface_ready()
                         && !ed.pace.too_soon(ed.refresh_interval());
-                    extra_ready || (needs_expose && pace_ready)
+                    let user_input_wake = wants_meter_frame
+                        && did_wake
+                        && (ed.driver.has_discrete_input()
+                            || Instant::now() >= interactive_deadline);
+                    extra_ready || user_input_wake || (needs_expose && pace_ready)
                 },
             )?;
         }
