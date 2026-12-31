@@ -671,9 +671,20 @@ impl FontFace {
 
     #[must_use]
     pub fn shape_ligatures(&self, glyphs: &[u16]) -> Vec<u16> {
+        self.shape_glyphs_with_features(glyphs, &[])
+    }
+
+    /// Runs OpenType `GSUB` substitutions with default features (`ccmp`, `liga`, `rlig`, `calt`,
+    /// `rclt`) modified by `features` overrides.
+    #[must_use]
+    pub fn shape_glyphs_with_features(
+        &self,
+        glyphs: &[u16],
+        features: &[([u8; 4], bool)],
+    ) -> Vec<u16> {
         self.gsub
             .as_ref()
-            .map_or_else(|| glyphs.to_vec(), |g| g.apply_ligatures(glyphs))
+            .map_or_else(|| glyphs.to_vec(), |g| g.apply_features(glyphs, features))
     }
 
     #[inline]
@@ -739,9 +750,21 @@ impl FontFace {
             .map_or(0.0, |&(adv, _)| f32::from(adv))
     }
 
-    /// Zero-allocation text width measurement (skips `Vec<ShapedGlyph>` when no GSUB ligatures exist).
+    /// Zero-allocation text width measurement (skips `Vec<ShapedGlyph>` when no active GSUB lookups exist).
     #[must_use]
     pub fn measure_text_width(&self, text: &str, px_size: f32, axes: &[(&str, f32)]) -> f32 {
+        self.measure_text_width_with_features(text, px_size, axes, &[])
+    }
+
+    /// Zero-allocation text width measurement honoring OpenType `GSUB` `features` overrides.
+    #[must_use]
+    pub fn measure_text_width_with_features(
+        &self,
+        text: &str,
+        px_size: f32,
+        axes: &[(&str, f32)],
+        features: &[([u8; 4], bool)],
+    ) -> f32 {
         if !px_size.is_finite() || px_size <= 0.0 || text.is_empty() || self.units_per_em == 0 {
             return 0.0;
         }
@@ -749,7 +772,7 @@ impl FontFace {
             || (self.can_fall_back() && text.chars().any(|c| self.glyph_index(c).is_none()))
         {
             return self
-                .shape_text_with_fallbacks(text, px_size, axes)
+                .shape_text_with_fallbacks_and_features(text, px_size, axes, features)
                 .last()
                 .map_or(0.0, |(_, g)| g.x_offset + g.x_advance)
                 .max(0.0);
@@ -767,7 +790,11 @@ impl FontFace {
             var_metrics.as_ref(),
             self.gpos.is_some() || self.kern.is_some(),
         );
-        if self.gsub.is_none() {
+        let has_gsub = self
+            .gsub
+            .as_ref()
+            .is_some_and(|g| g.has_active_lookups(features));
+        if !has_gsub {
             let (mut total, mut prev) = (0.0f32, None::<u16>);
             for ch in text.chars() {
                 let gid = self.glyph_id(ch);
@@ -779,8 +806,8 @@ impl FontFace {
             }
             return total * scale;
         }
-        let glyphs =
-            self.shape_ligatures(&text.chars().map(|ch| self.glyph_id(ch)).collect::<Vec<_>>());
+        let raw_glyphs: Vec<u16> = text.chars().map(|ch| self.glyph_id(ch)).collect();
+        let glyphs = self.shape_glyphs_with_features(&raw_glyphs, features);
         glyphs.iter().enumerate().fold(0.0f32, |total, (i, &gid)| {
             let kern_fu = if has_kern {
                 glyphs
@@ -795,6 +822,18 @@ impl FontFace {
 
     #[must_use]
     pub fn shape_text(&self, text: &str, px_size: f32, axes: &[(&str, f32)]) -> Vec<ShapedGlyph> {
+        self.shape_text_with_features(text, px_size, axes, &[])
+    }
+
+    /// Shapes one line of `text` with OpenType `GSUB` `features` overrides.
+    #[must_use]
+    pub fn shape_text_with_features(
+        &self,
+        text: &str,
+        px_size: f32,
+        axes: &[(&str, f32)],
+        features: &[([u8; 4], bool)],
+    ) -> Vec<ShapedGlyph> {
         if !px_size.is_finite() || px_size <= 0.0 || text.is_empty() {
             return Vec::new();
         }
@@ -831,14 +870,18 @@ impl FontFace {
             });
             cursor_x += x_advance;
         };
-        if self.gsub.is_none() {
+        let has_gsub = self
+            .gsub
+            .as_ref()
+            .is_some_and(|g| g.has_active_lookups(features));
+        if !has_gsub {
             let mut it = text.chars().peekable();
             while let Some(ch) = it.next() {
                 emit(self.glyph_id(ch), it.peek().map(|&nc| self.glyph_id(nc)));
             }
         } else {
-            let glyphs =
-                self.shape_ligatures(&text.chars().map(|ch| self.glyph_id(ch)).collect::<Vec<_>>());
+            let raw_glyphs: Vec<u16> = text.chars().map(|ch| self.glyph_id(ch)).collect();
+            let glyphs = self.shape_glyphs_with_features(&raw_glyphs, features);
             for (i, &gid) in glyphs.iter().enumerate() {
                 emit(gid, glyphs.get(i + 1).copied());
             }
@@ -861,6 +904,18 @@ impl FontFace {
         px_size: f32,
         axes: &[(&str, f32)],
     ) -> Vec<(usize, ShapedGlyph)> {
+        self.shape_text_with_fallbacks_and_features(text, px_size, axes, &[])
+    }
+
+    /// Shapes one line of `text` across fallback faces while honoring OpenType `GSUB` `features` overrides.
+    #[must_use]
+    pub fn shape_text_with_fallbacks_and_features(
+        &self,
+        text: &str,
+        px_size: f32,
+        axes: &[(&str, f32)],
+        features: &[([u8; 4], bool)],
+    ) -> Vec<(usize, ShapedGlyph)> {
         if !px_size.is_finite() || px_size <= 0.0 || text.is_empty() {
             return Vec::new();
         }
@@ -868,7 +923,7 @@ impl FontFace {
         let text = visual.as_deref().unwrap_or(text);
         if !self.can_fall_back() || text.chars().all(|c| self.glyph_index(c).is_some()) {
             return self
-                .shape_text(text, px_size, axes)
+                .shape_text_with_features(text, px_size, axes, features)
                 .into_iter()
                 .map(|g| (0, g))
                 .collect();
@@ -892,7 +947,7 @@ impl FontFace {
         );
         let flush = |fi: usize, run: &str, pen: &mut f32, out: &mut Vec<(usize, ShapedGlyph)>| {
             let face = self.face_at(fi);
-            let shaped = face.shape_text(run, px_size, axes);
+            let shaped = face.shape_text_with_features(run, px_size, axes, features);
             let run_w = shaped.last().map_or(0.0, |g| g.x_offset + g.x_advance);
             for mut g in shaped {
                 g.x_offset += *pen;

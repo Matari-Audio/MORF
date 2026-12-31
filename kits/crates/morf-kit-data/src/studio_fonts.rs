@@ -297,6 +297,57 @@ mod tests {
         }
     }
 
+    #[cfg(studio_font_override)]
+    #[test]
+    fn studio_faces_shape_opentype_calt_and_ss03_interlocks() {
+        let brand = sans_brand();
+        let face = brand.face.as_ref().expect("brand face parsed");
+        let shaped_ids = |text: &str, feats: &[([u8; 4], bool)]| -> Vec<u16> {
+            face.shape_text_with_features(text, 24.0, &[], feats)
+                .iter()
+                .map(|g| g.glyph_id)
+                .collect()
+        };
+        let raw_ids = |text: &str| -> Vec<u16> { text.chars().map(|c| face.glyph_id(c)).collect() };
+
+        // `calt` (default on) joins `MA` and substitutes ALL-CAPS `A` while leaving mixed-case neutral.
+        assert_ne!(shaped_ids("MATARI", &[]), raw_ids("MATARI"));
+        assert_eq!(shaped_ids("Kola", &[(*b"ss03", true)]), raw_ids("Kola"));
+
+        // `ss03` activates pair interlocks (`KO`, `AT`, `LA`, `RA`, `FF`) compared to plain `calt`.
+        let ss03 = &[(*b"calt", true), (*b"ss03", true)];
+        for word in ["KO", "FLAT", "SOLAR", "CRAFT", "OFF"] {
+            assert_ne!(
+                shaped_ids(word, ss03),
+                shaped_ids(word, &[]),
+                "expected ss03 to alter shaping for {word}"
+            );
+            // Measured width with features must match shaped glyph advance exactly.
+            let measured = face.measure_text_width_with_features(word, 24.0, &[], ss03);
+            let shaped = face.shape_text_with_features(word, 24.0, &[], ss03);
+            let shaped_w = shaped.last().map_or(0.0, |g| g.x_offset + g.x_advance);
+            assert!(
+                (measured - shaped_w).abs() < 1e-3,
+                "{word}: measured={measured} != shaped={shaped_w}"
+            );
+        }
+
+        // `rclt` (default on) vertically centers colons between digits on `Body`.
+        let body = sans_body();
+        let body_face = body.face.as_ref().expect("body face parsed");
+        let time_default: Vec<u16> = body_face
+            .shape_text("02:48", 16.0, &[])
+            .iter()
+            .map(|g| g.glyph_id)
+            .collect();
+        let time_no_rclt: Vec<u16> = body_face
+            .shape_text_with_features("02:48", 16.0, &[], &[(*b"rclt", false)])
+            .iter()
+            .map(|g| g.glyph_id)
+            .collect();
+        assert_ne!(time_default[2], time_no_rclt[2]);
+    }
+
     #[test]
     fn bundled_studio_fonts_cover_required_symbols() {
         fn has_all_glyphs(font: &Font, symbols: &[char], label: &str) {

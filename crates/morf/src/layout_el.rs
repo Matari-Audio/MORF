@@ -8,7 +8,7 @@ use morf_theme::Theme;
 
 use crate::dsl::{
     Align, CanvasKey, El, ElKind, ElRare, FastMap, Font, GridTrack, Id, Justify, Len, f32_bits,
-    measure_text_with_face,
+    measure_text_with_face_and_features,
 };
 use crate::runtime::MemoStore;
 use crate::slot_tree::{DirtyFlags, SlotId, SlotLayoutIn, SlotLayoutNode, SlotTree};
@@ -160,6 +160,7 @@ pub(crate) fn el_own_layout_key_parts(
             centered,
             font,
             axes,
+            features,
             overlay_pos,
             pin_to,
             min_col,
@@ -211,6 +212,12 @@ pub(crate) fn el_own_layout_key_parts(
             non_text = non_text
                 .u64(u64::from(u32::from_le_bytes(*tag)))
                 .f32_norm(*v);
+        }
+        non_text = non_text.u64(features.len() as u64);
+        for &(tag, on) in features {
+            non_text = non_text
+                .u64(u64::from(u32::from_le_bytes(tag)))
+                .u64(u64::from(on));
         }
         non_text = match overlay_pos {
             Some((x, y)) => non_text.u64(1).f32_norm(*x).f32_norm(*y),
@@ -440,6 +447,10 @@ fn el_axes(el: &El) -> &[([u8; 4], f32)] {
     el.rare.as_deref().map_or(&[], |r| r.axes.as_slice())
 }
 #[inline]
+fn el_features(el: &El) -> &[([u8; 4], bool)] {
+    el.rare.as_deref().map_or(&[], |r| r.features.as_slice())
+}
+#[inline]
 fn el_grid_tracks(el: &El) -> &[GridTrack] {
     el.rare.as_deref().map_or(&[], |r| r.grid_tracks.as_slice())
 }
@@ -529,10 +540,11 @@ fn measure_text_el(
     default_font: Option<&Font>,
     theme: &Theme,
 ) -> Size {
-    let (sz, face, axes) = (
+    let (sz, face, axes, features) = (
         text_size_for(el, default_font, theme),
         face_for(el, default_font),
         el_axes(el),
+        el_features(el),
     );
     let weight = el
         .rare
@@ -552,17 +564,17 @@ fn measure_text_el(
     let eff_axes = &ax_buf[..ax_len];
     let max_lines = el.rare.as_deref().and_then(|r| r.max_lines);
     if (el_wrap_text(el) || max_lines.is_some()) && max_w.is_finite() && max_w > 0.0 {
-        let single = measure_text_with_face(face, "M", sz, eff_axes);
+        let single = measure_text_with_face_and_features(face, "M", sz, eff_axes, features);
         let lines = wrap_lines(s, max_w, max_lines, |line| {
-            measure_text_with_face(face, line, sz, eff_axes).w
+            measure_text_with_face_and_features(face, line, sz, eff_axes, features).w
         });
         let w = lines
             .iter()
-            .map(|l| measure_text_with_face(face, l, sz, eff_axes).w)
+            .map(|l| measure_text_with_face_and_features(face, l, sz, eff_axes, features).w)
             .fold(0.0f32, f32::max);
         Size::new(w.min(max_w), single.h * lines.len().max(1) as f32)
     } else {
-        measure_text_with_face(face, s, sz, eff_axes)
+        measure_text_with_face_and_features(face, s, sz, eff_axes, features)
     }
 }
 
@@ -771,11 +783,12 @@ fn measure_slot(
         ElKind::Text(s) => measure_text_el(el, s, inner_avail.w, env.default_font, env.theme),
         ElKind::Icon(ch) => {
             let mut buf = [0u8; 4];
-            measure_text_with_face(
+            measure_text_with_face_and_features(
                 face_for(el, env.default_font),
                 ch.encode_utf8(&mut buf),
                 text_size_for(el, env.default_font, env.theme),
                 el_axes(el),
+                el_features(el),
             )
         }
         ElKind::Image(img) => Size::new(img.width() as f32, img.height() as f32),
@@ -2593,7 +2606,7 @@ mod tests {
     fn internal_measure_and_grid_cols_guard_non_finite() {
         for bad in [0.0, -5.0, f32::NAN, f32::INFINITY] {
             assert_eq!(
-                measure_text_with_face(None, "abc", bad, &[]),
+                crate::dsl::measure_text_with_face(None, "abc", bad, &[]),
                 Size::new(0.0, 0.0)
             );
             assert_eq!(

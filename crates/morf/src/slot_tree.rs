@@ -1475,6 +1475,7 @@ fn hash_el_paint_own(el: &El, env: &ReconcileEnv<'_>) -> (u64, bool, bool) {
             centered: _,
             font,
             axes,
+            features,
             overlay_pos: _,
             pin_to: _,
             min_col: _,
@@ -1509,6 +1510,10 @@ fn hash_el_paint_own(el: &El, env: &ReconcileEnv<'_>) -> (u64, bool, bool) {
             .u64(axes.len() as u64);
         for (tag, v) in axes {
             k = k.u64(u64::from(u32::from_le_bytes(*tag))).f32_norm(*v);
+        }
+        k = k.u64(features.len() as u64);
+        for &(tag, on) in features {
+            k = k.u64(u64::from(u32::from_le_bytes(tag))).bool(on);
         }
         match outline {
             None => k = k.u64(0),

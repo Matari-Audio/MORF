@@ -318,6 +318,11 @@ impl Mix64 {
                     self.bytes(tag);
                     self.f32(*val);
                 }
+                self.u32(t.features.len() as u32);
+                for &(tag, enabled) in &t.features {
+                    self.bytes(&tag);
+                    self.u32(u32::from(enabled));
+                }
                 self.u32(t.align as u32);
                 match t.clip {
                     None => self.u32(0),

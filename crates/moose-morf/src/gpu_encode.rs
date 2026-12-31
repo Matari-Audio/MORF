@@ -303,6 +303,7 @@ struct ShapeEntry {
     face: u64,
     size: u32,
     axes: u64,
+    features: Box<[([u8; 4], bool)]>,
     text: Box<str>,
     used: u64,
     glyphs: std::sync::Arc<[(usize, morf::font::ShapedGlyph)]>,
@@ -1281,6 +1282,7 @@ impl GpuSceneEncoder {
                     font,
                     weight,
                     axes,
+                    features,
                     align,
                     max_lines,
                     wrap,
@@ -1293,6 +1295,7 @@ impl GpuSceneEncoder {
                         font.as_deref(),
                         *weight,
                         axes,
+                        features,
                         (*align).into(),
                         false,
                         *max_lines,
@@ -1965,8 +1968,19 @@ impl GpuSceneEncoder {
                     let cr = self.clip(vp);
                     if cr[2] > 0.0 && cr[3] > 0.0 && !self.culled(cr) {
                         self.encode_text(
-                            srect, &t.text, ssz, t.color, face, t.weight, &t.axes, align, true,
-                            None, false, vp,
+                            srect,
+                            &t.text,
+                            ssz,
+                            t.color,
+                            face,
+                            t.weight,
+                            &t.axes,
+                            &t.features,
+                            align,
+                            true,
+                            None,
+                            false,
+                            vp,
                         );
                     }
                     self.clip_stack.pop();
@@ -1975,8 +1989,19 @@ impl GpuSceneEncoder {
                     }
                 } else {
                     self.encode_text(
-                        srect, &t.text, ssz, t.color, face, t.weight, &t.axes, align, true, None,
-                        false, vp,
+                        srect,
+                        &t.text,
+                        ssz,
+                        t.color,
+                        face,
+                        t.weight,
+                        &t.axes,
+                        &t.features,
+                        align,
+                        true,
+                        None,
+                        false,
+                        vp,
                     );
                 }
             }
@@ -1994,6 +2019,7 @@ impl GpuSceneEncoder {
         font: Option<&FontFace>,
         weight: u16,
         axes: &[([u8; 4], f32)],
+        features: &[([u8; 4], bool)],
         align: TextAlignMode,
         point_anchor: bool,
         max_lines: Option<usize>,
@@ -2017,9 +2043,10 @@ impl GpuSceneEncoder {
                 max_lines,
                 &metrics,
                 Some(clip),
-                |l| face.measure_text_width(l, ssz, axis_pairs),
+                |l| face.measure_text_width_with_features(l, ssz, axis_pairs, features),
                 |_li, _n, line, _line_y, by| {
-                    let shaped = self.shaped(face, face_hash, axes_hash, line, ssz, axis_pairs);
+                    let shaped =
+                        self.shaped(face, face_hash, axes_hash, line, ssz, axis_pairs, features);
                     let lw = shaped.last().map_or(0.0, |(_, g)| g.x_offset + g.x_advance);
                     let lx = align_line_x(srect[0], srect[2], align, lw, point_anchor);
                     for (fi, sg) in shaped.iter() {
@@ -3891,7 +3918,8 @@ pub(crate) fn scan_scene_gpu_requirements(
 }
 
 impl GpuSceneEncoder {
-    /// `line` shaped by `face` at `size` px with `axes`, from the cache when this exact line was shaped before.
+    /// `line` shaped by `face` at `size` px with `axes` and OpenType `features`, from the cache when this exact line was shaped before.
+    #[allow(clippy::too_many_arguments)]
     fn shaped(
         &mut self,
         face: &FontFace,
@@ -3900,6 +3928,7 @@ impl GpuSceneEncoder {
         line: &str,
         size: f32,
         axes: &[(&str, f32)],
+        features: &[([u8; 4], bool)],
     ) -> std::sync::Arc<[(usize, morf::font::ShapedGlyph)]> {
         let mut key = face_hash
             ^ axes_hash.rotate_left(17)
@@ -3907,20 +3936,30 @@ impl GpuSceneEncoder {
         for &b in line.as_bytes() {
             key = (key ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
+        for &(tag, on) in features {
+            let v = u64::from(u32::from_le_bytes(tag)) ^ (u64::from(on) << 32);
+            key = (key ^ v).wrapping_mul(0x0100_0000_01b3);
+        }
         let (frame, sb) = (self.frame, size.to_bits());
         let bucket = self.shapes.entry(key).or_default();
         if let Some(e) = bucket.iter_mut().find(|e| {
-            e.face == face_hash && e.size == sb && e.axes == axes_hash && *e.text == *line
+            e.face == face_hash
+                && e.size == sb
+                && e.axes == axes_hash
+                && e.features.as_ref() == features
+                && *e.text == *line
         }) {
             e.used = frame;
             return std::sync::Arc::clone(&e.glyphs);
         }
-        let glyphs: std::sync::Arc<[(usize, morf::font::ShapedGlyph)]> =
-            face.shape_text_with_fallbacks(line, size, axes).into();
+        let glyphs: std::sync::Arc<[(usize, morf::font::ShapedGlyph)]> = face
+            .shape_text_with_fallbacks_and_features(line, size, axes, features)
+            .into();
         bucket.push(ShapeEntry {
             face: face_hash,
             size: sb,
             axes: axes_hash,
+            features: features.into(),
             text: line.into(),
             used: frame,
             glyphs: std::sync::Arc::clone(&glyphs),

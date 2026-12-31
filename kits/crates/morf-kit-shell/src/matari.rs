@@ -36,8 +36,12 @@ pub fn logo(t: &Tokens, h: f32) -> El {
 pub fn wordmark(t: &Tokens, name: &str) -> El {
     let line = rule(t).w(t.stroke.hairline).h(t.size.icon).fixed();
     let name = ink_text(t, name, Type::Title, Face::Brand, t.tone(Tone::Ink));
-    // The cut for large sizes: more contrast, and tighter.
-    let name = name.axes(&[("opsz", 144.0)]).lines(1).fixed();
+    // The cut for large sizes: more contrast, tighter, and OpenType pair interlocks (`KO`, `AT`, `LA`, `RA`, `FF`, `MA`).
+    let name = name
+        .axes(&[("opsz", 144.0)])
+        .features(&[("calt", true), ("ss03", true)])
+        .lines(1)
+        .fixed();
     container::strip_nowrap(t, [logo(t, t.size.icon), line, name]).pass_through()
 }
 
@@ -46,6 +50,7 @@ pub(crate) fn nameplate(t: &Tokens, name: &str) -> El {
     ink_text(t, name, Type::Title, Face::Brand, t.tone(Tone::Ink))
         .text_size(t.text.title * 1.6)
         .axes(&[("opsz", 144.0)])
+        .features(&[("calt", true), ("ss03", true)])
         .wrap_text()
         .min_w(0.0)
 }

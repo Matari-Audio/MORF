@@ -107,6 +107,7 @@ fn damage_rects_tight_on_single_meter_change() {
         font: None,
         weight: 400,
         axes: vec![],
+        features: vec![],
         align: TextAlign::Center,
         max_lines: None,
         wrap: false,
@@ -176,6 +177,7 @@ fn secret_bullet_renders_centered_disc_and_clipped_long_text_is_fast() {
         font: None,
         weight: 400,
         axes: vec![],
+        features: vec![],
         align: TextAlign::Start,
         max_lines: None,
         wrap: false,
@@ -219,6 +221,7 @@ fn secret_bullet_renders_centered_disc_and_clipped_long_text_is_fast() {
         font: None,
         weight: 400,
         axes: vec![],
+        features: vec![],
         align: TextAlign::Start,
         max_lines: None,
         wrap: false,
@@ -271,6 +274,7 @@ fn wave16_glyph_cache_many_meters_and_static_prefix_cache() {
                 font: Some(Arc::clone(&font)),
                 weight: 400,
                 axes: vec![],
+                features: vec![],
                 align: TextAlign::Start,
                 max_lines: None,
                 wrap: false,
@@ -340,6 +344,7 @@ fn oversized_glyph_backdrop_blur_and_scale_edge_cases() {
         font: Some(Arc::clone(&font)),
         weight: 400,
         axes: vec![],
+        features: vec![],
         align: TextAlign::Start,
         max_lines: None,
         wrap: false,
@@ -736,6 +741,7 @@ fn scene_hash_separates_option_discriminants() {
         font: None,
         weight: 400,
         axes: vec![],
+        features: vec![],
         align: TextAlign::Start,
         max_lines: ml,
         wrap: false,
@@ -1557,6 +1563,7 @@ fn draw_text_matches_paint_cmd_text_and_invalidates_damage_bounds() {
             font: Some(face.clone()),
             weight: 400,
             axes: Vec::new(),
+            features: Vec::new(),
             align: TextAlign::Center,
             max_lines: None,
             wrap: false,
@@ -1645,6 +1652,7 @@ fn draw_text_matches_paint_cmd_text_and_invalidates_damage_bounds() {
             font: Some(face.clone()),
             weight: 400,
             axes: Vec::new(),
+            features: Vec::new(),
             align: TextAlign::Start,
             max_lines: Some(1),
             wrap: false,
@@ -1888,5 +1896,156 @@ fn wrapped_text_with_tight_font_metrics_honors_placement_line_height_floor() {
         "rendered text top_y ({top_y}) must not bleed above body.y ({}) into heading ({})",
         body.y,
         heading.y + heading.h
+    );
+}
+
+#[test]
+fn opentype_features_invalidate_measure_layout_and_renderer_caches() {
+    let push_u16s = |dst: &mut Vec<u8>, vals: &[u16]| {
+        for &v in vals {
+            dst.extend_from_slice(&v.to_be_bytes());
+        }
+    };
+    let (mut head, mut hhea, mut maxp, mut hmtx) =
+        (vec![0u8; 54], vec![0u8; 36], vec![0u8; 6], Vec::new());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[50..52].copy_from_slice(&1i16.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&3u16.to_be_bytes());
+    maxp[4..6].copy_from_slice(&3u16.to_be_bytes());
+    for adv in [500u16, 700, 320] {
+        hmtx.extend_from_slice(&adv.to_be_bytes());
+        hmtx.extend_from_slice(&20i16.to_be_bytes());
+    }
+    let (mut sub, mut cmap) = (Vec::new(), Vec::new());
+    push_u16s(&mut sub, &[12, 0]);
+    for v in [28u32, 0, 1, 65, 122, 1] {
+        sub.extend_from_slice(&v.to_be_bytes());
+    }
+    push_u16s(&mut cmap, &[0, 1, 3, 10]);
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&sub);
+
+    let make_tri = |x0: i16, x1: i16| -> Vec<u8> {
+        let mut g = Vec::new();
+        for v in [1i16, x0, 0, x1, 800] {
+            g.extend_from_slice(&v.to_be_bytes());
+        }
+        push_u16s(&mut g, &[2, 0]);
+        g.extend_from_slice(&[1, 1, 1]);
+        for v in [x0, x1 - x0, -(x1 - x0) / 2, 0, 0, 800] {
+            g.extend_from_slice(&v.to_be_bytes());
+        }
+        while g.len() % 4 != 0 {
+            g.push(0);
+        }
+        g
+    };
+    let g1 = make_tri(40, 660);
+    let g2 = make_tri(20, 280);
+    let mut glyf = Vec::new();
+    glyf.extend_from_slice(&g1);
+    glyf.extend_from_slice(&g2);
+    let loca: Vec<u8> = [0u32, 0, g1.len() as u32, (g1.len() + g2.len()) as u32]
+        .into_iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect();
+
+    // GSUB: ss03 -> SingleSubst Format 2 replacing glyph 1 -> glyph 2
+    let mut sl = Vec::new();
+    push_u16s(&mut sl, &[1]);
+    sl.extend_from_slice(b"DFLT");
+    push_u16s(&mut sl, &[8, 4, 0, 0, 0xFFFF, 1, 0]);
+    let mut fl = Vec::new();
+    push_u16s(&mut fl, &[1]);
+    fl.extend_from_slice(b"ss03");
+    push_u16s(&mut fl, &[8, 0, 1, 0]);
+    let mut ll = Vec::new();
+    push_u16s(&mut ll, &[1, 4, 1, 0, 1, 8, 2, 8, 1, 2, 1, 1, 1]);
+    let sl_off = 10u16;
+    let fl_off = sl_off + sl.len() as u16;
+    let ll_off = fl_off + fl.len() as u16;
+    let mut gsub = Vec::new();
+    push_u16s(&mut gsub, &[1, 0, sl_off, fl_off, ll_off]);
+    gsub.extend_from_slice(&sl);
+    gsub.extend_from_slice(&fl);
+    gsub.extend_from_slice(&ll);
+
+    let mut tables = vec![
+        (*b"GSUB", gsub),
+        (*b"cmap", cmap),
+        (*b"glyf", glyf),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+    ];
+    let (mut bytes, mut off) = (Vec::new(), 12 + tables.len() * 16);
+    bytes.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    push_u16s(&mut bytes, &[tables.len() as u16, 128, 3, 0]);
+    for (tag, data) in &mut tables {
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        bytes.extend_from_slice(tag);
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&(off as u32).to_be_bytes());
+        bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        off += data.len();
+    }
+    for (_, data) in tables {
+        bytes.extend_from_slice(&data);
+    }
+
+    let font = Font::from_bytes("synth-gsub", &bytes).expect("synth GSUB font");
+    let mut ui = Ui::default();
+    ui.set_default_font(font);
+    let mut renderer = SoftwareRenderer::new(120, 40);
+    let mut pm = Pixmap::new(120, 40);
+
+    {
+        let frame_plain = ui
+            .frame(
+                row([text("AA").text_size(24.0).id("lbl")]),
+                Some(Size::new(120.0, 40.0)),
+                Input::default(),
+                1.0 / 60.0,
+            )
+            .expect("plain frame");
+        renderer.render_scene(frame_plain.scene, &mut pm);
+    }
+    let w_plain = ui.rect("lbl").expect("plain rect").w;
+    let before = pm.clone();
+
+    {
+        let frame_feat = ui
+            .frame(
+                row([text("AA")
+                    .text_size(24.0)
+                    .features(&[("ss03", true)])
+                    .id("lbl")]),
+                Some(Size::new(120.0, 40.0)),
+                Input::default(),
+                1.0 / 60.0,
+            )
+            .expect("ss03 frame");
+        renderer.render_scene(frame_feat.scene, &mut pm);
+    }
+    let w_feat = ui.rect("lbl").expect("feat rect").w;
+
+    assert!(
+        w_feat < w_plain - 5.0,
+        "enabling ss03 must shrink layout width (plain={w_plain}, ss03={w_feat})"
+    );
+    assert!(
+        !renderer.last_damage_rects().is_empty(),
+        "enabling ss03 must dirty damage tracking"
+    );
+    assert_ne!(
+        before.data(),
+        pm.data(),
+        "enabling ss03 must invalidate cached shaped glyphs and change rendered pixels"
     );
 }

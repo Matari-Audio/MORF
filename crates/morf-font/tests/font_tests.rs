@@ -1952,3 +1952,281 @@ fn sparse_gvar_iup_and_oversized_or_null_hvar_maps_via_public_api() {
             .is_ok()
     );
 }
+
+#[test]
+fn gsub_type1_and_type6_chain_context_with_feature_selection() {
+    // Glyph map: K=1, O=2, o_alt=3, a_low=4, A=5, A_alt=6, T=7, T_alt=8.
+    let cmap = build_cmap_fmt12(&[
+        ('K' as u32, 'K' as u32, 1),
+        ('O' as u32, 'O' as u32, 2),
+        ('a' as u32, 'a' as u32, 4),
+        ('A' as u32, 'A' as u32, 5),
+        ('T' as u32, 'T' as u32, 7),
+    ]);
+
+    let push_u16s = |buf: &mut Vec<u8>, vals: &[u16]| {
+        for &v in vals {
+            buf.extend_from_slice(&v.to_be_bytes());
+        }
+    };
+    let cov1 = |gids: &[u16]| -> Vec<u8> {
+        let mut b = Vec::new();
+        push_u16s(&mut b, &[1, gids.len() as u16]);
+        push_u16s(&mut b, gids);
+        b
+    };
+
+    // Lookup 0: Type 1 SingleSubst Format 2 (O=2 -> o_alt=3, A=5 -> A_alt=6, T=7 -> T_alt=8)
+    let mut lk0_sub = Vec::new();
+    let lk0_cov = cov1(&[2, 5, 7]);
+    push_u16s(&mut lk0_sub, &[2, 12, 3, 3, 6, 8]); // fmt=2, covOff=12, count=3, substs=[3,6,8]
+    lk0_sub.extend_from_slice(&lk0_cov);
+    let mut lk0 = Vec::new();
+    push_u16s(&mut lk0, &[1, 0, 1, 8]); // type=1, flag=0, subCount=1, subOff=8
+    lk0.extend_from_slice(&lk0_sub);
+
+    // Lookup 1: Type 6 ChainContext Format 3 (ss03):
+    //   Subtable 0 (ignore sub K O' a): bt=[K], in=[O], la=[a], seqLookups=[]
+    //   Subtable 1 (sub K O' by o_alt): bt=[K], in=[O], la=[], seqLookups=[(0, 0)]
+    let build_fmt3 =
+        |bt: &[&[u16]], inp: &[&[u16]], la: &[&[u16]], seq: &[(u16, u16)]| -> Vec<u8> {
+            let mut hdr = Vec::new();
+            let mut covs = Vec::new();
+            let hdr_size =
+                2 + 2 + bt.len() * 2 + 2 + inp.len() * 2 + 2 + la.len() * 2 + 2 + seq.len() * 4;
+            push_u16s(&mut hdr, &[3, bt.len() as u16]);
+            for &g in bt {
+                push_u16s(&mut hdr, &[(hdr_size + covs.len()) as u16]);
+                covs.extend_from_slice(&cov1(g));
+            }
+            push_u16s(&mut hdr, &[inp.len() as u16]);
+            for &g in inp {
+                push_u16s(&mut hdr, &[(hdr_size + covs.len()) as u16]);
+                covs.extend_from_slice(&cov1(g));
+            }
+            push_u16s(&mut hdr, &[la.len() as u16]);
+            for &g in la {
+                push_u16s(&mut hdr, &[(hdr_size + covs.len()) as u16]);
+                covs.extend_from_slice(&cov1(g));
+            }
+            push_u16s(&mut hdr, &[seq.len() as u16]);
+            for &(si, li) in seq {
+                push_u16s(&mut hdr, &[si, li]);
+            }
+            hdr.extend_from_slice(&covs);
+            hdr
+        };
+    let st_ignore = build_fmt3(&[&[1]], &[&[2]], &[&[4]], &[]);
+    let st_ko = build_fmt3(&[&[1]], &[&[2]], &[], &[(0, 0)]);
+    let mut lk1 = Vec::new();
+    let st0_off = 10u16;
+    let st1_off = st0_off + st_ignore.len() as u16;
+    push_u16s(&mut lk1, &[6, 0, 2, st0_off, st1_off]);
+    lk1.extend_from_slice(&st_ignore);
+    lk1.extend_from_slice(&st_ko);
+
+    // Lookup 2: Type 6 ChainContext Format 3 (calt): sub A' T by A_alt; sub A_alt T' by T_alt
+    let st_at0 = build_fmt3(&[], &[&[5]], &[&[7]], &[(0, 0)]);
+    let st_at1 = build_fmt3(&[&[6]], &[&[7]], &[], &[(0, 0)]);
+    let mut lk2 = Vec::new();
+    let a0_off = 10u16;
+    let a1_off = a0_off + st_at0.len() as u16;
+    push_u16s(&mut lk2, &[6, 0, 2, a0_off, a1_off]);
+    lk2.extend_from_slice(&st_at0);
+    lk2.extend_from_slice(&st_at1);
+
+    // ScriptList: 1 script 'DFLT' -> defaultLangSys with features [0, 1]
+    let mut sl = Vec::new();
+    push_u16s(&mut sl, &[1]); // scriptCount=1
+    sl.extend_from_slice(b"DFLT");
+    push_u16s(&mut sl, &[8]); // scriptOff=8
+    push_u16s(&mut sl, &[4, 0]); // Script: defaultLangSys=4, langSysCount=0
+    push_u16s(&mut sl, &[0, 0xFFFF, 2, 0, 1]); // LangSys: order=0, req=None, count=2, feats=[0,1]
+
+    // FeatureList: 0='calt' -> [2], 1='ss03' -> [1]
+    let mut fl = Vec::new();
+    push_u16s(&mut fl, &[2]); // featureCount=2
+    fl.extend_from_slice(b"calt");
+    push_u16s(&mut fl, &[14]); // off=14
+    fl.extend_from_slice(b"ss03");
+    push_u16s(&mut fl, &[20]); // off=20
+    push_u16s(&mut fl, &[0, 1, 2]); // calt -> lookup [2]
+    push_u16s(&mut fl, &[0, 1, 1]); // ss03 -> lookup [1]
+
+    // LookupList: [lk0, lk1, lk2]
+    let mut ll = Vec::new();
+    let l0_off = 8u16;
+    let l1_off = l0_off + lk0.len() as u16;
+    let l2_off = l1_off + lk1.len() as u16;
+    push_u16s(&mut ll, &[3, l0_off, l1_off, l2_off]);
+    ll.extend_from_slice(&lk0);
+    ll.extend_from_slice(&lk1);
+    ll.extend_from_slice(&lk2);
+
+    // GSUB header
+    let sl_off = 10u16;
+    let fl_off = sl_off + sl.len() as u16;
+    let ll_off = fl_off + fl.len() as u16;
+    let mut gsub = Vec::new();
+    push_u16s(&mut gsub, &[1, 0, sl_off, fl_off, ll_off]);
+    gsub.extend_from_slice(&sl);
+    gsub.extend_from_slice(&fl);
+    gsub.extend_from_slice(&ll);
+
+    let mut tables = base_tables(9, &[(500, 0); 9], cmap);
+    let (glyf, loca) = build_triangle_glyf_loca(9);
+    tables.extend([(*b"glyf", glyf), (*b"loca", loca), (*b"GSUB", gsub)]);
+    let face = FontFace::from_bytes(&pack_sfnt(0x0001_0000, tables)).expect("parse gsub 1/6");
+
+    // Default (`calt` on, `ss03` off): AT substitutes both glyphs in-place; KO stays plain.
+    let at_default: Vec<u16> = face
+        .shape_text("AT", 20.0, &[])
+        .iter()
+        .map(|g| g.glyph_id)
+        .collect();
+    assert_eq!(at_default, vec![6, 8]);
+    let ko_default: Vec<u16> = face
+        .shape_text("KO", 20.0, &[])
+        .iter()
+        .map(|g| g.glyph_id)
+        .collect();
+    assert_eq!(ko_default, vec![1, 2]);
+
+    // Turning `calt` off suppresses AT substitution.
+    let at_off: Vec<u16> = face
+        .shape_text_with_features("AT", 20.0, &[], &[(*b"calt", false)])
+        .iter()
+        .map(|g| g.glyph_id)
+        .collect();
+    assert_eq!(at_off, vec![5, 7]);
+
+    // Turning `ss03` on activates K + O -> K + o_alt, while `ignore sub K O' a` protects "KOa".
+    let ko_ss03: Vec<u16> = face
+        .shape_text_with_features("KO", 20.0, &[], &[(*b"ss03", true)])
+        .iter()
+        .map(|g| g.glyph_id)
+        .collect();
+    assert_eq!(ko_ss03, vec![1, 3]);
+    let koa_ss03: Vec<u16> = face
+        .shape_text_with_features("KOa", 20.0, &[], &[(*b"ss03", true)])
+        .iter()
+        .map(|g| g.glyph_id)
+        .collect();
+    assert_eq!(koa_ss03, vec![1, 2, 4]);
+}
+
+#[test]
+fn gsub_extension_single_format1_and_chain_format2_null_classdefs() {
+    // Glyphs: 0=.notdef, 1='A', 2='B', 3='A.alt' (via SingleSubst Format1 delta +2), 4='B.alt'
+    let cmap = build_cmap_fmt12(&[(b'A' as u32, b'B' as u32, 1)]);
+    let push_u16s = |dst: &mut Vec<u8>, vals: &[u16]| {
+        for &v in vals {
+            dst.extend_from_slice(&v.to_be_bytes());
+        }
+    };
+    let cov = |gids: &[u16]| -> Vec<u8> {
+        let mut v = Vec::new();
+        push_u16s(&mut v, &[1, gids.len() as u16]);
+        push_u16s(&mut v, gids);
+        v
+    };
+
+    // Lookup 0: LookupType 7 (ExtensionSubst) wrapping LookupType 1 Format 1 (delta = +2: 1 -> 3).
+    let mut single_fmt1 = Vec::new();
+    push_u16s(&mut single_fmt1, &[1, 6, 2u16]); // format=1, covOff=6, deltaGlyphID=+2
+    single_fmt1.extend_from_slice(&cov(&[1]));
+    let mut ext_sub = Vec::new();
+    push_u16s(&mut ext_sub, &[1, 1]); // substFormat=1, extensionLookupType=1
+    ext_sub.extend_from_slice(&8u32.to_be_bytes()); // extensionOffset=8
+    ext_sub.extend_from_slice(&single_fmt1);
+    let mut lk0 = Vec::new();
+    push_u16s(&mut lk0, &[7, 0, 1, 8]);
+    lk0.extend_from_slice(&ext_sub);
+
+    // Lookup 1: LookupType 6 Format 2 with NULL backtrackClassDef (0) and NULL lookaheadClassDef (0).
+    // inputClassDef assigns glyph 1 ('A') -> class 1, glyph 2 ('B') -> class 2.
+    // Rule in ChainClassSet[1]: backtrack=[], input=[class 2], lookahead=[], seqLookup=(0 -> lk0).
+    let cov_a = cov(&[1]);
+    let mut in_class_def = Vec::new();
+    // ClassDef Format 1: format=1, startGlyphID=1, glyphCount=2, classes=[1, 2]
+    push_u16s(&mut in_class_def, &[1, 1, 2, 1, 2]);
+    let mut rule = Vec::new();
+    push_u16s(&mut rule, &[0, 2, 2, 0, 1, 0, 0]); // bt=0, inCount=2, inClass[1]=2, la=0, seqCount=1, (0, lk0)
+    let mut rule_set = Vec::new();
+    push_u16s(&mut rule_set, &[1, 4]);
+    rule_set.extend_from_slice(&rule);
+
+    // Header: format(2) + covOff(2) + btClassOff(2)=0 + inClassOff(2) + laClassOff(2)=0 + setCount(2)=2 + sets[2](4) = 16
+    let cov_off = 16u16;
+    let in_cls_off = cov_off + cov_a.len() as u16;
+    let set1_off = in_cls_off + in_class_def.len() as u16;
+    let mut chain_fmt2 = Vec::new();
+    push_u16s(
+        &mut chain_fmt2,
+        &[2, cov_off, 0, in_cls_off, 0, 2, 0, set1_off],
+    );
+    chain_fmt2.extend_from_slice(&cov_a);
+    chain_fmt2.extend_from_slice(&in_class_def);
+    chain_fmt2.extend_from_slice(&rule_set);
+    let mut lk1 = Vec::new();
+    push_u16s(&mut lk1, &[6, 0, 1, 8]);
+    lk1.extend_from_slice(&chain_fmt2);
+
+    // ScriptList with empty DFLT (defaultLangSys=0, langSysCount=0) and populated `latn` (preferred).
+    let mut sl = Vec::new();
+    push_u16s(&mut sl, &[2]);
+    sl.extend_from_slice(b"DFLT");
+    push_u16s(&mut sl, &[14]); // empty ScriptTable at +14 (4 bytes)
+    sl.extend_from_slice(b"latn");
+    push_u16s(&mut sl, &[18]); // populated ScriptTable at +18
+    // DFLT ScriptTable (4 bytes): defaultLangSys=0, langSysCount=0
+    push_u16s(&mut sl, &[0, 0]);
+    // latn ScriptTable (4 bytes): defaultLangSys=4, langSysCount=0
+    push_u16s(&mut sl, &[4, 0]);
+    // latn DefaultLangSys: lookupOrder=0, req=0xFFFF, featCount=1, featIdx=[0]
+    push_u16s(&mut sl, &[0, 0xFFFF, 1, 0]);
+
+    // FeatureList: 1 feature `calt` -> [lk1]
+    let mut fl = Vec::new();
+    push_u16s(&mut fl, &[1]);
+    fl.extend_from_slice(b"calt");
+    push_u16s(&mut fl, &[8]);
+    push_u16s(&mut fl, &[0, 1, 1]);
+
+    // LookupList: [lk0, lk1]
+    let mut ll = Vec::new();
+    let l0_off = 6u16;
+    let l1_off = l0_off + lk0.len() as u16;
+    push_u16s(&mut ll, &[2, l0_off, l1_off]);
+    ll.extend_from_slice(&lk0);
+    ll.extend_from_slice(&lk1);
+
+    let sl_off = 10u16;
+    let fl_off = sl_off + sl.len() as u16;
+    let ll_off = fl_off + fl.len() as u16;
+    let mut gsub = Vec::new();
+    push_u16s(&mut gsub, &[1, 0, sl_off, fl_off, ll_off]);
+    gsub.extend_from_slice(&sl);
+    gsub.extend_from_slice(&fl);
+    gsub.extend_from_slice(&ll);
+
+    let mut tables = base_tables(5, &[(500, 0); 5], cmap);
+    let (glyf, loca) = build_triangle_glyf_loca(5);
+    tables.extend([(*b"glyf", glyf), (*b"loca", loca), (*b"GSUB", gsub)]);
+    let face = FontFace::from_bytes(&pack_sfnt(0x0001_0000, tables)).expect("parse fmt2 + ext");
+
+    // "AB" matches ChainContext Format 2 (with NULL backtrack/lookahead classDefs) -> Extension -> Single Format 1 (+2)
+    let ab: Vec<u16> = face
+        .shape_text("AB", 20.0, &[])
+        .iter()
+        .map(|g| g.glyph_id)
+        .collect();
+    assert_eq!(ab, vec![3, 2]);
+    // "AA" does not match class 2 at input[1], so glyph 1 stays unchanged.
+    let aa: Vec<u16> = face
+        .shape_text("AA", 20.0, &[])
+        .iter()
+        .map(|g| g.glyph_id)
+        .collect();
+    assert_eq!(aa, vec![1, 1]);
+}

@@ -3650,6 +3650,7 @@ impl Ui {
                 font: self.default_font.as_ref().and_then(|f| f.face.clone()),
                 weight: 400,
                 axes: Vec::new(),
+                features: Vec::new(),
                 align: TextAlign::Start,
                 max_lines: None,
                 wrap: false,
@@ -4739,21 +4740,26 @@ impl Ui {
                             .or(self.default_font.as_ref())
                             .map_or((None, 400), |f| (f.face.clone(), f.weight)),
                     };
-                    let (axes, align, max_lines, wrap) =
-                        el.rare
-                            .as_mut()
-                            .map_or((Vec::new(), TextAlign::Start, None, false), |r| {
-                                (
-                                    if owned {
-                                        std::mem::take(&mut r.axes)
-                                    } else {
-                                        r.axes.clone()
-                                    },
-                                    r.text_align,
-                                    if is_icon { None } else { r.max_lines },
-                                    !is_icon && r.wrap_text,
-                                )
-                            });
+                    let (axes, features, align, max_lines, wrap) = el.rare.as_mut().map_or(
+                        (Vec::new(), Vec::new(), TextAlign::Start, None, false),
+                        |r| {
+                            (
+                                if owned {
+                                    std::mem::take(&mut r.axes)
+                                } else {
+                                    r.axes.clone()
+                                },
+                                if owned {
+                                    std::mem::take(&mut r.features)
+                                } else {
+                                    r.features.clone()
+                                },
+                                r.text_align,
+                                if is_icon { None } else { r.max_lines },
+                                !is_icon && r.wrap_text,
+                            )
+                        },
+                    );
                     let rot = el.rare.as_deref().and_then(|r| r.rotation);
                     if let Some(angle) = rot
                         && let Some(face) = font.as_deref()
@@ -4767,6 +4773,7 @@ impl Ui {
                             face,
                             weight,
                             &axes,
+                            &features,
                             align,
                             angle,
                         ) {
@@ -4781,6 +4788,7 @@ impl Ui {
                             font,
                             weight,
                             axes,
+                            features,
                             align,
                             max_lines,
                             wrap,
@@ -5940,6 +5948,7 @@ fn rotated_text_draw(
     face: &morf_font::FontFace,
     weight: u16,
     axes: &[([u8; 4], f32)],
+    features: &[([u8; 4], bool)],
     align: TextAlign,
     angle: f32,
 ) -> Option<Draw> {
@@ -5962,7 +5971,7 @@ fn rotated_text_draw(
         axis_len += 1;
     }
     let axis_pairs = &axis_buf[..axis_len];
-    let shaped = face.shape_text_with_fallbacks(text, size_px, axis_pairs);
+    let shaped = face.shape_text_with_fallbacks_and_features(text, size_px, axis_pairs, features);
     if shaped.is_empty() {
         return None;
     }

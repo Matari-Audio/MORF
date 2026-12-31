@@ -78,6 +78,7 @@ pub enum PaintCmd {
         font: Option<Arc<morf_font::FontFace>>,
         weight: u16,
         axes: Vec<([u8; 4], f32)>,
+        features: Vec<([u8; 4], bool)>,
         align: TextAlign,
         max_lines: Option<usize>,
         wrap: bool,
@@ -309,6 +310,7 @@ struct ShapedEntry {
     text: Box<str>,
     size: u32,
     axes: Box<[([u8; 4], u32)]>,
+    features: Box<[([u8; 4], bool)]>,
     tick: u64,
     glyphs: Arc<[(usize, morf_font::ShapedGlyph)]>,
 }
@@ -1264,6 +1266,7 @@ impl SoftwareRenderer {
                     font,
                     weight,
                     axes,
+                    features,
                     align,
                     max_lines,
                     wrap,
@@ -1279,6 +1282,7 @@ impl SoftwareRenderer {
                         font.as_deref(),
                         *weight,
                         axes,
+                        features,
                         (*align).into(),
                         false,
                         *max_lines,
@@ -1335,6 +1339,7 @@ impl SoftwareRenderer {
                     face,
                     t.weight,
                     &t.axes,
+                    &t.features,
                     align,
                     true,
                     None,
@@ -1400,6 +1405,7 @@ impl SoftwareRenderer {
         font: Option<&morf_font::FontFace>,
         weight: u16,
         axes: &[([u8; 4], f32)],
+        features: &[([u8; 4], bool)],
         align: TextAlignMode,
         point_anchor: bool,
         max_lines: Option<usize>,
@@ -1422,7 +1428,7 @@ impl SoftwareRenderer {
             |line| {
                 font.map_or_else(
                     || FallbackLineMetrics::measure_width(line, ssz),
-                    |face| face.measure_text_width(line, ssz, axis_pairs),
+                    |face| face.measure_text_width_with_features(line, ssz, axis_pairs, features),
                 )
             },
             |_li, _n_lines, line, line_y, by| {
@@ -1456,6 +1462,7 @@ impl SoftwareRenderer {
                     line,
                     ssz,
                     axis_pairs,
+                    features,
                 );
                 let lw = shaped.last().map_or(0.0, |(_, g)| g.x_offset + g.x_advance);
                 let lx = align_line_x(srect[0], srect[2], align, lw, point_anchor);
@@ -1769,6 +1776,7 @@ pub(crate) fn hash_cmd(cmd: &PaintCmd) -> u64 {
             font,
             weight,
             axes,
+            features,
             align,
             max_lines,
             wrap,
@@ -1784,6 +1792,11 @@ pub(crate) fn hash_cmd(cmd: &PaintCmd) -> u64 {
             for (t, v) in axes {
                 hsh.bytes(t);
                 hsh.f32(*v);
+            }
+            hsh.u32(features.len() as u32);
+            for &(t, on) in features {
+                hsh.bytes(&t);
+                hsh.u32(u32::from(on));
             }
             hsh.u32(*align as u32);
             match max_lines {
@@ -1925,9 +1938,12 @@ fn shape_cached(
     text: &str,
     size_px: f32,
     axes: &[(&str, f32)],
+    features: &[([u8; 4], bool)],
 ) -> Arc<[(usize, morf_font::ShapedGlyph)]> {
     if text.len() > 256 {
-        return face.shape_text_with_fallbacks(text, size_px, axes).into();
+        return face
+            .shape_text_with_fallbacks_and_features(text, size_px, axes, features)
+            .into();
     }
     let size = size_px.to_bits();
     let mut h = Mix64::new();
@@ -1937,6 +1953,11 @@ fn shape_cached(
     for &(t, v) in axes {
         h.bytes(t.as_bytes());
         h.f32(v);
+    }
+    h.u32(features.len() as u32);
+    for &(t, on) in features {
+        h.bytes(&t);
+        h.u32(u32::from(on));
     }
     let hk = h.finish();
     if let Some(bucket) = cache.buckets.get_mut(&hk) {
@@ -1949,6 +1970,7 @@ fn shape_cached(
                     .iter()
                     .zip(axes)
                     .all(|(&(t, v), &(at, av))| t.as_slice() == at.as_bytes() && v == av.to_bits())
+                && e.features.as_ref() == features
             {
                 cache.tick += 1;
                 e.tick = cache.tick;
@@ -1972,8 +1994,9 @@ fn shape_cached(
         }
         cache.len -= 1;
     }
-    let glyphs: Arc<[(usize, morf_font::ShapedGlyph)]> =
-        face.shape_text_with_fallbacks(text, size_px, axes).into();
+    let glyphs: Arc<[(usize, morf_font::ShapedGlyph)]> = face
+        .shape_text_with_fallbacks_and_features(text, size_px, axes, features)
+        .into();
     let key_axes: Box<[([u8; 4], u32)]> = axes
         .iter()
         .map(|&(t, v)| (t.as_bytes().try_into().unwrap_or([0; 4]), v.to_bits()))
@@ -1985,6 +2008,7 @@ fn shape_cached(
         text: text.into(),
         size,
         axes: key_axes,
+        features: features.into(),
         tick: cache.tick,
         glyphs: Arc::clone(&glyphs),
     });
@@ -2204,6 +2228,7 @@ fn cmd_bounds(cmd: &PaintCmd, s: f32) -> Option<Rect> {
             font,
             weight,
             axes,
+            features,
             align,
             wrap,
             max_lines,
@@ -2223,7 +2248,13 @@ fn cmd_bounds(cmd: &PaintCmd, s: f32) -> Option<Rect> {
             } else {
                 axes
             };
-            let m = crate::dsl::measure_text_with_face(font.as_deref(), text.as_str(), sz, ax);
+            let m = crate::dsl::measure_text_with_face_and_features(
+                font.as_deref(),
+                text.as_str(),
+                sz,
+                ax,
+                features,
+            );
             let srect = [rect.x * s, rect.y * s, rect.w * s, rect.h * s];
             let ssz = (sz * s).max(1.0);
             let b = text_ink_bounds(

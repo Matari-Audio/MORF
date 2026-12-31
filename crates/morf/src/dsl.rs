@@ -99,12 +99,13 @@ pub fn draw_font(face: &Arc<morf_font::FontFace>) -> morf_geometry::DrawFont {
         size_px: f32,
         axes: &[([u8; 4], f32)],
         weight: u16,
+        features: &[([u8; 4], bool)],
     ) -> f32 {
         let Some(f) = any.downcast_ref::<morf_font::FontFace>() else {
             return morf_font::placement::FallbackLineMetrics::measure_width(text, size_px);
         };
         let packed = morf_font::placement::PackedAxes::pack(axes, weight);
-        f.measure_text_width(text, size_px, packed.as_slice())
+        f.measure_text_width_with_features(text, size_px, packed.as_slice(), features)
     }
     let mut ink_ascent = face.ink_ascent();
     let mut ink_descent = face.ink_descent();
@@ -310,6 +311,7 @@ struct MeasureEntry {
     face_hash: u64,
     size_bits: u32,
     axes: Box<[([u8; 4], u32)]>,
+    features: Box<[([u8; 4], bool)]>,
     text: Box<str>,
     size: Size,
 }
@@ -332,6 +334,7 @@ impl TextMeasureCache {
         sb: u32,
         text: &str,
         axes: &[([u8; 4], f32)],
+        features: &[([u8; 4], bool)],
     ) -> Option<Size> {
         let mut idx = (hash as usize) & (TEXT_CACHE_CAP - 1);
         while let Some(e) = &self.slots[idx] {
@@ -344,6 +347,7 @@ impl TextMeasureCache {
                     .iter()
                     .zip(axes)
                     .all(|(&(et, ev), &(at, av))| et == at && ev == f32_bits(av))
+                && e.features.as_ref() == features
             {
                 return Some(e.size);
             }
@@ -371,7 +375,13 @@ pub(crate) fn f32_bits(v: f32) -> u32 {
 }
 
 #[inline]
-fn hash_text_key(face_hash: u64, size_bits: u32, text: &str, axes: &[([u8; 4], f32)]) -> u64 {
+fn hash_text_key(
+    face_hash: u64,
+    size_bits: u32,
+    text: &str,
+    axes: &[([u8; 4], f32)],
+    features: &[([u8; 4], bool)],
+) -> u64 {
     let mut k = CanvasKey::new(face_hash)
         .u64(u64::from(size_bits))
         .str(text);
@@ -379,6 +389,10 @@ fn hash_text_key(face_hash: u64, size_bits: u32, text: &str, axes: &[([u8; 4], f
         k = k
             .u64(u64::from(u32::from_le_bytes(tag)))
             .u64(u64::from(f32_bits(val)));
+    }
+    k = k.u64(features.len() as u64);
+    for &(tag, on) in features {
+        k = k.u64(u64::from(u32::from_le_bytes(tag))).u64(u64::from(on));
     }
     k.finish()
 }
@@ -394,6 +408,16 @@ pub(crate) fn measure_text_with_face(
     size_px: f32,
     axes: &[([u8; 4], f32)],
 ) -> Size {
+    measure_text_with_face_and_features(face, text, size_px, axes, &[])
+}
+
+pub(crate) fn measure_text_with_face_and_features(
+    face: Option<&morf_font::FontFace>,
+    text: &str,
+    size_px: f32,
+    axes: &[([u8; 4], f32)],
+    features: &[([u8; 4], bool)],
+) -> Size {
     if !size_px.is_finite() || size_px <= 0.0 {
         return Size::new(0.0, 0.0);
     }
@@ -401,15 +425,19 @@ pub(crate) fn measure_text_with_face(
         return Size::new(text.chars().count() as f32 * size_px * 0.56, size_px * 1.25);
     };
     let (fh, sb) = (face.content_hash(), f32_bits(size_px));
-    let hash = hash_text_key(fh, sb, text, axes);
-    if let Some(hit) = TEXT_MEASURE_CACHE.with(|c| c.borrow().get(hash, fh, sb, text, axes)) {
+    let hash = hash_text_key(fh, sb, text, axes, features);
+    if let Some(hit) =
+        TEXT_MEASURE_CACHE.with(|c| c.borrow().get(hash, fh, sb, text, axes, features))
+    {
         return hit;
     }
     let axis_pairs: Vec<(&str, f32)> = axes
         .iter()
         .filter_map(|(tag, val)| std::str::from_utf8(tag).ok().map(|s| (s, *val)))
         .collect();
-    let w = face.measure_text_width(text, size_px, &axis_pairs).max(0.0);
+    let w = face
+        .measure_text_width_with_features(text, size_px, &axis_pairs, features)
+        .max(0.0);
     let h = morf_font::placement::LineMetrics::for_face(Some(face), size_px).line_h;
     let out = Size::new(w, h);
     let entry = MeasureEntry {
@@ -417,6 +445,7 @@ pub(crate) fn measure_text_with_face(
         face_hash: fh,
         size_bits: sb,
         axes: axes.iter().map(|&(t, v)| (t, f32_bits(v))).collect(),
+        features: features.into(),
         text: text.into(),
         size: out,
     };
@@ -1266,6 +1295,7 @@ pub struct ElRare {
     pub centered: bool,
     pub font: Option<Font>,
     pub axes: Vec<([u8; 4], f32)>,
+    pub features: Vec<([u8; 4], bool)>,
     pub overlay_pos: Option<(f32, f32)>,
     pub pin_to: Option<Pin>,
     pub min_col: Option<f32>,
@@ -1715,6 +1745,18 @@ impl El {
             .collect();
         self
     }
+    /// Sets OpenType `GSUB` feature overrides (e.g. `&[("calt", true), ("ss03", true)]`).
+    #[inline]
+    pub fn features(mut self, features: &[(&str, bool)]) -> Self {
+        self.rare_mut().features = features
+            .iter()
+            .filter_map(|&(tag, on)| {
+                let b = tag.as_bytes();
+                (b.len() == 4).then_some(([b[0], b[1], b[2], b[3]], on))
+            })
+            .collect();
+        self
+    }
     #[inline]
     pub fn a11y(mut self, a11y: A11y) -> Self {
         self.a11y = Some(Box::new(a11y));
@@ -2154,7 +2196,7 @@ impl_el_rare_ops!(
     bypass_clone: [font, pin_to, reserve, outline],
     bypass_bool: [wrap_text, wrap, no_scrollbar, union_weld],
     bypass_val: [(text_align, TextAlign::Start), (scroll_axis, ScrollAxis::Auto)],
-    bypass_vec: [axes, grid_tracks, reserve_all],
+    bypass_vec: [axes, features, grid_tracks, reserve_all],
 );
 
 macro_rules! impl_el_header_ops {

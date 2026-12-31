@@ -1635,6 +1635,7 @@ fn hash_text_run(
     content_hash: u64,
     weight: u16,
     axes: &[([u8; 4], f32)],
+    features: &[([u8; 4], bool)],
     text: &str,
 ) -> u64 {
     h = mix_u64(h, content_hash);
@@ -1643,6 +1644,13 @@ fn hash_text_run(
         h = mix_u64(
             h,
             (u64::from(u32::from_le_bytes(*tag)) << 32) | u64::from(val.to_bits()),
+        );
+    }
+    h = mix_u64(h, features.len() as u64);
+    for (tag, on) in features {
+        h = mix_u64(
+            h,
+            (u64::from(u32::from_le_bytes(*tag)) << 1) | u64::from(*on),
         );
     }
     for &b in text.as_bytes() {
@@ -1738,16 +1746,24 @@ fn fallback_fingerprint(scene: &morf::ResolvedScene, why: Fallback) -> u64 {
                     font: Some(face),
                     weight,
                     axes,
+                    features,
                     ..
                 } = cmd
                 {
-                    h = hash_text_run(h, face.content_hash(), *weight, axes, text);
+                    h = hash_text_run(h, face.content_hash(), *weight, axes, features, text);
                 }
             }
             visit_scene_draws(scene, &mut |d| {
                 if let D::Text(dt) = d {
                     let fh = dt.font.as_ref().map_or(0, |f| f.content_hash());
-                    h = hash_text_run(h ^ 0x9e37_79b9_7f4a_7c15, fh, dt.weight, &dt.axes, &dt.text);
+                    h = hash_text_run(
+                        h ^ 0x9e37_79b9_7f4a_7c15,
+                        fh,
+                        dt.weight,
+                        &dt.axes,
+                        &dt.features,
+                        &dt.text,
+                    );
                 }
             });
         }

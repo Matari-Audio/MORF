@@ -277,6 +277,7 @@ fn text_scene(font: &Font, lines: &[Line<'_>]) -> ResolvedScene {
             font: Some(face.clone()),
             weight: 400,
             axes: axes.to_vec(),
+            features: Vec::new(),
             align: TextAlign::Start,
             max_lines: None,
             wrap: false,

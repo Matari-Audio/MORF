@@ -1830,8 +1830,14 @@ pub struct DrawFontMetrics {
     pub line_gap: i16,
 }
 
-type DrawFontMeasureFn =
-    fn(&(dyn std::any::Any + Send + Sync), &str, f32, &[([u8; 4], f32)], u16) -> f32;
+type DrawFontMeasureFn = fn(
+    &(dyn std::any::Any + Send + Sync),
+    &str,
+    f32,
+    &[([u8; 4], f32)],
+    u16,
+    &[([u8; 4], bool)],
+) -> f32;
 
 /// Opaque handle to a parsed font face (e.g. `morf_font::FontFace`) carried inside [`DrawText`].
 #[derive(Clone)]
@@ -1898,7 +1904,19 @@ impl DrawFont {
         axes: &[([u8; 4], f32)],
         weight: u16,
     ) -> f32 {
-        (self.measure_fn)(&*self.face, text, size_px, axes, weight)
+        self.measure_width_with_features(text, size_px, axes, weight, &[])
+    }
+    #[inline]
+    #[must_use]
+    pub fn measure_width_with_features(
+        &self,
+        text: &str,
+        size_px: f32,
+        axes: &[([u8; 4], f32)],
+        weight: u16,
+        features: &[([u8; 4], bool)],
+    ) -> f32 {
+        (self.measure_fn)(&*self.face, text, size_px, axes, weight, features)
     }
 }
 
@@ -1915,6 +1933,7 @@ pub struct DrawText {
     pub font: Option<DrawFont>,
     pub weight: u16,
     pub axes: Vec<([u8; 4], f32)>,
+    pub features: Vec<([u8; 4], bool)>,
     pub align: DrawTextAlign,
     pub clip: Option<Rect>,
 }
@@ -1936,6 +1955,7 @@ impl DrawText {
             font: None,
             weight: 400,
             axes: Vec::new(),
+            features: Vec::new(),
             align: DrawTextAlign::Start,
             clip: None,
         }
@@ -1968,6 +1988,11 @@ impl DrawText {
     #[must_use]
     pub fn axes(mut self, axes: Vec<([u8; 4], f32)>) -> Self {
         self.axes = axes;
+        self
+    }
+    #[must_use]
+    pub fn features(mut self, features: Vec<([u8; 4], bool)>) -> Self {
+        self.features = features;
         self
     }
     #[must_use]
@@ -2016,7 +2041,15 @@ impl DrawText {
             n_lines += 1;
             let lw = self.font.as_ref().map_or_else(
                 || line.chars().count() as f32 * fb_sz * 0.56,
-                |f| f.measure_width(line, ssz, &self.axes, self.weight),
+                |f| {
+                    f.measure_width_with_features(
+                        line,
+                        ssz,
+                        &self.axes,
+                        self.weight,
+                        &self.features,
+                    )
+                },
             );
             max_w = max_w.max(lw);
         }
@@ -2441,6 +2474,7 @@ impl Draw {
                 font: t.font.clone(),
                 weight: t.weight,
                 axes: t.axes.clone(),
+                features: t.features.clone(),
                 align: t.align,
                 clip: t.clip.map(|c| xr(&c)),
             })),
