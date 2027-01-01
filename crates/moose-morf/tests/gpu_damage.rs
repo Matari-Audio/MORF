@@ -1704,3 +1704,172 @@ fn custom_bloom_threshold_switches_target_upfront_in_single_encode() {
         "custom bloom threshold transition diverged from fresh reference"
     );
 }
+
+/// One frame of a face that exercises every scope a change can sit in.
+#[derive(Clone)]
+struct Face {
+    dials: Vec<(usize, f32)>,
+    key: usize,
+    dimmed: f32,
+    glowing: f32,
+    help: &'static str,
+}
+
+struct FaceView(Arc<std::sync::Mutex<(Face, bool)>>);
+impl View for FaceView {
+    fn changed(&mut self) -> bool {
+        std::mem::take(&mut self.0.lock().expect("face lock").1)
+    }
+    fn build(&mut self, _ui: &mut Ui) -> morf::El {
+        let face = self.0.lock().expect("face lock").0.clone();
+        let fill = |r: morf::Rect, c: [f32; 4]| {
+            let p = |x, y| Point { x, y };
+            let mut path = Path::polyline(&[
+                p(r.x, r.y),
+                p(r.x + r.w, r.y),
+                p(r.x + r.w, r.y + r.h),
+                p(r.x, r.y + r.h),
+            ]);
+            path.close();
+            Draw::fill(path, Paint::Solid(c))
+        };
+        let mut parts: Vec<morf::El> = face
+            .dials
+            .iter()
+            .map(|&(at, v)| {
+                block(30.0, 30.0 * v)
+                    .fill(Color::oklch(0.6, 0.12, at as f32 * 30.0))
+                    .radius(4.0)
+                    .nudge(10.0 + 36.0 * at as f32, 10.0)
+            })
+            .collect();
+        let key = face.key;
+        parts.push(
+            morf::raw::canvas_keyed(
+                morf::raw::CanvasKey::new(7).u64(key as u64).finish(),
+                move |r| {
+                    (0..40)
+                        .map(|k| {
+                            let x = r.x + 7.0 * k as f32;
+                            let c = if k == key { 1.0 } else { 0.3 };
+                            let bar = morf::Rect {
+                                x,
+                                y: r.y,
+                                w: 6.0,
+                                h: r.h,
+                            };
+                            fill(bar, [c, 0.4, 0.3, 1.0])
+                        })
+                        .collect()
+                },
+            )
+            .w(280.0)
+            .h(50.0)
+            .nudge(10.0, 250.0),
+        );
+        let meter = |v: f32| {
+            stack([
+                block(120.0, 80.0).fill(Color::oklch(0.3, 0.03, 200.0)),
+                block(8.0, 60.0 * v)
+                    .fill(Color::oklch(0.8, 0.15, 150.0))
+                    .nudge(30.0, 10.0),
+            ])
+        };
+        parts.push(meter(face.dimmed).opacity(0.5).nudge(10.0, 60.0));
+        parts.push(
+            meter(face.glowing)
+                .effect(morf::Effect::Blur { radius: 2.0 })
+                .nudge(170.0, 60.0),
+        );
+        parts.push(
+            morf::prelude::text(face.help)
+                .wrap_text()
+                .w(130.0)
+                .nudge(330.0, 60.0),
+        );
+        stack(parts)
+            .w(480.0)
+            .h(320.0)
+            .fill(Color::oklch(0.15, 0.01, 260.0))
+    }
+}
+
+/// Every edit of the face, applied one after another, leaves the GPU target equal to a fresh full frame and
+/// redraws a small part of it.
+#[test]
+fn surgical_edits_match_a_fresh_gpu_frame_and_redraw_a_small_part() {
+    type Edit = fn(&mut Face);
+    let edits: [(&str, Edit); 6] = [
+        ("replace a control", |f| {
+            f.dials.remove(1);
+            f.dials.push((10, 0.9));
+        }),
+        ("raise a control", |f| {
+            let d = f.dials.remove(0);
+            f.dials.push(d);
+            f.dials[2].1 = 0.35;
+        }),
+        ("canvas key", |f| f.key = 29),
+        ("meter in opacity", |f| f.dimmed = 0.9),
+        ("meter in blur", |f| f.glowing = 0.9),
+        ("wrapped text", |f| f.help = "Short now"),
+    ];
+    let first = Face {
+        dials: (0..8).map(|i| (i, 0.3 + 0.07 * i as f32)).collect(),
+        key: 4,
+        dimmed: 0.2,
+        glowing: 0.2,
+        help: "A help text that wraps over a few lines",
+    };
+    let open = |face: Face| {
+        let shared = Arc::new(std::sync::Mutex::new((face, true)));
+        let view = FaceView(Arc::clone(&shared));
+        let mut ed = Box::new(
+            MorfEditor::open(ParentWindow::Headless, 480, 320, 1.5, "GpuSurgical", view)
+                .expect("open"),
+        );
+        ed.set_present_config(Some(PresentConfig::default()));
+        (ed, shared)
+    };
+    let read = |ed: &mut MorfEditor<FaceView>| {
+        ed.gpu_presenter_mut()
+            .vulkan_device_mut()
+            .expect("vk")
+            .read_present_rgba8()
+            .expect("readback")
+    };
+    let (mut ed, shared) = open(first.clone());
+    if ed.gpu_backend() != GpuActiveBackend::Vulkan {
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set but no Vulkan 1.3 hardware adapter"
+        );
+        // silent-skip-ok: no Vulkan 1.3 adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+        return;
+    }
+    ed.tick(1.0 / 60.0).expect("first frame");
+    let (w, h) = ed.physical_size();
+    let mut face = first;
+    for (name, edit) in edits {
+        edit(&mut face);
+        *shared.lock().expect("face lock") = (face.clone(), true);
+        ed.tick(1.0 / 60.0).expect(name);
+        let receipt = ed.last_gpu_receipt().expect("receipt");
+        let (mut fresh, _) = open(face.clone());
+        fresh.tick(1.0 / 60.0).expect("fresh frame");
+        let (got, want) = (read(&mut ed), read(&mut fresh));
+        let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max();
+        let share = receipt.damage_px as f64 / f64::from(w * h);
+        println!(
+            "{name:<20} {:>5.1}% of the target, off by {worst:?}",
+            100.0 * share
+        );
+        assert!(
+            worst.is_some_and(|d| d <= 1),
+            "{name}: partial GPU frame differs from a fresh one by {worst:?}"
+        );
+        if std::env::var_os("MORF_DAMAGE_MEASURE").is_none() {
+            assert!(share < 0.1, "{name}: redrew {:.1}%", 100.0 * share);
+        }
+    }
+}

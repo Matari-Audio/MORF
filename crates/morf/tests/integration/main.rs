@@ -16,6 +16,7 @@ mod renderer_regressions;
 mod retained_slot_tree_and_lanes;
 mod scrollbars_and_wheel;
 mod shader_fill;
+mod surgical_damage;
 mod ux_proptests;
 mod ux_tests;
 mod v2_tdd_gates;

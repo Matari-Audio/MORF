@@ -288,6 +288,55 @@ fn bug1a_off_tile_push_layer_is_culled_without_corrupting_clip_or_layer_stack() 
     );
 }
 
+#[test]
+fn a_blend_set_in_a_culled_layer_still_applies_after_it() {
+    let quad = |x: f32| PaintCmd::Quad {
+        rect: Rect {
+            x,
+            y: 10.0,
+            w: 40.0,
+            h: 40.0,
+        },
+        radius: [0.0; 4],
+        squircle_n: 2.0,
+        fill: Some(Paint::Solid([0.5, 0.2, 0.1, 1.0])),
+        stroke: None,
+    };
+    let scene = ResolvedScene {
+        commands: vec![
+            PaintCmd::SetBlend(BlendMode::Add),
+            PaintCmd::PushLayer {
+                bounds: Rect {
+                    x: 260.0,
+                    y: 10.0,
+                    w: 80.0,
+                    h: 80.0,
+                },
+                opacity: 0.5,
+                blend: BlendMode::SrcOver,
+                mask: None,
+                effects: EffectChain::default(),
+            },
+            PaintCmd::SetBlend(BlendMode::Multiply),
+            quad(270.0),
+            PaintCmd::PopLayer,
+            quad(10.0),
+        ],
+        ..ResolvedScene::default()
+    };
+    let last_blend = |cull: &[[f32; 4]]| {
+        let mut enc = GpuSceneEncoder::new();
+        enc.set_cull_rects(cull);
+        enc.encode(&scene, 1.0, [400, 200], None);
+        enc.prims()
+            .last()
+            .expect("the quad after the layer")
+            .clip_id
+            >> 28
+    };
+    assert_eq!(last_blend(&[[0.0, 0.0, 100.0, 100.0]]), last_blend(&[]));
+}
+
 // ============================================================================
 // Fix 1b: Multi-tile `cull == scissor` invariant (merged bbox + live GPU oracle)
 // ============================================================================

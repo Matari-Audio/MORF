@@ -267,6 +267,43 @@ impl EffectChain {
         total.min(morf_gpu::effects::MAX_EFFECT_REACH)
     }
 
+    /// How far this chain can carry a changed pixel, in device px at scale `s`: the full support of its filters,
+    /// whose faint tails [`Self::reach_px`] leaves out. Infinite when a shadow offset or a custom effect does not bound it.
+    pub(crate) fn spread_px(&self, s: f32) -> f32 {
+        let blur = |radius: f32| {
+            let plan = morf_gpu::effects::BlurPlan::new(u32::MAX, u32::MAX, radius * s);
+            match (plan.stages, plan.tap_radius as f32) {
+                (0, tap) => tap,
+                // Each halving and doubling reads beside its texel, and the steps between blur by two more.
+                (n, tap) => (tap + 5.0) * (1u32 << n) as f32,
+            }
+        };
+        self.effects
+            .iter()
+            .map(|e| match e {
+                Effect::Blur { radius }
+                | Effect::Bloom { radius, .. }
+                | Effect::Glow { radius, .. } => blur(*radius),
+                Effect::Shadow { offset, radius, .. } => {
+                    if offset.iter().all(|v| v.is_finite()) {
+                        offset[0].abs().max(offset[1].abs()) * s + 1.0 + blur(*radius)
+                    } else {
+                        f32::INFINITY
+                    }
+                }
+                Effect::Custom { effect, .. } => {
+                    let reach = effect.reach * s;
+                    if reach.is_finite() {
+                        reach.max(0.0).ceil()
+                    } else {
+                        f32::INFINITY
+                    }
+                }
+                _ => 0.0,
+            })
+            .sum()
+    }
+
     /// Lowers this chain into device-px [`EffectOp`]s shared by both CPU and GPU renderers.
     #[must_use]
     pub fn to_ops(&self, s: f32) -> Vec<EffectOp> {

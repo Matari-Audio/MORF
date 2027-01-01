@@ -13,6 +13,7 @@ pub use morf_text as text;
 pub use morf_theme as theme;
 
 pub mod compute;
+pub(crate) mod damage;
 pub(crate) mod draw_hash;
 pub mod dsl;
 pub mod effect;

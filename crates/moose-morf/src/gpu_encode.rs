@@ -917,7 +917,8 @@ impl GpuSceneEncoder {
                 continue;
             }
             i += 1;
-            if self.culled_layer_depth > 0 {
+            // A blend mode set inside a layer outlives it, culled or not.
+            if self.culled_layer_depth > 0 && !matches!(cmd, PaintCmd::SetBlend(_)) {
                 match cmd {
                     PaintCmd::PushLayer { .. } => self.culled_layer_depth += 1,
                     PaintCmd::PopLayer => self.culled_layer_depth -= 1,

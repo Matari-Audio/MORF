@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Tree-ordered `PaintCmd` draw list and HiDPI-scaled `SoftwareRenderer` backed by `morf-gpu` & `morf-text`.
 
+use crate::damage::{Anchors, DrawLists, Groups, Side, Walk};
 use crate::draw_hash::Mix64;
 use crate::dsl::TextAlign;
 use morf_core::Rect;
@@ -344,7 +345,8 @@ pub struct SoftwareRenderer {
     last_target: Option<(u64, u64)>,
     /// Reusable clip and layer stacks for `replay_commands` (zero per-call heap allocs).
     replay_clips: Vec<(morf_geometry::Rect, bool)>,
-    replay_layers: Vec<(Vec<morf_gpu::EffectOp>, Option<morf_geometry::Rect>)>,
+    /// The effects of each open layer and the number of clips outside it.
+    replay_layers: Vec<(Vec<morf_gpu::EffectOp>, usize)>,
     /// [`Self::prepare_scaled`] advanced the diff baseline without drawing, so the next render must be full.
     pixels_stale: bool,
     /// Debug hot-reload CPU overrides keyed by the base `ShaderDesc::id`. Empty in release builds.
@@ -934,8 +936,7 @@ impl SoftwareRenderer {
             }
             let cmd = &commands[idx];
             idx += 1;
-            let eff_base = layer_ops.last().and_then(|(_, lr)| *lr).or(base_clip);
-            let clip = clip_stack.last().map(|c| c.0).or(eff_base);
+            let clip = clip_stack.last().map(|c| c.0).or(base_clip);
             if let Some(dmg) = base_clip
                 && layer_ops.is_empty()
                 && !matches!(
@@ -1004,6 +1005,9 @@ impl SoftwareRenderer {
                     );
                     push_clip(&mut self.fb, &mut clip_stack, clip, sr, Some(mask));
                 }
+                // A pop inside a layer never closes a clip, or the layer's own scope, from outside it.
+                PaintCmd::PopClip
+                    if clip_stack.len() <= layer_ops.last().map_or(0, |l| l.1 + 1) => {}
                 PaintCmd::PopClip => {
                     if let Some((_, had_mask)) = clip_stack.pop()
                         && had_mask
@@ -1011,7 +1015,7 @@ impl SoftwareRenderer {
                         self.fb.pop_clip_mask();
                     }
                     self.fb
-                        .set_clip_rect(clip_stack.last().map(|c| c.0).or(eff_base));
+                        .set_clip_rect(clip_stack.last().map(|c| c.0).or(base_clip));
                 }
                 PaintCmd::PushLayer {
                     bounds,
@@ -1031,6 +1035,19 @@ impl SoftwareRenderer {
                         self.fb.width,
                         self.fb.height,
                     );
+                    // A layer that puts nothing back here is not drawn, nor its effects run.
+                    if clip.is_some_and(|c| !rects_overlap(px_to_rect(lr), to_core(c))) {
+                        let inside = &commands[idx..idx + layer_len(&commands[idx..])];
+                        // A blend mode set inside a layer outlives it.
+                        if let Some(m) = inside.iter().rev().find_map(|c| match c {
+                            PaintCmd::SetBlend(m) => Some(*m),
+                            _ => None,
+                        }) {
+                            self.fb.set_blend_mode(m);
+                        }
+                        idx += inside.len();
+                        continue;
+                    }
                     let smask = mask.as_ref().map(|m| {
                         if scaled_s {
                             m.transform(s, s, 0.0, 0.0)
@@ -1039,10 +1056,14 @@ impl SoftwareRenderer {
                         }
                     });
                     self.fb.push_layer(lr, sb, *opacity, *blend, smask);
-                    layer_ops.push((effects.to_ops(s), Some(to_geo(px_to_rect(lr)))));
+                    // The layer starts a clip scope of its own: its effects read past the damage and the outer clips,
+                    // which cut only what it puts back.
+                    layer_ops.push((effects.to_ops(s), clip_stack.len()));
+                    clip_stack.push((to_geo(px_to_rect(lr)), false));
                 }
                 PaintCmd::PopLayer => {
-                    if let Some((ops, _)) = layer_ops.pop() {
+                    if let Some((ops, outside)) = layer_ops.pop() {
+                        clip_stack.truncate(outside);
                         self.fb.pop_layer(&ops);
                     }
                 }
@@ -1250,6 +1271,15 @@ impl SoftwareRenderer {
                     let (tx, ty) = (offset[0] * s, offset[1] * s);
                     let xform = scaled_s || tx != 0.0 || ty != 0.0;
                     for draw in draws.iter() {
+                        if let Some(dmg) = base_clip
+                            && layer_ops.is_empty()
+                            && !rects_overlap(
+                                shift_bounds(draw_bounds(draw, s), *offset, s),
+                                to_core(dmg),
+                            )
+                        {
+                            continue;
+                        }
                         if xform {
                             let d = draw.transform(s, s, tx, ty);
                             self.render_draw(&d, clip);
@@ -1894,23 +1924,44 @@ fn hash_records(recs: &[CmdRec], scale: f32, w: u32, h: u32, clear: [f32; 4]) ->
     hsh.finish()
 }
 
+/// How many commands follow a `PushLayer` up to and with its `PopLayer`.
+fn layer_len(after: &[PaintCmd]) -> usize {
+    let mut open = 1usize;
+    for (i, cmd) in after.iter().enumerate() {
+        match cmd {
+            PaintCmd::PushLayer { .. } => open += 1,
+            PaintCmd::PopLayer => open -= 1,
+            _ => {}
+        }
+        if open == 0 {
+            return i + 1;
+        }
+    }
+    after.len()
+}
+
 fn find_opaque_cover(cmds: &[PaintCmd], s: f32, target: Rect) -> Option<(usize, LinearRgba)> {
-    let (mut depth, mut blend, mut best) = (0usize, morf_gpu::BlendMode::SrcOver, None);
+    let (mut nest, mut blend, mut best) = (Nest::default(), morf_gpu::BlendMode::SrcOver, None);
     for (i, cmd) in cmds.iter().enumerate() {
         match cmd {
             PaintCmd::SetBlend(m) => blend = *m,
             PaintCmd::PushClip(_)
             | PaintCmd::PushRoundedClip { .. }
-            | PaintCmd::PushPathClip { .. }
-            | PaintCmd::PushLayer { .. } => depth += 1,
-            PaintCmd::PopClip | PaintCmd::PopLayer => depth = depth.saturating_sub(1),
+            | PaintCmd::PushPathClip { .. } => nest.push(false),
+            PaintCmd::PushLayer { .. } => nest.push(true),
+            PaintCmd::PopClip => {
+                nest.pop_clip();
+            }
+            PaintCmd::PopLayer => {
+                nest.pop_layer();
+            }
             PaintCmd::Quad {
                 rect,
                 radius,
                 fill: Some(Paint::Solid(lin)),
                 stroke: None,
                 ..
-            } if depth == 0
+            } if nest.depth == 0
                 && blend == morf_gpu::BlendMode::SrcOver
                 && lin[3] >= 0.999_99
                 && lin.iter().all(|v| v.is_finite())
@@ -2234,20 +2285,78 @@ fn cmd_bounds(cmd: &PaintCmd, s: f32) -> Option<Rect> {
             max_lines,
             ..
         } => {
-            if *wrap || max_lines.is_some_and(|n| n > 1) || text.contains('\n') {
-                return None;
-            }
             let sz = size_px.max(0.0);
-            let mut abuf = [([0u8; 4], 0.0f32); 5];
-            let ax: &[([u8; 4], f32)] = if *weight != 400 && !axes.iter().any(|(t, _)| t == b"wght")
-            {
-                let n = axes.len().min(4);
-                abuf[..n].copy_from_slice(&axes[..n]);
-                abuf[n] = (*b"wght", f32::from(*weight));
-                &abuf[..=n]
-            } else {
-                axes
-            };
+            let mut abuf = [([0u8; 4], 0.0f32); 4];
+            let axes = &axes[..axes.len().min(abuf.len())];
+            let n = axes.len();
+            let ax: &[([u8; 4], f32)] =
+                if *weight != 400 && n < abuf.len() && !axes.iter().any(|(t, _)| t == b"wght") {
+                    abuf[..n].copy_from_slice(axes);
+                    abuf[n] = (*b"wght", f32::from(*weight));
+                    &abuf[..=n]
+                } else {
+                    axes
+                };
+            let srect = [rect.x * s, rect.y * s, rect.w * s, rect.h * s];
+            let ssz = (sz * s).max(1.0);
+            if font.is_none() || *wrap || max_lines.is_some() || text.contains('\n') {
+                // Breaks the lines as the painters do, at the size they paint.
+                let metrics = LineMetrics::for_face(font.as_deref(), ssz);
+                let width = |line: &str| {
+                    font.as_deref().map_or_else(
+                        || FallbackLineMetrics::measure_width(line, ssz),
+                        |f| {
+                            crate::dsl::measure_text_with_face_and_features(
+                                Some(f),
+                                line,
+                                ssz,
+                                ax,
+                                features,
+                            )
+                            .w
+                        },
+                    )
+                };
+                let (mut lines, mut widest) = (0usize, 0.0f32);
+                let (mut top, mut bottom) = (srect[1], srect[1]);
+                for_each_text_line(
+                    text,
+                    srect,
+                    *wrap,
+                    *max_lines,
+                    &metrics,
+                    None,
+                    width,
+                    |_, _, line, line_y, _| {
+                        (lines, widest) = (lines + 1, widest.max(width(line)));
+                        (top, bottom) = (top.min(line_y), bottom.max(line_y + metrics.line_h));
+                        if font.is_none() {
+                            // The built-in glyphs stop shrinking before the lines do.
+                            let m = FallbackLineMetrics::for_line(line_y, ssz);
+                            (top, bottom) = (
+                                top.min(m.dst_y as f32),
+                                bottom.max(m.dst_y as f32 + m.gh as f32),
+                            );
+                        }
+                    },
+                );
+                let block = Rect {
+                    x: srect[0],
+                    y: top,
+                    w: widest,
+                    h: bottom - top,
+                };
+                let [x, y, w, h] = text_ink_bounds(
+                    srect,
+                    (*align).into(),
+                    false,
+                    widest,
+                    lines,
+                    font.as_deref(),
+                    ssz,
+                );
+                return Some(union_rect(block, Rect { x, y, w, h }));
+            }
             let m = crate::dsl::measure_text_with_face_and_features(
                 font.as_deref(),
                 text.as_str(),
@@ -2255,8 +2364,6 @@ fn cmd_bounds(cmd: &PaintCmd, s: f32) -> Option<Rect> {
                 ax,
                 features,
             );
-            let srect = [rect.x * s, rect.y * s, rect.w * s, rect.h * s];
-            let ssz = (sz * s).max(1.0);
             let b = text_ink_bounds(
                 srect,
                 (*align).into(),
@@ -2287,24 +2394,36 @@ fn cmd_bounds(cmd: &PaintCmd, s: f32) -> Option<Rect> {
 
 /// One command's diff record: content hash, device-px bounds at the diff scale, and what the diff must know.
 #[derive(Debug, Clone, Copy)]
-struct CmdRec {
-    hash: u64,
-    bounds: Option<Rect>,
-    kind: RecKind,
+pub(crate) struct CmdRec {
+    pub(crate) hash: u64,
+    pub(crate) bounds: Option<Rect>,
+    pub(crate) kind: RecKind,
+}
+/// A rounded rect whose look away from its edges depends on `style` alone, so a new `rect` with the same style
+/// changes only the strips and corners that moved. `edge` and `corner` reach inward from the rect, in device px.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Shape {
+    pub(crate) style: u64,
+    pub(crate) rect: Rect,
+    pub(crate) edge: f32,
+    pub(crate) corner: f32,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum RecKind {
+pub(crate) enum RecKind {
     Other,
-    Text,
     /// `BackdropBlur`/`BackdropEffect` with device-px reach (`u32::MAX` = non-finite -> escalate to full).
     Blur(u32),
-    Push(Rect),
+    /// A clip: the px it can show, and its shape.
+    Push(Rect, Shape),
     Pop,
-    PushLayer(Rect),
+    /// A layer's bounds and how far its effects spread a change, in device px.
+    PushLayer(Rect, f32),
     PopLayer,
     Blend(morf_gpu::BlendMode),
-    /// A solid quad: style hash, device-px rect, `[edge, corner]` inward reach, and whether it has a stroke.
-    Rect(u64, Rect, [f32; 2], bool),
+    /// A solid quad and whether it has a stroke.
+    Rect(Shape, bool),
+    /// A canvas: its place in this frame's [`DrawLists`] and its offset.
+    Draws(u32, [f32; 2]),
 }
 
 /// Cached local-space diff data for one keyed drawing id (scale-independent `local_hash`, plus `local_bounds`
@@ -2330,12 +2449,12 @@ struct DrawnSpan {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct CachedGroup {
-    start: usize,
-    len: usize,
-    bounds_bits: [u32; 4],
-    hash: u64,
-    balanced: bool,
+pub(crate) struct CachedGroup {
+    pub(crate) start: usize,
+    pub(crate) len: usize,
+    pub(crate) bounds_bits: [u32; 4],
+    pub(crate) hash: u64,
+    pub(crate) balanced: bool,
 }
 
 #[inline]
@@ -2353,8 +2472,6 @@ fn group_bounds_bits(r: Rect) -> [u32; 4] {
 struct DiffScratch {
     prev: Vec<CmdRec>,
     curr: Vec<CmdRec>,
-    clips: Vec<Rect>,
-    layers: Vec<Rect>,
     spans: Vec<[u32; 4]>,
     /// Each keyed drawing's first record, count, and clip/layer balance in `prev` / `curr`, plus scale.
     prev_drawn: Drawn,
@@ -2384,11 +2501,13 @@ struct DiffScratch {
     curr_meta: Option<(u64, u32, u32, u32, [u32; 4])>,
     same_as_prev: bool,
     /// Scratch unique-hash anchor map for aligned unequal-length diffs (reused across frames).
-    anchors: crate::dsl::FastMap<u64, u32>,
-    p_clips: Vec<(Rect, u64)>,
-    c_clips: Vec<(Rect, u64)>,
-    p_layers: Vec<(Rect, u64)>,
-    c_layers: Vec<(Rect, u64)>,
+    anchors: Anchors,
+    moved: crate::dsl::FastMap<u64, u32>,
+    /// Changed records of an equal-length diff, to tell an edit from a command that moved along the list.
+    changed: Vec<u32>,
+    prev_side: Side,
+    curr_side: Side,
+    lists: DrawLists,
 }
 #[derive(Debug, Default)]
 struct Drawn {
@@ -2396,33 +2515,63 @@ struct Drawn {
     scale: u32,
 }
 
-/// Returns true iff `recs` has balanced `Push`/`Pop` and `PushLayer`/`PopLayer` nesting (depth never drops
-/// below 0 and ends at 0) and ends in neutral `SrcOver` blend mode, so skipping the entire span from a
+/// The kinds of the open clips and layers. Past 64 levels it may report something open that is not, which only
+/// turns shortcuts off.
+#[derive(Default)]
+struct Nest {
+    /// One bit for each level, innermost lowest: set for a layer.
+    layers: u64,
+    depth: u32,
+}
+
+impl Nest {
+    fn push(&mut self, layer: bool) {
+        (self.layers, self.depth) = (self.layers << 1 | u64::from(layer), self.depth + 1);
+    }
+    /// Closes the innermost clip of the innermost layer; `false` when that layer has none.
+    fn pop_clip(&mut self) -> bool {
+        let open = self.depth > 0 && self.layers & 1 == 0;
+        if open {
+            (self.layers, self.depth) = (self.layers >> 1, self.depth - 1);
+        }
+        open
+    }
+    /// Closes the innermost layer and the clips left open in it; `false` when it was not the innermost level.
+    fn pop_layer(&mut self) -> bool {
+        if self.layers == 0 {
+            return false;
+        }
+        let levels = self.layers.trailing_zeros() + 1;
+        self.layers = self.layers.checked_shr(levels).unwrap_or(0);
+        self.depth -= levels;
+        levels == 1
+    }
+}
+
+/// Returns true iff each `Push`/`Pop` and `PushLayer`/`PopLayer` pair in `recs` is closed inside the pair around it
+/// and `recs` ends in neutral `SrcOver` blend mode, so skipping the entire span from a
 /// neutral state leaves the caller's clip, layer, and blend state unchanged.
 fn is_stack_balanced(recs: &[CmdRec]) -> bool {
-    let (mut clip_depth, mut layer_depth, mut blend) =
-        (0isize, 0isize, morf_gpu::BlendMode::SrcOver);
+    let (mut nest, mut blend) = (Nest::default(), morf_gpu::BlendMode::SrcOver);
     for r in recs {
-        match r.kind {
-            RecKind::Push(_) => clip_depth += 1,
-            RecKind::Pop => {
-                clip_depth -= 1;
-                if clip_depth < 0 {
-                    return false;
-                }
+        let paired = match r.kind {
+            RecKind::Push(..) | RecKind::PushLayer(..) => {
+                nest.push(matches!(r.kind, RecKind::PushLayer(..)));
+                true
             }
-            RecKind::PushLayer(_) => layer_depth += 1,
-            RecKind::PopLayer => {
-                layer_depth -= 1;
-                if layer_depth < 0 {
-                    return false;
-                }
+            RecKind::Pop => nest.pop_clip(),
+            RecKind::PopLayer => nest.pop_layer(),
+            RecKind::Blend(m) => {
+                blend = m;
+                true
             }
-            RecKind::Blend(m) => blend = m,
-            _ => {}
+            _ => true,
+        };
+        if !paired {
+            return false;
         }
     }
-    clip_depth == 0 && layer_depth == 0 && blend == morf_gpu::BlendMode::SrcOver
+    nest.depth == 0 && blend == morf_gpu::BlendMode::SrcOver
 }
 
 fn hash_draws_local(draws: &[Draw]) -> u64 {
@@ -2437,7 +2586,7 @@ fn hash_draws_at(local_hash: u64, offset: [f32; 2]) -> u64 {
     hsh.f32s(&offset);
     hsh.finish()
 }
-fn draw_bounds(d: &Draw, s: f32) -> Rect {
+pub(crate) fn draw_bounds(d: &Draw, s: f32) -> Rect {
     let exp = |r: Rect, pad: f32| Rect {
         x: r.x * s - pad,
         y: r.y * s - pad,
@@ -2489,7 +2638,7 @@ fn draws_bounds_local(draws: &[Draw], s: f32) -> Rect {
     })
 }
 #[inline]
-fn shift_bounds(b: Rect, offset: [f32; 2], s: f32) -> Rect {
+pub(crate) fn shift_bounds(b: Rect, offset: [f32; 2], s: f32) -> Rect {
     if b.w <= 0.0 || b.h <= 0.0 {
         b
     } else {
@@ -2510,12 +2659,35 @@ fn cmd_rec(c: &PaintCmd, s: f32) -> CmdRec {
         w: ((r.x + r.w) * s).ceil() - (r.x * s).floor(),
         h: ((r.y + r.h) * s).ceil() - (r.y * s).floor(),
     };
-    let bounds = cmd_bounds(c, s);
+    let scaled = |r: Rect| Rect {
+        x: r.x * s,
+        y: r.y * s,
+        w: r.w * s,
+        h: r.h * s,
+    };
+    // Both backends soften a clip's edge over at most the px beside it.
+    let clip_shape = |rect, style, corner: f32| Shape {
+        style,
+        rect,
+        edge: 2.0,
+        corner: 2.0 + corner,
+    };
+    // As painted: a radius never passes half the short side, so a resize that changes it is a new style.
+    let radii = |r: Rect, radius: &[f32; 4]| {
+        let most = r.w.max(0.0).min(r.h.max(0.0)) * 0.5;
+        radius.map(|v| {
+            if v.is_finite() {
+                v.clamp(0.0, most)
+            } else {
+                0.0
+            }
+        })
+    };
+    let (hash, bounds) = (hash_cmd(c), cmd_bounds(c, s));
     CmdRec {
-        hash: hash_cmd(c),
+        hash,
         bounds,
         kind: match c {
-            PaintCmd::Text { .. } => RecKind::Text,
             PaintCmd::BackdropBlur { blur_px, .. } => {
                 let r = morf_gpu::blur_reach_px(*blur_px * s);
                 let reach = if r.is_finite() && r >= 0.0 {
@@ -2535,15 +2707,32 @@ fn cmd_rec(c: &PaintCmd, s: f32) -> CmdRec {
                 RecKind::Blur(reach)
             }
             PaintCmd::PopClip => RecKind::Pop,
-            PaintCmd::PushClip(r) => RecKind::Push(Rect {
-                x: r.x * s,
-                y: r.y * s,
-                w: r.w * s,
-                h: r.h * s,
-            }),
-            PaintCmd::PushRoundedClip { rect: r, .. } => RecKind::Push(snapped(*r)),
-            PaintCmd::PushPathClip { path, .. } => RecKind::Push(snapped(to_core(path.bounds()))),
-            PaintCmd::PushLayer { .. } => RecKind::PushLayer(bounds.unwrap_or_default()),
+            PaintCmd::PushClip(r) => {
+                let rect = scaled(*r);
+                RecKind::Push(rect, clip_shape(rect, 0, 0.0))
+            }
+            PaintCmd::PushRoundedClip {
+                rect,
+                radius,
+                squircle_n,
+            } => {
+                let radius = radii(*rect, radius);
+                let mut h = Mix64::new();
+                h.f32s(&radius);
+                h.f32(*squircle_n);
+                let corner = radius.iter().fold(0.0f32, |m, v| m.max(*v)) * s;
+                RecKind::Push(
+                    snapped(*rect),
+                    clip_shape(scaled(*rect), h.finish(), corner),
+                )
+            }
+            PaintCmd::PushPathClip { path, .. } => {
+                let rect = snapped(to_core(path.bounds()));
+                RecKind::Push(rect, clip_shape(rect, hash, 0.0))
+            }
+            PaintCmd::PushLayer { effects, .. } => {
+                RecKind::PushLayer(bounds.unwrap_or_default(), effects.spread_px(s))
+            }
             PaintCmd::PopLayer => RecKind::PopLayer,
             PaintCmd::SetBlend(m) => RecKind::Blend(*m),
             PaintCmd::Quad {
@@ -2556,27 +2745,22 @@ fn cmd_rec(c: &PaintCmd, s: f32) -> CmdRec {
                 b.align == BorderAlign::Inside && matches!(b.paint, Paint::Solid(_))
             }) =>
             {
+                let radius = radii(*r, radius);
                 let mut h = Mix64::new();
                 h.paint(p);
-                h.f32s(radius);
+                h.f32s(&radius);
                 h.f32(*squircle_n);
                 h.opt_border(stroke.as_ref());
                 let edge = 2.0 + stroke.as_ref().map_or(0.0, |b| (b.width * s).max(0.0));
-                RecKind::Rect(
-                    h.finish(),
-                    Rect {
-                        x: r.x * s,
-                        y: r.y * s,
-                        w: r.w * s,
-                        h: r.h * s,
-                    },
-                    [
-                        edge,
-                        edge + radius.iter().fold(0.0f32, |m, v| m.max(*v)) * s,
-                    ],
-                    stroke.is_some(),
-                )
+                let shape = Shape {
+                    style: h.finish(),
+                    rect: scaled(*r),
+                    edge,
+                    corner: edge + radius.iter().fold(0.0f32, |m, v| m.max(*v)) * s,
+                };
+                RecKind::Rect(shape, stroke.is_some())
             }
+            PaintCmd::Draws { offset, .. } => RecKind::Draws(0, *offset),
             _ => RecKind::Other,
         },
     }
@@ -2613,8 +2797,10 @@ impl DiffScratch {
             prev_meta,
             curr_meta,
             same_as_prev,
+            lists,
             ..
         } = self;
+        lists.curr.clear();
         *same_as_prev = false;
         curr_drawn.scale = sb;
         curr_drawn.at.clear();
@@ -2658,7 +2844,7 @@ impl DiffScratch {
                 let rec = CmdRec {
                     hash: hash_draws_at(local_hash, *offset),
                     bounds: Some(shift_bounds(local_bounds, *offset, s)),
-                    kind: RecKind::Other,
+                    kind: RecKind::Draws(0, *offset),
                 };
                 copies.push((k.start, 1, SpanReuse::Ready(rec)));
                 continue;
@@ -2807,6 +2993,13 @@ impl DiffScratch {
             i = start + len;
         }
         curr.extend(cmds[i..].iter().map(|c| cmd_rec(c, s)));
+        // Also for records copied from the last frame, whose place was in that frame's list.
+        for (r, c) in curr.iter_mut().zip(cmds) {
+            if let (RecKind::Draws(at, _), PaintCmd::Draws { draws, .. }) = (&mut r.kind, c) {
+                *at = lists.curr.len() as u32;
+                lists.curr.push(Arc::clone(draws));
+            }
+        }
         for (drawing, start, len) in pending_balance.drain(..) {
             if let Some(span) = curr_drawn.at.get_mut(&drawing)
                 && span.start == start
@@ -2844,6 +3037,7 @@ impl DiffScratch {
         std::mem::swap(&mut self.prev, &mut self.curr);
         std::mem::swap(&mut self.prev_drawn, &mut self.curr_drawn);
         std::mem::swap(&mut self.prev_groups, &mut self.curr_groups);
+        std::mem::swap(&mut self.lists.prev, &mut self.lists.curr);
         self.prev_group_map.clear();
         for (i, g) in self.prev_groups.iter().enumerate() {
             if g.balanced && g.hash != 0 {
@@ -2859,6 +3053,7 @@ impl DiffScratch {
     fn forget(&mut self) {
         self.prev.clear();
         self.prev_drawn.at.clear();
+        self.lists.prev.clear();
         self.prev_groups.clear();
         self.prev_group_map.clear();
         self.unchanged_spans.clear();
@@ -2872,12 +3067,18 @@ impl DiffScratch {
     /// ratio reaches `0.75`.
     fn expand_blur_damage(&mut self, grid: &mut TileGrid, vw: u32, vh: u32) -> bool {
         self.blur_scratch.clear();
-        for c in self.curr.iter().chain(&self.prev) {
+        let side = &mut self.curr_side;
+        for (i, c) in self.curr.iter().chain(&self.prev).enumerate() {
+            if i == 0 || i == self.curr.len() {
+                side.clear();
+            }
+            side.step(c, 0);
             if let RecKind::Blur(reach) = c.kind {
                 if reach == u32::MAX {
                     return false;
                 }
-                let Some(b) = c.bounds else {
+                // What it reads inside a spreading layer comes out anywhere in that layer.
+                let Some(b) = side.spreading_layer().or(c.bounds) else {
                     return false;
                 };
                 if !(b.x.is_finite() && b.y.is_finite() && b.w.is_finite() && b.h.is_finite()) {
@@ -2899,24 +3100,15 @@ impl DiffScratch {
     /// outside any clip, or `None` when the frame must be repainted in full.
     fn tile_damage_aligned(&mut self, grid: &mut TileGrid, vw: u32, vh: u32) -> Option<usize> {
         grid.clear();
-        self.clips.clear();
-        let vp = px_to_rect([0, 0, vw, vh]);
         let min_len = self.prev.len().min(self.curr.len());
-        let (mut c_dep, mut l_dep, mut blend, mut prefix) =
-            (0usize, 0usize, morf_gpu::BlendMode::SrcOver, 0usize);
-        for i in 0..min_len {
-            if self.prev[i].hash != self.curr[i].hash {
+        let mut prefix = 0usize;
+        self.curr_side.clear();
+        for (i, (a, b)) in self.prev.iter().zip(&self.curr).enumerate() {
+            if a.hash != b.hash {
                 break;
             }
-            match self.curr[i].kind {
-                RecKind::Push(_) => c_dep += 1,
-                RecKind::Pop => c_dep = c_dep.saturating_sub(1),
-                RecKind::PushLayer(_) => l_dep += 1,
-                RecKind::PopLayer => l_dep = l_dep.saturating_sub(1),
-                RecKind::Blend(m) => blend = m,
-                _ => {}
-            }
-            if c_dep == 0 && l_dep == 0 && blend == morf_gpu::BlendMode::SrcOver {
+            self.curr_side.step(b, b.hash);
+            if self.curr_side.is_neutral() {
                 prefix = i + 1;
             }
         }
@@ -2932,14 +3124,14 @@ impl DiffScratch {
             }
             match b.kind {
                 RecKind::Pop => rc_dep += 1,
-                RecKind::Push(_) => {
+                RecKind::Push(..) => {
                     rc_dep -= 1;
                     if rc_dep < 0 {
                         break;
                     }
                 }
                 RecKind::PopLayer => rl_dep += 1,
-                RecKind::PushLayer(_) => {
+                RecKind::PushLayer(..) => {
                     rl_dep -= 1;
                     if rl_dep < 0 {
                         break;
@@ -2954,13 +3146,6 @@ impl DiffScratch {
         let (prev_end, curr_end) = (self.prev.len() - suffix, self.curr.len() - suffix);
         let p_slice = &self.prev[prefix..prev_end];
         let c_slice = &self.curr[prefix..curr_end];
-        self.anchors.clear();
-        for (ci, c) in c_slice.iter().enumerate() {
-            self.anchors
-                .entry(c.hash)
-                .and_modify(|slot| *slot = u32::MAX)
-                .or_insert(ci as u32);
-        }
         self.curr_group_anchors.clear();
         for (idx, cg) in self.curr_groups.iter().enumerate() {
             if cg.balanced
@@ -2974,224 +3159,24 @@ impl DiffScratch {
                     .or_insert(idx);
             }
         }
-        self.p_clips.clear();
-        self.c_clips.clear();
-        self.p_layers.clear();
-        self.c_layers.clear();
-        let p_clips = &mut self.p_clips;
-        let c_clips = &mut self.c_clips;
-        let p_layers = &mut self.p_layers;
-        let c_layers = &mut self.c_layers;
-        let (mut p_blend, mut c_blend) =
-            (morf_gpu::BlendMode::SrcOver, morf_gpu::BlendMode::SrcOver);
-        let step_stacks = |c: &CmdRec,
-                           clips: &mut Vec<(Rect, u64)>,
-                           layers: &mut Vec<(Rect, u64)>,
-                           blend: &mut morf_gpu::BlendMode| {
-            match c.kind {
-                RecKind::Push(sr) => {
-                    let next = clips.last().map_or(sr, |&(p, _)| intersect_core(p, sr));
-                    clips.push((next, c.hash));
-                }
-                RecKind::Pop => {
-                    clips.pop();
-                }
-                RecKind::PushLayer(lr) => {
-                    let next = layers.last().map_or(lr, |&(p, _)| union_rect(p, lr));
-                    layers.push((next, c.hash));
-                }
-                RecKind::PopLayer => {
-                    layers.pop();
-                }
-                RecKind::Blend(m) => *blend = m,
-                _ => {}
-            }
+        let groups = Groups {
+            prev: &self.prev_groups,
+            curr: &self.curr_groups,
+            at: &self.curr_group_anchors,
+            base: prefix,
         };
-        let consume_unmatched = |c: &CmdRec,
-                                 clips: &mut Vec<(Rect, u64)>,
-                                 layers: &mut Vec<(Rect, u64)>,
-                                 grid: &mut TileGrid|
-         -> Option<()> {
-            match c.kind {
-                RecKind::Push(sr) => {
-                    let next = clips.last().map_or(sr, |&(p, _)| intersect_core(p, sr));
-                    clips.push((next, c.hash));
-                }
-                RecKind::Pop => {
-                    clips.pop();
-                }
-                RecKind::PushLayer(lr) => {
-                    let clip = clips.last().map_or(vp, |&(p, _)| p);
-                    let r = intersect_core(lr, clip);
-                    if r.w > 0.0 && r.h > 0.0 {
-                        let px = to_px_rect(r, vw, vh);
-                        if px[2] > 0 && px[3] > 0 {
-                            grid.mark_rect(px);
-                        }
-                    }
-                    let next = layers.last().map_or(lr, |&(p, _)| union_rect(p, lr));
-                    layers.push((next, c.hash));
-                }
-                RecKind::PopLayer => {
-                    layers.pop();
-                }
-                _ => {
-                    let clip = clips.last().map_or(vp, |&(p, _)| p);
-                    let r = if !layers.is_empty() {
-                        intersect_core(layers[0].0, clip)
-                    } else {
-                        intersect_core(
-                            c.bounds.or_else(|| {
-                                (!clips.is_empty() && c.kind == RecKind::Text).then_some(clip)
-                            })?,
-                            clip,
-                        )
-                    };
-                    if r.w > 0.0 && r.h > 0.0 {
-                        let px = to_px_rect(r, vw, vh);
-                        if px[2] > 0 && px[3] > 0 {
-                            grid.mark_rect(px);
-                        }
-                    }
-                }
-            }
-            Some(())
+        self.prev_side.clear();
+        self.curr_side.clear();
+        let mut walk = Walk {
+            grid,
+            size: [vw, vh],
+            scale: f32::from_bits(self.curr_drawn.scale),
+            prev: &mut self.prev_side,
+            curr: &mut self.curr_side,
+            lists: &mut self.lists,
         };
-        let (mut pi, mut ci) = (0usize, 0usize);
-        let mut pg_cursor = self.prev_groups.partition_point(|g| g.start < prefix);
-        while pi < p_slice.len() || ci < c_slice.len() {
-            while pg_cursor < self.prev_groups.len()
-                && self.prev_groups[pg_cursor].start < prefix + pi
-            {
-                pg_cursor += 1;
-            }
-            // O(1) balanced GroupSpan skip when both cursors sit at identical matched groups.
-            if p_clips == c_clips
-                && p_layers == c_layers
-                && p_blend == morf_gpu::BlendMode::SrcOver
-                && c_blend == morf_gpu::BlendMode::SrcOver
-                && let Some(&pg) = self.prev_groups.get(pg_cursor)
-                && pg.balanced
-                && pg.hash != 0
-                && pg.start == prefix + pi
-                && pi + pg.len <= p_slice.len()
-                && let Some(&cg_idx) = self.curr_group_anchors.get(&pg.hash)
-                && cg_idx != usize::MAX
-            {
-                let cg = self.curr_groups[cg_idx];
-                if cg.start == prefix + ci
-                    && cg.len == pg.len
-                    && cg.bounds_bits == pg.bounds_bits
-                    && ci + cg.len <= c_slice.len()
-                {
-                    pi += pg.len;
-                    ci += cg.len;
-                    pg_cursor += 1;
-                    continue;
-                }
-            }
-            if pi < p_slice.len()
-                && ci < c_slice.len()
-                && p_slice[pi].hash == c_slice[ci].hash
-                && p_clips == c_clips
-                && p_layers == c_layers
-                && p_blend == c_blend
-            {
-                step_stacks(&p_slice[pi], p_clips, p_layers, &mut p_blend);
-                step_stacks(&c_slice[ci], c_clips, c_layers, &mut c_blend);
-                pi += 1;
-                ci += 1;
-                continue;
-            }
-            let mut best: Option<(usize, usize)> = None;
-            let mut best_cost = usize::MAX;
-            const MAX_ANCHOR_SCAN: usize = 256;
-            let scan_end = p_slice.len().min(pi.saturating_add(MAX_ANCHOR_SCAN));
-            let mut p = pi;
-            while p < scan_end && (p - pi) < best_cost {
-                if let Some(&ca_u32) = self.anchors.get(&p_slice[p].hash)
-                    && ca_u32 != u32::MAX
-                {
-                    let ca = ca_u32 as usize;
-                    if ca >= ci && (p > pi || ca > ci) {
-                        let cost = (p - pi) + (ca - ci);
-                        if cost < best_cost {
-                            best_cost = cost;
-                            best = Some((p, ca));
-                        }
-                    }
-                }
-                p += 1;
-            }
-            // Group-aligned anchor synchronization: bridges >256-command insertions/deletions
-            // without linear tail blowup by scanning O(groups) instead of O(commands).
-            const MAX_GROUP_ANCHOR_SCAN: usize = 256;
-            let g_end = self
-                .prev_groups
-                .len()
-                .min(pg_cursor.saturating_add(MAX_GROUP_ANCHOR_SCAN));
-            for pg in &self.prev_groups[pg_cursor..g_end] {
-                if !pg.balanced
-                    || pg.hash == 0
-                    || pg.start < prefix + pi
-                    || pg.start.saturating_add(pg.len) > prev_end
-                {
-                    continue;
-                }
-                let pa = pg.start - prefix;
-                if pa - pi >= best_cost {
-                    break;
-                }
-                if let Some(&cg_idx) = self.curr_group_anchors.get(&pg.hash)
-                    && cg_idx != usize::MAX
-                {
-                    let cg = self.curr_groups[cg_idx];
-                    if cg.len == pg.len
-                        && cg.bounds_bits == pg.bounds_bits
-                        && cg.start >= prefix + ci
-                    {
-                        let ca = cg.start - prefix;
-                        if pa > pi || ca > ci {
-                            let cost = (pa - pi) + (ca - ci);
-                            if cost < best_cost {
-                                best_cost = cost;
-                                best = Some((pa, ca));
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some((pa, ca)) = best {
-                while pi < pa {
-                    consume_unmatched(&p_slice[pi], p_clips, p_layers, grid)?;
-                    pi += 1;
-                }
-                while ci < ca {
-                    consume_unmatched(&c_slice[ci], c_clips, c_layers, grid)?;
-                    ci += 1;
-                }
-            } else if pi < p_slice.len()
-                && ci < c_slice.len()
-                && p_slice[pi].hash == c_slice[ci].hash
-            {
-                consume_unmatched(&p_slice[pi], p_clips, p_layers, grid)?;
-                consume_unmatched(&c_slice[ci], c_clips, c_layers, grid)?;
-                pi += 1;
-                ci += 1;
-            } else {
-                while pi < p_slice.len() {
-                    consume_unmatched(&p_slice[pi], p_clips, p_layers, grid)?;
-                    pi += 1;
-                }
-                while ci < c_slice.len() {
-                    consume_unmatched(&c_slice[ci], c_clips, c_layers, grid)?;
-                    ci += 1;
-                }
-            }
-        }
-        if p_blend != c_blend {
-            return None;
-        }
+        walk.align(p_slice, c_slice, &mut self.anchors, Some(&groups))?;
+        walk.tail(&self.prev[prev_end..], &self.curr[curr_end..])?;
         self.expand_blur_damage(grid, vw, vh).then_some(prefix)
     }
 
@@ -3203,18 +3188,17 @@ impl DiffScratch {
             return self.tile_damage_aligned(grid, vw, vh);
         }
         grid.clear();
-        self.clips.clear();
-        self.layers.clear();
-        let vp = px_to_rect([0, 0, vw, vh]);
-        let (mut first_diff, mut safe_prefix, mut blend) =
-            (None, 0usize, morf_gpu::BlendMode::SrcOver);
-        let mut mark = |r: Rect| {
-            if r.w > 0.0 && r.h > 0.0 {
-                let px = to_px_rect(r, vw, vh);
-                if px[2] > 0 && px[3] > 0 {
-                    grid.mark_rect(px);
-                }
-            }
+        self.prev_side.clear();
+        self.curr_side.clear();
+        self.changed.clear();
+        let mut safe_prefix = 0usize;
+        let mut walk = Walk {
+            grid,
+            size: [vw, vh],
+            scale: f32::from_bits(self.curr_drawn.scale),
+            prev: &mut self.prev_side,
+            curr: &mut self.curr_side,
+            lists: &mut self.lists,
         };
         #[cfg(test)]
         {
@@ -3233,13 +3217,13 @@ impl DiffScratch {
             {
                 span_idx += 1;
             }
+            if self.changed.is_empty() && walk.curr.is_neutral() {
+                safe_prefix = i;
+            }
             if let Some(&(s_start, s_end)) = self.unchanged_spans.get(span_idx)
                 && i == s_start
-                && blend == morf_gpu::BlendMode::SrcOver
+                && walk.curr.blend == morf_gpu::BlendMode::SrcOver
             {
-                if first_diff.is_none() && self.clips.is_empty() && self.layers.is_empty() {
-                    safe_prefix = i;
-                }
                 #[cfg(test)]
                 {
                     self.skipped_records += s_end - s_start;
@@ -3248,94 +3232,30 @@ impl DiffScratch {
                 span_idx += 1;
                 continue;
             }
-            let a = &self.prev[i];
-            let b = &self.curr[i];
-            if first_diff.is_none() {
-                if self.clips.is_empty()
-                    && self.layers.is_empty()
-                    && blend == morf_gpu::BlendMode::SrcOver
-                {
-                    safe_prefix = i;
+            let (a, b) = (&self.prev[i], &self.curr[i]);
+            if a.hash == b.hash {
+                walk.step(a, b);
+            } else {
+                self.changed.push(i as u32);
+                if !walk.pair(a, b) {
+                    shifted = true;
+                    break;
                 }
-                if a.hash != b.hash {
-                    first_diff = Some(i);
-                }
-            }
-            if a.hash != b.hash {
-                let clip = self.clips.last().copied().unwrap_or(vp);
-                if !self.layers.is_empty() {
-                    mark(intersect_core(self.layers[0], clip));
-                } else if let (RecKind::Rect(ka, ra, [e, c], stroked), RecKind::Rect(kb, rb, _, _)) =
-                    (a.kind, b.kind)
-                    && ka == kb
-                    && (!stroked || (ra.x == rb.x && ra.y == rb.y))
-                {
-                    let corners = |r: Rect| {
-                        [
-                            (r.x, r.y),
-                            (r.x + r.w - c, r.y),
-                            (r.x, r.y + r.h - c),
-                            (r.x + r.w - c, r.y + r.h - c),
-                        ]
-                        .map(|(x, y)| Rect { x, y, w: c, h: c })
-                    };
-                    let moved = corners(ra)
-                        .into_iter()
-                        .zip(corners(rb))
-                        .filter(|(p, q)| p != q)
-                        .flat_map(|(p, q)| [p, q]);
-                    for d in rect_minus(ra, rb).chain(rect_minus(rb, ra)).chain(moved) {
-                        mark(intersect_core(
-                            Rect {
-                                x: d.x - e,
-                                y: d.y - e,
-                                w: d.w + 2.0 * e,
-                                h: d.h + 2.0 * e,
-                            },
-                            clip,
-                        ));
-                    }
-                } else if let (RecKind::Push(ra), RecKind::Push(rb)) = (a.kind, b.kind) {
-                    mark(intersect_core(ra, clip));
-                    mark(intersect_core(rb, clip));
-                } else {
-                    for c in [a, b] {
-                        let Some(bnds) = c.bounds.or_else(|| {
-                            (!self.clips.is_empty() && c.kind == RecKind::Text).then_some(clip)
-                        }) else {
-                            shifted = true;
-                            break;
-                        };
-                        mark(intersect_core(bnds, clip));
-                    }
-                    if shifted {
-                        break;
-                    }
-                }
-            }
-            match b.kind {
-                RecKind::Push(sr) => self.clips.push(
-                    self.clips
-                        .last()
-                        .copied()
-                        .map_or(sr, |c| intersect_core(c, sr)),
-                ),
-                RecKind::Pop => {
-                    self.clips.pop();
-                }
-                RecKind::PushLayer(lr) => self.layers.push(
-                    self.layers
-                        .last()
-                        .copied()
-                        .map_or(lr, |p| union_rect(p, lr)),
-                ),
-                RecKind::PopLayer => {
-                    self.layers.pop();
-                }
-                RecKind::Blend(m) => blend = m,
-                _ => {}
             }
             i += 1;
+        }
+        // The same command at another index moved along the list: everything between was compared with a neighbour.
+        if !shifted && self.changed.len() > 1 {
+            self.moved.clear();
+            self.moved.extend(
+                self.changed
+                    .iter()
+                    .map(|&i| (self.prev[i as usize].hash, i)),
+            );
+            shifted = self
+                .changed
+                .iter()
+                .any(|&i| self.moved.contains_key(&self.curr[i as usize].hash));
         }
         if shifted || grid.dirty_ratio() >= 0.75 {
             return self.tile_damage_aligned(grid, vw, vh);
@@ -3371,7 +3291,7 @@ fn to_geo(r: Rect) -> morf_geometry::Rect {
     }
 }
 #[inline]
-fn to_px_rect(r: Rect, vw: u32, vh: u32) -> [u32; 4] {
+pub(crate) fn to_px_rect(r: Rect, vw: u32, vh: u32) -> [u32; 4] {
     let (x0, y0, x1, y1) = (
         (r.x.floor().max(0.0) as u32).min(vw),
         (r.y.floor().max(0.0) as u32).min(vh),
@@ -3381,7 +3301,7 @@ fn to_px_rect(r: Rect, vw: u32, vh: u32) -> [u32; 4] {
     [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
 }
 /// `a` minus `b`, as up to four rects (above, below, left, right of `b`'s rows); empty ones are dropped.
-fn rect_minus(a: Rect, b: Rect) -> impl Iterator<Item = Rect> {
+pub(crate) fn rect_minus(a: Rect, b: Rect) -> impl Iterator<Item = Rect> {
     let (ax1, ay1, bx1, by1) = (a.x + a.w, a.y + a.h, b.x + b.w, b.y + b.h);
     let (my0, my1) = (a.y.max(b.y), ay1.min(by1));
     [
