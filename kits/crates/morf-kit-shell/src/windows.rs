@@ -195,6 +195,12 @@ impl<P: Pages> ShellWindows<P> {
         self.shared.borrow().shell.active()
     }
 
+    /// Refresh a native page after its backing data changes, without waking
+    /// other windows or redrawing an unchanged page on every host tick.
+    pub fn set_content_revision(&mut self, modal: ShellModal, revision: u64) {
+        self.popups.set_content_revision(modal, revision);
+    }
+
     /// Whether a surface lies over the plugin, and not in a window of its own.
     #[must_use]
     pub fn covers(&self) -> bool {
@@ -399,12 +405,14 @@ mod tests {
     #[derive(Default)]
     struct Tone {
         license_clicks: usize,
+        builds: usize,
     }
     impl Pages for Tone {
         fn tokens(&mut self, _: &mut Ui) -> Tokens {
             Tokens::default()
         }
         fn page<'a>(&'a mut self, ui: &mut Ui, t: &Tokens, modal: ShellModal) -> ShellPage<'a> {
+            self.builds += 1;
             match modal {
                 ShellModal::About => matari::about("TEST TONE", "1.0.0", "A tone.").into(),
                 ShellModal::Diagnostics => DiagnosticsModal::new("Diagnostics", None, &[]).into(),
@@ -449,6 +457,28 @@ mod tests {
         let host = ShellHost::default();
         let shell = ShellWindows::new("TEST TONE", windows.clone(), host, Tone::default());
         (Harness::new(Plugin(shell), (900, 700)), windows)
+    }
+
+    #[test]
+    fn a_background_revision_refreshes_an_idle_settings_window_once() {
+        let owner = headless_owner(native_caps());
+        let mut manager = PluginWindowManager::new(owner.window_caps());
+        let (mut h, windows) = plugin(native_caps());
+        h.click("open");
+        h.frame(Input::default());
+        assert!(windows.flush_into(&mut manager, &owner));
+        for _ in 0..4 {
+            h.view.0.poll();
+            let _ = manager.tick_all(1. / 60.);
+        }
+        let settled = h.view.0.pages().builds;
+        assert!(settled > 0);
+        h.view.0.set_content_revision(ShellModal::Settings, 7);
+        assert!(manager.tick_all(1. / 60.));
+        assert_eq!(h.view.0.pages().builds, settled + 1);
+        h.view.0.set_content_revision(ShellModal::Settings, 7);
+        let _ = manager.tick_all(1. / 60.);
+        assert_eq!(h.view.0.pages().builds, settled + 1);
     }
 
     /// Each surface gets its own window, which leads on to the others and closes from either side.
