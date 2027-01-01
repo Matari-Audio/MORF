@@ -2832,6 +2832,18 @@ impl VulkanDevice {
         unsafe { d.get_pipeline_cache_data(self.pipeline_cache) }.map_or(0, |v| v.len())
     }
 
+    /// Work that builds the built-in pipelines on the shared device, or `None` once they exist.
+    #[must_use]
+    pub fn core_warmer(&self) -> Option<morf_hal_core::CoreWarmer> {
+        if self.shared.core_warm.is_done() {
+            return None;
+        }
+        let shared = Arc::clone(&self.shared);
+        Some(Box::new(move || {
+            shared.core_warm.run(|| shared.warm_core())
+        }))
+    }
+
     /// Pre-compiles custom fragment shaders into the shared `VkPipelineCache` and persists it to disk so the
     /// first frame using those shaders does not stall on PSO compilation.
     pub fn warm_shaders(&mut self, shaders: &[(u64, &[u32])]) -> Result<(), FfiError> {
@@ -5215,10 +5227,20 @@ impl VulkanDevice {
         };
         let full = record_copy_discards_swapchain(out.area, out.extent, tiles);
         let geom = compute_present_geometry(viewport, out.extent, self.target_cap);
-        let rest = if out.swap.is_some() {
-            vk::ImageLayout::PRESENT_SRC_KHR
+        // An offscreen output can become a render target on the next submit.
+        // Synchronize the layout transition with its attachment load and write.
+        let (rest, rest_access, rest_stage) = if out.swap.is_some() {
+            (
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::AccessFlags::empty(),
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            )
         } else {
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+            (
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            )
         };
         let mut regions = [vk::ImageCopy::default(); 16];
         let mut n = 0usize;
@@ -5305,11 +5327,8 @@ impl VulkanDevice {
                     cmd,
                     out.image,
                     [vk::ImageLayout::TRANSFER_DST_OPTIMAL, rest],
-                    [vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty()],
-                    [
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    ],
+                    [vk::AccessFlags::TRANSFER_WRITE, rest_access],
+                    [vk::PipelineStageFlags::TRANSFER, rest_stage],
                 );
             } else if out.swap.is_some() {
                 if full {
@@ -5335,11 +5354,11 @@ impl VulkanDevice {
                         vk::ImageLayout::UNDEFINED,
                         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     ],
-                    [vk::AccessFlags::empty(), vk::AccessFlags::empty()],
+                    [vk::AccessFlags::empty(), rest_access],
                     [
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                             | vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        rest_stage,
                     ],
                 );
             }
@@ -5422,11 +5441,8 @@ impl VulkanDevice {
             cmd,
             out.image,
             [vk::ImageLayout::TRANSFER_DST_OPTIMAL, rest],
-            [vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty()],
-            [
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-            ],
+            [vk::AccessFlags::TRANSFER_WRITE, rest_access],
+            [vk::PipelineStageFlags::TRANSFER, rest_stage],
         );
         image_barrier(
             d,
@@ -7914,7 +7930,9 @@ impl Drop for VulkanDevice {
                     }
                 }
             }
-            if !self.device_loss.is_lost() {
+            if !self.device_loss.is_lost()
+                && let Some(_idle) = self.shared.core_warm.try_idle()
+            {
                 self.shared.save_pipeline_cache(false);
             }
             if let Some(mut comp) = self.compute.take() {

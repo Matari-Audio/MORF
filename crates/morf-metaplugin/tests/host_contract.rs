@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::thread;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::time::{Duration, Instant};
 
 const TEST_CASE_NAME: &str = "compiled_bundle_vst3_host_contract_gate";

@@ -344,6 +344,11 @@ pub trait GpuDevice {
     /// Pre-compiles custom fragment shaders into the backend's persistent pipeline cache.
     fn warm_shaders(&mut self, shaders: &[GpuShader<'_>]) -> Result<(), FfiError>;
 
+    /// Work that builds every built-in pipeline of the shared device, or `None` once they exist.
+    fn core_warmer(&self) -> Option<crate::shared::CoreWarmer> {
+        None
+    }
+
     /// Registers (or replaces, by id) an atlas texture on this device.
     fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError>;
 
@@ -564,6 +569,7 @@ macro_rules! forward_device_methods {
     () => {
         $crate::forward_device_methods!(@delegate
             tier_label(&self) -> &'static str;
+            core_warmer(&self) -> Option<$crate::shared::CoreWarmer>;
             adapter_name(&self) -> &str;
             adapter_driver_version(&self) -> &str;
             adapter_memory_mb(&self) -> (u64, u64);

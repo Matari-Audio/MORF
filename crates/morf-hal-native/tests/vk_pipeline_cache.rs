@@ -225,3 +225,60 @@ fn lazy_pipeline_compilation_defers_unused_variants() {
 
     GpuPresenter::set_pipeline_cache_dir(None);
 }
+
+#[test]
+fn a_warmed_device_compiles_nothing_for_built_in_drawing() {
+    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    GpuPresenter::set_pipeline_cache_dir(Some(None));
+    let mut p = GpuPresenter::probe();
+    let Some(warm) = p.core_warmer() else {
+        GpuPresenter::set_pipeline_cache_dir(None);
+        assert!(
+            std::env::var_os("MORF_REQUIRE_GPU").is_none(),
+            "MORF_REQUIRE_GPU set but no Vulkan 1.3 hardware adapter"
+        );
+        // silent-skip-ok: no Vulkan 1.3 adapter on this host; MORF_REQUIRE_GPU=1 makes it a failure.
+        return;
+    };
+    std::thread::spawn(warm)
+        .join()
+        .expect("worker")
+        .expect("warm");
+    assert!(p.core_warmer().is_none(), "a warm device has no work left");
+
+    let count = |p: &mut GpuPresenter| p.vulkan_device_mut().expect("vk").compiled_pipeline_count();
+    let frame = |p: &mut GpuPresenter, blue: f32| {
+        let r = p
+            .submit_frame(&GpuFrame {
+                damage: FrameDamage::Full,
+                prims: &[GpuPrimitive {
+                    rect_px: [8.0, 8.0, 64.0, 64.0],
+                    kind_flags_radius: PrimitiveKind::Quad as u32,
+                    style_id: 0,
+                    clip_id: 0,
+                    payload: 0.0,
+                }],
+                styles: &[GpuStyle {
+                    fill_linear: [0.3, 0.6, blue, 1.0],
+                    border_linear: [0.0; 4],
+                    specular_linear: [0.0; 4],
+                }],
+                atlas_uploads: &[],
+                viewport: [128, 128],
+                clear_color: Some([0.05, 0.05, 0.08, 1.0]),
+                shaders: &[],
+            })
+            .expect("frame");
+        assert!(r.hardware_dispatched);
+    };
+    p.set_present_config(Some(PresentConfig {
+        direct: false,
+        bloom_intensity: 0.4,
+        ..PresentConfig::default()
+    }));
+    let warmed = count(&mut p);
+    frame(&mut p, 1.8);
+    // Without a window the output is RGBA, so its present pipeline is the only one missing.
+    assert!(count(&mut p) <= warmed + 1, "{warmed} -> {}", count(&mut p));
+    GpuPresenter::set_pipeline_cache_dir(None);
+}

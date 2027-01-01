@@ -1055,8 +1055,14 @@ impl GpuState {
 /// native surface reattachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GpuSurfaceState {
-    Detached { failed_attempts: u8 },
-    NeedsReattach { attempts: u8 },
+    Detached {
+        failed_attempts: u8,
+    },
+    NeedsReattach {
+        attempts: u8,
+    },
+    /// A worker builds the pipelines; the CPU draws and the GPU is not used. Not a failure.
+    Warming,
     Attached,
 }
 
@@ -1067,10 +1073,13 @@ impl GpuSurfaceState {
     const fn needs_reattach(self) -> bool {
         matches!(self, Self::NeedsReattach { .. })
     }
+    const fn is_warming(self) -> bool {
+        matches!(self, Self::Warming)
+    }
     const fn failed_attempts(self) -> u8 {
         match self {
             Self::Detached { failed_attempts: n } | Self::NeedsReattach { attempts: n } => n,
-            Self::Attached => 0,
+            Self::Warming | Self::Attached => 0,
         }
     }
 }
@@ -1248,6 +1257,14 @@ impl PresentationState {
             && n < MAX_GPU_REATTACH_ATTEMPTS
         {
             self.surface = GpuSurfaceState::NeedsReattach { attempts: n };
+        }
+    }
+    /// The pipelines are ready: the next frame attaches the surface.
+    fn on_warmed(&mut self) {
+        if self.surface.is_warming() {
+            self.surface = GpuSurfaceState::Detached { failed_attempts: 0 };
+            self.schedule_reattach();
+            self.mark_needs_full();
         }
     }
     fn clear_reattach_schedule(&mut self) {
@@ -1895,12 +1912,14 @@ pub struct MorfEditor<V: View> {
     pixmap: Pixmap,
     guard: CallbackGuard,
     gpu: GpuPresenter,
-    gpu_encoder: GpuSceneEncoder,
+    gpu_encoder: Box<GpuSceneEncoder>,
     compute: GpuComputeHandle,
     ramp_staging: Vec<u8>,
     curve_staging: Vec<u8>,
     last_gpu_receipt: Option<GpuSubmitReceipt>,
     fallbacks: FallbackCounts,
+    /// Set while a worker builds the pipelines; see [`GpuSurfaceState::Warming`].
+    warming: Option<crate::warm::Warming>,
     presentation: PresentationState,
     atlas: GpuAtlases,
     last_refused_scale_request: Option<(u64, (u32, u32))>,
@@ -3106,8 +3125,21 @@ impl<V: View> MorfEditor<V> {
             }
             let deferred_gpu_attach =
                 !gpu_force_cpu && hw_backend && has_native_surface && !surface_ready;
+            // Compiling can take seconds, and this thread belongs to the host.
+            let warming = if !gpu_force_cpu && hw_backend && has_native_surface {
+                let wait = if surface_ready {
+                    crate::warm::OPEN_WAIT
+                } else {
+                    Duration::ZERO
+                };
+                crate::warm::Warming::start(&gpu, window.wake_handle(), wait)
+            } else {
+                None
+            };
             let (display_hz, display_scale_pct) = display_metrics(&window, scale);
-            let surface_state = if gpu_force_cpu || !hw_backend || deferred_gpu_attach {
+            let surface_state = if warming.is_some() {
+                GpuSurfaceState::Warming
+            } else if gpu_force_cpu || !hw_backend || deferred_gpu_attach {
                 if initial_device_retry || deferred_gpu_attach {
                     GpuSurfaceState::NeedsReattach { attempts: 0 }
                 } else {
@@ -3195,6 +3227,7 @@ impl<V: View> MorfEditor<V> {
             let gpu_surface_attached = surface_state.is_attached();
             if has_native_surface
                 && !deferred_gpu_attach
+                && !surface_state.is_warming()
                 && (!gpu_surface_attached || gpu_force_cpu || gpu.is_software_rasterizer())
             {
                 let mode = if gpu_surface_attached {
@@ -3221,7 +3254,7 @@ impl<V: View> MorfEditor<V> {
                     }
                 }
             }
-            let mut gpu_encoder = GpuSceneEncoder::new();
+            let mut gpu_encoder = Box::<GpuSceneEncoder>::default();
             gpu_encoder.set_image_side(image_atlas_side);
             gpu_encoder.set_persistent_records(
                 !gpu_force_cpu && gpu.capabilities().backend != GpuActiveBackend::ParallelCpu,
@@ -3274,6 +3307,7 @@ impl<V: View> MorfEditor<V> {
                 curve_staging: Vec::new(),
                 last_gpu_receipt: None,
                 fallbacks,
+                warming,
                 presentation: PresentationState::new(
                     gpu_force_cpu,
                     surface_state,
@@ -4825,6 +4859,10 @@ impl<V: View> MorfEditor<V> {
             let _stage = probe.enter_static_stage(WatchdogStage::UiEvents);
             self.pump_with(poll)?
         };
+        if self.warming.take_if(|w| w.is_finished()).is_some() {
+            self.presentation.on_warmed();
+            self.pace.deferred_expose = true;
+        }
         let surface_ready = self.window.surface_ready();
         let startup_blocked_now =
             self.first_visible_pending() && self.current_startup_blocker().is_some();
@@ -5203,6 +5241,7 @@ impl<V: View> MorfEditor<V> {
         let probe = self.ui_probe.clone();
         let gpu = self.presentation.gpu_state;
         let want_gpu = !gpu.is_explicit_cpu()
+            && !self.presentation.surface.is_warming()
             && (self.gpu_target() || self.window.raw_surface_handle().is_some());
         let gpu_candidate = !gpu.is_explicit_cpu()
             && (!force_full || gpu.is_gpu_ready())
@@ -6133,6 +6172,8 @@ impl<V: View> MorfEditor<V> {
                 self.ui_health.bump_surface_epoch();
                 self.record_display_info(self.gpu.swapchain_mode_name());
                 self.sync_compute_handle();
+                // The view may have chosen CPU drawing before this frame attached the surface.
+                self.driver.mark_dirty();
             }
             Err(e) => self.handle_reattach_surface_error(&e),
         }
@@ -6604,7 +6645,12 @@ impl<V: View> MorfEditor<V> {
     /// Whether the last frame could not be seen and will be drawn again.
     #[must_use]
     pub fn redraw_owed(&self) -> bool {
-        self.presentation.retry.redraw_owed() || self.has_async_gpu_error_pending()
+        self.presentation.retry.redraw_owed()
+            || self.has_async_gpu_error_pending()
+            || self
+                .warming
+                .as_ref()
+                .is_some_and(crate::warm::Warming::is_finished)
     }
 
     fn ui_health_followup_due(&self) -> bool {
@@ -6640,7 +6686,12 @@ impl<V: View> MorfEditor<V> {
     /// resize pacing, dirty work, or next-refresh retry is owed.
     #[must_use]
     pub fn autonomous_wake_delay(&self, now: Instant, refresh_delay: Duration) -> Option<Duration> {
-        if self.has_async_gpu_error_pending() {
+        if self.has_async_gpu_error_pending()
+            || self
+                .warming
+                .as_ref()
+                .is_some_and(crate::warm::Warming::is_finished)
+        {
             return Some(refresh_delay);
         }
         let suppress_unseen_spin = self.startup_detached_or_placeholder();

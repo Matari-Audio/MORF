@@ -727,6 +727,18 @@ impl D3d11Device {
             .collect())
     }
 
+    /// Work that builds the built-in pipelines on the shared device, or `None` once they exist.
+    #[must_use]
+    pub fn core_warmer(&self) -> Option<morf_hal_core::CoreWarmer> {
+        if self.shared.core_warm.is_done() {
+            return None;
+        }
+        let shared = Arc::clone(&self.shared);
+        Some(Box::new(move || {
+            shared.core_warm.run(|| shared.warm_core())
+        }))
+    }
+
     pub fn warm_shaders(&mut self, shaders: &[(u64, &str)]) -> Result<(), FfiError> {
         let _flush = self.shared.defer_cache_flush();
         for &(id, hlsl) in shaders {
@@ -2805,7 +2817,9 @@ impl Drop for D3d11Device {
                 .device_lost
                 .load(core::sync::atomic::Ordering::Relaxed);
         let flush_start = std::time::Instant::now();
-        let did_clear_flush = crate::should_flush_on_device_drop(shared_refs, lost);
+        let idle = self.shared.core_warm.try_idle();
+        let did_clear_flush =
+            idle.is_some() && crate::should_flush_on_device_drop(shared_refs, lost);
         if did_clear_flush
             && let Ok(st) = self.shared.state.lock()
             && let Ok(dc) = st.dc()
@@ -2822,7 +2836,10 @@ impl Drop for D3d11Device {
         let clear_flush_ms = crate::elapsed_ms_u64(flush_start.elapsed());
 
         let cache_start = std::time::Instant::now();
-        self.shared.save_cache();
+        if idle.is_some() {
+            self.shared.save_cache();
+        }
+        drop(idle);
         let cache_persist_ms = crate::elapsed_ms_u64(cache_start.elapsed());
 
         let total_ms = crate::elapsed_ms_u64(total_start.elapsed());

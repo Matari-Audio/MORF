@@ -4730,6 +4730,7 @@ pub(crate) mod device {
     struct SharedMetal {
         registry_id: u64,
         archive_io_lock: Mutex<()>,
+        core_warm: morf_hal_core::CoreWarm,
         pipelines: Mutex<SharedMetalPipelines>,
         pipeline_cache_path: Option<PathBuf>,
         pipeline_cache_loaded_bytes: usize,
@@ -4958,6 +4959,7 @@ pub(crate) mod device {
             Ok(Self {
                 registry_id,
                 archive_io_lock: Mutex::new(()),
+                core_warm: morf_hal_core::CoreWarm::new(),
                 pipelines: Mutex::new(SharedMetalPipelines {
                     store: SharedPipelineStore::new(),
                     binary_archive: binary_archive.map(SendArchive),
@@ -5285,6 +5287,28 @@ pub(crate) mod device {
             let pso = self.build_pso_locked(&mut st, stage_hook, &vs, &fs, fmt, None)?;
             st.store.present_pipes.insert(fmt_key, pso.clone());
             Ok(pso)
+        }
+
+        /// Builds every pipeline that built-in drawing on a window can need, then saves the
+        /// archive. The pipeline lock is released between pipelines.
+        fn warm_core(&self) -> Result<(), FfiError> {
+            autoreleasepool(|_| {
+                const WINDOW: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm_sRGB;
+                // `HAS_CLIP | STROKE_GRAD` in each combination; the one that draws everything first.
+                for spec in [DEFAULT_FRAME_SPEC, 4, 2, 0] {
+                    let (clip, grad) = ((spec & 2) != 0, (spec & 4) != 0);
+                    for (format, ldr) in [(WINDOW, true), (MTLPixelFormat::RGBA16Float, false)] {
+                        self.quad_pipe(format, quad_spec_flags(ldr, clip), None)?;
+                        self.stroke_pipe(format, stroke_spec_flags(ldr, clip, grad), None)?;
+                    }
+                }
+                self.glyph_bake_pipe(None)?;
+                self.stroke_cov_pipe(None)?;
+                self.post_pipes(true, true, None)?;
+                self.present_pipe(WINDOW, None)?;
+                self.save_binary_archive(false);
+                Ok(())
+            })
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -6938,6 +6962,18 @@ pub(crate) mod device {
                 .effect_pipes(shaders, self.stage_hook.0.as_deref(), out)
         }
 
+        /// Work that builds the built-in pipelines on the shared device, or `None` once they exist.
+        #[must_use]
+        pub fn core_warmer(&self) -> Option<morf_hal_core::CoreWarmer> {
+            if self.shared.core_warm.is_done() {
+                return None;
+            }
+            let shared = Arc::clone(&self.shared);
+            Some(Box::new(move || {
+                shared.core_warm.run(|| shared.warm_core())
+            }))
+        }
+
         /// Pre-compiles custom MSL fragment shaders into the shared persistent `MTLBinaryArchive`
         /// and flushes it to disk.
         pub fn warm_shaders(&mut self, shaders: &[(u64, &str)]) -> Result<(), FfiError> {
@@ -8300,7 +8336,10 @@ pub(crate) mod device {
         fn drop(&mut self) {
             autoreleasepool(|_| {
                 let _ = self.finish();
-                self.shared.save_binary_archive(true);
+                // A warming thread holds the pipeline lock while it compiles, and saves at the end.
+                if let Some(_idle) = self.shared.core_warm.try_idle() {
+                    self.shared.save_binary_archive(true);
+                }
                 self.detach_surface();
                 #[cfg(feature = "scene3d")]
                 self.scene3d.destroy();

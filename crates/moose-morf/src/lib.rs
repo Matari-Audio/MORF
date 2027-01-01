@@ -55,6 +55,7 @@ pub mod standalone;
 pub mod testing;
 pub(crate) mod ui_health;
 pub mod update_prompt;
+mod warm;
 
 pub use diagnostics::{diagnostics_log_dir, gpu_forced_cpu, sentinel_dir};
 pub use dock::{

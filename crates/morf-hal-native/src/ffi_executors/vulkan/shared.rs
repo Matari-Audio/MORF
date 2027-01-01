@@ -504,6 +504,7 @@ pub(super) struct SharedVulkan {
     pub pipeline_cache_loaded_bytes: usize,
     pub pipeline_cache_tracker: Mutex<morf_hal_core::cache::CacheSaveTracker>,
     cache_io_lock: Mutex<()>,
+    pub core_warm: morf_hal_core::CoreWarm,
     pub pipelines: Mutex<SharedPipelines>,
     pub allocator: Mutex<BlockAllocator>,
     pub device_loss: DeviceLossGate,
@@ -809,6 +810,7 @@ impl SharedVulkan {
             pipeline_cache_loaded_bytes: 0,
             pipeline_cache_tracker: Mutex::new(morf_hal_core::cache::CacheSaveTracker::new()),
             cache_io_lock: Mutex::new(()),
+            core_warm: morf_hal_core::CoreWarm::new(),
             pipelines: Mutex::new(SharedPipelines::default()),
             allocator: Mutex::new(BlockAllocator::new(
                 1,
@@ -1562,6 +1564,30 @@ impl SharedVulkan {
         }
         p.blended_pipes.push((key, pipe));
         Ok(pipe)
+    }
+
+    /// Builds every pipeline that built-in drawing on a window can need, then saves the cache.
+    pub(super) fn warm_core(&self) -> Result<(), FfiError> {
+        // `HAS_CLIP | STROKE_GRAD` in each combination; the variant that draws everything first.
+        for spec in [6, 4, 2, 0] {
+            for (format, ldr) in [(vk::Format::B8G8R8A8_SRGB, 1), (TARGET_FORMAT, 0)] {
+                self.ensure_frame_pipes(
+                    format,
+                    ldr | (spec & 2),
+                    ldr | spec,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                )?;
+            }
+        }
+        for format in [vk::Format::B8G8R8A8_SRGB, vk::Format::B8G8R8A8_UNORM] {
+            self.present_pipe(format)?;
+        }
+        self.save_pipeline_cache(false);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
