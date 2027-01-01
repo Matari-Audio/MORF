@@ -1383,6 +1383,13 @@ impl GpuPresenter {
         Ok(())
     }
 
+    /// Work that builds every built-in pipeline of this presenter's shared device, or `None` when
+    /// they exist or the CPU draws. Run it on a worker thread: the driver may compile for seconds.
+    #[must_use]
+    pub fn core_warmer(&self) -> Option<morf_hal_core::CoreWarmer> {
+        self.gpu_device()?.core_warmer()
+    }
+
     /// Registers (or replaces, by id) an atlas texture on the active device and the CPU verifier.
     pub fn register_atlas(&mut self, desc: AtlasTextureDesc) -> Result<(), FfiError> {
         let max_dim = self.max_texture_dim_2d();

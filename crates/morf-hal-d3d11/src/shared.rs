@@ -1028,6 +1028,7 @@ pub(crate) struct SharedD3d11 {
     /// Serializes DXBC disk cache read/merge/atomic-write outside `state` so concurrent threads
     /// cannot overwrite newer cache entries or collide on Windows rename (`ERROR_SHARING_VIOLATION`).
     cache_io_lock: Mutex<()>,
+    pub core_warm: morf_hal_core::CoreWarm,
     pub state: Mutex<SharedState>,
     info_queue: Mutex<Option<ID3D11InfoQueue>>,
     debug: Option<ID3D11Debug>,
@@ -1377,6 +1378,23 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
     ) -> Result<D3d11Pipe<ID3D11DeviceContext>, FfiError> {
         let mut st = self.lock_state()?;
         st.quad_pipe(self.device(), has_clip, blend, uncovered)
+    }
+
+    /// Creates every built-in shader and blend state, so the driver compiles them before a frame
+    /// needs them. The lock is released between shaders.
+    pub(crate) fn warm_core(&self) -> Result<(), FfiError> {
+        let dev = self.device();
+        for has_clip in [true, false] {
+            for has_grad in [true, false] {
+                self.lock_state()?
+                    .stroke_pipe(dev, has_clip, has_grad, false)?;
+            }
+            self.quad_pipe(has_clip, BlendMode::SrcOver, false)?;
+        }
+        self.lock_state()?.stroke_pipe(dev, false, false, true)?;
+        self.quad_pipe(false, BlendMode::Opaque, false)?;
+        self.lock_state()?.post_pipes(dev)?;
+        Ok(())
     }
 
     pub(crate) fn custom_pipe(
@@ -1798,6 +1816,7 @@ float4 EffectPS(PostVsOut input) : SV_TARGET { return src.Load(int3((int2)floor(
         let state = Self::init_shared_state(&device, dc)?;
         Ok(Self {
             cache_io_lock: Mutex::new(()),
+            core_warm: morf_hal_core::CoreWarm::new(),
             state: Mutex::new(state),
             info_queue: Mutex::new(info_queue),
             debug,

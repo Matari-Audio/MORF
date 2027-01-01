@@ -61,7 +61,7 @@ pub use scene3d::{
     Scene3dPipelineDesc, Scene3dPipelineId, Scene3dReceipt, Scene3dTargetDesc, Scene3dTargetId,
     VertexAttribute, VertexBufferLayout, VertexFormat,
 };
-pub use shared::SharedDeviceRegistry;
+pub use shared::{CoreWarm, CoreWarmer, SharedDeviceRegistry};
 
 use core::{fmt, mem::size_of};
 

@@ -8,7 +8,76 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::time::Duration;
+
+use crate::ffi::FfiError;
+
+/// Builds the built-in pipelines of one shared device. It blocks for as long as the driver
+/// compiles, so call it on a worker thread. It keeps the device alive until it returns.
+pub type CoreWarmer = Box<dyn FnOnce() -> Result<(), FfiError> + Send>;
+
+static WARM_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Tracks whether a shared device has built every built-in pipeline.
+///
+/// Callers that arrive while another thread builds wait for that build instead of repeating it.
+#[derive(Debug, Default)]
+pub struct CoreWarm {
+    done: AtomicBool,
+    running: Mutex<()>,
+}
+
+impl CoreWarm {
+    /// Creates the state of a device that has built nothing.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            running: Mutex::new(()),
+        }
+    }
+
+    /// Whether a build has ended. A failed build counts: the frame that needs the pipeline
+    /// reports the error.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire) || self.running.is_poisoned()
+    }
+
+    /// Reserve an idle device for teardown without waiting for a compile.
+    /// Keep the guard until flushing ends so a new worker cannot race the flush.
+    pub fn try_idle(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.running.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Runs `build` once for the device. Later callers return when the first build ends.
+    pub fn run(&self, build: impl FnOnce() -> Result<(), FfiError>) -> Result<(), FfiError> {
+        let _running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_done() {
+            return Ok(());
+        }
+        let delay = WARM_DELAY_MS.load(Ordering::Relaxed);
+        if delay != 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        let built = build();
+        self.done.store(true, Ordering::Release);
+        built
+    }
+
+    /// Adds `delay` to every later build, to stand in for a slow driver in tests.
+    #[doc(hidden)]
+    pub fn set_test_delay(delay: Duration) {
+        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        WARM_DELAY_MS.store(ms, Ordering::Relaxed);
+    }
+}
 
 /// Process-local (per-DLL) reference-counted registry sharing GPU devices/contexts across
 /// multiple open plugin editor instances without leaking after the last instance closes.
