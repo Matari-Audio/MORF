@@ -7164,13 +7164,20 @@ mod child_window_tests {
         inst_b.open_embedded_window(Ok(win_b), empty_test_ctx());
         assert!(inst_b.set_size(1200, 750));
         let due_b = Instant::now() + PERSISTED_SIZE_DEBOUNCE + Duration::from_millis(1);
-        assert!(inst_b.flush_persisted_size_if_due_at(due_b));
+        // On a busy machine the editor's own timer saves first, so check the file, not who wrote it.
+        let _ = inst_b.flush_persisted_size_if_due_at(due_b);
+        let saved_by_b = std::fs::read_to_string(&path).expect("read prefs");
+        assert!(
+            saved_by_b.contains("editor_width = 1200")
+                && saved_by_b.contains("editor_height = 750"),
+            "B's size must be saved before A resizes: {saved_by_b:?}"
+        );
 
         // Instance A resizes ONLY height (width stays 1000, matching its initial load):
         // must write (1000, 700) atomically, NEVER mixed (1200, 700).
         assert!(inst_a.set_size(1000, 700));
         let due_a = Instant::now() + PERSISTED_SIZE_DEBOUNCE + Duration::from_millis(1);
-        assert!(inst_a.flush_persisted_size_if_due_at(due_a));
+        let _ = inst_a.flush_persisted_size_if_due_at(due_a);
 
         let disk = std::fs::read_to_string(&path).expect("read prefs");
         assert!(

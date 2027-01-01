@@ -7,6 +7,7 @@
 
 use core::ops::Range;
 use morf_gpu::GpuStyle;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One contiguous slice of `GpuStyle` records staged for upload into a persistent `DEVICE_LOCAL` SSBO.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,7 +24,11 @@ pub struct RecordUpload<'a> {
 /// still in flight never read overwritten slots. Steady frames with no misses allocate nothing.
 #[derive(Debug)]
 pub struct RecordArena {
-    free: Vec<Range<u32>>,
+    /// Free ranges below `tail`, start to end, never touching each other.
+    free: BTreeMap<u32, u32>,
+    /// The same ranges as `(length, start)`. Long sessions hold tens of thousands of them, so
+    /// finding one that fits must not walk them all.
+    free_by_len: BTreeSet<(u32, u32)>,
     retired: Vec<(u64, Range<u32>)>,
     tail: u32,
     lag: u64,
@@ -42,7 +47,8 @@ impl RecordArena {
     #[must_use]
     pub const fn new(lag: u64) -> Self {
         Self {
-            free: Vec::new(),
+            free: BTreeMap::new(),
+            free_by_len: BTreeSet::new(),
             retired: Vec::new(),
             tail: 0,
             lag,
@@ -72,7 +78,7 @@ impl RecordArena {
     /// Number of disjoint free fragments currently held below `tail`.
     #[inline]
     #[must_use]
-    pub const fn free_fragment_count(&self) -> usize {
+    pub fn free_fragment_count(&self) -> usize {
         self.free.len()
     }
 
@@ -95,6 +101,7 @@ impl RecordArena {
     /// Resets the arena (e.g. on device reset), retaining backing capacities.
     pub fn clear(&mut self) {
         self.free.clear();
+        self.free_by_len.clear();
         self.retired.clear();
         self.tail = 0;
         self.mark_sent();
@@ -113,22 +120,19 @@ impl RecordArena {
         }
     }
 
-    /// Allocates `count` contiguous `GpuStyle` slots (first-fit from `free`, else bumping `tail`).
+    /// Allocates `count` contiguous `GpuStyle` slots: the smallest free range that fits, lowest
+    /// first, else bumping `tail`.
     pub fn alloc(&mut self, count: u32) -> Range<u32> {
         if count == 0 {
             return 0..0;
         }
-        for i in 0..self.free.len() {
-            let held = self.free[i].clone();
-            if held.end - held.start >= count {
-                let taken = held.start..held.start + count;
-                if taken.end == held.end {
-                    self.free.remove(i);
-                } else {
-                    self.free[i].start = taken.end;
-                }
-                return taken;
+        if let Some(&(len, start)) = self.free_by_len.range((count, 0)..).next() {
+            self.take_free(start, start + len);
+            let end = start + count;
+            if count < len {
+                self.add_free(end, start + len);
             }
+            return start..end;
         }
         let start = self.tail;
         let end = start.checked_add(count).expect("RecordArena slot overflow");
@@ -162,28 +166,93 @@ impl RecordArena {
 
     /// Returns `range` immediately, merging left and right neighbours and retracting `tail`.
     fn free_now(&mut self, range: Range<u32>) {
-        let range = range.start.min(self.tail)..range.end.min(self.tail);
-        if range.is_empty() {
+        let (mut start, mut end) = (range.start.min(self.tail), range.end.min(self.tail));
+        if start >= end {
             return;
         }
-        let at = self.free.partition_point(|held| held.start < range.start);
-        let left = at > 0 && self.free[at - 1].end == range.start;
-        let right = at < self.free.len() && range.end == self.free[at].start;
-        match (left, right) {
-            (true, true) => {
-                self.free[at - 1].end = self.free[at].end;
-                self.free.remove(at);
-            }
-            (true, false) => self.free[at - 1].end = range.end,
-            (false, true) => self.free[at].start = range.start,
-            (false, false) => self.free.insert(at, range),
+        if let Some((&left, &left_end)) = self.free.range(..start).next_back()
+            && left_end == start
+        {
+            self.take_free(left, left_end);
+            start = left;
         }
-        while let Some(last) = self.free.last() {
-            if last.end != self.tail {
-                break;
-            }
-            self.tail = last.start;
-            self.free.pop();
+        if let Some(&right_end) = self.free.get(&end) {
+            self.take_free(end, right_end);
+            end = right_end;
         }
+        if end == self.tail {
+            self.tail = start;
+        } else {
+            self.add_free(start, end);
+        }
+    }
+
+    fn add_free(&mut self, start: u32, end: u32) {
+        self.free.insert(start, end);
+        self.free_by_len.insert((end - start, start));
+    }
+
+    fn take_free(&mut self, start: u32, end: u32) {
+        self.free.remove(&start);
+        self.free_by_len.remove(&(end - start, start));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecordArena;
+    use core::ops::Range;
+
+    /// Random churn: live ranges never overlap, a retired range is never handed out early, and
+    /// every slot below `tail` is live, waiting or in a sorted, fully merged free-list.
+    #[test]
+    fn churn_never_hands_out_a_slot_still_in_use() {
+        let mut arena = RecordArena::new(3);
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = |limit: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % limit
+        };
+        let mut live: Vec<Range<u32>> = Vec::new();
+        for frame in 0..400_u64 {
+            arena.reclaim(frame);
+            for _ in 0..next(40) {
+                let count = u32::try_from(1 + next(50)).unwrap_or(1);
+                live.push(arena.alloc(count));
+            }
+            for _ in 0..next(40).min(live.len() as u64) {
+                let at = usize::try_from(next(live.len() as u64)).unwrap_or(0);
+                arena.retire(live.swap_remove(at), frame);
+            }
+            assert!(
+                arena.free.values().all(|end| !arena.free.contains_key(end)),
+                "frame {frame}: free ranges left unmerged"
+            );
+            assert!(
+                arena.free_by_len.len() == arena.free.len()
+                    && arena
+                        .free_by_len
+                        .iter()
+                        .all(|(len, start)| arena.free.get(start) == Some(&(start + len))),
+                "frame {frame}: the two views of free space disagree"
+            );
+            let mut all: Vec<Range<u32>> = live.clone();
+            all.extend(arena.retired.iter().map(|(_, range)| range.clone()));
+            all.extend(arena.free.iter().map(|(&start, &end)| start..end));
+            all.sort_unstable_by_key(|range| range.start);
+            let mut at = 0;
+            for range in all {
+                assert_eq!(range.start, at, "frame {frame}: slot lost or used twice");
+                at = range.end;
+            }
+            assert_eq!(at, arena.tail(), "frame {frame}: tail");
+        }
+        for range in live.drain(..) {
+            arena.retire(range, 400);
+        }
+        arena.reclaim(403);
+        assert_eq!((arena.tail(), arena.free_fragment_count()), (0, 0));
     }
 }
