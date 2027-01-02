@@ -30,7 +30,7 @@ type ObservedBegin = (Option<BindingKey>, Option<OrphanCloser>);
 /// returning the first captured [`BindingKey`] and an owner-backed closer that immediately ends
 /// every observed gesture even if the control unmounts or `Ui` drops.
 #[cfg(feature = "moose")]
-fn observe_value_begin(v: &mut impl Value) -> ObservedBegin {
+fn observe_value_begin(v: &mut (impl Value + ?Sized)) -> ObservedBegin {
     let mut first_key: Option<BindingKey> = None;
     let mut closers: Vec<OrphanCloser> = Vec::new();
     moose_morf::with_param_begin_observer(
@@ -55,9 +55,49 @@ fn observe_value_begin(v: &mut impl Value) -> ObservedBegin {
 }
 
 #[cfg(not(feature = "moose"))]
-fn observe_value_begin(v: &mut impl Value) -> ObservedBegin {
+fn observe_value_begin(v: &mut (impl Value + ?Sized)) -> ObservedBegin {
     v.begin();
     (None, None)
+}
+
+struct PairBinding;
+
+fn mix_binding_u64(lhs: u64, rhs: u64) -> u64 {
+    lhs.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ rhs.rotate_left(29).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+fn combine_binding_keys(a: Option<BindingKey>, b: Option<BindingKey>) -> Option<BindingKey> {
+    if a.is_none() && b.is_none() {
+        return None;
+    }
+    let hash_type = |t: TypeId| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&t, &mut h);
+        std::hash::Hasher::finish(&h)
+    };
+    let (a_store, a_item) = a.map_or((0, 0), |k| {
+        (mix_binding_u64(hash_type(k.kind), k.store), k.item)
+    });
+    let (b_store, b_item) = b.map_or((0, 0), |k| {
+        (mix_binding_u64(hash_type(k.kind), k.store), k.item)
+    });
+    Some(BindingKey {
+        kind: TypeId::of::<PairBinding>(),
+        store: mix_binding_u64(a_store, b_store),
+        item: mix_binding_u64(a_item, b_item),
+    })
+}
+
+fn combine_closers(a: Option<OrphanCloser>, b: Option<OrphanCloser>) -> Option<OrphanCloser> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(f), None) | (None, Some(f)) => Some(f),
+        (Some(fa), Some(fb)) => Some(Box::new(move || {
+            fa();
+            fb();
+        })),
+    }
 }
 
 /// The element a behaviour listens on.
@@ -415,6 +455,117 @@ impl<'u> Cx<'u> {
         self.state::<DragValue<'_>>(v.hit_id())
             .live()
             .unwrap_or_else(|| v.norm())
+    }
+
+    /// Drives a two-axis [`Behavior`] (`Value = (f64, f64)`, `Out = Edit<(f64, f64)>`, state `S`)
+    /// bound to two [`Value`] axes (`x` and `y`) on `id`.
+    ///
+    /// The closure `run` receives shared references to `x` and `y` so the behavior can query
+    /// [`Value::snapped`] during input reduction; all mutable `begin`/`set`/`end` calls happen
+    /// after `run` returns.
+    ///
+    /// Multi-frame drags open and close atomic `begin`/`set`/`end` host gestures on both axes
+    /// simultaneously (and register combined orphan closers if the control unmounts mid-drag).
+    /// Single-frame atomic steps (such as keyboard nudges along one axis or double-click resets)
+    /// bracket only the axes whose values actually change.
+    pub fn value_pair<S: Default + 'static>(
+        &mut self,
+        id: impl Into<Id>,
+        x: &mut dyn Value,
+        y: &mut dyn Value,
+        run: impl FnOnce(
+            &mut Self,
+            Id,
+            &dyn Value,
+            &dyn Value,
+            &mut (f64, f64),
+        ) -> Action<Edit<(f64, f64)>>,
+    ) -> Action<Edit<(f64, f64)>> {
+        let id = id.into();
+        let key = (id, TypeId::of::<S>());
+        let _ = router::turn(self.ui);
+        let binding_key = combine_binding_keys(x.binding_key(), y.binding_key());
+        router::evict_if_binding_changed(self.ui, key, binding_key);
+        let mut pair = (x.norm(), y.norm());
+        let action = run(self, id, &*x, &*y, &mut pair);
+
+        // Single-frame closed edits (keyboard nudge or reset) only bracket the changed axis(es).
+        if !action.open
+            && let (Some(Edit::Begin { before }), Some(Edit::Commit { after, .. })) =
+                (action.out.first(), action.out.last())
+            && action
+                .out
+                .iter()
+                .filter(|e| matches!(e, Edit::Begin { .. }))
+                .count()
+                == 1
+            && !action.out.iter().any(|e| matches!(e, Edit::Cancel { .. }))
+        {
+            let dx = (after.0 - before.0).abs() > 0.0;
+            let dy = (after.1 - before.1).abs() > 0.0;
+            if dx {
+                x.begin();
+            }
+            if dy {
+                y.begin();
+            }
+            if dx {
+                x.set(after.0);
+            }
+            if dy {
+                y.set(after.1);
+            }
+            if dx {
+                x.end();
+            }
+            if dy {
+                y.end();
+            }
+            router::clear_active_edit(self.ui, key);
+            return action;
+        }
+
+        let mut opened = false;
+        let mut closed = false;
+        let mut observed_key = None;
+        let mut observed_closer = None;
+        for edit in &action.out {
+            match *edit {
+                Edit::Begin { .. } => {
+                    let (kx, cx) = observe_value_begin(x);
+                    let (ky, cy) = observe_value_begin(y);
+                    observed_key = combine_binding_keys(kx, ky);
+                    observed_closer = combine_closers(cx, cy);
+                    opened = true;
+                    closed = false;
+                }
+                Edit::Preview { value: (nx, ny) } => {
+                    x.set(nx);
+                    y.set(ny);
+                }
+                Edit::Commit { .. } => {
+                    x.end();
+                    y.end();
+                    closed = true;
+                }
+                Edit::Cancel { restore: (rx, ry) } => {
+                    x.set(rx);
+                    y.set(ry);
+                    x.end();
+                    y.end();
+                    closed = true;
+                }
+            }
+        }
+        if opened && !closed {
+            let reg_key = binding_key.or(observed_key);
+            let reg_closer =
+                observed_closer.or_else(|| combine_closers(x.orphan_closer(), y.orphan_closer()));
+            router::register_active_edit(self.ui, key, reg_key, reset_slot::<S>, reg_closer);
+        } else if closed {
+            router::clear_active_edit(self.ui, key);
+        }
+        action
     }
 
     /// Whether the user asked to type the value of `id`: Enter on it, or an Alt-click under

@@ -1566,3 +1566,380 @@ fn free_edge_outer_shelves_hit_test_as_segments() {
         "far away from left outer shelf must still hit Ground"
     );
 }
+
+#[test]
+fn curve_canvas_sampling_handles_modes_zoom_and_degenerate_views() {
+    use morf_kit_curve::sample_curve;
+
+    // Empty / degenerate view returns empty cleanly.
+    let empty_view = PlotView {
+        x: [f32::NAN, 1.0],
+        y: [0.0, 1.0],
+    };
+    let linear = ramp(CurveConstraints::envelope());
+    assert!(sample_curve(&linear, empty_view, 64).is_empty());
+
+    let point_view = PlotView {
+        x: [0.5, 0.5],
+        y: [0.0, 1.0],
+    };
+    let single = sample_curve(&linear, point_view, 64);
+    assert_eq!(single.len(), 1);
+    assert!((single[0][0] - 0.5).abs() < 1e-6 && (single[0][1] - 0.5).abs() < 1e-4);
+
+    // Hold mode preserves sharp discontinuity right before the next knot.
+    let hold_model = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.0, SegmentMode::Hold),
+            Knot::new(0.5, 1.0, SegmentMode::Stairs(4)),
+            Knot::new(1.0, 0.25, SegmentMode::Linear),
+        ],
+        CurveConstraints::envelope(),
+    );
+    let samples = sample_curve(&hold_model, PlotView::default(), 64);
+    assert!(samples.len() >= 65);
+    for pair in samples.windows(2) {
+        assert!(
+            pair[1][0] > pair[0][0],
+            "samples must be strictly sorted in x"
+        );
+        assert!(pair[0][1].is_finite() && pair[1][1].is_finite());
+    }
+    assert!(
+        samples
+            .iter()
+            .any(|p| (p[0] - 0.5).abs() < 1e-6 && (p[1] - 1.0).abs() < 1e-4),
+        "exact knot at x=0.5 must be sampled"
+    );
+    assert!(
+        samples
+            .iter()
+            .any(|p| p[0] > 0.499 && p[0] < 0.5 && p[1].abs() < 1e-4),
+        "pre-step hold sample before x=0.5 must remain at y=0.0"
+    );
+
+    // Zoomed view samples strictly inside [0.25, 0.75].
+    let zoomed = sample_curve(
+        &hold_model,
+        PlotView {
+            x: [0.25, 0.75],
+            y: [0.0, 1.0],
+        },
+        32,
+    );
+    assert!(!zoomed.is_empty());
+    assert!(zoomed.first().expect("first")[0] >= 0.25 - 1e-6);
+    assert!(zoomed.last().expect("last")[0] <= 0.75 + 1e-6);
+}
+
+#[test]
+fn curve_canvas_renders_tonal_well_polyline_fill_handles_playhead_and_clipping() {
+    use morf::prelude::{Input, col};
+    use morf::theme::Look;
+    use morf_kit::testing::{Bench, pixel};
+    use morf_kit::{Tokens, Tone};
+    use morf_kit_curve::{CurveCanvas, CurveFill, HandleVisibility, curve_canvas};
+
+    let near = |a: [u8; 4], b: [u8; 4], tol: u8| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= tol);
+
+    let model = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.2, SegmentMode::Linear),
+            Knot::new(0.5, 0.8, SegmentMode::Linear),
+            Knot::new(1.0, 0.2, SegmentMode::Linear),
+        ],
+        CurveConstraints::envelope(),
+    );
+
+    for (name, t, size) in [
+        ("studio_large", Tokens::studio(), (320.0, 180.0)),
+        ("graphite_compact", Tokens::graphite(), (160.0, 90.0)),
+        (
+            "light_large",
+            Tokens::from_look(Look::PaperLight),
+            (260.0, 140.0),
+        ),
+    ] {
+        let mut b = Bench::new((size.0 + 32.0, size.1 + 32.0));
+        let mut build = |_: &mut morf::Ui| {
+            col([curve_canvas(&t, &model)
+                .size(size.0, size.1)
+                .fill(CurveFill::Gradient)
+                .handles(HandleVisibility::Always)
+                .playhead(Some(0.75))
+                .id("cv")
+                .el()])
+            .pad(12.0)
+            .fill(t.tone(Tone::Canvas))
+        };
+        b.frame(Input::default(), &mut build);
+        let r = b.rect("cv");
+        let px = b.render(2.0);
+        let well = t.tone(Tone::Well).to_srgb_rgba8();
+        let canvas = t.tone(Tone::Canvas).to_srgb_rgba8();
+
+        // Exterior remains outer Canvas (clean well clipping).
+        let outside = pixel(&px, (r.x - 4.0) * 2.0, (r.y + r.h * 0.5) * 2.0);
+        assert!(
+            near(outside, canvas, 12),
+            "{name}: outside {outside:?} should stay canvas {canvas:?}"
+        );
+
+        // Top-left empty region above the curve is the tonal Well.
+        let top_left = pixel(&px, (r.x + 8.0) * 2.0, (r.y + 8.0) * 2.0);
+        assert!(
+            near(top_left, well, 20),
+            "{name}: empty interior {top_left:?} should match well {well:?}"
+        );
+
+        // Middle knot (0.5, 0.8) renders a visible accent ring around its hollow center.
+        let knot_r = t.space.xs.clamp(3.5, 6.0);
+        let knot_x = r.x + r.w * 0.5;
+        let knot_y = r.y + r.h * (1.0 - 0.8);
+        let knot_ring = pixel(&px, (knot_x + knot_r) * 2.0, knot_y * 2.0);
+        assert!(
+            !near(knot_ring, well, 18),
+            "{name}: knot ring at ({}, {knot_y}) should contrast with well: {knot_ring:?} vs {well:?}",
+            knot_x + knot_r
+        );
+
+        // Playhead dot at x=0.75 on the curve renders crisp ink pixels.
+        let ph_x = r.x + r.w * 0.75;
+        let ph_y = r.y + r.h * (1.0 - model.eval(0.75));
+        let ph_px = pixel(&px, ph_x * 2.0, ph_y * 2.0);
+        assert!(
+            !near(ph_px, well, 18),
+            "{name}: playhead dot at ({ph_x}, {ph_y}) should contrast with well: {ph_px:?} vs {well:?}"
+        );
+
+        // Area below curve at x=0.5 with Gradient fill is tinted differently from CurveFill::None.
+        let under_grad = pixel(
+            &px,
+            (r.x + r.w * 0.5 + 10.0) * 2.0,
+            (r.y + r.h * 0.55) * 2.0,
+        );
+        let mut b_nofill = Bench::new((size.0 + 32.0, size.1 + 32.0));
+        let mut build_nofill = |_: &mut morf::Ui| {
+            col([CurveCanvas::new(&t, &model)
+                .size(size.0, size.1)
+                .no_grid()
+                .no_baseline()
+                .fill(CurveFill::None)
+                .handles(HandleVisibility::Hidden)
+                .id("cv")
+                .el()])
+            .pad(12.0)
+            .fill(t.tone(Tone::Canvas))
+        };
+        b_nofill.frame(Input::default(), &mut build_nofill);
+        let px_nf = b_nofill.render(2.0);
+        let under_nf = pixel(
+            &px_nf,
+            (r.x + r.w * 0.5 + 10.0) * 2.0,
+            (r.y + r.h * 0.55) * 2.0,
+        );
+        assert!(
+            near(under_nf, well, 12),
+            "{name}: CurveFill::None interior should stay well: {under_nf:?} vs {well:?}"
+        );
+        assert_ne!(
+            under_grad, under_nf,
+            "{name}: CurveFill::Gradient must tint area under curve"
+        );
+    }
+}
+
+#[test]
+fn curve_canvas_interactive_drag_escape_and_double_click() {
+    use morf::prelude::{Input, Key, Vec2, col};
+    use morf_kit::Tokens;
+    use morf_kit::testing::Bench;
+    use morf_kit_curve::{CurveCanvas, CurveSurface, PointSpec};
+
+    let t = Tokens::studio();
+    let mut model = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.2, SegmentMode::Linear),
+            Knot::new(0.5, 0.5, SegmentMode::Linear),
+            Knot::new(1.0, 0.8, SegmentMode::Linear),
+        ],
+        CurveConstraints::envelope(),
+    );
+    let mut st = CurveState::new();
+    st.ruler_height = 0.0;
+    st.grid = GridSpec::visual_only(8, 4);
+    let mut surface = CurveSurface::new(st, 0);
+    let spec = PointSpec {
+        mode: SegmentMode::Linear,
+        step: [0.05, 0.05],
+        next_mode: None,
+    };
+
+    let mut b = Bench::new((320.0, 220.0));
+    let last_edited = std::cell::Cell::new(morf_kit_curve::Edited::default());
+    let mut build = |ui: &mut morf::Ui| {
+        let (cv, edited) =
+            CurveCanvas::interactive(ui, &t, "curve", &mut surface, &mut model, spec);
+        last_edited.set(edited);
+        col([cv.size(280.0, 180.0).el()]).pad(12.0)
+    };
+    b.frame(Input::default(), &mut build);
+    let r = b.rect("curve");
+
+    // Drag middle knot (0.5, 0.5) upward to y ≈ 0.85.
+    let knot_pos = Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+    let target_pos = Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.15);
+    b.hover(knot_pos, &mut build);
+    b.press(knot_pos, &mut build);
+    b.move_held(target_pos, false, &mut build);
+    let preview_edit = last_edited.get();
+    assert!(
+        preview_edit.changed && !preview_edit.save,
+        "preview during drag"
+    );
+    b.release(target_pos, &mut build);
+    let commit_edit = last_edited.get();
+    assert!(commit_edit.changed && commit_edit.save, "commit on release");
+    drop(build);
+
+    let committed_y = model.knots()[1].y;
+    assert!(
+        (committed_y - 0.85).abs() < 0.03,
+        "dragged knot should land near 0.85, got {committed_y}"
+    );
+
+    // Second drag cancelled with Escape must restore exact pre-drag Y without save.
+    let mut build2 = |ui: &mut morf::Ui| {
+        let (cv, edited) =
+            CurveCanvas::interactive(ui, &t, "curve", &mut surface, &mut model, spec);
+        last_edited.set(edited);
+        col([cv.size(280.0, 180.0).el()]).pad(12.0)
+    };
+    b.hover(target_pos, &mut build2);
+    b.press(target_pos, &mut build2);
+    b.move_held(
+        Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.9),
+        false,
+        &mut build2,
+    );
+    b.key(Key::Escape, &mut build2);
+    assert!(
+        !last_edited.get().save,
+        "Escape cancel must not request save"
+    );
+    b.release(Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.9), &mut build2);
+    drop(build2);
+
+    assert!(
+        (model.knots()[1].y - committed_y).abs() < 1e-5,
+        "Escape must restore exact pre-drag knot Y ({committed_y}), got {}",
+        model.knots()[1].y
+    );
+
+    // Double-click along segment between (0.0, 0.2) and (0.5, committed_y) inserts a new knot.
+    let seg_x = 0.25_f32;
+    let seg_y = model.eval(seg_x);
+    let seg_pos = Vec2::new(r.x + r.w * seg_x, r.y + r.h * (1.0 - seg_y));
+    let mut build3 = |ui: &mut morf::Ui| {
+        let (cv, edited) =
+            CurveCanvas::interactive(ui, &t, "curve", &mut surface, &mut model, spec);
+        last_edited.set(edited);
+        col([cv.size(280.0, 180.0).el()]).pad(12.0)
+    };
+    b.click(seg_pos, &mut build3);
+    b.press(seg_pos, &mut build3);
+    let ins_press = last_edited.get();
+    b.release(seg_pos, &mut build3);
+    let ins_release = last_edited.get();
+    drop(build3);
+    assert_eq!(model.len(), 4, "double-click on segment must insert a knot");
+    assert!(
+        ins_press.changed,
+        "double-click press must report model change: {ins_press:?}"
+    );
+    assert!(
+        ins_press.save || ins_release.save,
+        "double-click insert must flush save on release: press={ins_press:?}, release={ins_release:?}"
+    );
+}
+
+#[test]
+fn curve_canvas_degenerate_bounds_and_bipolar_smoke() {
+    use morf::prelude::{Input, Vec2, col};
+    use morf_kit::Tokens;
+    use morf_kit::testing::Bench;
+    use morf_kit_curve::{CurveCanvas, CurveSurface, PointSpec};
+
+    let t = Tokens::obsidian();
+    let mut model = ramp(CurveConstraints::bipolar());
+    let mut surface = CurveSurface::new(CurveState::new(), 0);
+    let spec = PointSpec {
+        mode: SegmentMode::Smooth,
+        step: [0.05, 0.05],
+        next_mode: None,
+    };
+
+    for (w, h) in [(0.0, 0.0), (4.0, 0.0), (f32::NAN, -10.0), (200.0, 120.0)] {
+        let mut b = Bench::new((240.0, 160.0));
+        let mut build = |ui: &mut morf::Ui| {
+            let (cv, _) = CurveCanvas::interactive(ui, &t, "deg", &mut surface, &mut model, spec);
+            col([cv.size(w, h).el()])
+        };
+        b.frame(Input::default(), &mut build);
+        b.press(Vec2::new(10.0, 10.0), &mut build);
+        b.release(Vec2::new(10.0, 10.0), &mut build);
+        let _ = b.render(1.0);
+    }
+    assert_invariants(&model, "after degenerate bounds smoke");
+}
+
+#[test]
+fn curve_canvas_interactive_lane_renders_ruler_and_marquee() {
+    use morf::prelude::{Input, Vec2, col};
+    use morf_kit::Tokens;
+    use morf_kit::testing::Bench;
+    use morf_kit_curve::{CurveCanvas, CurveFill, CurveSurface, HandleVisibility};
+
+    let t = Tokens::studio();
+    let mut model = CurveModel::new(
+        vec![
+            Knot::new(0.0, 0.2, SegmentMode::Linear),
+            Knot::new(0.5, 0.5, SegmentMode::Linear),
+            Knot::new(1.0, 0.8, SegmentMode::Linear),
+        ],
+        CurveConstraints::envelope(),
+    );
+    let mut st = CurveState::new();
+    st.ruler_height = 18.0;
+    let mut surface = CurveSurface::new(st, 0);
+
+    let mut b = Bench::new((320.0, 220.0));
+    let mut build = |ui: &mut morf::Ui| {
+        let (cv, _) = CurveCanvas::interactive_lane(ui, &t, "lane", &mut surface, &mut model);
+        col([cv
+            .size(280.0, 180.0)
+            .fill(CurveFill::Solid)
+            .handles(HandleVisibility::Hover)
+            .focused()
+            .el()])
+        .pad(12.0)
+    };
+    b.frame(Input::default(), &mut build);
+    let r = b.rect("lane");
+
+    // Drag a marquee box on empty ground around the middle knot (0.5, 0.5).
+    let start = Vec2::new(r.x + r.w * 0.35, r.y + r.h * 0.30);
+    let end = Vec2::new(r.x + r.w * 0.65, r.y + r.h * 0.75);
+    b.hover(start, &mut build);
+    b.press(start, &mut build);
+    b.move_held(end, false, &mut build);
+    let _ = b.render(1.0);
+    b.release(end, &mut build);
+    drop(build);
+
+    assert!(
+        surface.state.selected.contains(&1),
+        "marquee drag must select middle knot 1, got {:?}",
+        surface.state.selected
+    );
+}

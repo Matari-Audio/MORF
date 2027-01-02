@@ -3,7 +3,7 @@
 
 use morf::geometry::{Point, Rect};
 use morf::prelude::{A11y, Align, Color, El, Id, IntoEl, Len, block, col, spacer, stack, text};
-use morf::raw::{CanvasKey, Draw, Path, canvas_keyed};
+use morf::raw::{CanvasKey, Cap, Draw, Join, Paint, Path, StrokeStyle, canvas_keyed};
 
 use crate::paint::{fill_at, linear_stops, outline, solid, stroke};
 use crate::tokens::{Face, Ink, Tokens, Tone, Type};
@@ -203,6 +203,357 @@ pub fn ink_text(t: &Tokens, s: impl Into<String>, ty: Type, face: Face, ink: Col
     }
 }
 
+/// Line end-cap style for [`ArtStroke`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ArtCap {
+    /// Flat cap ending exactly at the endpoint.
+    #[default]
+    Butt,
+    /// Semicircular cap extending half the stroke width past the endpoint.
+    Round,
+    /// Square cap extending half the stroke width past the endpoint.
+    Square,
+}
+
+impl ArtCap {
+    const fn to_raw(self) -> Cap {
+        match self {
+            Self::Butt => Cap::Butt,
+            Self::Round => Cap::Round,
+            Self::Square => Cap::Square,
+        }
+    }
+}
+
+/// Segment join style for [`ArtStroke`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ArtJoin {
+    /// Sharp corner clipped at the default miter limit.
+    #[default]
+    Miter,
+    /// Circular fillet around each corner.
+    Round,
+    /// Flat bevel across each corner.
+    Bevel,
+}
+
+impl ArtJoin {
+    const fn to_raw(self) -> Join {
+        match self {
+            Self::Miter => Join::Miter,
+            Self::Round => Join::Round,
+            Self::Bevel => Join::Bevel,
+        }
+    }
+}
+
+/// Stroke style for [`Shape::Stroke`] in [`art`] view coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArtStroke {
+    /// Stroke thickness in view units.
+    pub width: f32,
+    /// End-cap geometry.
+    pub cap: ArtCap,
+    /// Corner join geometry.
+    pub join: ArtJoin,
+    /// Alternating dash and gap lengths in view units (`empty` renders a solid stroke).
+    pub dash: Vec<f32>,
+    /// Starting phase offset into [`Self::dash`] in view units.
+    pub dash_offset: f32,
+}
+
+impl ArtStroke {
+    /// Creates a solid stroke of `width` view units with butt caps and miter joins.
+    #[must_use]
+    pub const fn solid(width: f32) -> Self {
+        Self {
+            width,
+            cap: ArtCap::Butt,
+            join: ArtJoin::Miter,
+            dash: Vec::new(),
+            dash_offset: 0.0,
+        }
+    }
+
+    /// Creates a dashed stroke of `width` view units using alternating `dash` lengths.
+    #[must_use]
+    pub fn dashed(width: f32, dash: impl Into<Vec<f32>>) -> Self {
+        Self {
+            dash: dash.into(),
+            ..Self::solid(width)
+        }
+    }
+
+    /// Sets the stroke end-cap style.
+    #[must_use]
+    pub const fn cap(mut self, cap: ArtCap) -> Self {
+        self.cap = cap;
+        self
+    }
+
+    /// Uses round end-caps and round joins.
+    #[must_use]
+    pub const fn round(mut self) -> Self {
+        self.cap = ArtCap::Round;
+        self.join = ArtJoin::Round;
+        self
+    }
+
+    /// Sets the stroke corner join style.
+    #[must_use]
+    pub const fn join(mut self, join: ArtJoin) -> Self {
+        self.join = join;
+        self
+    }
+
+    /// Sets the dash phase offset in view units.
+    #[must_use]
+    pub const fn dash_offset(mut self, offset: f32) -> Self {
+        self.dash_offset = offset;
+        self
+    }
+}
+
+/// One token-driven colour stop in an [`ArtGradient`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArtStop {
+    /// Normalized position along the gradient axis (`0.0..=1.0`).
+    pub offset: f32,
+    /// Palette ink resolved through [`Tokens::ink`].
+    pub ink: Ink,
+    /// Alpha multiplier in `0.0..=1.0`.
+    pub alpha: f32,
+}
+
+impl ArtStop {
+    /// Creates a stop at `offset` (`0.0..=1.0`) with `ink` and `alpha`.
+    #[must_use]
+    pub fn new(offset: f32, ink: impl Into<Ink>, alpha: f32) -> Self {
+        Self {
+            offset,
+            ink: ink.into(),
+            alpha,
+        }
+    }
+}
+
+/// A token-driven linear gradient in [`art`] view coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArtGradient {
+    /// Start point in view coordinates.
+    pub start: (f32, f32),
+    /// End point in view coordinates.
+    pub end: (f32, f32),
+    /// Colour stops along `start..=end`.
+    pub stops: Vec<ArtStop>,
+}
+
+impl ArtGradient {
+    /// Creates a two-stop linear gradient from `start` (`from`) to `end` (`to`).
+    #[must_use]
+    pub fn linear(
+        start: (f32, f32),
+        end: (f32, f32),
+        from: (impl Into<Ink>, f32),
+        to: (impl Into<Ink>, f32),
+    ) -> Self {
+        Self {
+            start,
+            end,
+            stops: vec![
+                ArtStop::new(0.0, from.0, from.1),
+                ArtStop::new(1.0, to.0, to.1),
+            ],
+        }
+    }
+
+    /// Creates a multi-stop linear gradient from `start` to `end`.
+    #[must_use]
+    pub fn stops(start: (f32, f32), end: (f32, f32), stops: Vec<ArtStop>) -> Self {
+        Self { start, end, stops }
+    }
+}
+
+/// Token-driven fill or stroke paint for [`art`] shapes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArtPaint {
+    /// Flat palette ink with an alpha multiplier (`0.0..=1.0`).
+    Solid { ink: Ink, alpha: f32 },
+    /// Linear gradient whose stops resolve through [`Tokens::ink`].
+    Linear(ArtGradient),
+}
+
+impl ArtPaint {
+    /// Creates a flat palette-ink paint with an alpha multiplier (`0.0..=1.0`).
+    #[must_use]
+    pub fn solid(ink: impl Into<Ink>, alpha: f32) -> Self {
+        Self::Solid {
+            ink: ink.into(),
+            alpha,
+        }
+    }
+
+    /// Creates a token-driven linear gradient paint.
+    #[must_use]
+    pub const fn linear(gradient: ArtGradient) -> Self {
+        Self::Linear(gradient)
+    }
+}
+
+impl From<Ink> for ArtPaint {
+    fn from(ink: Ink) -> Self {
+        Self::Solid { ink, alpha: 1.0 }
+    }
+}
+
+impl From<Tone> for ArtPaint {
+    fn from(tone: Tone) -> Self {
+        Self::Solid {
+            ink: Ink::Tone(tone),
+            alpha: 1.0,
+        }
+    }
+}
+
+impl From<ArtGradient> for ArtPaint {
+    fn from(gradient: ArtGradient) -> Self {
+        Self::Linear(gradient)
+    }
+}
+
+/// A 2D affine transform mapping `(x, y)` to `(a*x + c*y + tx, b*x + d*y + ty)` in [`art`] view
+/// coordinates.
+///
+/// Elements are stored in column-major 2×3 order `[a, b, c, d, tx, ty]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform2D {
+    /// Matrix entries `[a, b, c, d, tx, ty]`.
+    pub m: [f32; 6],
+}
+
+impl Transform2D {
+    /// The identity transform.
+    pub const IDENTITY: Self = Self {
+        m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+
+    /// Constructs a transform from column-major entries `[a, b, c, d, tx, ty]`.
+    #[must_use]
+    pub const fn new(a: f32, b: f32, c: f32, d: f32, tx: f32, ty: f32) -> Self {
+        Self {
+            m: [a, b, c, d, tx, ty],
+        }
+    }
+
+    /// Translates by `(tx, ty)` view units.
+    #[must_use]
+    pub const fn translate(tx: f32, ty: f32) -> Self {
+        Self::new(1.0, 0.0, 0.0, 1.0, tx, ty)
+    }
+
+    /// Scales by `(sx, sy)` around the origin.
+    #[must_use]
+    pub const fn scale(sx: f32, sy: f32) -> Self {
+        Self::new(sx, 0.0, 0.0, sy, 0.0, 0.0)
+    }
+
+    /// Uniformly scales by `s` around the origin.
+    #[must_use]
+    pub const fn uniform_scale(s: f32) -> Self {
+        Self::scale(s, s)
+    }
+
+    /// Rotates clockwise in screen (Y-down) view coordinates by `radians` around the origin.
+    #[must_use]
+    pub fn rotate(radians: f32) -> Self {
+        let (sin, cos) = radians.sin_cos();
+        Self::new(cos, sin, -sin, cos, 0.0, 0.0)
+    }
+
+    /// Rotates clockwise in screen (Y-down) view coordinates by `radians` around `(cx, cy)`.
+    #[must_use]
+    pub fn rotate_around(cx: f32, cy: f32, radians: f32) -> Self {
+        Self::translate(cx, cy)
+            .concat(Self::rotate(radians))
+            .concat(Self::translate(-cx, -cy))
+    }
+
+    /// Shears by `(shx, shy)` (`x' = x + shx * y`, `y' = shy * x + y`).
+    #[must_use]
+    pub const fn shear(shx: f32, shy: f32) -> Self {
+        Self::new(1.0, shy, shx, 1.0, 0.0, 0.0)
+    }
+
+    /// Returns `true` if every matrix entry is finite.
+    #[must_use]
+    pub const fn is_finite(self) -> bool {
+        self.m[0].is_finite()
+            && self.m[1].is_finite()
+            && self.m[2].is_finite()
+            && self.m[3].is_finite()
+            && self.m[4].is_finite()
+            && self.m[5].is_finite()
+    }
+
+    /// Returns `true` when this transform is the exact identity matrix.
+    #[must_use]
+    pub const fn is_identity(self) -> bool {
+        self.m[0] == 1.0
+            && self.m[1] == 0.0
+            && self.m[2] == 0.0
+            && self.m[3] == 1.0
+            && self.m[4] == 0.0
+            && self.m[5] == 0.0
+    }
+
+    /// Matrix product `self * rhs`: applies `rhs` first, then `self`.
+    #[must_use]
+    pub fn concat(self, rhs: Self) -> Self {
+        let [a1, b1, c1, d1, tx1, ty1] = self.m;
+        let [a2, b2, c2, d2, tx2, ty2] = rhs.m;
+        Self::new(
+            a1 * a2 + c1 * b2,
+            b1 * a2 + d1 * b2,
+            a1 * c2 + c1 * d2,
+            b1 * c2 + d1 * d2,
+            a1 * tx2 + c1 * ty2 + tx1,
+            b1 * tx2 + d1 * ty2 + ty1,
+        )
+    }
+
+    /// Pipeline composition: applies `self` first, then `next` (`next.concat(self)`).
+    #[must_use]
+    pub fn then(self, next: Self) -> Self {
+        next.concat(self)
+    }
+
+    /// Transforms view-space point `(x, y)`.
+    #[must_use]
+    pub const fn apply(self, (x, y): (f32, f32)) -> (f32, f32) {
+        let [a, b, c, d, tx, ty] = self.m;
+        (a * x + c * y + tx, b * x + d * y + ty)
+    }
+
+    /// Root-mean-square linear scale factor for sizing strokes and dash patterns.
+    #[must_use]
+    pub fn scale_factor(self) -> f32 {
+        let [a, b, c, d, _, _] = self.m;
+        let rms = (((a * a + b * b) + (c * c + d * d)) * 0.5).sqrt();
+        if rms.is_finite() { rms } else { 0.0 }
+    }
+
+    fn is_axis_aligned_positive_uniform(self) -> bool {
+        let [a, b, c, d, _, _] = self.m;
+        b == 0.0 && c == 0.0 && a > 0.0 && (a - d).abs() <= 1e-6
+    }
+}
+
+impl Default for Transform2D {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 /// One shape of vector [`art`], in the art's view units.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
@@ -236,57 +587,421 @@ pub enum Shape {
         em: f32,
         ink: Ink,
     },
+    /// An open or closed stroked polyline with dash, cap, join, and solid or linear-gradient paint.
+    Stroke {
+        pts: Vec<(f32, f32)>,
+        closed: bool,
+        style: ArtStroke,
+        paint: ArtPaint,
+    },
+    /// Closed polygons filled with a flat token ink or token-driven linear gradient.
+    PaintedFill {
+        contours: Vec<Vec<(f32, f32)>>,
+        paint: ArtPaint,
+    },
+    /// A group of child shapes transformed by a 2D affine matrix (composable when nested).
+    Transform {
+        transform: Transform2D,
+        shapes: Vec<Shape>,
+    },
+}
+
+impl Shape {
+    /// Wraps this shape in a [`Shape::Transform`].
+    #[must_use]
+    pub fn transformed(self, transform: Transform2D) -> Self {
+        Self::Transform {
+            transform,
+            shapes: vec![self],
+        }
+    }
+
+    /// Groups `shapes` under a shared 2D affine `transform`.
+    #[must_use]
+    pub const fn group(transform: Transform2D, shapes: Vec<Self>) -> Self {
+        Self::Transform { transform, shapes }
+    }
+
+    /// Convenience constructor for a dashed open polyline in a flat token ink.
+    #[must_use]
+    pub fn dashed_line(
+        pts: Vec<(f32, f32)>,
+        width: f32,
+        dash: impl Into<Vec<f32>>,
+        ink: impl Into<Ink>,
+        alpha: f32,
+    ) -> Self {
+        Self::Stroke {
+            pts,
+            closed: false,
+            style: ArtStroke::dashed(width, dash),
+            paint: ArtPaint::solid(ink, alpha),
+        }
+    }
+
+    /// Convenience constructor for a closed polygon filled with a token-driven linear gradient.
+    #[must_use]
+    pub const fn gradient_fill(contours: Vec<Vec<(f32, f32)>>, gradient: ArtGradient) -> Self {
+        Self::PaintedFill {
+            contours,
+            paint: ArtPaint::Linear(gradient),
+        }
+    }
+
+    /// Convenience constructor for a stroked polyline painted with a token-driven linear gradient.
+    #[must_use]
+    pub const fn gradient_stroke(
+        pts: Vec<(f32, f32)>,
+        closed: bool,
+        style: ArtStroke,
+        gradient: ArtGradient,
+    ) -> Self {
+        Self::Stroke {
+            pts,
+            closed,
+            style,
+            paint: ArtPaint::Linear(gradient),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ResolvedPaint {
+    Solid(Color),
+    Linear {
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: Vec<(f32, Color)>,
+    },
+}
+
+impl ResolvedPaint {
+    fn from_ink(t: &Tokens, ink: Ink, alpha: f32) -> Self {
+        let a = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let c = t.ink(ink);
+        Self::Solid(c.with_alpha(c.0.a * a))
+    }
+
+    fn from_art(t: &Tokens, paint: &ArtPaint) -> Self {
+        match paint {
+            ArtPaint::Solid { ink, alpha } => Self::from_ink(t, *ink, *alpha),
+            ArtPaint::Linear(g) => {
+                let mut stops: Vec<(f32, Color)> = g
+                    .stops
+                    .iter()
+                    .filter(|s| s.offset.is_finite())
+                    .map(|s| {
+                        let a = if s.alpha.is_finite() {
+                            s.alpha.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let c = t.ink(s.ink);
+                        (s.offset.clamp(0.0, 1.0), c.with_alpha(c.0.a * a))
+                    })
+                    .collect();
+                stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+                Self::Linear {
+                    start: g.start,
+                    end: g.end,
+                    stops,
+                }
+            }
+        }
+    }
+
+    fn key(&self, k: CanvasKey) -> CanvasKey {
+        match self {
+            Self::Solid(c) => k.u64(1).color(*c),
+            Self::Linear { start, end, stops } => stops.iter().fold(
+                k.u64(2)
+                    .f32(start.0)
+                    .f32(start.1)
+                    .f32(end.0)
+                    .f32(end.1)
+                    .u64(stops.len() as u64),
+                |k, &(o, c)| k.f32(o).color(c),
+            ),
+        }
+    }
+
+    fn to_paint(&self, xf: Transform2D, px: impl Fn((f32, f32)) -> Point) -> Option<Paint> {
+        match self {
+            Self::Solid(c) => Some(solid(*c)),
+            Self::Linear { start, end, stops } => {
+                let first = stops.first()?;
+                if !start.0.is_finite()
+                    || !start.1.is_finite()
+                    || !end.0.is_finite()
+                    || !end.1.is_finite()
+                {
+                    return None;
+                }
+                if stops.len() == 1 {
+                    return Some(solid(first.1));
+                }
+                let p0 = px(xf.apply(*start));
+                let p1 = px(xf.apply(*end));
+                if (p1.x - p0.x).hypot(p1.y - p0.y) <= 1e-4 {
+                    let last = stops.last().map_or(first.1, |s| s.1);
+                    return Some(solid(last));
+                }
+                Some(linear_stops(p0, p1, stops))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DrawnItem {
+    Dot {
+        at: (f32, f32),
+        r: f32,
+        paint: ResolvedPaint,
+    },
+    Stroke {
+        pts: Vec<(f32, f32)>,
+        closed: bool,
+        style: ArtStroke,
+        paint: ResolvedPaint,
+    },
+    Fill {
+        contours: Vec<Vec<(f32, f32)>>,
+        paint: ResolvedPaint,
+    },
+    TransformedGlyph {
+        ch: char,
+        at: (f32, f32),
+        em: f32,
+        color: Color,
+    },
+}
+
+fn transform_key(k: CanvasKey, xf: Transform2D) -> CanvasKey {
+    xf.m.into_iter().fold(k, CanvasKey::f32)
+}
+
+fn item_key(k: CanvasKey, xf: Transform2D, item: &DrawnItem) -> CanvasKey {
+    let pts = |k: CanvasKey, pts: &[(f32, f32)]| {
+        pts.iter()
+            .fold(k.u64(pts.len() as u64), |k, &(x, y)| k.f32(x).f32(y))
+    };
+    let k = transform_key(k, xf);
+    match item {
+        DrawnItem::Dot { at, r, paint } => paint.key(k.u64(1).f32(at.0).f32(at.1).f32(*r)),
+        DrawnItem::Stroke {
+            pts: p,
+            closed,
+            style,
+            paint,
+        } => {
+            let k = pts(k.u64(2), p)
+                .bool(*closed)
+                .f32(style.width)
+                .u64(style.cap as u64)
+                .u64(style.join as u64)
+                .f32(style.dash_offset);
+            let k = style
+                .dash
+                .iter()
+                .fold(k.u64(style.dash.len() as u64), |k, &d| k.f32(d));
+            paint.key(k)
+        }
+        DrawnItem::Fill { contours, paint } => {
+            let k = contours
+                .iter()
+                .fold(k.u64(3).u64(contours.len() as u64), |k, c| pts(k, c));
+            paint.key(k)
+        }
+        DrawnItem::TransformedGlyph { ch, at, em, color } => k
+            .u64(4)
+            .u64(u64::from(*ch))
+            .f32(at.0)
+            .f32(at.1)
+            .f32(*em)
+            .color(*color),
+    }
 }
 
 /// Vector art (a brand mark, a drawn symbol, a staff of music) in palette inks: `shapes` in a
 /// `view` of `(w, h)` units, scaled evenly to fit a `size` box from its top-left corner and clipped
-/// to it. Glyphs draw over the other shapes. `snap` rounds each point to a whole pixel.
+/// to it. Axis-aligned glyphs draw as text runs over the other shapes; rotated or sheared glyphs
+/// render as transformed outlines. `snap` rounds each point to a whole pixel.
 #[must_use]
 pub fn art(t: &Tokens, shapes: Vec<Shape>, view: (f32, f32), size: (f32, f32), snap: bool) -> El {
-    let k = (size.0 / view.0.max(f32::EPSILON)).min(size.1 / view.1.max(f32::EPSILON));
-    let ink = |i: Ink, alpha: f32| {
-        let c = t.ink(i);
-        c.with_alpha(c.0.a * alpha.clamp(0.0, 1.0))
+    let safe_w = if size.0.is_finite() {
+        size.0.max(0.0)
+    } else {
+        0.0
     };
+    let safe_h = if size.1.is_finite() {
+        size.1.max(0.0)
+    } else {
+        0.0
+    };
+    if !view.0.is_finite()
+        || !view.1.is_finite()
+        || view.0 <= 0.0
+        || view.1 <= 0.0
+        || safe_w <= 0.0
+        || safe_h <= 0.0
+    {
+        return block(safe_w, safe_h).clip();
+    }
+    let k = (safe_w / view.0).min(safe_h / view.1);
     let music = t.fonts.music.clone();
     let mut glyphs = Vec::new();
-    let mut drawn: Vec<(Shape, Color)> = Vec::new();
-    for s in shapes {
+    let mut drawn: Vec<(Transform2D, DrawnItem)> = Vec::new();
+    let mut has_transformed_glyph = false;
+
+    // Iterative traversal preserves draw order while preventing unbounded recursion on nested
+    // transforms.
+    let mut stack_items: Vec<(Transform2D, Shape)> = shapes
+        .into_iter()
+        .rev()
+        .map(|s| (Transform2D::IDENTITY, s))
+        .collect();
+    while let Some((xf, s)) = stack_items.pop() {
+        if !xf.is_finite() {
+            continue;
+        }
         match s {
+            Shape::Transform { transform, shapes } => {
+                if !transform.is_finite() {
+                    continue;
+                }
+                let combined = xf.concat(transform);
+                if !combined.is_finite() {
+                    continue;
+                }
+                for child in shapes.into_iter().rev() {
+                    stack_items.push((combined, child));
+                }
+            }
             Shape::Glyph { ch, at, em, ink: i } => {
                 let Some(font) = music.as_ref().filter(|f| f.face.is_some()) else {
                     continue;
                 };
-                let px = em * k;
-                let ascent = font.face.as_deref().map_or(0.0, |f| {
-                    f32::from(f.ascent.max(0)) * px / f32::from(f.units_per_em.max(1))
-                });
-                let (x, y) = (at.0 * k, at.1 * k);
-                let (x, y) = if snap { (x.round(), y.round()) } else { (x, y) };
-                glyphs.push(
-                    text(ch.to_string())
-                        .font(font.clone())
-                        .text_size(px)
-                        .fill(t.ink(i))
-                        .nudge(x, y - ascent),
-                );
+                if !at.0.is_finite() || !at.1.is_finite() || !em.is_finite() || em <= 0.0 {
+                    continue;
+                }
+                if xf.is_axis_aligned_positive_uniform() {
+                    let px = em * xf.m[0] * k;
+                    let ascent = font.face.as_deref().map_or(0.0, |f| {
+                        f32::from(f.ascent.max(0)) * px / f32::from(f.units_per_em.max(1))
+                    });
+                    let pos = xf.apply(at);
+                    let (x, y) = (pos.0 * k, pos.1 * k);
+                    let (x, y) = if snap { (x.round(), y.round()) } else { (x, y) };
+                    glyphs.push(
+                        text(ch.to_string())
+                            .font(font.clone())
+                            .text_size(px)
+                            .fill(t.ink(i))
+                            .nudge(x, y - ascent),
+                    );
+                } else {
+                    has_transformed_glyph = true;
+                    drawn.push((
+                        xf,
+                        DrawnItem::TransformedGlyph {
+                            ch,
+                            at,
+                            em,
+                            color: t.ink(i),
+                        },
+                    ));
+                }
             }
-            Shape::Dot { ink: i, alpha, .. }
-            | Shape::Line { ink: i, alpha, .. }
-            | Shape::Fill { ink: i, alpha, .. } => {
-                let c = ink(i, alpha);
-                drawn.push((s, c));
+            Shape::Dot { at, r, ink, alpha } => {
+                drawn.push((
+                    xf,
+                    DrawnItem::Dot {
+                        at,
+                        r,
+                        paint: ResolvedPaint::from_ink(t, ink, alpha),
+                    },
+                ));
+            }
+            Shape::Line {
+                pts,
+                width,
+                closed,
+                ink,
+                alpha,
+            } => {
+                drawn.push((
+                    xf,
+                    DrawnItem::Stroke {
+                        pts,
+                        closed,
+                        style: ArtStroke::solid(width),
+                        paint: ResolvedPaint::from_ink(t, ink, alpha),
+                    },
+                ));
+            }
+            Shape::Fill {
+                contours,
+                ink,
+                alpha,
+            } => {
+                drawn.push((
+                    xf,
+                    DrawnItem::Fill {
+                        contours,
+                        paint: ResolvedPaint::from_ink(t, ink, alpha),
+                    },
+                ));
+            }
+            Shape::Stroke {
+                pts,
+                closed,
+                style,
+                paint,
+            } => {
+                drawn.push((
+                    xf,
+                    DrawnItem::Stroke {
+                        pts,
+                        closed,
+                        style,
+                        paint: ResolvedPaint::from_art(t, &paint),
+                    },
+                ));
+            }
+            Shape::PaintedFill { contours, paint } => {
+                drawn.push((
+                    xf,
+                    DrawnItem::Fill {
+                        contours,
+                        paint: ResolvedPaint::from_art(t, &paint),
+                    },
+                ));
             }
         }
     }
-    let key = drawn
-        .iter()
-        .fold(
-            CanvasKey::new(0x0061_7274).f32(k).bool(snap),
-            |key, (s, c)| shape_key(key, s).color(*c),
-        )
-        .finish();
+
+    let key = {
+        let base = CanvasKey::new(0x0061_7274).f32(k).bool(snap);
+        let base = if has_transformed_glyph {
+            base.font(music.as_ref())
+        } else {
+            base
+        };
+        drawn
+            .iter()
+            .fold(base, |key, (xf, item)| item_key(key, *xf, item))
+            .finish()
+    };
+    let canvas_font = has_transformed_glyph.then_some(music).flatten();
     let canvas = canvas_keyed(key, move |r| {
+        if !r.w.is_finite() || !r.h.is_finite() || r.w <= 0.0 || r.h <= 0.0 {
+            return vec![];
+        }
         let px = |(x, y): (f32, f32)| {
             let (x, y) = (r.x + x * k, r.y + y * k);
             if snap {
@@ -297,82 +1012,117 @@ pub fn art(t: &Tokens, shapes: Vec<Shape>, view: (f32, f32), size: (f32, f32), s
         };
         drawn
             .iter()
-            .filter_map(|(s, c)| match s {
-                Shape::Dot { at, r: radius, .. } => {
+            .filter_map(|(xf, item)| match item {
+                DrawnItem::Dot {
+                    at,
+                    r: radius,
+                    paint,
+                } => {
+                    if !at.0.is_finite()
+                        || !at.1.is_finite()
+                        || !radius.is_finite()
+                        || *radius <= 0.0
+                    {
+                        return None;
+                    }
+                    let paint = paint.to_paint(*xf, px)?;
                     let pts: Vec<Point> = (0..24)
                         .map(|i| {
                             let a = i as f32 * std::f32::consts::TAU / 24.0;
-                            px((at.0 + radius * a.cos(), at.1 + radius * a.sin()))
+                            px(xf.apply((at.0 + radius * a.cos(), at.1 + radius * a.sin())))
                         })
                         .collect();
                     let mut p = Path::polyline(&pts);
                     p.close();
-                    Some(Draw::fill(p, solid(*c)))
+                    Some(Draw::fill(p, paint))
                 }
-                Shape::Line {
-                    pts, width, closed, ..
+                DrawnItem::Stroke {
+                    pts,
+                    closed,
+                    style,
+                    paint,
                 } => {
-                    let mut p = Path::polyline(&pts.iter().map(|&q| px(q)).collect::<Vec<_>>());
+                    if pts.len() < 2 || !style.width.is_finite() || style.width <= 0.0 {
+                        return None;
+                    }
+                    let scale = k * xf.scale_factor();
+                    if !scale.is_finite() || scale <= 0.0 {
+                        return None;
+                    }
+                    let mapped: Vec<Point> = pts
+                        .iter()
+                        .filter(|&&(x, y)| x.is_finite() && y.is_finite())
+                        .map(|&q| px(xf.apply(q)))
+                        .collect();
+                    if mapped.len() < 2 {
+                        return None;
+                    }
+                    let paint = paint.to_paint(*xf, px)?;
+                    let mut p = Path::polyline(&mapped);
                     if *closed {
                         p.close();
                     }
-                    Some(Draw::stroke(p, solid(*c), stroke(width * k, false)))
+                    let dash: Vec<f32> = style
+                        .dash
+                        .iter()
+                        .copied()
+                        .filter(|d| d.is_finite() && *d >= 0.0)
+                        .map(|d| d * scale)
+                        .collect();
+                    let dash_offset = if style.dash_offset.is_finite() {
+                        style.dash_offset * scale
+                    } else {
+                        0.0
+                    };
+                    let raw_style = if dash.is_empty()
+                        && style.cap == ArtCap::Butt
+                        && style.join == ArtJoin::Miter
+                    {
+                        stroke(style.width * scale, false)
+                    } else {
+                        StrokeStyle {
+                            width: style.width * scale,
+                            cap: style.cap.to_raw(),
+                            join: style.join.to_raw(),
+                            dash,
+                            dash_offset,
+                            ..StrokeStyle::default()
+                        }
+                    };
+                    Some(Draw::stroke(p, paint, raw_style))
                 }
-                Shape::Fill { contours, .. } => {
+                DrawnItem::Fill { contours, paint } => {
+                    let paint = paint.to_paint(*xf, px)?;
                     let mut p = Path::new();
+                    let mut any = false;
                     for contour in contours {
-                        let mut pts = contour.iter().map(|&q| px(q));
+                        let mut pts = contour
+                            .iter()
+                            .filter(|&&(x, y)| x.is_finite() && y.is_finite())
+                            .map(|&q| px(xf.apply(q)));
                         let Some(first) = pts.next() else { continue };
                         p.move_to(first);
                         for q in pts {
                             p.line_to(q);
                         }
                         p.close();
+                        any = true;
                     }
-                    Some(Draw::fill(p, solid(*c)))
+                    any.then(|| Draw::fill(p, paint))
                 }
-                Shape::Glyph { .. } => None,
+                DrawnItem::TransformedGlyph { ch, at, em, color } => {
+                    let font = canvas_font.as_ref()?;
+                    let (path, _) = outline(font, &ch.to_string(), *em)?;
+                    let mapped = path.map_points(|pt| px(xf.apply((at.0 + pt.x, at.1 + pt.y))));
+                    Some(Draw::fill(mapped, solid(*color)))
+                }
             })
             .collect()
     })
-    .size(size.0, size.1);
+    .size(safe_w, safe_h);
     stack(std::iter::once(canvas).chain(glyphs).collect::<Vec<_>>())
-        .size(size.0, size.1)
+        .size(safe_w, safe_h)
         .clip()
-}
-
-/// Mixes a shape's geometry into `k` (its ink is keyed as the resolved colour beside it). Every field is named,
-/// so a new one must be keyed before this compiles.
-fn shape_key(k: CanvasKey, s: &Shape) -> CanvasKey {
-    let pts = |k: CanvasKey, pts: &[(f32, f32)]| {
-        pts.iter()
-            .fold(k.u64(pts.len() as u64), |k, &(x, y)| k.f32(x).f32(y))
-    };
-    match s {
-        Shape::Dot {
-            at,
-            r,
-            ink: _,
-            alpha: _,
-        } => k.u64(1).f32(at.0).f32(at.1).f32(*r),
-        Shape::Line {
-            pts: p,
-            width,
-            closed,
-            ink: _,
-            alpha: _,
-        } => pts(k.u64(2), p).f32(*width).bool(*closed),
-        Shape::Fill {
-            contours,
-            ink: _,
-            alpha: _,
-        } => contours
-            .iter()
-            .fold(k.u64(3).u64(contours.len() as u64), |k, c| pts(k, c)),
-        Shape::Glyph { ch, at, em, ink: _ } => {
-            k.u64(4).u64(u64::from(*ch)).f32(at.0).f32(at.1).f32(*em)
-        }
-    }
 }
 
 /// A status lamp in `tone`.

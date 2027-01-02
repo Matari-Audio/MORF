@@ -41,8 +41,9 @@ pub use plane::{
     treat,
 };
 pub use prim::{
-    Icon, Label, Shape, Side, art, at, dot, glyph, icon, ink_text, label, named, plate, rule,
-    spectral_seam, swatch, vertical_label, vertical_label_centered,
+    ArtCap, ArtGradient, ArtJoin, ArtPaint, ArtStop, ArtStroke, Icon, Label, Shape, Side,
+    Transform2D, art, at, dot, glyph, icon, ink_text, label, named, plate, rule, spectral_seam,
+    swatch, vertical_label, vertical_label_centered,
 };
 pub use scalar::{ScalarValue, Taper};
 pub use scope::{PhaseScopeData, phase_scope};

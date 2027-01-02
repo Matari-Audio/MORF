@@ -13,3 +13,4 @@ mod param_menu;
 mod studio_chrome;
 mod studio_controls;
 mod value_control;
+mod xy_pad;

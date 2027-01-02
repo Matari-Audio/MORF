@@ -3,8 +3,9 @@
 //! [`morf_kit::Value`] — knobs, sliders, faders, drag values, buttons, toggles and segmented
 //! choices. Every component automatically adapts to the active studio [`morf_kit::Family`].
 //!
-//! Start with [`value()`] for one param, [`choice()`] for a pick, and [`knob_row`], [`param_strip`] or
-//! [`control_grid`] for many. The free functions under them are for a control that needs its own style.
+//! Start with [`value()`] for one param, [`xy_pad()`] for a coupled 2D pair, [`choice()`] for a
+//! pick, and [`knob_row`], [`param_strip`] or [`control_grid`] for many. The free functions under
+//! them are for a control that needs its own style.
 
 mod audio_glyph;
 mod batch;
@@ -18,6 +19,7 @@ mod signal_glyph;
 mod slider;
 mod studio_chrome;
 mod value_control;
+mod xy_pad;
 
 pub use audio_glyph::{AudioGlyph, audio_glyph};
 pub use batch::{Cell, cell, control_grid, knob_row, param_strip};
@@ -59,3 +61,4 @@ pub use value_control::{
     ControlFace, ControlSize, EditTrigger, Modulation, ReadoutMode, ValueControl, bar_slider,
     drag_readout, stepper, value, vbar_slider,
 };
+pub use xy_pad::{CrosshairStyle, XyDragMode, XyPad, XyPadMetrics, XyPadResponse, xy_pad};

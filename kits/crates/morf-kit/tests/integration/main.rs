@@ -5,6 +5,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod art_primitives;
 mod behavior;
 mod behavior_ui;
 mod card;
