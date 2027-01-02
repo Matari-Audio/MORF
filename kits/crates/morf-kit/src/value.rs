@@ -458,6 +458,180 @@ impl Value for Ranged<'_> {
     fn end(&mut self) {}
 }
 
+/// A plain `bool` bound to a toggle or switch control as a [`Value`] (`steps() == 1`), for local
+/// editor state rather than a host parameter.
+#[derive(Debug)]
+pub struct BoolValue<'a> {
+    id: Id,
+    name: Cow<'static, str>,
+    description: Cow<'static, str>,
+    value: &'a mut bool,
+    default: bool,
+    off_text: Cow<'static, str>,
+    on_text: Cow<'static, str>,
+    changed: bool,
+}
+
+impl<'a> BoolValue<'a> {
+    /// Creates a boolean value adapter defaulting to `default = false` and `"Off"` / `"On"` text.
+    #[must_use]
+    pub fn new(id: impl Into<Id>, value: &'a mut bool) -> Self {
+        let id = id.into();
+        Self {
+            name: Cow::Borrowed(id.as_str()),
+            description: Cow::Borrowed(""),
+            id,
+            value,
+            default: false,
+            off_text: Cow::Borrowed("Off"),
+            on_text: Cow::Borrowed("On"),
+            changed: false,
+        }
+    }
+
+    /// Sets the display and accessible name (accepts any `&str` or `String`).
+    #[must_use]
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Cow::Owned(name.into());
+        self
+    }
+
+    /// Sets the display and accessible label without allocating for `&'static str`.
+    #[must_use]
+    pub fn label(mut self, label: impl Into<Cow<'static, str>>) -> Self {
+        self.name = label.into();
+        self
+    }
+
+    /// Sets an optional description shown in tooltips or status strips.
+    #[must_use]
+    pub fn description(mut self, description: impl Into<Cow<'static, str>>) -> Self {
+        self.description = description.into();
+        self
+    }
+
+    /// Sets the reset value used by [`Value::default_norm`] and [`Self::reset`].
+    #[must_use]
+    pub const fn default(mut self, default: bool) -> Self {
+        self.default = default;
+        self
+    }
+
+    /// Sets custom formatted text for the `false` (`off`) and `true` (`on`) states.
+    #[must_use]
+    pub fn format(
+        mut self,
+        off: impl Into<Cow<'static, str>>,
+        on: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        self.off_text = off.into();
+        self.on_text = on.into();
+        self
+    }
+
+    /// Returns the current boolean state.
+    #[must_use]
+    pub const fn get(&self) -> bool {
+        *self.value
+    }
+
+    /// Whether [`Value::set`] or [`Self::reset`] changed the underlying `bool` during this
+    /// adapter's lifetime.
+    #[must_use]
+    pub const fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// Resets the underlying `bool` to [`Self::default`].
+    pub fn reset(&mut self) {
+        if *self.value != self.default {
+            *self.value = self.default;
+            self.changed = true;
+        }
+    }
+}
+
+impl Value for BoolValue<'_> {
+    fn id(&self) -> String {
+        self.id.into()
+    }
+    fn name(&self) -> String {
+        self.name.clone().into_owned()
+    }
+    fn hit_id(&self) -> Id {
+        self.id
+    }
+    fn label(&self) -> Cow<'static, str> {
+        self.name.clone()
+    }
+    fn description(&self) -> Cow<'static, str> {
+        self.description.clone()
+    }
+    fn norm(&self) -> f64 {
+        if *self.value { 1.0 } else { 0.0 }
+    }
+    fn default_norm(&self) -> f64 {
+        if self.default { 1.0 } else { 0.0 }
+    }
+    fn steps(&self) -> usize {
+        1
+    }
+    fn text(&self) -> String {
+        if *self.value {
+            self.on_text.as_ref()
+        } else {
+            self.off_text.as_ref()
+        }
+        .to_owned()
+    }
+    fn format_at(&self, norm: f64) -> Option<String> {
+        norm.is_finite().then(|| {
+            if norm >= 0.5 {
+                self.on_text.as_ref()
+            } else {
+                self.off_text.as_ref()
+            }
+            .to_owned()
+        })
+    }
+    fn widest_text(&self) -> Option<Cow<'static, str>> {
+        if self.on_text.chars().count() >= self.off_text.chars().count() {
+            Some(self.on_text.clone())
+        } else {
+            Some(self.off_text.clone())
+        }
+    }
+    fn parse(&self, text: &str) -> Option<f64> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case(self.on_text.as_ref()) {
+            return Some(1.0);
+        }
+        if trimmed.eq_ignore_ascii_case(self.off_text.as_ref()) {
+            return Some(0.0);
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => Some(1.0),
+            "off" | "false" | "0" | "no" => Some(0.0),
+            _ => None,
+        }
+    }
+    fn begin(&mut self) {}
+    fn set(&mut self, norm: f64) {
+        if !norm.is_finite() {
+            return;
+        }
+        let next = norm >= 0.5;
+        if next != *self.value {
+            *self.value = next;
+            self.changed = true;
+        }
+    }
+    fn end(&mut self) {}
+}
+
 /// Drags `v` over the control's own extent along `axis`, or from the pressed point with `jump`.
 /// Returns the value to draw. The wheel stays with the list the control sits in.
 pub fn drive(ui: &mut Ui, v: &mut impl Value, axis: Axis, jump: bool) -> f64 {
@@ -508,6 +682,7 @@ pub fn cycle(ui: &Ui, v: &mut impl Value) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::value_core::clamp_travel;
 
     #[test]
@@ -521,5 +696,84 @@ mod tests {
         assert_eq!(clamp_travel(f32::INFINITY, 0.5, 160.0), 0.0);
         assert!((clamp_travel(200.0, 0.8, 160.0) - 32.0).abs() < 1e-4);
         assert!((clamp_travel(-200.0, 0.2, 160.0) + 32.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bool_value_defaults_gesture_change_tracking_and_reset() {
+        let mut flag = false;
+        let mut v = BoolValue::new("ui.bypass", &mut flag)
+            .label("Bypass")
+            .description("Passes dry audio through")
+            .default(true);
+
+        assert_eq!(v.id(), "ui.bypass");
+        assert_eq!(v.hit_id(), Id::from("ui.bypass"));
+        assert_eq!(Value::name(&v), "Bypass");
+        assert_eq!(Value::label(&v), Cow::Borrowed("Bypass"));
+        assert_eq!(
+            Value::description(&v),
+            Cow::Borrowed("Passes dry audio through")
+        );
+        assert_eq!(v.steps(), 1);
+        assert_eq!(v.norm(), 0.0);
+        assert_eq!(v.default_norm(), 1.0);
+        assert_eq!(v.text(), "Off");
+        assert_eq!(v.format_at(0.0).as_deref(), Some("Off"));
+        assert_eq!(v.format_at(1.0).as_deref(), Some("On"));
+        assert_eq!(v.format_at(f64::NAN), None);
+        assert_eq!(v.widest_text(), Some(Cow::Borrowed("Off")));
+        assert!(!v.changed());
+
+        // Setting the same value or non-finite values must not mark changed.
+        v.begin();
+        v.set(0.2);
+        v.set(f64::NAN);
+        v.set(f64::INFINITY);
+        v.end();
+        assert!(!v.get());
+        assert!(!v.changed());
+
+        // Flipping via gesture updates underlying bool and changed flag.
+        commit(&mut v, 1.0);
+        assert!(v.get());
+        assert!(v.changed());
+        assert_eq!(v.norm(), 1.0);
+        assert_eq!(v.text(), "On");
+
+        // Resetting restores default (`true`) or changes from `false` -> `true`.
+        v.set(0.0);
+        assert!(!v.get());
+        v.reset();
+        assert!(v.get());
+        assert!(flag);
+    }
+
+    #[test]
+    fn bool_value_custom_format_labels_and_parsing() {
+        let mut mono = false;
+        let mut v = BoolValue::new("out.mono", &mut mono)
+            .name("Output Mode")
+            .format("Stereo", "Mono");
+
+        assert_eq!(Value::name(&v), "Output Mode");
+        assert_eq!(v.text(), "Stereo");
+        assert_eq!(v.widest_text(), Some(Cow::Borrowed("Stereo")));
+        assert_eq!(v.format_at(0.49).as_deref(), Some("Stereo"));
+        assert_eq!(v.format_at(0.50).as_deref(), Some("Mono"));
+
+        assert_eq!(v.parse("mono"), Some(1.0));
+        assert_eq!(v.parse(" STEREO "), Some(0.0));
+        assert_eq!(v.parse("on"), Some(1.0));
+        assert_eq!(v.parse("false"), Some(0.0));
+        assert_eq!(v.parse("1"), Some(1.0));
+        assert_eq!(v.parse("0"), Some(0.0));
+        assert_eq!(v.parse(""), None);
+        assert_eq!(v.parse("maybe"), None);
+
+        let parsed = v.parse("Mono").expect("custom label parses");
+        commit(&mut v, parsed);
+        assert!(v.get());
+        assert_eq!(v.text(), "Mono");
+        assert!(mono);
     }
 }

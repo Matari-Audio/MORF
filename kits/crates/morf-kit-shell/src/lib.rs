@@ -70,7 +70,10 @@ pub use shell_overlay::{
     modal_card, shell_overlay_frame,
 };
 pub use shortcuts::{Chord, Shortcuts};
-pub use tour::{TourConfig, TourOutput, TourPoint, TourState, TourStep, tour_overlay};
+pub use tour::{
+    CONTRACT_CHILD_ENV, GuideKeyEvent, Onboarding, OnboardingConfig, TourConfig, TourOutput,
+    TourPoint, TourState, TourStep, tour_overlay,
+};
 #[cfg(feature = "moose")]
 pub use windows::{
     Pages, PopupFallbackReason, PopupRefusalRecord, ShellWindows, modal_window_role,
@@ -109,7 +112,10 @@ pub mod prelude {
         OVERLAY_CARD_ID, OVERLAY_SCRIM_ID, PluginShellOverlay, ShellModal, ShellOverlayState,
         modal_card, shell_overlay_frame,
     };
-    pub use crate::tour::{TourConfig, TourOutput, TourPoint, TourState, TourStep, tour_overlay};
+    pub use crate::tour::{
+        CONTRACT_CHILD_ENV, GuideKeyEvent, Onboarding, OnboardingConfig, TourConfig, TourOutput,
+        TourPoint, TourState, TourStep, tour_overlay,
+    };
     pub use crate::{CopyFeedback, CopyFlash, DockPanel, controls, entry, kit, overlay};
 }
 

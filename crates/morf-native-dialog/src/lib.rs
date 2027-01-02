@@ -184,7 +184,7 @@ pub use portal::{CancelHandle, DialogJob, DialogService};
 pub mod runtime;
 pub use runtime::{
     DEFAULT_SHUTDOWN_GRACE, DialogCancel, DialogRuntime, DialogSession, DialogSlot,
-    DialogSlotError, PendingDialog, PendingParts, run_blocking,
+    DialogSlotError, PendingDialog, PendingParts, run_blocking, run_blocking_single,
 };
 #[cfg(all(target_os = "linux", feature = "xdg-portal"))]
 pub use runtime::{DialogWindow, DialogWindows};

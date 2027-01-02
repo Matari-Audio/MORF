@@ -8,7 +8,7 @@ use crate::sheet;
 use morf::Ui;
 use morf::prelude::{A11y, Align, El, GridTrack, Id, Len, col, grid, row, spacer};
 use morf_kit::plane::{self, State};
-use morf_kit::{Face, RadiusRole, Tokens, Tone, Type, Value, activated, ink_text};
+use morf_kit::{BoolValue, Face, RadiusRole, Tokens, Tone, Type, activated, ink_text};
 use morf_kit_controls::{Variant, button, close_btn, toggle};
 
 use morf_kit::behavior::{consume_escape, escape_consumed};
@@ -296,42 +296,6 @@ pub struct SettingsOutput {
     pub diagnostics_toggled: Option<bool>,
 }
 
-struct BoolValue<'a> {
-    id: Id,
-    name: &'a str,
-    on: &'a mut bool,
-    default_on: bool,
-}
-
-impl Value for BoolValue<'_> {
-    fn id(&self) -> String {
-        self.id.into()
-    }
-    fn name(&self) -> String {
-        self.name.to_owned()
-    }
-    fn hit_id(&self) -> Id {
-        self.id
-    }
-    fn norm(&self) -> f64 {
-        if *self.on { 1.0 } else { 0.0 }
-    }
-    fn default_norm(&self) -> f64 {
-        if self.default_on { 1.0 } else { 0.0 }
-    }
-    fn steps(&self) -> usize {
-        1
-    }
-    fn text(&self) -> String {
-        if *self.on { "On" } else { "Off" }.to_owned()
-    }
-    fn begin(&mut self) {}
-    fn set(&mut self, norm: f64) {
-        *self.on = norm >= 0.5;
-    }
-    fn end(&mut self) {}
-}
-
 fn kit_toggle(
     ui: &mut Ui,
     t: &Tokens,
@@ -340,19 +304,12 @@ fn kit_toggle(
     on: &mut bool,
     default_on: bool,
 ) -> (El, bool) {
-    let before = *on;
-    let mut v = BoolValue {
-        id: Id::of(id),
-        name,
-        on,
-        default_on,
-    };
+    let mut v = BoolValue::new(Id::of(id), on)
+        .name(name)
+        .default(default_on);
     let tog = toggle(ui, t, &mut v);
     let now = tog.on();
-    (
-        tog.label(if now { "On" } else { "Off" }).el(),
-        now != before,
-    )
+    (tog.label(if now { "On" } else { "Off" }).el(), v.changed())
 }
 
 /// Standalone row for toggling anonymous diagnostics auto-upload (opt-out by default).
@@ -1397,21 +1354,17 @@ mod tests {
 
     #[test]
     fn bool_value_defaults_and_rapid_clicks_flip_cleanly() {
+        use morf_kit::Value as _;
+
         let mut on = false;
-        let v = BoolValue {
-            id: Id::of("tips"),
-            name: "Show tooltips",
-            on: &mut on,
-            default_on: true,
-        };
+        let v = BoolValue::new(Id::of("tips"), &mut on)
+            .name("Show tooltips")
+            .default(true);
         assert_eq!(v.default_norm(), 1.0);
         let mut off = true;
-        let v_off = BoolValue {
-            id: Id::of("motion"),
-            name: "Reduced motion",
-            on: &mut off,
-            default_on: false,
-        };
+        let v_off = BoolValue::new(Id::of("motion"), &mut off)
+            .name("Reduced motion")
+            .default(false);
         assert_eq!(v_off.default_norm(), 0.0);
 
         let tokens = Tokens::default();

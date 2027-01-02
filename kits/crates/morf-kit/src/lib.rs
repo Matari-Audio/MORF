@@ -57,8 +57,8 @@ pub use tokens::{
     Tokens, Tone, Type, TypeScale, delta_e,
 };
 pub use value::{
-    BindingKey, ModReach, ModSpan, Polarity, Ranged, Switch, Value, Values, activated, commit,
-    cycle, drive, flip, snap,
+    BindingKey, BoolValue, ModReach, ModSpan, Polarity, Ranged, Switch, Value, Values, activated,
+    commit, cycle, drive, flip, snap,
 };
 pub use value_core::AnimSet;
 

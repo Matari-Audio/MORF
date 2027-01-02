@@ -174,7 +174,7 @@ fn view_cancel_mid_drag_takes_a_local_gesture_back() {
 #[test]
 fn a_gesture_back_to_the_last_sent_value_after_automation_reaches_the_host() {
     let store: Arc<dyn moose_params::Params> = Settings::new_arc();
-    let mut host = Bound::new(Arc::clone(&store), TypedBridge::new(0), None);
+    let host = Bound::new(Arc::clone(&store), TypedBridge::new(0), None);
     let (sent, moved) = (0.75, 0.25);
     let mut edits = Vec::new();
     let sets = |edits: &[ParamEdit<S>]| {

@@ -303,7 +303,7 @@ fn attached_host_unmount_and_drop_closes_original_sink_and_unblocks_undo() {
     use morf_kit::Bind as _;
 
     let t = Tokens::default();
-    let (host, history, mut params) = make_attached_params();
+    let (host, history, params) = make_attached_params();
     let gain_id: u32 = HParam::Gain.into();
     let mix_id: u32 = HParam::Mix.into();
 
@@ -437,8 +437,8 @@ fn second_store_of_same_type_never_collides_and_evicts_only_on_differing_key() {
     use morf_kit::Bind as _;
 
     let t = Tokens::default();
-    let (host_a, _hist_a, mut params_a) = make_attached_params();
-    let (host_b, _hist_b, mut params_b) = make_attached_params();
+    let (host_a, _hist_a, params_a) = make_attached_params();
+    let (host_b, _hist_b, params_b) = make_attached_params();
     let gain_id: u32 = HParam::Gain.into();
     assert_ne!(
         params_a.store_id(),

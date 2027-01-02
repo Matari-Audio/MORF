@@ -83,6 +83,12 @@ struct SmartTestParams {
 
     #[param(name = "Bypass", default = false)]
     bypass: BoolParam,
+
+    #[param(name = "Polarity", default = false)]
+    polarity: BoolParam,
+
+    #[param(name = "Mono", default = false)]
+    mono: BoolParam,
 }
 
 type P = SmartTestParamsParamId;
@@ -103,7 +109,7 @@ fn collect_texts(el: &El, out: &mut Vec<String>) {
 
 #[test]
 fn bound_exposes_bipolar_description_format_at_and_widest_text() {
-    let mut p = make_params();
+    let p = make_params();
 
     // Bipolar vs unipolar detection.
     assert!(p.bind(P::Gain).bipolar());
@@ -148,7 +154,7 @@ fn bound_exposes_bipolar_description_format_at_and_widest_text() {
 
 #[test]
 fn bound_resolves_semantic_snap_grids_detents_and_ticks() {
-    let mut p = make_params();
+    let p = make_params();
     let ctrl = Mods {
         ctrl: !cfg!(target_os = "macos"),
         meta: cfg!(target_os = "macos"),
@@ -296,7 +302,7 @@ fn bound_param_in_value_control_auto_populates_info_strip_and_auto_reserves() {
     use std::cell::RefCell;
 
     let t = Tokens::studio();
-    let mut params = make_params();
+    let params = make_params();
     let strip_texts = RefCell::new(Vec::new());
 
     let mut build = |ui: &mut Ui| {
@@ -317,7 +323,6 @@ fn bound_param_in_value_control_auto_populates_info_strip_and_auto_reserves() {
     // Hovering Gain auto-populates info_strip with param name, formatted value, and ParamHints description!
     let c = h.centre("Gain");
     h.go(c, &mut build);
-    drop(build);
     let texts = strip_texts.borrow();
     assert!(texts.iter().any(|s| s == "Gain"), "{texts:?}");
     assert!(
@@ -335,7 +340,7 @@ fn bound_param_shift_fine_drag_bypasses_detent_smoothly() {
     use morf_kit::behavior::{Cx, DragValue};
 
     let local = LocalParams::new(SmartTestParams::new_arc());
-    let mut params = BoundParams::local(&local, || {});
+    let params = BoundParams::local(&local, || {});
     // Gain is -24..=24 dB with a resting 0 dB detent at norm = 0.50.
     let shift = Mods {
         shift: true,
@@ -427,4 +432,77 @@ fn bound_param_shift_fine_drag_bypasses_detent_smoothly() {
         Some(Button::Primary),
         &mut build,
     );
+}
+
+#[test]
+fn multiple_simultaneous_bound_handles_work_in_meter_box_without_refcell() {
+    use moose_core::local_params::LocalParams;
+    use moose_morf::Param as _;
+    use morf_kit_controls::{MeterChannels, meter_box};
+    use morf_kit_data::Ballistics;
+
+    let t = Tokens::studio();
+    let local = LocalParams::new(SmartTestParams::new_arc());
+    // Notice `params` is NOT `mut` and NOT wrapped in `RefCell`.
+    let params = BoundParams::local(&local, || {});
+
+    let mut build = |ui: &mut Ui| {
+        let mut gain = params.bind(P::Gain);
+        let mut polarity = params.bind(P::Polarity);
+        let mut mono = params.bind(P::Mono);
+        let out = meter_box(MeterChannels::Stereo([Ballistics::new(-60.0); 2]))
+            .gain(&mut gain)
+            .polarity(&mut polarity)
+            .mono(&mut mono)
+            .show(ui, &t);
+        col([out.el]).pad(12.0).w(240.0).h(260.0)
+    };
+
+    let mut h = Host::new(&mut build);
+    assert!(!params.on(P::Polarity));
+    assert!(!params.on(P::Mono));
+
+    let pol_pos = h.centre(&P::Polarity.id());
+    h.click(pol_pos, &mut build);
+    assert!(
+        params.on(P::Polarity),
+        "clicking Polarity toggle flips param"
+    );
+    assert!(!params.on(P::Mono));
+
+    let mono_pos = h.centre(&P::Mono.id());
+    h.click(mono_pos, &mut build);
+    assert!(params.on(P::Mono), "clicking Mono toggle flips param");
+}
+
+#[test]
+fn bool_value_drives_toggle_directly_on_local_bool() {
+    use morf_kit::BoolValue;
+    use morf_kit_controls::toggle;
+
+    let t = Tokens::studio();
+    let mut enabled = false;
+    let mut last_changed = false;
+
+    let build = |ui: &mut Ui, enabled: &mut bool, last_changed: &mut bool| {
+        let mut v = BoolValue::new("local.enabled", enabled)
+            .label("Local Toggle")
+            .default(false);
+        let el = toggle(ui, &t, &mut v).label("Local Toggle").el();
+        *last_changed = v.changed();
+        col([el]).pad(12.0).w(200.0).h(80.0)
+    };
+
+    let mut h = Host::new(&mut |ui| build(ui, &mut enabled, &mut last_changed));
+    assert!(!enabled);
+    assert!(!last_changed);
+
+    let pos = h.centre("local.enabled");
+    h.click(pos, &mut |ui| build(ui, &mut enabled, &mut last_changed));
+    assert!(enabled, "clicking toggle flips local bool via BoolValue");
+    assert!(last_changed);
+
+    h.click(pos, &mut |ui| build(ui, &mut enabled, &mut last_changed));
+    assert!(!enabled, "second click toggles local bool back off");
+    assert!(last_changed);
 }

@@ -863,7 +863,7 @@ impl<P: Param> Params<P> {
     }
 
     /// Opens a gesture on `p` (a host `begin_edit`; nothing for local params).
-    pub fn begin(&mut self, p: P) {
+    pub fn begin(&self, p: P) {
         bump_param_action_epoch();
         let before = self.norm(p);
         let name = self.name(p);
@@ -979,7 +979,7 @@ impl<P: Param> Params<P> {
 
     /// Moves `p` to `norm` inside an open gesture. Compared with the host's current value, so a
     /// move back to the last value sent still reaches the host after automation moved the param.
-    pub fn update(&mut self, p: P, norm: f64) {
+    pub fn update(&self, p: P, norm: f64) {
         if !norm.is_finite() {
             return;
         }
@@ -989,11 +989,11 @@ impl<P: Param> Params<P> {
         self.write_inner(p, norm, true);
     }
 
-    fn write(&mut self, p: P, norm: f64) {
+    fn write(&self, p: P, norm: f64) {
         self.write_inner(p, norm, false);
     }
 
-    fn write_inner(&mut self, p: P, norm: f64, record_after: bool) {
+    fn write_inner(&self, p: P, norm: f64, record_after: bool) {
         enum WriteTarget<P> {
             Local(Arc<dyn Fn(u32, f64) + Send + Sync>),
             HostCtx(PluginContext, Vec<ParamEdit<P>>),
@@ -1054,20 +1054,20 @@ impl<P: Param> Params<P> {
         }
     }
 
-    fn release(&mut self, p: P) {
+    fn release(&self, p: P) {
         release_param_core(&self.core, &self.bridge, self.gesture_owner, p);
     }
 
     /// Closes the gesture on `p` (a host `end_edit`). The last open gesture ends the action: the
     /// commit for local params, and an undo step.
-    pub fn end(&mut self, p: P) {
+    pub fn end(&self, p: P) {
         bump_param_action_epoch();
         let name = self.name(p);
         self.closer_handle().close(p, name, None);
     }
 
     /// One whole gesture: begin, set, end.
-    pub fn set(&mut self, p: P, norm: f64) {
+    pub fn set(&self, p: P, norm: f64) {
         self.begin(p);
         self.update(p, norm);
         self.end(p);
@@ -8631,8 +8631,8 @@ mod child_window_tests {
             AtomicU64::new(0.0f64.to_bits()),
         ]));
         let daw_store_b = Arc::clone(&daw_store_a);
-        let mut daw_params_a: Params<M2Param> = Params::new(daw_store_a, bridge.clone(), None);
-        let mut daw_params_b: Params<M2Param> = Params::new(daw_store_b, bridge.clone(), None);
+        let daw_params_a: Params<M2Param> = Params::new(daw_store_a, bridge.clone(), None);
+        let daw_params_b: Params<M2Param> = Params::new(daw_store_b, bridge.clone(), None);
         daw_params_a.begin(M2Param::Gain);
         daw_params_b.begin(M2Param::Mix);
         // Drain initial Begins so we inspect exact teardown emissions.
@@ -8685,8 +8685,8 @@ mod child_window_tests {
         let mut edits = Vec::new();
 
         // Case 1: Editor A and Editor B both hold Gain; A drops -> zero End; B ends -> one End.
-        let mut ed_a: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
-        let mut ed_b: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
+        let ed_a: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
+        let ed_b: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
         ed_a.begin(M2Param::Gain);
         ed_b.begin(M2Param::Gain);
         bridge.drain_edits(&mut edits);
@@ -8718,8 +8718,8 @@ mod child_window_tests {
         assert!(edits.is_empty());
 
         // Case 2: Both editors drop without calling end() -> zero End on first drop, one End on last drop.
-        let mut ed_c: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
-        let mut ed_d: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
+        let ed_c: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
+        let ed_d: Params<M2Param> = Params::new(Arc::clone(&store), bridge.clone(), None);
         ed_c.begin(M2Param::Gain);
         ed_d.begin(M2Param::Gain);
         bridge.drain_edits(&mut edits);
@@ -8806,7 +8806,7 @@ mod child_window_tests {
         let (ctx, counts) = recording_host_context(Arc::clone(&store));
         let history = Arc::new(Mutex::new(History::new(16, 1024 * 1024)));
         let bridge = TypedBridge::<M2Param>::new(0);
-        let mut params = Params::new(Arc::clone(&store), bridge.clone(), Some(ctx.clone()))
+        let params = Params::new(Arc::clone(&store), bridge.clone(), Some(ctx.clone()))
             .with_history(Arc::clone(&history));
 
         let orig_addr = std::ptr::from_ref(&params) as usize;
@@ -8876,8 +8876,8 @@ mod child_window_tests {
 
         // Attached-host multi-editor refcounting via gesture_closer: first closer emits zero End,
         // last closer emits exactly one End.
-        let mut ed_a = Params::new(Arc::clone(&store), bridge.clone(), Some(ctx.clone()));
-        let mut ed_b = Params::new(Arc::clone(&store), bridge, Some(ctx));
+        let ed_a = Params::new(Arc::clone(&store), bridge.clone(), Some(ctx.clone()));
+        let ed_b = Params::new(Arc::clone(&store), bridge, Some(ctx));
         ed_a.begin(M2Param::Mix);
         ed_b.begin(M2Param::Mix);
         assert_eq!(lock_unpoison(&counts).begins.get(&1).copied(), Some(1));
@@ -8905,7 +8905,7 @@ mod child_window_tests {
         let local_commits = Arc::new(AtomicUsize::new(0));
         let commits_cb = Arc::clone(&local_commits);
         let local_history = Arc::new(Mutex::new(History::new(8, 1024 * 1024)));
-        let mut local_params: Params<M2Param> = Params::local(&local, move || {
+        let local_params: Params<M2Param> = Params::local(&local, move || {
             commits_cb.fetch_add(1, Ordering::AcqRel);
         })
         .with_history(local_history);
@@ -8926,7 +8926,7 @@ mod child_window_tests {
         ]));
         let (ctx, counts) = recording_host_context(Arc::clone(&store));
         let history = Arc::new(Mutex::new(History::new(16, 1024 * 1024)));
-        let mut params = Params::new(
+        let params = Params::new(
             Arc::clone(&store),
             TypedBridge::<M2Param>::new(0),
             Some(ctx.clone()),
@@ -8980,7 +8980,7 @@ mod child_window_tests {
 
         // Case 4: bridge-only (ctx = None) cross-thread closer + Drop -> single End.
         let bridge = TypedBridge::<M2Param>::new(0);
-        let mut bridge_params = Params::new(Arc::clone(&store), bridge.clone(), None);
+        let bridge_params = Params::new(Arc::clone(&store), bridge.clone(), None);
         bridge_params.begin(M2Param::Gain);
         let mut edits = Vec::new();
         bridge.drain_edits(&mut edits);
@@ -9241,7 +9241,7 @@ mod child_window_tests {
             AtomicU64::new(0.0f64.to_bits()),
             AtomicU64::new(0.0f64.to_bits()),
         ]));
-        let mut non_send_params = Params::new(
+        let non_send_params = Params::new(
             Arc::clone(&non_send_store),
             TypedBridge::<NonSendParam>::new(0),
             None,
@@ -9331,7 +9331,7 @@ mod child_window_tests {
         let reenter_closer: Arc<Mutex<Option<SendCloser>>> = Arc::new(Mutex::new(None));
         let runs_cb = Arc::clone(&commit_runs);
         let reenter_cb = Arc::clone(&reenter_closer);
-        let mut local_params: Params<M2Param> = Params::local(&local, move || {
+        let local_params: Params<M2Param> = Params::local(&local, move || {
             let n = runs_cb.fetch_add(1, Ordering::AcqRel);
             if n == 0
                 && let Some(closer) = lock_unpoison(&reenter_cb).take()
@@ -9353,7 +9353,7 @@ mod child_window_tests {
         let inner_local = LocalParams::new(inner_store);
         let inner_runs = Arc::new(AtomicUsize::new(0));
         let inner_runs_cb = Arc::clone(&inner_runs);
-        let mut inner_params: Params<M2Param> = Params::local(&inner_local, move || {
+        let inner_params: Params<M2Param> = Params::local(&inner_local, move || {
             inner_runs_cb.fetch_add(1, Ordering::AcqRel);
         });
         inner_params.begin(M2Param::Mix);
@@ -9419,7 +9419,7 @@ mod child_window_tests {
             Arc::clone(&panic_store),
         );
         let panic_bridge = TypedBridge::<M2Param>::new(0);
-        let mut panic_params = Params::new(panic_store, panic_bridge, Some(panic_ctx));
+        let panic_params = Params::new(panic_store, panic_bridge, Some(panic_ctx));
         let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
             panic_params.begin(M2Param::Gain);
         }));
@@ -9601,7 +9601,7 @@ mod child_window_tests {
             },
             Arc::clone(&reent_store),
         );
-        let mut reent_params =
+        let reent_params =
             Params::new(reent_store, TypedBridge::<M2Param>::new(0), Some(reent_ctx))
                 .with_history(Arc::clone(&reent_history));
         reent_params.begin(M2Param::Gain);
@@ -9687,8 +9687,8 @@ mod child_window_tests {
             Arc::clone(&sib_store),
         );
         let sib_bridge = TypedBridge::<M2Param>::new(0);
-        let mut ed_a = Params::new(Arc::clone(&sib_store), sib_bridge.clone(), Some(ctx_a));
-        let mut ed_b = Params::new(
+        let ed_a = Params::new(Arc::clone(&sib_store), sib_bridge.clone(), Some(ctx_a));
+        let ed_b = Params::new(
             Arc::clone(&sib_store),
             sib_bridge.clone(),
             Some(ctx_b_panic_preflush),
@@ -10678,5 +10678,43 @@ mod child_window_tests {
         drv.resize(380.0, 260.0, 1.0);
         assert!(drv.advance(0.016).is_some());
         assert_eq!(requests.borrow().as_slice(), &[(500, 350), (500, 350)]);
+    }
+
+    #[test]
+    fn shared_params_ref_supports_overlapping_gestures_and_set() {
+        use moose_core::local_params::LocalParams;
+
+        let store = Arc::new(M2Store([
+            AtomicU64::new(0.0f64.to_bits()),
+            AtomicU64::new(0.0f64.to_bits()),
+        ]));
+        let local = LocalParams::new(store);
+        let commits = Arc::new(AtomicUsize::new(0));
+        let commits_cb = Arc::clone(&commits);
+        let params: Params<M2Param> = Params::local(&local, move || {
+            commits_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        // Two shared references perform overlapping gestures without `&mut Params`.
+        let a: &Params<M2Param> = &params;
+        let b: &Params<M2Param> = &params;
+        a.begin(M2Param::Gain);
+        b.begin(M2Param::Mix);
+        a.update(M2Param::Gain, 0.75);
+        b.update(M2Param::Mix, 0.25);
+        assert!(params.has_active_edits());
+        a.end(M2Param::Gain);
+        assert!(params.has_active_edits(), "Mix gesture is still open");
+        assert_eq!(commits.load(Ordering::Acquire), 0);
+        b.end(M2Param::Mix);
+        assert!(!params.has_active_edits());
+        assert_eq!(commits.load(Ordering::Acquire), 1);
+        assert!((params.norm(M2Param::Gain) - 0.75).abs() < 1e-9);
+        assert!((params.norm(M2Param::Mix) - 0.25).abs() < 1e-9);
+
+        // One-shot set through `&Params`.
+        a.set(M2Param::Gain, 0.5);
+        assert_eq!(commits.load(Ordering::Acquire), 2);
+        assert!((params.norm(M2Param::Gain) - 0.5).abs() < 1e-9);
     }
 }

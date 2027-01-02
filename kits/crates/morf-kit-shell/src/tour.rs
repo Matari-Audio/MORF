@@ -22,7 +22,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use moose_core::prefs::{PrefsFile, user_config_dir};
 
 use morf::Ui;
 use morf::prelude::{
@@ -169,14 +171,364 @@ pub fn inspect_pressed(ui: &Ui) -> bool {
 }
 
 /// Environment variable set by headless UI contract runners to suppress first-run auto-open.
-const CONTRACT_CHILD_ENV: &str = "MOOSE_MORF_UI_CONTRACT_CHILD";
+pub const CONTRACT_CHILD_ENV: &str = "MOOSE_MORF_UI_CONTRACT_CHILD";
 
-fn parse_env_bool(name: &str) -> Option<bool> {
-    let raw = std::env::var(name).ok()?;
+fn parse_bool_flag(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" | "force" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
+    }
+}
+
+fn parse_env_bool(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    parse_bool_flag(&raw)
+}
+
+fn resolve_auto_open(seen: bool, env_override_value: Option<&str>, contract_child: bool) -> bool {
+    if contract_child {
+        return false;
+    }
+    env_override_value
+        .and_then(parse_bool_flag)
+        .unwrap_or(!seen)
+}
+
+/// Process-local record of `(prefs_path, key)` entries already marked seen in this session so
+/// subsequent [`Onboarding::new`] calls in the same process never race against detached saves.
+fn seen_prefs_in_session() -> &'static Mutex<HashSet<(PathBuf, &'static str)>> {
+    static SEEN: OnceLock<Mutex<HashSet<(PathBuf, &'static str)>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Configuration for per-user [`Onboarding`] guided-tour persistence in `prefs.txt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnboardingConfig {
+    /// Vendor directory name under the user's config folder.
+    pub vendor: &'static str,
+    /// Plugin directory name under `vendor`.
+    pub plugin: &'static str,
+    /// Key inside `prefs.txt` storing whether the tour has been seen.
+    pub prefs_key: &'static str,
+    /// Optional environment variable name that forces auto-open on (`1`/`true`/`yes`/`on`/`force`)
+    /// or off (`0`/`false`/`no`/`off`).
+    pub env_override: Option<&'static str>,
+}
+
+impl OnboardingConfig {
+    /// Default key written to `prefs.txt`.
+    pub const DEFAULT_PREFS_KEY: &'static str = "onboarding_seen";
+
+    /// Creates a config storing `<config_dir>/<vendor>/<plugin>/prefs.txt` with key
+    /// [`Self::DEFAULT_PREFS_KEY`].
+    #[must_use]
+    pub const fn new(vendor: &'static str, plugin: &'static str) -> Self {
+        Self {
+            vendor,
+            plugin,
+            prefs_key: Self::DEFAULT_PREFS_KEY,
+            env_override: None,
+        }
+    }
+
+    /// Overrides the `prefs.txt` key name (for compatibility with existing preference files).
+    #[must_use]
+    pub const fn with_prefs_key(mut self, key: &'static str) -> Self {
+        self.prefs_key = key;
+        self
+    }
+
+    /// Sets an optional environment variable name that overrides first-run auto-open.
+    #[must_use]
+    pub const fn with_env_override(mut self, env_var: &'static str) -> Self {
+        self.env_override = Some(env_var);
+        self
+    }
+}
+
+/// Outcome of [`Onboarding::guide_keys`] for the current frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuideKeyEvent {
+    /// No guide key action occurred.
+    None,
+    /// `?` opened the guide on the hovered region; callers should dismiss transient popovers.
+    Opened,
+    /// `?` closed the open guide (and persisted the seen marker).
+    Closed,
+    /// Another popover or menu is active, so tour navigation keys were held for this frame.
+    Held,
+}
+
+impl GuideKeyEvent {
+    /// Returns `true` when `?` opened or closed the guide on this frame.
+    #[must_use]
+    pub const fn toggled(self) -> bool {
+        matches!(self, Self::Opened | Self::Closed)
+    }
+}
+
+/// Guided-tour controller with per-user `prefs.txt` persistence, environment override,
+/// headless contract-runner suppression, deferred first-run auto-open, and `?` key handling.
+#[derive(Debug)]
+pub struct Onboarding {
+    tour: TourState,
+    config: TourConfig,
+    pending_auto_open: bool,
+    prefs: Option<Arc<Mutex<PrefsFile>>>,
+    prefs_key: &'static str,
+    seen: bool,
+    async_save: bool,
+}
+
+impl Onboarding {
+    /// Creates a guided-tour controller with optional per-user persistence.
+    ///
+    /// Auto-open is suppressed when `persist` is `false` (headless tests or detached previews),
+    /// when [`CONTRACT_CHILD_ENV`] is set, or when `config.env_override` evaluates to `false`.
+    /// Disk writes on [`Self::close`] run on a detached background thread so closing the tour
+    /// never blocks the UI thread on `fsync`.
+    #[must_use]
+    pub fn new(tour: TourConfig, config: OnboardingConfig, persist: bool) -> Self {
+        if !persist || std::env::var_os(CONTRACT_CHILD_ENV).is_some() {
+            return Self::headless(tour);
+        }
+        let prefs = user_config_dir()
+            .map(|dir| {
+                dir.join(config.vendor)
+                    .join(config.plugin)
+                    .join("prefs.txt")
+            })
+            .and_then(|path| PrefsFile::at(path).ok());
+        let env_val = config
+            .env_override
+            .and_then(|name| std::env::var(name).ok());
+        Self::from_prefs(tour, prefs, config.prefs_key, env_val.as_deref(), true)
+    }
+
+    /// Creates a non-persisted controller that never touches disk and never auto-opens.
+    #[must_use]
+    pub fn headless(tour: TourConfig) -> Self {
+        Self {
+            tour: TourState::default(),
+            config: tour,
+            pending_auto_open: false,
+            prefs: None,
+            prefs_key: OnboardingConfig::DEFAULT_PREFS_KEY,
+            seen: true,
+            async_save: false,
+        }
+    }
+
+    /// Creates a controller backed by an explicit `prefs.txt` path.
+    ///
+    /// Saves synchronously on [`Self::close`] so isolated tests and harnesses can immediately
+    /// verify the persisted preference file without sleeping.
+    #[must_use]
+    pub fn at(tour: TourConfig, path: impl Into<PathBuf>) -> Self {
+        Self::at_with_key(tour, path, OnboardingConfig::DEFAULT_PREFS_KEY, None)
+    }
+
+    /// Like [`Self::at`], with a custom `prefs.txt` key and optional environment variable
+    /// override.
+    #[must_use]
+    pub fn at_with_key(
+        tour: TourConfig,
+        path: impl Into<PathBuf>,
+        prefs_key: &'static str,
+        env_override: Option<&'static str>,
+    ) -> Self {
+        let prefs = PrefsFile::at(path).ok();
+        let env_val = env_override.and_then(|name| std::env::var(name).ok());
+        Self::from_prefs(tour, prefs, prefs_key, env_val.as_deref(), false)
+    }
+
+    fn from_prefs(
+        tour: TourConfig,
+        prefs: Option<PrefsFile>,
+        prefs_key: &'static str,
+        env_override_value: Option<&str>,
+        async_save: bool,
+    ) -> Self {
+        let seen = prefs.as_ref().is_none_or(|file| {
+            let in_session = async_save
+                && seen_prefs_in_session()
+                    .lock()
+                    .is_ok_and(|set| set.contains(&(file.path().to_path_buf(), prefs_key)));
+            in_session || file.bool(prefs_key).unwrap_or(false)
+        });
+        let pending_auto_open = resolve_auto_open(seen, env_override_value, false);
+        Self {
+            tour: TourState::default(),
+            config: tour,
+            pending_auto_open,
+            prefs: prefs.map(|file| Arc::new(Mutex::new(file))),
+            prefs_key,
+            seen,
+            async_save,
+        }
+    }
+
+    /// Whether the guide overlay is currently visible.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.tour.is_open()
+    }
+
+    /// Current zero-based step index.
+    #[must_use]
+    pub const fn step(&self) -> usize {
+        self.tour.step()
+    }
+
+    /// Whether the guide is open and its current step targets an element id starting with `region`.
+    #[must_use]
+    pub fn lights(&self, region: &str) -> bool {
+        self.tour.lights(self.config.steps, region)
+    }
+
+    /// Direct read access to the underlying [`TourState`].
+    #[must_use]
+    pub const fn state(&self) -> &TourState {
+        &self.tour
+    }
+
+    /// Direct mutable access to the underlying [`TourState`].
+    pub fn state_mut(&mut self) -> &mut TourState {
+        &mut self.tour
+    }
+
+    /// One-shot first-run latch: auto-opens once no blocking surface (such as a shell modal) is
+    /// covering the editor. Returns `true` on the call that opens the guide.
+    pub const fn maybe_auto_open(&mut self, suppressed: bool) -> bool {
+        if self.pending_auto_open && !suppressed {
+            self.pending_auto_open = false;
+            self.tour.open_at(0);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Opens the guide at step `0` without a frame (useful in headless tests).
+    pub const fn open(&mut self) {
+        self.pending_auto_open = false;
+        self.tour.open_at(0);
+    }
+
+    /// Opens the guide at `step` without a frame.
+    pub const fn open_at(&mut self, step: usize) {
+        self.pending_auto_open = false;
+        self.tour.open_at(step);
+    }
+
+    /// Reopens the guide from step `0` on an explicit user click (for example `?` button or
+    /// Settings replay). The key or click that opened it will not also step forward.
+    pub fn open_on(&mut self, ui: &Ui) {
+        self.pending_auto_open = false;
+        self.tour.open_on(ui, 0);
+    }
+
+    /// Opens the guide on the smallest region under the pointer, or step `0` if none matches.
+    pub fn open_for_hover(&mut self, ui: &Ui) {
+        self.pending_auto_open = false;
+        self.tour.open_for_hover(ui, self.config.steps);
+    }
+
+    /// Closes the guide and persists the seen flag once (skipping disk I/O once already seen).
+    pub fn close(&mut self) {
+        self.pending_auto_open = false;
+        self.tour.close();
+        if self.seen {
+            return;
+        }
+        self.seen = true;
+        let Some(prefs) = self.prefs.as_ref() else {
+            return;
+        };
+        let key = self.prefs_key;
+        if self.async_save {
+            if let Ok(guard) = prefs.lock()
+                && let Ok(mut set) = seen_prefs_in_session().lock()
+            {
+                set.insert((guard.path().to_path_buf(), key));
+            }
+            let prefs = Arc::clone(prefs);
+            let _ = std::thread::Builder::new()
+                .name("morf-onboarding-save".into())
+                .spawn(move || {
+                    if let Ok(mut file) = prefs.lock() {
+                        file.set(key, 1.0_f64);
+                        let _ = file.save();
+                    }
+                });
+        } else if let Ok(mut file) = prefs.lock() {
+            file.set(key, 1.0_f64);
+            let _ = file.save();
+        }
+    }
+
+    /// Whether the open guide claims `key`, for a view's `claims_key`.
+    #[must_use]
+    pub const fn claims_key(&self, key: Key) -> bool {
+        self.tour.claims_key(key)
+    }
+
+    /// Leaves this frame's keys to another surface (such as a popover or context menu open over
+    /// the guide).
+    pub fn hold_keys(&mut self, ui: &Ui) {
+        self.tour.hold_keys(ui);
+    }
+
+    /// Handles the `?` inspect shortcut and defers tour navigation keys while menus or popovers
+    /// are busy.
+    ///
+    /// - When `shell_covers` is `true`, returns [`GuideKeyEvent::None`].
+    /// - When `?` is pressed: closes an open guide ([`GuideKeyEvent::Closed`]), or opens on the
+    ///   hovered region when `!open_blocked` ([`GuideKeyEvent::Opened`]).
+    /// - Otherwise, when `hold_keys_while` is `true`, holds keys for this frame
+    ///   ([`GuideKeyEvent::Held`]).
+    pub fn guide_keys(
+        &mut self,
+        ui: &Ui,
+        shell_covers: bool,
+        open_blocked: bool,
+        hold_keys_while: bool,
+    ) -> GuideKeyEvent {
+        if shell_covers {
+            return GuideKeyEvent::None;
+        }
+        if inspect_pressed(ui) {
+            if self.is_open() {
+                self.close();
+                return GuideKeyEvent::Closed;
+            }
+            if !open_blocked {
+                self.open_for_hover(ui);
+                return GuideKeyEvent::Opened;
+            }
+            return GuideKeyEvent::None;
+        }
+        if hold_keys_while {
+            self.hold_keys(ui);
+            return GuideKeyEvent::Held;
+        }
+        GuideKeyEvent::None
+    }
+
+    /// Renders [`tour_overlay`] when open and automatically calls [`Self::close`] (persisting the
+    /// seen preference) if the user dismissed or finished the tour on this frame.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        action: impl FnOnce(&mut Ui, usize) -> Option<El>,
+    ) -> TourOutput {
+        let out = tour_overlay(ui, t, &mut self.tour, &self.config, action);
+        if out.closed {
+            self.close();
+        }
+        out
     }
 }
 
@@ -1246,5 +1598,183 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const SAMPLE_STEPS: &[TourStep] = &[
+        TourStep::new("Overview", "Main workspace overview.").target("workspace"),
+        TourStep::new("Controls", "Adjust primary controls.").target("controls"),
+    ];
+    const SAMPLE_TOUR: TourConfig = TourConfig::new("guide", SAMPLE_STEPS);
+
+    fn temp_onboarding_path(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("morf-onboarding-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("prefs.txt")
+    }
+
+    #[test]
+    fn onboarding_headless_never_auto_opens_and_claims_expected_keys() {
+        let mut g = Onboarding::headless(SAMPLE_TOUR);
+        assert!(!g.is_open());
+        assert!(!g.maybe_auto_open(false));
+        assert!(!g.is_open());
+        for key in [Key::Escape, Key::Left, Key::Right, Key::Enter, Key::Space] {
+            assert!(!g.claims_key(key));
+        }
+
+        g.open();
+        assert!(g.is_open());
+        assert_eq!(g.step(), 0);
+        assert!(g.lights("workspace"));
+        assert!(!g.lights("controls"));
+        for key in [Key::Escape, Key::Left, Key::Right, Key::Enter, Key::Space] {
+            assert!(g.claims_key(key));
+        }
+        assert!(!g.claims_key(Key::Delete));
+
+        g.close();
+        assert!(!g.is_open());
+    }
+
+    #[test]
+    fn onboarding_waits_for_shell_modal_persists_seen_and_preserves_other_prefs() {
+        let path = temp_onboarding_path("roundtrip");
+        // Seed an unrelated pref to prove Onboarding merges per key instead of clobbering.
+        let mut seed = PrefsFile::at(&path).expect("create seed prefs");
+        seed.set("ui_scale", 125_i64);
+        seed.save().expect("save seed prefs");
+
+        let mut first = Onboarding::at(SAMPLE_TOUR, &path);
+        assert!(
+            !first.maybe_auto_open(true),
+            "must wait while shell modal covers editor"
+        );
+        assert!(!first.is_open());
+        assert!(
+            first.maybe_auto_open(false),
+            "must auto-open once shell modal clears"
+        );
+        assert!(first.is_open());
+        first.close();
+        assert!(!first.is_open());
+
+        let persisted = std::fs::read_to_string(&path).expect("prefs file written");
+        assert!(
+            persisted.contains("onboarding_seen = 1"),
+            "expected numeric compatibility format, got: {persisted:?}"
+        );
+        assert!(
+            persisted.contains("ui_scale = 125"),
+            "unrelated prefs must stay intact, got: {persisted:?}"
+        );
+
+        let mut second = Onboarding::at(SAMPLE_TOUR, &path);
+        assert!(
+            !second.maybe_auto_open(false),
+            "persisted seen flag suppresses second launch"
+        );
+        assert!(!second.is_open());
+
+        // Closing again after seen is persisted performs zero disk writes.
+        std::fs::remove_file(&path).expect("remove prefs file");
+        second.open();
+        second.close();
+        assert!(
+            !path.exists(),
+            "closing an already-seen tour must skip redundant disk writes"
+        );
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn onboarding_custom_key_and_env_override_resolution() {
+        let path = temp_onboarding_path("custom_key");
+        let mut first = Onboarding::at_with_key(SAMPLE_TOUR, &path, "seen", None);
+        assert!(first.maybe_auto_open(false));
+        first.close();
+
+        let disk = std::fs::read_to_string(&path).expect("read custom key prefs");
+        assert!(disk.contains("seen = 1"), "got: {disk:?}");
+
+        let mut second = Onboarding::at_with_key(SAMPLE_TOUR, &path, "seen", None);
+        assert!(!second.maybe_auto_open(false));
+
+        // Pure env/contract-child precedence checks (race-free under parallel tests).
+        assert!(resolve_auto_open(false, None, false));
+        assert!(!resolve_auto_open(true, None, false));
+        assert!(resolve_auto_open(true, Some("force"), false));
+        assert!(resolve_auto_open(true, Some("1"), false));
+        assert!(!resolve_auto_open(false, Some("0"), false));
+        assert!(!resolve_auto_open(false, Some("off"), false));
+        assert!(!resolve_auto_open(false, Some("force"), true));
+        assert!(resolve_auto_open(false, Some("invalid"), false));
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn onboarding_guide_keys_toggles_and_respects_guards() {
+        use morf::prelude::{Input, KeyPress, col};
+        use morf_kit::testing::Bench;
+
+        let mut g = Onboarding::headless(SAMPLE_TOUR);
+        let mut bench = Bench::new((400.0, 300.0));
+        let question = || Input {
+            keys: vec![KeyPress {
+                key: Key::Char('?'),
+                mods: Mods::default(),
+            }],
+            ..Input::default()
+        };
+
+        // Shell covering suppresses `?`.
+        let mut ev = GuideKeyEvent::None;
+        bench.frame(question(), &mut |ui| {
+            ev = g.guide_keys(ui, true, false, false);
+            col([])
+        });
+        assert_eq!(ev, GuideKeyEvent::None);
+        assert!(!g.is_open());
+
+        // Busy menu blocks opening on `?`.
+        bench.frame(question(), &mut |ui| {
+            ev = g.guide_keys(ui, false, true, true);
+            col([])
+        });
+        assert_eq!(ev, GuideKeyEvent::None);
+        assert!(!g.is_open());
+
+        // Clear state opens on `?`, then second `?` closes.
+        bench.frame(question(), &mut |ui| {
+            ev = g.guide_keys(ui, false, false, false);
+            col([])
+        });
+        assert_eq!(ev, GuideKeyEvent::Opened);
+        assert!(ev.toggled());
+        assert!(g.is_open());
+
+        bench.frame(question(), &mut |ui| {
+            ev = g.guide_keys(ui, false, false, false);
+            col([])
+        });
+        assert_eq!(ev, GuideKeyEvent::Closed);
+        assert!(ev.toggled());
+        assert!(!g.is_open());
+
+        // Holding keys when another popover is active returns Held without toggling.
+        g.open();
+        bench.frame(Input::default(), &mut |ui| {
+            ev = g.guide_keys(ui, false, false, true);
+            col([])
+        });
+        assert_eq!(ev, GuideKeyEvent::Held);
+        assert!(!ev.toggled());
+        assert!(g.is_open());
     }
 }

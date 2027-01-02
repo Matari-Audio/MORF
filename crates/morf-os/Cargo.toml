@@ -16,13 +16,6 @@ morf-core.workspace = true
 matari-audio-drag-and-drop = { git = "https://github.com/Matari-Audio/matari-audio-drag-and-drop" }
 raw-window-handle = "0.6"
 
-[features]
-default = []
-cocoa-ffi = []
-win32-ffi = []
-wayland-ffi = []
-x11-ffi = []
-
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 rustix = { version = "1", features = ["event"] }

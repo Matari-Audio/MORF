@@ -201,6 +201,12 @@ pub fn run_blocking(_request: &DialogRequest) -> DialogResult {
     Err("Native file dialogs are not supported on this platform".into())
 }
 
+/// Execute a [`DialogRequest`] synchronously on the calling thread via [`run_blocking`] and
+/// return the first selected path (`Ok(None)` when cancelled).
+pub fn run_blocking_single(request: &DialogRequest) -> Result<Option<PathBuf>, String> {
+    run_blocking(request).map(|paths| paths.and_then(|list| list.into_iter().next()))
+}
+
 /// Maximum bytes captured from a Linux dialog subprocess's `stderr` (bounded so verbose toolkit
 /// logs can never grow unboundedly while still capturing display/init errors).
 #[cfg(any(target_os = "linux", test))]
@@ -649,8 +655,10 @@ impl<T> DialogSlot<T> {
             .name(thread_name.into())
             .spawn(move || {
                 let value = work(&flag);
-                let _ = tx.send(value);
-                wake();
+                if !flag.load(Ordering::Acquire) {
+                    let _ = tx.send(value);
+                    wake();
+                }
             })
             .map_err(|err| format!("Could not start file dialog worker: {err}"))?;
         self.pending = Some(SlotInner { rx, cancel });
@@ -689,6 +697,27 @@ impl<T> DialogSlot<T> {
         )
     }
 
+    /// Spawn a single-path [`DialogRequest`] and map its `Result<Option<PathBuf>, String>` on the
+    /// worker thread.
+    pub fn spawn_single_mapped(
+        &mut self,
+        request: DialogRequest,
+        map: impl FnOnce(Result<Option<PathBuf>, String>, &AtomicBool) -> T + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String>
+    where
+        T: Send + 'static,
+    {
+        self.spawn_waking(
+            "morf-file-dialog",
+            move |cancelled| {
+                let result = run_blocking_single(&request);
+                map(result, cancelled)
+            },
+            wake,
+        )
+    }
+
     /// Non-blocking poll for completion. Clears the slot once a value arrives or
     /// the worker disconnects.
     pub fn poll(&mut self) -> Option<Result<T, DialogSlotError>> {
@@ -719,6 +748,33 @@ impl DialogSlot<DialogResult> {
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<(), String> {
         self.spawn_request_mapped(request, |result, _| result, wake)
+    }
+}
+
+impl DialogSlot<Result<Option<PathBuf>, String>> {
+    /// Spawn a single-path [`DialogRequest`] directly into this slot, invoking `wake` on finish.
+    pub fn spawn_single(
+        &mut self,
+        request: DialogRequest,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String> {
+        self.spawn_single_mapped(request, |result, _| result, wake)
+    }
+}
+
+impl<T> DialogSlot<Result<T, String>> {
+    /// Attach a [`PendingDialog`] spawned by [`DialogRuntime`] so [`Self::poll`], [`Self::cancel`],
+    /// and `Drop` manage it with single-active-dialog guarantees.
+    ///
+    /// Returns `Err` if another dialog is already active in this slot (cancelling `pending` on
+    /// drop).
+    pub fn attach(&mut self, pending: PendingDialog<T>) -> Result<(), String> {
+        if self.pending.is_some() {
+            return Err("A file dialog is already open".into());
+        }
+        let (rx, _cancelled, cancel) = pending.into_parts()?;
+        self.pending = Some(SlotInner { rx, cancel });
+        Ok(())
     }
 }
 
@@ -1413,6 +1469,108 @@ mod tests {
         assert!(slot.is_pending());
         drop(tx);
         assert_eq!(slot.poll(), Some(Err(DialogSlotError::Disconnected)));
+        assert!(!slot.is_pending());
+    }
+
+    #[test]
+    fn dialog_slot_cancel_suppresses_late_wake_and_allows_respawn() {
+        let mut slot: DialogSlot<u32> = DialogSlot::new();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_worker = Arc::clone(&woke);
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_worker = Arc::clone(&saw_cancel);
+
+        slot.spawn_waking(
+            "test-cancel-dialog",
+            move |cancelled| {
+                let _ = gate_rx.recv();
+                saw_cancel_worker.store(cancelled.load(Ordering::Acquire), Ordering::Release);
+                let _ = done_tx.send(());
+                7
+            },
+            move || {
+                woke_worker.store(true, Ordering::Release);
+            },
+        )
+        .expect("spawn succeeds");
+
+        slot.cancel();
+        assert!(!slot.is_pending());
+        gate_tx.send(()).expect("release worker");
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker finishes");
+        // Small margin for the worker closure to exit past the `if !flag` guard.
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(saw_cancel.load(Ordering::Acquire));
+        assert!(
+            !woke.load(Ordering::Acquire),
+            "cancelled dialog must not fire stale editor wake"
+        );
+
+        // Slot can immediately accept a fresh dialog after cancel.
+        slot.spawn("test-respawn", |_| 99)
+            .expect("respawn succeeds");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut out = None;
+        while Instant::now() < deadline {
+            if let Some(res) = slot.poll() {
+                out = Some(res);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(out, Some(Ok(99)));
+        assert!(!slot.is_pending());
+    }
+
+    #[test]
+    fn dialog_slot_attach_tracks_pending_dialog_and_cancels_on_clear() {
+        let cancel = DialogCancel::new();
+        let (tx, rx) = mpsc::channel();
+        let pending = PendingDialog {
+            receive: Some(rx),
+            cancelled: cancel.flag(),
+            cancel: Some(cancel.clone()),
+        };
+
+        let mut slot: DialogSlot<Result<PathBuf, String>> = DialogSlot::new();
+        slot.attach(pending).expect("attach into idle slot");
+        assert!(slot.is_pending());
+
+        // Second attach while busy is rejected and cancels the rejected PendingDialog.
+        let dup_cancel = DialogCancel::new();
+        let (_dup_tx, dup_rx) = mpsc::channel::<Result<PathBuf, String>>();
+        let dup_pending = PendingDialog {
+            receive: Some(dup_rx),
+            cancelled: dup_cancel.flag(),
+            cancel: Some(dup_cancel.clone()),
+        };
+        assert!(slot.attach(dup_pending).is_err());
+        assert!(
+            dup_cancel.is_cancelled(),
+            "rejected PendingDialog must cancel on drop"
+        );
+
+        tx.send(Ok(PathBuf::from("/tmp/picked.wav")))
+            .expect("send result");
+        assert_eq!(slot.poll(), Some(Ok(Ok(PathBuf::from("/tmp/picked.wav")))));
+        assert!(!slot.is_pending());
+        assert!(!cancel.is_cancelled());
+
+        // Dropping/cancelling an attached pending dialog fires its cancel handle.
+        let cancel2 = DialogCancel::new();
+        let (_tx2, rx2) = mpsc::channel::<Result<PathBuf, String>>();
+        let pending2 = PendingDialog {
+            receive: Some(rx2),
+            cancelled: cancel2.flag(),
+            cancel: Some(cancel2.clone()),
+        };
+        slot.attach(pending2).expect("attach after poll");
+        slot.cancel();
+        assert!(cancel2.is_cancelled());
         assert!(!slot.is_pending());
     }
 

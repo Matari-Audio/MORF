@@ -12,19 +12,22 @@ use crate::snap::{SnapGrid, SnapMode, SnapSpec, coarse_ticks, snap_norm};
 use crate::value::{BindingKey, Value, Values};
 
 /// One param of a plugin's [`Params`], borrowed for one control call.
-#[derive(Debug)]
+///
+/// Multiple `Bound` handles may coexist for the same [`Params`] store because [`Params`]
+/// coordinates parameter gestures via interior mutability.
+#[derive(Debug, Clone, Copy)]
 pub struct Bound<'a, P: Param> {
-    params: &'a mut Params<P>,
+    params: &'a Params<P>,
     p: P,
 }
 
 /// Binds a param to a control: `knob(ui, t, &mut v.p.bind(P::Gain))`.
 pub trait Bind<P: Param> {
-    fn bind(&mut self, p: P) -> Bound<'_, P>;
+    fn bind(&self, p: P) -> Bound<'_, P>;
 }
 
 impl<P: Param> Bind<P> for Params<P> {
-    fn bind(&mut self, p: P) -> Bound<'_, P> {
+    fn bind(&self, p: P) -> Bound<'_, P> {
         Bound { params: self, p }
     }
 }
