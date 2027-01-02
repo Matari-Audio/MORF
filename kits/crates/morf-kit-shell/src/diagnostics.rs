@@ -844,6 +844,19 @@ pub fn diagnostics_panel(
     render_diagnostics_panel(ui, t, state, spec, None)
 }
 
+/// Renders a Diagnostics panel enriched with an optional [`LiveDiagnosticsSnapshot`]
+/// (runtime host and graphics summary, GPU/visibility alerts, auto-upload status, Open Logs
+/// action, and merged session breadcrumbs).
+pub fn diagnostics_panel_live(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut DiagnosticsState,
+    spec: &DiagnosticsSpec<'_>,
+    live: Option<&LiveDiagnosticsSnapshot>,
+) -> DiagnosticsOutput {
+    render_diagnostics_panel(ui, t, state, spec, live)
+}
+
 fn render_diagnostics_panel(
     ui: &mut Ui,
     t: &Tokens,
@@ -1879,5 +1892,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn diagnostics_panel_live_renders_runtime_section_when_snapshot_provided() {
+        let tokens = Tokens::studio();
+        let metrics = DiagnosticsMetrics::default();
+        let spec = DiagnosticsSpec {
+            id: "diag_live",
+            sys_info: "Test Host 1.0",
+            metrics: &metrics,
+            activity: &[],
+            report_target: &ReportTarget::None,
+        };
+        let snap = sample_live_snapshot();
+        let mut state = DiagnosticsState::default();
+        let mut last_action = None;
+        let mut bench = Bench::new((640.0, 460.0));
+
+        bench.frame(Input::default(), &mut |ui| {
+            let out = diagnostics_panel_live(ui, &tokens, &mut state, &spec, Some(&snap));
+            last_action = out.action;
+            out.el
+        });
+
+        for id in [
+            "diag_live.runtime",
+            "diag_live.runtime.host",
+            "diag_live.runtime.graphics",
+            "diag_live.alert.gpu_error",
+            "diag_live.runtime.status",
+            "diag_live.open_logs",
+        ] {
+            let r = bench.rect(id);
+            assert!(r.w > 0.0 && r.h > 0.0, "expected `{id}` to render: {r:?}");
+        }
+
+        let copy_pos = centre(bench.rect("diag_live.copy_sysinfo"));
+        bench.click(copy_pos, &mut |ui| {
+            let out = diagnostics_panel_live(ui, &tokens, &mut state, &spec, Some(&snap));
+            last_action = out.action;
+            out.el
+        });
+        match last_action {
+            Some(DiagnosticsAction::CopySysInfo(report)) => {
+                assert!(
+                    report.contains("Apple M3 Max"),
+                    "live report should include snapshot summary:\n{report}"
+                );
+            }
+            other => panic!("expected CopySysInfo, got {other:?}"),
+        }
+
+        bench.frame(Input::default(), &mut |ui| {
+            diagnostics_panel_live(ui, &tokens, &mut state, &spec, None).el
+        });
+        assert!(
+            bench.ui.rect("diag_live.runtime").is_none(),
+            "runtime section must be omitted when live snapshot is None"
+        );
     }
 }

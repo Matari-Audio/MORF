@@ -5,10 +5,13 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use morf::Ui;
-use morf::prelude::{Align, Color, El, Key, block, col, row, spacer};
+use morf::prelude::{A11y, Align, Color, Cursor, El, Key, block, col, row, spacer};
 use morf_kit::behavior::consume_escape;
+use morf_kit::plane::{self, Ring};
 use morf_kit::tokens::{ColorThemeSpec, OverrideGroup, OverrideRole, ResolvedTheme, ThemePreset};
-use morf_kit::{Face, Palette, ThemeSpec, Tokens, Tone, Type, activated, container, ink_text};
+use morf_kit::{
+    Face, Palette, ThemeSpec, Tokens, Tone, Type, activated, container, ink_text, plate,
+};
 use morf_kit_controls::{Variant, button};
 use morf_kit_entry::{ColorFormat, color_picker_popup, color_swatch, format_color, parse_color};
 
@@ -30,7 +33,7 @@ fn is_clear_sentinel(value: &str) -> bool {
 
 const CONTRAST_STEPS: [(&str, &str, f32); 3] = [
     ("colors.contrast.soft", "Soft", 0.85),
-    ("colors.contrast.std", "Std", 1.0),
+    ("colors.contrast.std", "Standard", 1.0),
     ("colors.contrast.strong", "Strong", 1.30),
 ];
 
@@ -78,6 +81,37 @@ impl OpenSlot {
     }
 }
 
+/// A named colour-theme preset rendered as a compact preview card in Settings when supplied to
+/// [`Colors::with_presets`] or [`Colors::set_presets`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorPreset {
+    pub id: String,
+    pub label: String,
+    pub spec: ColorThemeSpec,
+    /// Optional 5-stop gradient preview strip (e.g. heatmap/data ramp suggested by the preset).
+    pub strip: Option<[Color; 5]>,
+}
+
+impl ColorPreset {
+    /// Creates a named colour preset without a preview strip.
+    #[must_use]
+    pub fn new(id: impl Into<String>, label: impl Into<String>, spec: ColorThemeSpec) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            spec,
+            strip: None,
+        }
+    }
+
+    /// Attaches a 5-stop gradient/segmented preview strip to this preset card.
+    #[must_use]
+    pub fn with_strip(mut self, stops: [Color; 5]) -> Self {
+        self.strip = Some(stops);
+        self
+    }
+}
+
 /// The colours of a plugin's theme as the user wants them, for [`SettingsSpec::colors`].
 ///
 /// Wraps a full [`ColorThemeSpec`] (shipped seed, contrast step, high-contrast boundary mode, and
@@ -98,6 +132,8 @@ pub struct Colors {
     /// Original `Chrome` borders saved before high-contrast mode modifies them so toggling back
     /// off restores the host's exact chrome.
     saved_borders: Option<SavedBorders>,
+    /// Optional custom preset cards overriding the default built-in preset chip strip.
+    custom_presets: Vec<ColorPreset>,
 }
 
 /// The core colours that `spec` sets itself, by name. It derives the others from these.
@@ -122,6 +158,10 @@ fn swatch_id(name: &str) -> String {
 
 fn preset_id(preset: ThemePreset) -> String {
     format!("colors.preset.{}", preset.id())
+}
+
+fn custom_preset_id(id: &str) -> String {
+    format!("colors.preset.{id}")
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -212,7 +252,45 @@ impl Colors {
             unsaved: false,
             failed: false,
             saved_borders: None,
+            custom_presets: Vec::new(),
         }
+    }
+
+    /// Configures custom [`ColorPreset`] preview cards rendered in place of the default studio
+    /// preset chips. Passing an empty vector restores the default chip strip.
+    #[must_use]
+    pub fn with_presets(mut self, presets: Vec<ColorPreset>) -> Self {
+        self.custom_presets = presets;
+        self
+    }
+
+    /// Replaces the custom [`ColorPreset`] preview cards rendered in Settings. Passing an empty
+    /// vector restores the default chip strip.
+    pub fn set_presets(&mut self, presets: Vec<ColorPreset>) {
+        self.custom_presets = presets;
+    }
+
+    /// Returns the `id` of the first custom preset whose [`ColorThemeSpec`] matches the active
+    /// theme, or `None` when no custom preset matches.
+    #[must_use]
+    pub fn active_preset_id(&self) -> Option<&str> {
+        self.custom_presets
+            .iter()
+            .find(|preset| same_theme(&self.theme, &preset.spec))
+            .map(|preset| preset.id.as_str())
+    }
+
+    /// Applies the custom preset matching `id`, closing any open colour picker and marking the
+    /// theme changed and unsaved. Returns `false` when no custom preset matches `id`.
+    pub fn apply_custom_preset(&mut self, id: &str) -> bool {
+        let Some(preset) = self.custom_presets.iter().find(|preset| preset.id == id) else {
+            return false;
+        };
+        self.theme = preset.spec;
+        self.open = None;
+        self.changed = true;
+        self.unsaved = true;
+        true
     }
 
     /// The colours kept in `file`, one `name = value` to a line. A colour that is not there, or
@@ -675,34 +753,186 @@ impl Colors {
             .stroke(border, t.stroke.hairline)
     }
 
+    fn preset_card(ui: &mut Ui, t: &Tokens, preset: &ColorPreset, active: bool) -> El {
+        let card_id = custom_preset_id(&preset.id);
+        let hovered = morf_kit::hover(ui, t, card_id.as_str());
+        let pressed = morf_kit::press(ui, t, card_id.as_str());
+        let focused = ui.focus_visible(card_id.as_str());
+        let preview = preset.spec.resolve();
+
+        let card_r = t.radius.control;
+        let has_secondary =
+            preset.spec.base.secondary.is_some() || preset.spec.overrides.secondary.is_some();
+        let second_bar = if has_secondary {
+            preview.secondary.fill
+        } else {
+            preview.palette.raised
+        };
+
+        // Crisp mini waveform-like accent signal bars sitting directly on the theme ground
+        // (single outer tile border, zero nested inner border box).
+        const SIGNAL_BARS: [(f32, bool); 7] = [
+            (0.36, false),
+            (0.72, true),
+            (1.00, true),
+            (0.54, false),
+            (0.86, true),
+            (0.46, false),
+            (0.64, true),
+        ];
+        let signal_h = t.size.line;
+        let signal_bars = SIGNAL_BARS.into_iter().map(|(frac, primary)| {
+            let bar_h = (signal_h * frac).max(t.space.xxs);
+            let fill = if primary {
+                preview.accent.fill
+            } else {
+                second_bar
+            };
+            block(0.0, bar_h).fill(fill).grow(1.0).basis(0.0).min_w(0.0)
+        });
+        let signal_row = row(signal_bars)
+            .gap(t.space.xxs)
+            .h(signal_h)
+            .align(Align::Center);
+        let signal_wrap = col([signal_row])
+            .pad((t.space.s, t.space.xs))
+            .align(Align::Stretch);
+
+        let strip_h = t.space.xs;
+        let bottom_strip = if let Some(stops) = preset.strip {
+            let segments = stops.into_iter().map(|stop| {
+                block(0.0, strip_h)
+                    .fill(stop)
+                    .grow(1.0)
+                    .basis(0.0)
+                    .min_w(0.0)
+            });
+            row(segments).gap(0.0).h(strip_h).align(Align::Stretch)
+        } else {
+            row([
+                block(0.0, strip_h)
+                    .fill(preview.palette.surface)
+                    .grow(1.0)
+                    .basis(0.0)
+                    .min_w(0.0),
+                block(0.0, strip_h)
+                    .fill(preview.palette.raised)
+                    .grow(1.0)
+                    .basis(0.0)
+                    .min_w(0.0),
+            ])
+            .gap(0.0)
+            .h(strip_h)
+            .align(Align::Stretch)
+        };
+
+        let preview_area = plate(preview.palette.canvas, [signal_wrap, bottom_strip]).gap(0.0);
+
+        let label_ink = if active || hovered > 0.0 {
+            t.tone(Tone::Ink)
+        } else {
+            t.tone(Tone::Dim)
+        };
+        let label_el = ink_text(t, &preset.label, Type::Caption, Face::Body, label_ink)
+            .lines(1)
+            .min_w(0.0);
+        let label_band = col([label_el])
+            .pad((t.space.xs, t.space.xxs))
+            .align(Align::Stretch);
+
+        let base_fill = if active {
+            t.tone(Tone::Raised)
+        } else {
+            t.tone(Tone::Surface)
+        };
+        let wash = (hovered * 0.06 + pressed * 0.06).min(0.14);
+        let card_fill = if wash > 0.0 {
+            base_fill.mix(t.tone(Tone::Ink), wash)
+        } else {
+            base_fill
+        };
+        let border = if active {
+            t.tone(Tone::Accent)
+        } else if hovered > 0.0 {
+            t.tone(Tone::Hairline)
+                .mix(t.tone(Tone::Ink), hovered * 0.35)
+        } else {
+            t.tone(Tone::Hairline)
+        };
+        let border_w = if active {
+            t.stroke.regular
+        } else {
+            t.stroke.hairline
+        };
+
+        let a11y_name = if preset.label.trim().is_empty() {
+            preset.id.as_str()
+        } else {
+            preset.label.as_str()
+        };
+        let card_w = (t.size.control * 3.5).max(t.text.body * 6.5);
+        let mut card = plate(card_fill, [preview_area, label_band])
+            .gap(0.0)
+            .w(card_w)
+            .radius(card_r)
+            .clip()
+            .stroke(border, border_w)
+            .cursor(Cursor::Pointer)
+            .control(A11y::new(a11y_name, "button").value(if active {
+                "selected"
+            } else {
+                "unselected"
+            }))
+            .id(card_id)
+            .fixed();
+        if focused {
+            card = plane::apply_ring(card, t, Ring::Inset);
+        }
+        card
+    }
+
     fn rows(&mut self, ui: &mut Ui, t: &Tokens) -> Vec<El> {
         let resolved = self.resolved();
         let differs = !same_theme(&self.theme, &self.shipped);
 
-        // 1. Presets row: Default (shipped) + curated studio presets.
-        let mut preset_chips = Vec::with_capacity(UI_PRESETS.len() + 1);
-        let default_btn = button(ui, t, PRESET_DEFAULT, "Default theme")
-            .label("Default")
-            .tone(if !differs { Tone::Ink } else { Tone::Dim })
-            .variant(if !differs {
-                Variant::Soft
-            } else {
-                Variant::Ghost
-            });
-        preset_chips.push(default_btn.el().fixed());
-        for preset in UI_PRESETS {
-            let active = differs && self.is_preset_active(preset);
-            let id = preset_id(preset);
-            let btn = button(ui, t, id.as_str(), preset.label())
-                .label(preset.label())
-                .tone(if active { Tone::Ink } else { Tone::Dim })
-                .variant(if active {
+        // 1. Presets row: custom preview cards when configured, else Default + studio chips.
+        let preset_row = if self.custom_presets.is_empty() {
+            let mut preset_chips = Vec::with_capacity(UI_PRESETS.len() + 1);
+            let default_btn = button(ui, t, PRESET_DEFAULT, "Default theme")
+                .label("Default")
+                .tone(if !differs { Tone::Ink } else { Tone::Dim })
+                .variant(if !differs {
                     Variant::Soft
                 } else {
                     Variant::Ghost
                 });
-            preset_chips.push(btn.el().fixed());
-        }
+            preset_chips.push(default_btn.el().fixed());
+            for preset in UI_PRESETS {
+                let active = differs && self.is_preset_active(preset);
+                let id = preset_id(preset);
+                let btn = button(ui, t, id.as_str(), preset.label())
+                    .label(preset.label())
+                    .tone(if active { Tone::Ink } else { Tone::Dim })
+                    .variant(if active {
+                        Variant::Soft
+                    } else {
+                        Variant::Ghost
+                    });
+                preset_chips.push(btn.el().fixed());
+            }
+            container::strip(t, preset_chips)
+        } else {
+            let active_id = self.active_preset_id();
+            let cards: Vec<El> = self
+                .custom_presets
+                .iter()
+                .map(|preset| {
+                    let active = active_id == Some(preset.id.as_str());
+                    Self::preset_card(ui, t, preset, active)
+                })
+                .collect();
+            container::rack(t, cards).line_gap(t.rhythm().peer)
+        };
 
         // 2. Core seed swatches + progressive disclosure toggle + Reset.
         let mut core_line: Vec<El> = core_slots(&mut self.theme.base)
@@ -740,7 +970,7 @@ impl Colors {
         core_line.extend([spacer(), more_btn.el().fixed(), reset_btn.el().fixed()]);
 
         // 3. Contrast ladder chips + High-contrast borders toggle + live WCAG preview strip.
-        let mut contrast_line: Vec<El> = CONTRAST_STEPS
+        let contrast_steps: Vec<El> = CONTRAST_STEPS
             .into_iter()
             .map(|(id, label, value)| {
                 let active = (self.theme.base.contrast - value).abs() < 0.08;
@@ -756,6 +986,12 @@ impl Colors {
                     .fixed()
             })
             .collect();
+        let contrast_group = container::field_row(
+            t,
+            "Contrast",
+            row(contrast_steps).gap(t.space.xxs).align(Align::Center),
+        )
+        .fixed();
         let hc_btn = button(ui, t, HIGH_CONTRAST, "High contrast borders")
             .label("Borders")
             .tone(if self.theme.high_contrast {
@@ -768,12 +1004,15 @@ impl Colors {
             } else {
                 Variant::Ghost
             });
-        contrast_line.push(hc_btn.el().fixed());
-        contrast_line.push(spacer());
-        contrast_line.push(Self::preview_strip(t, &resolved).fixed());
+        let contrast_line = vec![
+            contrast_group,
+            hc_btn.el().fixed(),
+            spacer(),
+            Self::preview_strip(t, &resolved).fixed(),
+        ];
 
         let mut rows = vec![
-            container::strip(t, preset_chips),
+            preset_row,
             container::strip(t, core_line),
             container::strip(t, contrast_line),
         ];
@@ -854,7 +1093,7 @@ impl SettingsSpec<'_> {
     /// the next frame, which this requests automatically.
     #[must_use]
     pub fn colors(mut self, ui: &mut Ui, t: &Tokens, colors: &mut Colors) -> Self {
-        if activated(ui, RESET) || activated(ui, PRESET_DEFAULT) {
+        if activated(ui, RESET) {
             colors.reset();
         }
         if activated(ui, MORE_TOGGLE) {
@@ -874,10 +1113,22 @@ impl SettingsSpec<'_> {
                 colors.set_contrast(value);
             }
         }
-        for preset in UI_PRESETS {
-            if activated(ui, preset_id(preset)) {
-                colors.apply_preset(preset);
+        if colors.custom_presets.is_empty() {
+            if activated(ui, PRESET_DEFAULT) {
+                colors.reset();
             }
+            for preset in UI_PRESETS {
+                if activated(ui, preset_id(preset)) {
+                    colors.apply_preset(preset);
+                }
+            }
+        } else if let Some(hit_id) = colors
+            .custom_presets
+            .iter()
+            .find(|preset| activated(ui, custom_preset_id(&preset.id)))
+            .map(|preset| preset.id.clone())
+        {
+            colors.apply_custom_preset(&hit_id);
         }
 
         let pressed_core = core_slots(&mut colors.theme.base)
@@ -1256,5 +1507,162 @@ mod tests {
             "reset back to shipped theme must remove persisted file"
         );
         let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn custom_preset_cards_render_switch_theme_and_reset_to_shipped() {
+        let midnight_spec = ColorThemeSpec::new(ThemeSpec {
+            seed: Color::oklch(0.20, 0.03, 250.0),
+            primary: Color::oklch(0.76, 0.16, 210.0),
+            secondary: Some(Color::oklch(0.74, 0.14, 330.0)),
+            tertiary: None,
+            contrast: 1.0,
+        });
+        let daylight_spec = ColorThemeSpec::from_preset(ThemePreset::PaperLight);
+        let ramp = [
+            Color::oklch(0.32, 0.08, 260.0),
+            Color::oklch(0.48, 0.13, 225.0),
+            Color::oklch(0.64, 0.15, 180.0),
+            Color::oklch(0.76, 0.15, 110.0),
+            Color::oklch(0.84, 0.16, 55.0),
+        ];
+        let presets = vec![
+            ColorPreset::new("midnight", "Midnight", midnight_spec).with_strip(ramp),
+            ColorPreset::new("daylight", "Daylight", daylight_spec),
+        ];
+
+        let mut bench = Bench::new((640.0, 720.0));
+        let mut state = SettingsState::default();
+        let mut colors = Colors::new(SPEC).with_presets(presets);
+        let mut tokens = Tokens::studio();
+
+        assert_eq!(colors.active_preset_id(), None);
+        assert!(!colors.apply_custom_preset("missing"));
+
+        let step =
+            |ui: &mut Ui, colors: &mut Colors, tokens: &mut Tokens, state: &mut SettingsState| {
+                let _ = colors.apply(tokens);
+                let spec = SettingsSpec::compact("settings").colors(ui, tokens, colors);
+                let out = settings_panel(ui, tokens, state, spec);
+                let card = col([out.el]).center().full();
+                stack(std::iter::once(card).chain(out.floating)).full()
+            };
+
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut colors, &mut tokens, &mut state)
+        });
+
+        let midnight_rect = bench.rect(&custom_preset_id("midnight"));
+        let daylight_rect = bench.rect(&custom_preset_id("daylight"));
+        assert!(midnight_rect.w > 0.0 && midnight_rect.h > 0.0);
+        assert!(daylight_rect.w > 0.0 && daylight_rect.h > 0.0);
+        assert!(
+            bench.ui.rect(PRESET_DEFAULT).is_none(),
+            "built-in default chip must not render when custom presets are configured"
+        );
+
+        // Clicking Midnight card switches active_preset_id and updates theme.
+        bench.click(centre(midnight_rect), &mut |ui| {
+            step(ui, &mut colors, &mut tokens, &mut state)
+        });
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut colors, &mut tokens, &mut state)
+        });
+        assert_eq!(colors.active_preset_id(), Some("midnight"));
+        assert!(same_theme(colors.theme(), &midnight_spec));
+        assert!(colors.resolved().audit_wcag().is_ok());
+
+        // Clicking Daylight card switches to the second preset.
+        let daylight_rect = bench.rect(&custom_preset_id("daylight"));
+        bench.click(centre(daylight_rect), &mut |ui| {
+            step(ui, &mut colors, &mut tokens, &mut state)
+        });
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut colors, &mut tokens, &mut state)
+        });
+        assert_eq!(colors.active_preset_id(), Some("daylight"));
+        assert!(same_theme(colors.theme(), &daylight_spec));
+        assert!(colors.resolved().light);
+
+        // Clicking Reset restores the shipped theme and clears active custom preset.
+        let reset_rect = bench.rect(RESET);
+        bench.click(centre(reset_rect), &mut |ui| {
+            step(ui, &mut colors, &mut tokens, &mut state)
+        });
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut colors, &mut tokens, &mut state)
+        });
+        assert_eq!(*colors.spec(), SPEC);
+        assert_eq!(colors.active_preset_id(), None);
+
+        // Clearing custom presets restores the default built-in preset chips.
+        colors.set_presets(Vec::new());
+        bench.frame(Input::default(), &mut |ui| {
+            step(ui, &mut colors, &mut tokens, &mut state)
+        });
+        assert!(bench.rect(PRESET_DEFAULT).w > 0.0);
+
+        // Multi-viewport & multi-theme visual layout check with mixed strip/no-strip presets.
+        let amber_spec = ColorThemeSpec::from_preset(ThemePreset::AnalogWarm);
+        let ice_spec = ColorThemeSpec::from_preset(ThemePreset::IceLab);
+        let ice_ramp = [
+            Color::oklch(0.28, 0.06, 240.0),
+            Color::oklch(0.45, 0.11, 220.0),
+            Color::oklch(0.62, 0.14, 200.0),
+            Color::oklch(0.76, 0.12, 185.0),
+            Color::oklch(0.88, 0.06, 175.0),
+        ];
+        let gallery = vec![
+            ColorPreset::new("midnight", "Midnight", midnight_spec).with_strip(ramp),
+            ColorPreset::new("daylight", "Daylight", daylight_spec),
+            ColorPreset::new("amber", "Amber Desk", amber_spec),
+            ColorPreset::new("ice", "Ice Lab", ice_spec).with_strip(ice_ramp),
+        ];
+        for (theme_name, mut base_tokens, active_preset) in [
+            ("studio", Tokens::studio(), "midnight"),
+            ("graphite", Tokens::graphite(), "ice"),
+            ("light", Tokens::studio(), "daylight"),
+        ] {
+            for (w, h) in [(420.0_f32, 560.0_f32), (680.0_f32, 720.0_f32)] {
+                let mut b = Bench::new((w, h));
+                let mut st = SettingsState::default();
+                let mut c = Colors::new(SPEC).with_presets(gallery.clone());
+                assert!(c.apply_custom_preset(active_preset));
+                let _ = c.apply(&mut base_tokens);
+                b.frame(Input::default(), &mut |ui| {
+                    let spec = SettingsSpec::compact("settings").colors(ui, &base_tokens, &mut c);
+                    let out = settings_panel(ui, &base_tokens, &mut st, spec);
+                    let card = col([out.el]).center().full();
+                    stack(std::iter::once(card).chain(out.floating))
+                        .fill(base_tokens.tone(Tone::Well))
+                        .full()
+                });
+                let rects: Vec<morf::Rect> = gallery
+                    .iter()
+                    .map(|p| b.rect(&custom_preset_id(&p.id)))
+                    .collect();
+                for (p, r) in gallery.iter().zip(&rects) {
+                    assert!(
+                        r.w > 0.0
+                            && r.h > 0.0
+                            && r.x >= -0.5
+                            && r.y >= -0.5
+                            && r.x + r.w <= w + 0.5
+                            && r.y + r.h <= h + 0.5,
+                        "preset card `{}` out of bounds at {theme_name} {w}x{h}: {r:?}",
+                        p.id
+                    );
+                }
+                // All cards (with or without a 5-stop strip) stay uniform in width and height.
+                let first = rects[0];
+                for (p, r) in gallery.iter().zip(&rects).skip(1) {
+                    assert!(
+                        (r.w - first.w).abs() < 1.0 && (r.h - first.h).abs() < 1.0,
+                        "preset card `{}` size {r:?} diverged from first {first:?} at {theme_name} {w}x{h}",
+                        p.id
+                    );
+                }
+            }
+        }
     }
 }

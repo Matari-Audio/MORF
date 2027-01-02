@@ -41,11 +41,11 @@ pub use about::{
     AboutBrand, AboutLink, AboutModal, AboutOutput, AboutSpec, AboutState, BuildInfo,
     ChangelogRelease, about_modal, format_version_info, parse_changelog,
 };
-pub use colors::Colors;
+pub use colors::{ColorPreset, Colors};
 pub use diagnostics::{
     ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsModal,
     DiagnosticsModalOutput, DiagnosticsOutput, DiagnosticsSpec, DiagnosticsState, ReportTarget,
-    diagnostics_modal, diagnostics_panel, format_diagnostics_report,
+    diagnostics_modal, diagnostics_panel, diagnostics_panel_live, format_diagnostics_report,
 };
 pub use layer::{
     AnchorId, FocusId, Layer, LayerEffect, LayerEvent, LayerHost, LayerId, LayerKind, LayerStack,
@@ -85,11 +85,11 @@ pub mod prelude {
         AboutBrand, AboutLink, AboutModal, AboutOutput, AboutSpec, AboutState, BuildInfo,
         ChangelogRelease, about_modal, format_version_info, parse_changelog,
     };
-    pub use crate::colors::Colors;
+    pub use crate::colors::{ColorPreset, Colors};
     pub use crate::diagnostics::{
         ActivityItem, ActivitySeverity, DiagnosticsAction, DiagnosticsMetrics, DiagnosticsModal,
         DiagnosticsModalOutput, DiagnosticsOutput, DiagnosticsSpec, DiagnosticsState, ReportTarget,
-        diagnostics_modal, diagnostics_panel, format_diagnostics_report,
+        diagnostics_modal, diagnostics_panel, diagnostics_panel_live, format_diagnostics_report,
     };
     pub use crate::layer::{
         AnchorId, FocusId, Layer, LayerEffect, LayerEvent, LayerHost, LayerId, LayerKind,
