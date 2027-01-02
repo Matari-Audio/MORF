@@ -141,10 +141,18 @@ pub fn on_sweep(c: Point, r: f32, t: f32) -> Point {
 #[must_use]
 pub fn outline(font: &Font, text: &str, px: f32) -> Option<(Path, Rect)> {
     let face = font.face.as_deref()?;
-    let s = px / f32::from(face.units_per_em.max(1));
+    let fallbacks = face.fallbacks();
     let mut path = Path::new();
-    for g in face.shape_text(text, px, &[]) {
-        let Ok(o) = face.outline_glyph(g.glyph_id) else {
+    for (font_idx, g) in face.shape_text_with_fallbacks(text, px, &[]) {
+        let glyph_face = if font_idx == 0 {
+            face
+        } else if let Some(fb) = fallbacks.get(font_idx - 1) {
+            fb.as_ref()
+        } else {
+            continue;
+        };
+        let s = px / f32::from(glyph_face.units_per_em.max(1));
+        let Ok(o) = glyph_face.outline_glyph(g.glyph_id) else {
             continue;
         };
         let at = |p: morf::font::Point| Point::new(g.x_offset + p.x * s, -p.y * s);

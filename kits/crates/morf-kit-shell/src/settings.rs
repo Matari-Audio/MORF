@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::sheet;
 use morf::Ui;
-use morf::prelude::{A11y, Align, El, GridTrack, Id, Len, col, grid, row, spacer};
+use morf::prelude::{A11y, Align, El, GridTrack, Id, Justify, Len, col, grid, row, spacer};
 use morf_kit::plane::{self, State};
 use morf_kit::{BoolValue, Face, RadiusRole, Tokens, Tone, Type, activated, ink_text};
 use morf_kit_controls::{Variant, button, close_btn, toggle};
@@ -635,7 +635,8 @@ pub fn settings_panel(
         }
     }
 
-    let is_welded_sidebar = matches!(spec.layout, SettingsLayout::Sidebar) && spec.welded_sidebar;
+    let is_sidebar = matches!(spec.layout, SettingsLayout::Sidebar);
+    let is_welded_sidebar = is_sidebar && spec.welded_sidebar;
     let weld_r = t.radius_for(RadiusRole::Control);
     let nav_els: Vec<El> = tab_headers
         .iter()
@@ -652,6 +653,9 @@ pub fn settings_panel(
                 .tone(Tone::Ink)
                 .role("tab")
                 .el();
+            if is_sidebar {
+                el = el.justify(Justify::Start).pad((t.space.m, 0.0));
+            }
             if is_welded_sidebar && active {
                 el = el
                     .fill(t.tone(Tone::Surface))
@@ -1487,6 +1491,24 @@ mod tests {
         assert_eq!(
             active_tab_el.style.radius,
             Some(morf::dsl::Radius::Corners([r, 0.0, 0.0, r]))
+        );
+        assert_eq!(
+            active_tab_el.justify,
+            Some(Justify::Start),
+            "sidebar tab labels must be left-aligned"
+        );
+        let inactive_tab_el = find_row_containing_id(&root, morf::Id::of("ws.tab.audio"))
+            .and_then(|parent| {
+                parent
+                    .children
+                    .iter()
+                    .find(|c| c.id == Some(morf::Id::of("ws.tab.audio")))
+            })
+            .expect("ws.tab.audio element");
+        assert_eq!(
+            inactive_tab_el.justify,
+            Some(Justify::Start),
+            "inactive sidebar tab labels must also be left-aligned"
         );
 
         // Welded Sidebar inside a full-height window/sheet must stretch `content` to the bottom
