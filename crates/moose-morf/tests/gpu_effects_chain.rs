@@ -1,6 +1,6 @@
 //! Built-in layer effects, subtree opacity/blend/alpha-mask, upgraded Gaussian mirror-clamped backdrop,
 //! and custom user effect (`sample(uv)`) on real Vulkan hardware vs the CPU compositor oracle.
-//! Spec: `frameworks/morf-next/docs/specs/shaders.md` ("Built-in effects GPU vs CPU" and "User effect GPU vs CPU").
+//! Covers built-in and custom user layer effect parity ("Built-in effects GPU vs CPU" and "User effect GPU vs CPU").
 #![cfg(all(target_os = "linux", feature = "vulkan-ffi"))]
 
 use moose_morf::GpuSceneEncoder;

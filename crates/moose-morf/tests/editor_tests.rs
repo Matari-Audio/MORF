@@ -2229,7 +2229,7 @@ fn fallback_counts_name_why_a_frame_was_not_drawn_by_the_gpu() {
     }
     impl View for Panel {
         fn build(&mut self, _ui: &mut Ui) -> morf::El {
-            // A knob's dial (widgets live in morf-kits now): a round-cap value arc over a track arc.
+            // A knob's dial (widgets live in `kits/`): a round-cap value arc over a track arc.
             let v = self.bridge.get_param(0);
             let dial = morf::raw::canvas_sized(move |r| {
                 use morf::geometry::vector::{Cap, Draw, Paint, Path, StrokeStyle};

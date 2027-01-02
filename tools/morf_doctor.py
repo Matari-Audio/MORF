@@ -16,7 +16,7 @@ NO_UNSAFE_CRATES = frozenset({
     "morf-text", "morf-font", "morf-interact",
     "moose-morf", "morf", "mui", "morf-access", "morf-native-dialog",
 })
-# The kit tier (frameworks/morf-kits): components composed from core. Core never depends on it.
+# The kit tier (kits/): components composed from core. Core never depends on it.
 KIT_PREFIX = "morf-kit"
 REQUIRED_EDITION = "2024"
 REQUIRED_MSRV = "1.100"
@@ -217,7 +217,7 @@ def print_report(results: list[CheckResult]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="MORF Next architectural & hygiene CI gate.")
-    parser.add_argument("--root", type=Path, default=Path("."), help="Path to morf-next workspace root")
+    parser.add_argument("--root", type=Path, default=Path("."), help="Path to MORF workspace root")
     args = parser.parse_args()
     results = audit_workspace(args.root)
     print_report(results)

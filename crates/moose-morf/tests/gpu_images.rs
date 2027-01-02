@@ -536,7 +536,7 @@ fn x11_parent(w: u32, h: u32) -> Option<u64> {
 
 /// Real-window probe: a 512 x 256 R16 spectrogram scrolling one column a frame inside a real X11 window, at 1x and
 /// 2x. Every changed frame is GPU-presented (no CPU fallback) and stays under 16 ms; each frame uploads one column.
-/// `MORF_REQUIRE_GPU=1 build-slot cargo test --profile perf -p moose-morf --features vulkan-ffi --test gpu_images -- --ignored --nocapture`
+/// `MORF_REQUIRE_GPU=1 cargo test --profile perf -p moose-morf --features vulkan-ffi --test gpu_images -- --ignored --nocapture`
 #[test]
 #[ignore = "needs an X display and a Vulkan GPU; run by hand"]
 fn spectrogram_in_a_real_window() {

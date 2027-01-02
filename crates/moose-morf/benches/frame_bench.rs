@@ -1,4 +1,4 @@
-//! Frame-time harness for the GPU-presented editor path (spec `docs/specs/render-perf.md`).
+//! Frame-time harness for the GPU-presented editor path.
 //!
 //! Editors run through `MorfEditor::tick` with the offscreen present image as their frame, exactly the
 //! swapchain path minus `vkQueuePresentKHR`, frame after frame as a host drives them. Scenes:
@@ -7,7 +7,7 @@
 //! - relay-shaped: 616x218 at 2x (relay's default size), title, two text fields, a status line, four mic rows
 //!   with stereo meters and four main meter rails; every meter moves each frame, as when audio plays;
 //! - stress: 1600x912 at 2x, 480 cells (30x16; old MORF's layout budget refuses 800), each a rounded panel, a text label and a meter;
-//! - zgui comparison scenes (`zgui_comparison_frame_costs`), the same scenes the local zgui harness renders:
+//! - zgui comparison scenes (`zgui_comparison_frame_costs`):
 //!   knobs (77 racks x 29 canvas knobs plus pads, 2,319 elements, 1280x800; again with `canvas_keyed` knobs), text (60 two-column rows,
 //!   800x912), fx (96 gradient tiles with drop shadows, 1600x912) and a resize storm over the 72-card scene.
 //!
@@ -23,7 +23,7 @@
 //! - `upload KiB`: primitive/style bytes plus atlas bytes the frame sent to the GPU.
 //!
 //! ```text
-//! MORF_REQUIRE_GPU=1 build-slot cargo bench --profile perf -p moose-morf --features vulkan-ffi \
+//! MORF_REQUIRE_GPU=1 cargo bench --profile perf -p moose-morf --features vulkan-ffi \
 //!     --bench frame_bench
 //! ```
 
@@ -795,8 +795,7 @@ mod linux_bench {
         }
     }
 
-    /// The scenes the local zgui harness (`ref-src/zgui/spikes/morf-compare`) renders, for the zgui column of
-    /// `docs/specs/render-perf.md`.
+    /// Comparison scenes mirroring the reference zgui benchmark suite (knobs, text, fx, resize).
     pub(super) fn zgui_comparison_frame_costs() {
         let Some(font) = system_font() else {
             // silent-skip-ok: the knob pads and the text list need Liberation Sans.

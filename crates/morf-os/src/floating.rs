@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
-//! Plugin-owned floating windows, backdrop capabilities, work-area clamping, and user-intent proofs
-//! matching `frameworks/moose/docs/specs/2026-12-02-plugin-floating-windows.md`.
+//! Plugin-owned floating windows, backdrop capabilities, work-area clamping, and user-intent proofs.
 
 use std::num::NonZeroU32;
 

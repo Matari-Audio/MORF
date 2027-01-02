@@ -1959,7 +1959,7 @@ pub(crate) fn recycle_paint(mut b: Box<Paint>) {
     pool_put(&PAINT_POOL, b);
 }
 
-/// Lightweight `Copy` handle minted by [`crate::Ui::memo_token`] that lets pure builders (such as `morf-kits`
+/// Lightweight `Copy` handle minted by [`crate::Ui::memo_token`] that lets pure builders (such as `morf-kit`
 /// controls whose `IntoEl::into_el(self)` does not take `&mut Ui`) memoize their subtrees into the owning `Ui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoToken {

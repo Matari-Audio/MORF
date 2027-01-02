@@ -2,8 +2,8 @@
 """Self-contained cross-platform bundler for `morf-metaplugin`.
 
 Produces standard CLAP, VST3, and (on macOS) AU v2 bundles without requiring
-`cargo-moose`, so clean public `Matari-Audio/MORF` checkouts build and bundle
-identically to the monorepo.
+`cargo-moose`, so standalone `Matari-Audio/MORF` checkouts build and bundle
+directly.
 
 Bundle layouts:
   Linux:

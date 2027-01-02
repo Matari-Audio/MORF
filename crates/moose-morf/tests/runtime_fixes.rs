@@ -1,4 +1,4 @@
-//! Regression tests for the 6 empirically confirmed `morf-next` runtime fixes:
+//! Regression tests for the 6 empirically confirmed MORF runtime fixes:
 //! 1. GPU partial-damage off-tile `PushLayer` culling, multi-tile `cull == scissor`, and 1px ghost borders on scroll.
 //! 2. Scroll wheel direction (+y = DOWN) and logical pixel scaling (`40.0` px/notch).
 //! 3. `EditorWindows` / `MorfEditor::run_with` `UserIntent` timing + crate-root re-exports.

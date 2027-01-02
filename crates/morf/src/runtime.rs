@@ -2106,7 +2106,7 @@ impl Ui {
     /// falls back to building unmemoized); `key` must cover everything `build` reads (values, state, theme colours,
     /// hover/focus). Place sizing and styling modifiers inside `build` rather than chaining them on the returned `El`.
     /// Returns a lightweight `Copy` [`crate::dsl::MemoToken`] bound to this `Ui`'s current frame, so pure builders
-    /// (such as `morf-kits` controls whose `into_el` does not take `&mut Ui`) can memoize subtrees automatically.
+    /// (such as `morf-kit` controls whose `into_el` does not take `&mut Ui`) can memoize subtrees automatically.
     #[inline]
     #[must_use]
     pub fn memo_token(&self) -> crate::dsl::MemoToken {

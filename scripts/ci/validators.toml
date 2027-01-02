@@ -1,5 +1,5 @@
 # Pinned official plugin format validators for MORF metaplugin CI.
-# Self-contained inside the public MORF tree (zero external monorepo path deps).
+# Self-contained inside the MORF repository (zero external local path deps).
 
 schema_version = 1
 
