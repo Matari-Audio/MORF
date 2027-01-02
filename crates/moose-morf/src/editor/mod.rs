@@ -792,6 +792,7 @@ impl PendingComputeOp {
 struct GpuComputeState {
     capability: ComputeCapability,
     available: bool,
+    max_image_side: u32,
     atlas_epoch: u64,
     dispatch_count: u64,
     upload_bytes: u64,
@@ -831,6 +832,13 @@ impl GpuComputeHandle {
     #[must_use]
     pub fn capability(&self) -> ComputeCapability {
         self.0.borrow().capability
+    }
+
+    /// Largest side in texels that `AtlasTextureId::IMAGES` can still grow to. It drops to the current
+    /// side when the device has no memory for a larger atlas.
+    #[must_use]
+    pub fn max_image_side(&self) -> u32 {
+        self.0.borrow().max_image_side
     }
 
     /// Monotonic counter incremented whenever `AtlasTextureId::IMAGES` resets (signals VRAM re-fill).
@@ -925,10 +933,17 @@ impl GpuComputeHandle {
             });
     }
 
-    fn sync_status(&self, capability: ComputeCapability, available: bool, atlas_epoch: u64) {
+    fn sync_status(
+        &self,
+        capability: ComputeCapability,
+        available: bool,
+        max_image_side: u32,
+        atlas_epoch: u64,
+    ) {
         let mut s = self.0.borrow_mut();
         s.capability = capability;
         s.available = available;
+        s.max_image_side = max_image_side;
         s.atlas_epoch = atlas_epoch;
     }
 
@@ -3263,6 +3278,7 @@ impl<V: View> MorfEditor<V> {
             compute.sync_status(
                 cap,
                 !gpu_force_cpu && cap.supported && gpu_surface_attached,
+                crate::images::IMAGE_TEXTURE_SIDE,
                 gpu_encoder.images().reset_count(),
             );
             let view = build_view(&compute);
@@ -7120,7 +7136,10 @@ impl<V: View> MorfEditor<V> {
                         }
                     }
                     Err(err) => {
+                        // Tell the view, so that it can ask for images that fit.
                         self.atlas.max_side = self.atlas.images.side();
+                        self.sync_compute_handle();
+                        self.driver.mark_dirty();
                         diagnostics::log_event(
                             "warn",
                             "gpu.atlas_grow_failed",
@@ -7881,6 +7900,7 @@ impl<V: View> MorfEditor<V> {
         self.compute.sync_status(
             cap,
             avail,
+            self.atlas.max_side,
             self.gpu_encoder
                 .images()
                 .reset_count()

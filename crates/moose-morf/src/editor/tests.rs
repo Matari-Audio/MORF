@@ -11219,6 +11219,27 @@ fn gpu_atlas_state_typed_lifecycle_transitions() {
 }
 
 #[test]
+fn compute_handle_reports_the_largest_atlas_the_device_allows() {
+    struct Empty;
+    impl View for Empty {
+        fn build(&mut self, _ui: &mut Ui) -> morf::El {
+            morf::prelude::spacer()
+        }
+    }
+    let mut ed =
+        MorfEditor::open(ParentWindow::Headless, 64, 64, 1.0, "AtlasSide", Empty).expect("open");
+    let handle = ed.compute_handle();
+    assert_eq!(handle.max_image_side(), crate::images::IMAGE_TEXTURE_SIDE);
+    // What a failed growth leaves behind.
+    ed.atlas.max_side = crate::images::INITIAL_IMAGE_TEXTURE_SIDE;
+    ed.sync_compute_handle();
+    assert_eq!(
+        handle.max_image_side(),
+        crate::images::INITIAL_IMAGE_TEXTURE_SIDE
+    );
+}
+
+#[test]
 fn register_atlas_images_clears_slots_bumps_generation_and_invalidates_frame() {
     struct ImgView(morf::Image);
     impl View for ImgView {
